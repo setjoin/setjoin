@@ -383,6 +383,20 @@ describe('admin webhooks workflows', () => {
 		});
 	});
 
+	it('rejects a delivery with an impossible creation date and allows a fresh read', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(subscriptions[0].url);
+		api.fetch.mockResolvedValueOnce(response([
+			{ eventType: 'user.created', status: 'success', responseCode: 204, latencyMs: 9, createdAt: '2026-02-29T00:00:00Z' },
+		]));
+		await fireEvent.click(within(rowFor(subscriptions[0].url)).getByRole('button', { name: 'Log' }));
+		expect(await screen.findByRole('alert')).toBeInTheDocument();
+		expect(screen.queryByText('user.created')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+		expect(await screen.findByText('user.created')).toBeInTheDocument();
+	});
+
 	it('distinguishes loading, empty and unavailable delivery histories and retries the selected webhook', async () => {
 		const alphaUrl = 'https://alpha-retry.events.test/hook';
 		const betaUrl = 'https://beta-retry.events.test/hook';

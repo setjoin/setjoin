@@ -315,6 +315,12 @@ describe("Office provider qualification UI", () => {
       expected: "Failed",
     },
     {
+      label: "a fallback qualification with no valid creation time",
+      qualification: { ...validQualification, createdAt: "2026-02-29T12:00:00Z" },
+      activeQualificationId: null,
+      expected: "Not qualified",
+    },
+    {
       label: "a passed qualification that is not the active one",
       qualification: validQualification,
       activeQualificationId: null,
@@ -362,6 +368,40 @@ describe("Office provider qualification UI", () => {
     expect(screen.getByText(expected)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Activate routing" })).not.toBeInTheDocument();
     expect(api.activate).not.toHaveBeenCalled();
+  });
+  it("selects the newest valid fallback even when an impossible date sorts first", async () => {
+    api.get.mockResolvedValue({
+      ...structuredClone(state),
+      qualifications: [
+        { ...validQualification, createdAt: "2026-02-29T12:00:00Z" },
+        { ...validQualification, qualificationId: passedQualificationId, createdAt: "2026-02-28T23:00:00Z", status: "failed" },
+        { ...validQualification, qualificationId: "33333333-3333-4333-8333-333333333333", createdAt: "2026-03-01T00:30:00+02:00" },
+      ],
+    });
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage"]);
+    expect(await screen.findByText("Failed")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Activate routing" })).not.toBeInTheDocument();
+  });
+  it.each([
+    { action: "Configure", revoked: "office.manage" },
+    { action: "Activate routing", revoked: "office.manage" },
+    { action: "Enable", revoked: "system.config" },
+  ])("retires the $action dialog when $revoked is revoked", async ({ action, revoked }) => {
+    api.get.mockResolvedValue(structuredClone(qualifiedState));
+    await renderAsUser(Page, {}, { isAdmin: true });
+    const permissions = ["office.view", "office.manage", "system.config"];
+    grant(permissions);
+    await fireEvent.click((await screen.findAllByRole("button", { name: action }))[0]);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    grant(permissions.filter((permission) => permission !== revoked));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    grant(permissions);
+    await screen.findAllByRole("button", { name: action });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(api.configure).not.toHaveBeenCalled();
+    expect(api.activate).not.toHaveBeenCalled();
+    expect(api.feature).not.toHaveBeenCalled();
   });
   it("uses an audited dialog for feature changes", async () => {
     api.feature.mockResolvedValue({});
@@ -922,11 +962,28 @@ describe("Office provider qualification UI", () => {
     expect(api.activate).not.toHaveBeenCalled();
   });
 
-  it("surfaces an unconfirmed qualification inside the wizard when the reloaded state lacks it", async () => {
+  it.each([
+    { label: "missing", reloaded: configuredState },
+    {
+      label: "superseded",
+      reloaded: {
+        ...qualifiedState,
+        providers: [{ ...configuredProvider, activeQualificationId: qualificationId }],
+        qualifications: [...qualifiedState.qualifications, { ...qualifiedState.qualifications[0], qualificationId }],
+      },
+    },
+    {
+      label: "expired",
+      reloaded: {
+        ...qualifiedState,
+        qualifications: [{ ...qualifiedState.qualifications[0], expiresAt: "2020-01-01T00:00:00Z" }],
+      },
+    },
+  ])("surfaces an unconfirmed qualification inside the wizard when it is $label on reload", async ({ reloaded }) => {
     api.get
       .mockResolvedValueOnce(structuredClone(state))
       .mockResolvedValueOnce(structuredClone(configuredState))
-      .mockResolvedValueOnce(structuredClone(configuredState));
+      .mockResolvedValueOnce(structuredClone(reloaded));
     await renderAsUser(Page, {}, { isAdmin: true });
     grant(["office.manage"]);
     await fireEvent.click(await screen.findByRole("button", { name: "Connect existing editor" }));

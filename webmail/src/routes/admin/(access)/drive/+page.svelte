@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { parseAdminTimestamp } from '../../adminTimestamp';
 	import * as api from '$lib/drive/api';
 	import { type DriveSpace, type DriveLockRow } from '$lib/drive/api';
 	import { formatDateTime } from '$lib/i18n';
@@ -199,7 +200,7 @@
 		const now = Date.now();
 		return Number.isSafeInteger(lock.nodeId) && lock.nodeId > 0 &&
 			Number.isSafeInteger(lock.holderId) && lock.holderId > 0 &&
-			Date.parse(lock.acquiredAt) <= now && now < Date.parse(lock.expiresAt);
+			parseAdminTimestamp(lock.acquiredAt) <= now && now < parseAdminTimestamp(lock.expiresAt);
 	}
 
 	async function confirmBreak() {
