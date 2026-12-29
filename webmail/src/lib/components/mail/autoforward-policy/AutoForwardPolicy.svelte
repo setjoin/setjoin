@@ -17,7 +17,7 @@
 
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
-	const review = $derived({ ...forwardingPolicy(report, check), onSave });
+	let review = $derived({ ...forwardingPolicy(report, check), onSave });
 
 	// Overriding this derived phase lasts only until the reviewed inputs change.
 	type Phase = 'blocked' | 'idle' | 'reviewing' | 'saving' | 'saved' | 'failed';
@@ -35,6 +35,12 @@
 	async function saveRule() {
 		const current = review;
 		if (phase !== 'reviewing' || !current.canReview || !current.onSave) return;
+		const fresh = forwardingPolicy(report, check);
+		if (!fresh.canReview || fresh.external !== current.external || fresh.hops !== current.hops
+			|| fresh.limit !== current.limit) {
+			review = { ...fresh, onSave };
+			return;
+		}
 		phase = 'saving';
 		try {
 			const saved = await current.onSave();

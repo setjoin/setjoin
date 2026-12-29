@@ -209,6 +209,33 @@ describe('MailWorkRail', () => {
 		}
 	});
 
+	it('lets a slow poll publish before starting the next interval read', async () => {
+		vi.useFakeTimers();
+		try {
+			const view = render(MailWorkRail, {
+				accountId: '99', threadId: 'thread-1', canCollaborate: true,
+				commentsEnabled: false, onClose: vi.fn(),
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			expect(view.getByText('Claim conversation')).toBeVisible();
+			const poll = Promise.withResolvers<unknown>();
+			mocks.get.mockReturnValueOnce(poll.promise);
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(mocks.get).toHaveBeenCalledTimes(2);
+			poll.resolve({ accountId: '99', state: '4', list: [{
+				id: 'thread-1', threadId: 'thread-1', status: 'owned', assigneeUserId: '7', dueAt: null, generation: '3',
+			}] });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(view.getByRole('button', { name: 'Save' })).toBeDisabled();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(mocks.get).toHaveBeenCalledTimes(3);
+			expect(view.getByText('Claim conversation')).toBeVisible();
+			view.unmount();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('polls the delegated mailbox while visible and stops after unmount', async () => {
 		vi.useFakeTimers();
 		const { unmount } = render(MailWorkRail, {
@@ -395,6 +422,23 @@ describe('MailWorkRail', () => {
 		expect(view.queryByText('2026-08-10')).toBeNull();
 		expect(view.queryByLabelText('IANA time zone')).toBeNull();
 		expect(view.queryByRole('button', { name: 'Save' })).toBeNull();
+	});
+
+	it.each([
+		{ holidays: null }, { holidays: [null] }, { timezone: null }, { workdayEnd: null }, { weekdayMask: 128 },
+	])('withholds the calendar editor for a malformed policy %o', async invalid => {
+		mocks.policyGet.mockResolvedValueOnce({ accountId: '99', canManage: true, policy: {
+			version: 1, timezone: 'UTC', weekdayMask: 62, workdayStart: '09:00:00', workdayEnd: '17:00:00',
+			holidays: [], slaMinutes: 480, generation: '1', source: 'mailbox', ...invalid,
+		} });
+		const view = render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: true,
+			commentsEnabled: false, onClose: vi.fn(),
+		});
+		expect(await view.findByRole('alert')).toBeVisible();
+		expect(view.queryByLabelText('IANA time zone')).toBeNull();
+		expect(view.queryByRole('button', { name: 'Save' })).toBeNull();
+		expect(mocks.policySet).not.toHaveBeenCalled();
 	});
 
 	it('withdraws the previous manager controls when the policy refresh fails after a claim', async () => {

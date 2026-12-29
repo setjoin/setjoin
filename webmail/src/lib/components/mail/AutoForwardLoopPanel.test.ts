@@ -63,6 +63,24 @@ describe('Automatic forwarding', () => {
 		}
 	});
 
+	it('rechecks in-place forwarding changes before using consent', async () => {
+		const check = { hops: 1, external: false, loopDetected: false };
+		const onSave = vi.fn<() => Promise<boolean>>();
+		render(Panel, { props: { report, check, onSave } });
+		await fireEvent.click(screen.getByRole('checkbox'));
+		check.hops = 2;
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(screen.getByText('2 / 5')).toBeVisible();
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		check.loopDetected = true;
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(screen.getByText('Loop detected')).toBeVisible();
+		expect(screen.queryByRole('checkbox')).toBeNull();
+	});
+
 	it('revokes confirmation on policy or callback replacement and returns focus on withdrawal', async () => {
 		const check = { hops: 2, external: false, loopDetected: false };
 		const onSave = vi.fn<() => Promise<boolean>>();

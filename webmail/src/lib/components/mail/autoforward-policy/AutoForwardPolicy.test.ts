@@ -83,6 +83,18 @@ describe('AutoForwardPolicy', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
+	it('withdraws an open confirmation if external approval is lost in place', async () => {
+		const proposal = { ...check, tenantApproved: true };
+		const onSave = vi.fn<() => Promise<boolean>>();
+		render(AutoForwardPolicy, { props: { report, check: proposal, onSave } });
+		const dialog = await openDialog();
+		proposal.tenantApproved = false;
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save forwarding rule' }));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(reviewButton()).toHaveAttribute('aria-disabled', 'true');
+	});
+
 	it('invalidates an open dialog on policy, check or callback replacement', async () => {
 		const onSave = vi.fn<() => Promise<boolean>>();
 		const replacement = vi.fn<() => Promise<boolean>>();

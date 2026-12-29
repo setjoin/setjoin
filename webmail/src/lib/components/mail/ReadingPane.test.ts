@@ -1469,6 +1469,19 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			expect(textarea.value).toBe('Sounds good');
 		});
 
+		it('preserves times, percentages and signed amounts when removing list markers', async () => {
+			vi.mocked(assistComplete).mockResolvedValue('10:30 works\n2) 100% agreed\n- "-5 is fine"');
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			const input = view.container.querySelector('textarea')!;
+			await fireEvent.focus(input);
+			const chips = await view.findAllByRole('button', { name: /Use suggested reply/ });
+			expect(chips.map(chip => chip.textContent?.trim())).toEqual(['10:30 works', '100% agreed', '-5 is fine']);
+			await fireEvent.click(chips[0]);
+			expect(input).toHaveValue('10:30 works');
+		});
+
 		it('shares a pending suggestion lookup across refocus and ignores it after an edit', async () => {
 			const late = Promise.withResolvers<string>();
 			vi.mocked(assistComplete).mockReturnValueOnce(late.promise).mockResolvedValueOnce('Current');

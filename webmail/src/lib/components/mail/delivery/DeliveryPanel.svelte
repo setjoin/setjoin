@@ -47,7 +47,7 @@
 			const result = await messageTrace(emailId);
 			if (request === traceRequest) trace = result;
 		} catch (e) {
-			if (request === traceRequest) error = e instanceof Error ? e.message : 'Unknown error';
+			if (request === traceRequest) error = e instanceof Error && e.message ? e.message : 'Unknown error';
 		} finally {
 			if (request === traceRequest) loading = false;
 		}
@@ -76,7 +76,7 @@
 			const text = await res.text();
 			if (!signal.aborted) rawText = text;
 		} catch (e) {
-			if (!signal.aborted) rawError = e instanceof Error ? e.message : 'Unknown error';
+			if (!signal.aborted) rawError = e instanceof Error && e.message ? e.message : 'Unknown error';
 		} finally {
 			if (!signal.aborted) rawLoading = false;
 		}
