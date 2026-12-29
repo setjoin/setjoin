@@ -2,9 +2,11 @@ import { httpRequest } from '$lib/http';
 import {
 	assertErpEnabled,
 	buildCompanyHeaders,
+	isErpApiPath,
 	redactProblemDetails,
 	validateCompanyId,
 	validateTenantId,
+	type ErpApiPath,
 	type ErpProblemDetails
 } from './shared-types';
 
@@ -48,7 +50,7 @@ const fields = {
 // The Edge catalog names reducers but defines no HTTP routes. The host supplies
 // the approved same-origin POST paths independently of all request data.
 type Reducer = keyof typeof fields;
-export type V030Routes = Readonly<Record<Reducer, `/api/${string}`>>;
+export type V030Routes = Readonly<Record<Reducer, ErpApiPath>>;
 
 export interface V030Session {
 	enabled?: boolean;
@@ -119,9 +121,7 @@ export function v030CompanyTx(routes: V030Routes, session: V030Session) {
 	async function post(reducer: Reducer, request: object): Promise<unknown> {
 		assertErpEnabled(session.enabled);
 		const path = routes[reducer];
-		if (typeof path !== 'string' || !/^\/api\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(path)) {
-			throw new TypeError('Invalid ERP route');
-		}
+		if (!isErpApiPath(path)) throw new TypeError('Invalid ERP route');
 		const { tenantId: originalTenant, companyId, signal, stillCurrent } = session;
 		const tenantId = String(validateTenantId(originalTenant));
 		// Bootstrap precedes CompanyTx. Roles and consolidation still require

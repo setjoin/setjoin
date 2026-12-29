@@ -2,10 +2,12 @@ import { httpRequest, ProblemError, problemFromResponse, type HttpOptions } from
 import {
 	assertErpEnabled,
 	buildCompanyHeaders,
+	isErpApiPath,
 	redactProblemDetails,
 	validateCompanyId,
 	validateIdempotencyKey,
 	validateTenantId,
+	type ErpApiPath,
 	type ErpProblemDetails
 } from './shared-types';
 
@@ -88,7 +90,7 @@ export type V033Routes = Readonly<Record<
 	| 'erp_subscription_transition'
 	| 'erp_cn_einvoice_issue'
 	| 'erp_cn_seal_record',
-	`/api/${string}`
+	ErpApiPath
 >>;
 
 export class V033ProblemError extends Error {
@@ -182,9 +184,7 @@ function bind<T extends CompanyRequest, R>(
 ) {
 	return async (request: T, options: V033Options = {}): Promise<R> => {
 		assertErpEnabled(options.enabled);
-		if (!/^\/api\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(path)) {
-			throw new TypeError('Invalid ERP route');
-		}
+		if (!isErpApiPath(path)) throw new TypeError('Invalid ERP route');
 		const dto = encode(request, fields);
 		const headers: Record<string, string> = { 'Content-Type': 'application/json', ...dto.headers };
 		if (options.idempotencyKey !== undefined) {

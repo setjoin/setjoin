@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpRequest, ProblemError } from '$lib/http';
+import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	createV033OpsCnClient,
 	V033ProblemError,
@@ -71,6 +72,11 @@ beforeEach(() => {
 });
 
 describe('V033 reducer contracts', () => {
+	it('maps the gateway path gap for V033', async () => {
+		await expectGatewayPathGap(33, routes, 'erp_bom_edge_add',
+			bindings => createV033OpsCnClient(bindings).bomEdgeAdd(bom, enabled), send);
+	});
+
 	it.each(cases)('posts only the $reducer DTO and reads its scalar result', async ({ reducer, request, result, run }) => {
 		const signal = new AbortController().signal;
 		const stillCurrent = () => true;

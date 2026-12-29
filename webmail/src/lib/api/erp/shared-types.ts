@@ -28,6 +28,14 @@ export function assertErpEnabled(enabled: unknown = false): asserts enabled is t
 	if (enabled !== true) throw new Error('ERP is disabled');
 }
 
+export type ErpApiPath = `/api/${string}`;
+
+// Validate the original host binding before the browser can normalize dot segments.
+// A valid web API path alone does not imply a mounted gateway reducer.
+export function isErpApiPath(path: unknown): path is ErpApiPath {
+	return typeof path === 'string' && /^\/api\/[\w-]+(?:\/[\w-]+)*$/.test(path);
+}
+
 export type ErpProblemDetails = Pick<EdgeProblemDetails, 'status' | 'code' | 'retryable'>;
 
 /**

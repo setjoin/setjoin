@@ -530,6 +530,7 @@ mod tests {
             "/erp/erp_account_create/",
             "/erp/%65rp_account_create",
             "/erp//erp_account_create",
+            "/api/erp/erp_account_create",
             "/other/erp_account_create",
         ] {
             for method in [Method::POST, Method::GET] {

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpRequest, ProblemError } from '$lib/http';
+import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	createV032TradeClient,
 	TradeError,
@@ -155,6 +156,11 @@ describe('V032 trade and inventory commands', () => {
 });
 
 describe('V032 request boundaries', () => {
+	it('maps the gateway path gap for V032', async () => {
+		await expectGatewayPathGap(32, routes, 'erp_warehouse_create',
+			bindings => createV032TradeClient(bindings).warehouseCreate(warehouse, options), send);
+	});
+
 	it('uses the selected company and command key for each call on the same client', async () => {
 		send.mockResolvedValueOnce(Response.json('11')).mockResolvedValueOnce(Response.json('12'));
 		await trade.salesOrderCreate(sale, options);
@@ -167,9 +173,13 @@ describe('V032 request boundaries', () => {
 		expect(second?.body).toBe(JSON.stringify(next));
 	});
 
-	it('refuses a host route outside the application API', async () => {
+	it.each([
+		'/fixtures/lot', '/api/', '/api//lot', '/api/lot/', '/api/./lot',
+		'/api/../erp/erp_lot_create', '/api/%2e%2e/erp/erp_lot_create',
+		'/api/lot?key=1', '/api/lot#fragment', '/api/lot\\other', ['/api/lot']
+	].map(path => ({ path })))('refuses an invalid host route $path before dispatch', async ({ path }) => {
 		const invalidRoutes = { ...routes };
-		Object.assign(invalidRoutes, { erp_lot_create: '/fixtures/lot' });
+		Object.assign(invalidRoutes, { erp_lot_create: path });
 		const invalid = createV032TradeClient(invalidRoutes);
 		await expect(invalid.lotCreate({ ...scope, productId: '3', lotCode: 'A' }, options))
 			.rejects.toThrow('Invalid ERP route');
