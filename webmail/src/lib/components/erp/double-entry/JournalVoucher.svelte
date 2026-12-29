@@ -22,10 +22,12 @@
 	const fields = ['account', 'debit', 'credit'] as const;
 	const lineBreak = /[\r\n]/;
 	const revoked = $derived(enabled === true && company?.status === 'revoked');
-	const companyId = $derived(company?.status === 'active' ? company.companyId : null);
-	const identityId = $derived(company?.status === 'active' ? company.identityId : null);
 	const session = $derived.by(() => {
-		if (enabled !== true || !isNonblank(companyId) || !isNonblank(identityId)) return null;
+		if (enabled !== true || company?.status !== 'active') return null;
+		if (!Object.hasOwn(company, 'status') || !Object.hasOwn(company, 'companyId')
+			|| !Object.hasOwn(company, 'identityId')) return null;
+		const { companyId, identityId } = company;
+		if (!isNonblank(companyId) || !isNonblank(identityId)) return null;
 		if (!voucher || voucher.companyId !== companyId) return null;
 		if (voucher.status !== 'draft' && voucher.status !== 'posted') return null;
 		const day = validateVoucherHeader(voucher);

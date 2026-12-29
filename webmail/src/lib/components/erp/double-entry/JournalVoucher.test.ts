@@ -64,6 +64,18 @@ describe('journal voucher', () => {
 		expect(view.container.textContent).toBe('');
 	});
 
+	it.each(['status', 'companyId', 'identityId'])('discards edits when access inherits %s', async key => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
+		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
+		const partial = { ...company };
+		Object.setPrototypeOf(partial, company);
+		Reflect.deleteProperty(partial, key);
+		await view.rerender({ company: partial });
+		expect(view.container.childElementCount).toBe(0);
+		await view.rerender({ company });
+		expect(field('Account 1')).toHaveValue('1001');
+	});
+
 	it.each([
 		[' \u0085\ud800 ', '\u200b\u2800'],
 		['\ufff9\ufffa\ufffb', '\ufffb']
