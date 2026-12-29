@@ -120,10 +120,14 @@ impl FlowDocument {
                     .find(|c| c.column == col && c.merge == Some(VerticalMerge::Continue))
             });
             let span = through.map_or(1, |c| c.span);
-            if through.is_some() && values[col..col + span].iter().any(|v| !v.is_empty()) {
-                return Err(Invalid("covered cell value"));
+            if through.is_some() {
+                if values[col..col + span].iter().any(|v| !v.is_empty()) {
+                    return Err(Invalid("covered cell value"));
+                }
+                row.push_str(&cell_xml(span, true, "<w:p/>"));
+            } else {
+                row.push_str(&cell_xml(span, false, &plain(values[col])?));
             }
-            row.push_str(&cell_xml(span, through.is_some(), &plain(values[col])?));
             if row.len() > MAX_XML {
                 return Err(Limit("row XML"));
             }

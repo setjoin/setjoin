@@ -59,6 +59,11 @@ fn parse_level(n: Node<'_, '_>, i: u8, styles: &Styles) -> Result<Level> {
     if let Some(id) = paragraph_style {
         styles.get(Kind::Paragraph, id)?;
     }
+    if let Some(pr) = child(n, "rPr")? {
+        if let Some(id) = value(pr, "rStyle")? {
+            styles.get(Kind::Character, id)?;
+        }
+    }
     let mut properties = Formatting::new();
     if let Some(p) = child(n, "pPr")? {
         styles::properties(p, &mut properties)?;

@@ -600,6 +600,7 @@ pub(crate) fn inspect_content_types(
             detail: "root element is not a content-types Types element".to_string(),
         });
     }
+    let mut defaults = BTreeSet::new();
     let mut overrides = BTreeSet::new();
     let mut main_type = None;
     for child in root.children().filter(Node::is_element) {
@@ -659,6 +660,16 @@ pub(crate) fn inspect_content_types(
             if part == DOCUMENT_PART {
                 main_type = Some(content_type);
             }
+        } else if part_name.trim().is_empty() || content_type.trim().is_empty() {
+            return Err(OpenError::InvalidXml {
+                part: CONTENT_TYPES_PART.into(),
+                detail: "Default requires an Extension and a ContentType".into(),
+            });
+        } else if !defaults.insert(part_name.to_ascii_lowercase()) {
+            return Err(OpenError::InvalidXml {
+                part: CONTENT_TYPES_PART.into(),
+                detail: format!("duplicate Default for {part_name}"),
+            });
         }
     }
     let Some(main_type) = main_type else {

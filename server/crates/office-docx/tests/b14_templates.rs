@@ -658,6 +658,37 @@ fn missing_dependencies_leave_both_inputs_available_for_recovery() {
 }
 
 #[test]
+fn template_switch_cannot_orphan_numbering_character_styles() -> Result<(), Error> {
+    let mut files = parts();
+    replace(
+        &mut files,
+        STYLE,
+        "</w:styles>",
+        "<w:style w:type='character' w:styleId='Bullet'/></w:styles>",
+    );
+    replace(
+        &mut files,
+        NUM,
+        "</w:lvl>",
+        "<w:rPr><w:rStyle w:val='Bullet'/></w:rPr></w:lvl>",
+    );
+    let original = package(files);
+    let mut doc = TemplateDocument::open(&original)?;
+    let donor = changed(STYLE, r#"<w:numPr><w:numId w:val="7"/></w:numPr>"#, "");
+    TemplateDocument::open(&donor)?;
+    assert_eq!(
+        doc.apply(Change::Template(&donor)),
+        Err(Error::Missing {
+            kind: "style",
+            id: "Bullet".into()
+        })
+    );
+    assert_eq!(doc.save(), original);
+    assert!(!doc.undo()?);
+    Ok(())
+}
+
+#[test]
 fn corrupt_or_excessive_inputs_are_refused() {
     let cycle = changed(
         STYLE,
