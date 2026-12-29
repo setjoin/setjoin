@@ -475,7 +475,7 @@ fn oversized_encoded_chain_preserves_the_served_leaf_until_repaired() {
     let rejected = setjoin_tls::validate_pem_pair(oversized.as_bytes(), key.as_bytes());
     assert_eq!(
         rejected.err().as_deref(),
-        Some("TLS certificate list exceeds 64 KiB")
+        Some("TLS Certificate message exceeds 65535 bytes")
     );
     atomic_write(&cert_path, oversized.as_bytes());
     assert!(ReloadingPem::load(&cert_path, &key_path).is_err());
