@@ -127,7 +127,9 @@ fn validate_typed_headers<'a, T>(
             .and_then(|n| n.checked_sub(value.len()))
             .ok_or(Error::LimitExceeded)?;
         if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
             || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
         {
             return Err(Error::InvalidHeader);
@@ -653,6 +655,19 @@ mod tests {
         ("X-ClientApplication", "Outlook/16.0.1234.5678"),
         ("Content-Type", "\tApplication/MAPI-HTTP "),
     ];
+
+    #[test]
+    fn extension_header_names_require_http_tokens() {
+        let mut fields = HEADERS.to_vec();
+        fields.push(("X-Trace!#$%&'*+.^_`|~", "1"));
+        assert!(validate_headers(&fields).is_ok());
+        assert!(validate_mailbox_headers(&fields).is_ok());
+        for name in ["X/Trace", "X,Trace", "X(Trace)", "X=Trace", "X[Trace]"] {
+            fields[HEADERS.len()].0 = name;
+            assert_eq!(validate_headers(&fields), Err(Error::InvalidHeader));
+            assert_eq!(validate_mailbox_headers(&fields), Err(Error::InvalidHeader));
+        }
+    }
 
     #[test]
     fn header_fields_are_singletons_and_bounded() {

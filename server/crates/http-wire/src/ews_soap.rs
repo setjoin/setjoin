@@ -222,27 +222,34 @@ fn valid_actor_authority(authority: &str) -> bool {
         })
 }
 
-fn valid_references(value: &str) -> bool {
-    value.split('&').skip(1).all(|part| {
-        let Some((reference, _)) = part.split_once(';') else {
-            return false;
-        };
+// Validate every reference and report whether the decoded text is nonblank.
+fn nonblank_text(value: &str) -> Result<bool, SoapError> {
+    let mut parts = value.split('&');
+    let mut nonblank = parts.next().is_some_and(|s| !s.trim().is_empty());
+    for part in parts {
+        let (reference, tail) = part.split_once(';').ok_or(SoapError::InvalidXml)?;
         if matches!(reference, "amp" | "lt" | "gt" | "quot" | "apos") {
-            return true;
+            nonblank = true;
+            continue;
         }
         let (digits, radix) = if let Some(hex) = reference.strip_prefix("#x") {
             (hex, 16)
         } else if let Some(decimal) = reference.strip_prefix('#') {
             (decimal, 10)
         } else {
-            return false;
+            return Err(SoapError::InvalidXml);
         };
-        !digits.starts_with('+')
-            && u32::from_str_radix(digits, radix)
-                .ok()
-                .and_then(char::from_u32)
-                .is_some_and(xml_char)
-    })
+        if digits.starts_with('+') {
+            return Err(SoapError::InvalidXml);
+        }
+        let ch = u32::from_str_radix(digits, radix)
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|&c| xml_char(c))
+            .ok_or(SoapError::InvalidXml)?;
+        nonblank |= !ch.is_whitespace() || !tail.trim().is_empty();
+    }
+    Ok(nonblank)
 }
 
 struct Tag<'a> {
@@ -292,6 +299,7 @@ impl<'a> Reader<'a> {
         let mut has_response_code = false;
         self.whitespace();
         loop {
+            let mut response_code = false;
             if self.consume("</") {
                 let tag = self.stack.pop().ok_or(SoapError::InvalidXml)?;
                 if self.name()? != tag.name {
@@ -341,10 +349,7 @@ impl<'a> Reader<'a> {
                     }
                     (3, _, _) if body => return Err(SoapError::InvalidEnvelope),
                     (_, MESSAGES, "ResponseCode") if body && !empty => {
-                        has_response_code |=
-                            self.rest.split_once('<').is_some_and(|(code, tail)| {
-                                !code.trim().is_empty() && tail.starts_with('/')
-                            });
+                        response_code = true;
                     }
                     _ => {}
                 }
@@ -382,9 +387,11 @@ impl<'a> Reader<'a> {
                 });
             }
             let text = self.take_until(|c| c == '<');
-            if text.contains("]]>") || !valid_references(text) {
+            if text.contains("]]>") {
                 return Err(SoapError::InvalidXml);
             }
+            let nonblank = nonblank_text(text)?;
+            has_response_code |= response_code && nonblank && self.rest.starts_with("</");
             if self.stack.len() <= 2 && !text.chars().all(space) {
                 return Err(SoapError::InvalidEnvelope);
             }
@@ -536,9 +543,10 @@ impl<'a> Reader<'a> {
             "'"
         };
         let (value, rest) = self.rest.split_once(quote).ok_or(SoapError::InvalidXml)?;
-        if value.contains('<') || !valid_references(value) {
+        if value.contains('<') {
             return Err(SoapError::InvalidXml);
         }
+        nonblank_text(value)?;
         self.rest = rest;
         Ok((key, value))
     }
@@ -601,6 +609,9 @@ pub fn response_envelope(
     let message = message.unwrap_or_default();
     if response_code.len().saturating_add(message.len()) > MAX_BODY_BYTES {
         return Err(SoapError::TooLarge);
+    }
+    if response_code.trim().is_empty() {
+        return Err(SoapError::InvalidEnvelope);
     }
     let class = if response_code == "NoError" {
         "Success"
@@ -952,6 +963,30 @@ mod tests {
             response_envelope(Operation::DeleteItem, "NoError", None),
             Err(SoapError::UnsupportedOperation)
         );
+    }
+
+    #[test]
+    fn response_codes_require_nonblank_decoded_text() {
+        let op = Operation::GetItem;
+        let xml = response_envelope(op, "NoError", None).unwrap();
+        for blank in ["", " \t\n", "\u{a0}"] {
+            assert_eq!(
+                response_envelope(op, blank, None),
+                Err(SoapError::InvalidEnvelope)
+            );
+        }
+        for blank in ["&#32;", " &#x09;&#10;", "&#xA0;"] {
+            assert_eq!(
+                validate_response(xml.replace("NoError", blank).as_bytes(), op),
+                Err(SoapError::InvalidEnvelope)
+            );
+        }
+        for code in ["&#78;oError", "&#32;NoError", "NoError&#x20;"] {
+            assert_eq!(
+                validate_response(xml.replace("NoError", code).as_bytes(), op),
+                Ok(())
+            );
+        }
     }
 
     #[test]

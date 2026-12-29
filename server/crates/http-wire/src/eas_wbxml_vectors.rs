@@ -184,7 +184,7 @@ pub fn validate_frame(bytes: &[u8], expected_root: Tag) -> Result<Frame<'_>, Err
             }
             (SYNC, COLLECTION_ID) if id.is_none() => {
                 let value = text(&doc, field)?;
-                if value.is_empty() {
+                if !crate::eas_sync::valid_id(value) {
                     return Err(Error::InvalidSyncScope);
                 }
                 id = Some(value);
@@ -426,6 +426,24 @@ mod tests {
                 Err(Error::InvalidSyncScope)
             );
         }
+    }
+
+    #[test]
+    fn sync_collection_ids_follow_cursor_rules_after_string_resolution() {
+        let inline = |id: &str| {
+            format!("\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03{id}\0\x01\x01\x01\x01")
+        };
+        let limit = "a".repeat(crate::eas_meeting_response::MAX_ID_BYTES);
+        assert!(validate_frame(inline(&limit).as_bytes(), SYNC).is_ok());
+        for id in ["0", "a b", "a\nb", &format!("{limit}x")] {
+            assert_eq!(
+                validate_frame(inline(id).as_bytes(), SYNC),
+                Err(Error::InvalidSyncScope)
+            );
+        }
+        // STR_T offset 1 resolves to the reserved ID "0".
+        let table = b"\x03\x01\x6a\x03x0\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x83\x01\x01\x01\x01\x01";
+        assert_eq!(validate_frame(table, SYNC), Err(Error::InvalidSyncScope));
     }
 
     #[test]

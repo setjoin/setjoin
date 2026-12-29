@@ -565,8 +565,11 @@ impl DeviceState {
                 ItemOperation::Fetch {
                     collection_id,
                     server_id,
-                } => !collection_id.is_empty() && !server_id.is_empty(),
-                ItemOperation::FetchAttachment { file_reference } => !file_reference.is_empty(),
+                } => valid_id(collection_id) && valid_id(server_id),
+                ItemOperation::FetchAttachment { file_reference } => {
+                    crate::eas_attachment_fetch::FetchRequest::item_operations(file_reference, None)
+                        .is_ok()
+                }
             };
             if !valid {
                 return Err(Error::InvalidItemOperations);
@@ -1265,6 +1268,43 @@ mod tests {
             ItemOperation::FetchAttachment { file_reference: "" },
         ] {
             assert_eq!(device.item_operations(ACTIVE, &[FETCH, bad]), invalid);
+        }
+    }
+
+    #[test]
+    fn item_operations_apply_wire_limits_to_every_fetch() {
+        use crate::eas_attachment_fetch::MAX_REFERENCE_BYTES;
+
+        let device = provisioned();
+        let id = "x".repeat(MAX_ID_BYTES);
+        let reference = format!("a-{}", "_".repeat(MAX_REFERENCE_BYTES - 2));
+        let fetch = ItemOperation::Fetch {
+            collection_id: &id,
+            server_id: &id,
+        };
+        let attachment = ItemOperation::FetchAttachment {
+            file_reference: &reference,
+        };
+        assert_eq!(device.item_operations(ACTIVE, &[fetch, attachment]), Ok(()));
+
+        for file_reference in ["a/b", "a%20b", "é", &format!("{reference}x")] {
+            let bad = ItemOperation::FetchAttachment { file_reference };
+            assert_eq!(
+                device.item_operations(ACTIVE, &[fetch, bad]),
+                Err(Error::InvalidItemOperations)
+            );
+        }
+        for bad in ["0", "a b", "a\nb", &format!("{id}x")] {
+            for (collection_id, server_id) in [(bad, "item"), ("inbox", bad)] {
+                let op = ItemOperation::Fetch {
+                    collection_id,
+                    server_id,
+                };
+                assert_eq!(
+                    device.item_operations(ACTIVE, &[attachment, op]),
+                    Err(Error::InvalidItemOperations)
+                );
+            }
         }
     }
 
