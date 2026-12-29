@@ -730,6 +730,15 @@ fn contact(row: &Row, base: &str, r: &LdapSearchRequest) -> Result<LdapSearchRes
     Ok(e)
 }
 
+fn compare_value<T, E>(read: Result<Option<T>, E>) -> Result<T, LdapResultCode> {
+    read.map_err(|_| LdapResultCode::OperationsError)?
+        .ok_or(LdapResultCode::NoSuchAttribute)
+}
+
+fn compare_row<T, E>(rows: Result<Vec<T>, E>) -> Result<T, LdapResultCode> {
+    compare_value(rows.map(|rows| rows.into_iter().next()))
+}
+
 impl Server {
     pub(crate) async fn compare(
         &self,
@@ -779,7 +788,7 @@ impl Server {
                      SELECT 1 FROM jsonb_array_elements(v.addresses) address \
                      WHERE LOWER(SPLIT_PART(address->>'email','@',1))=LOWER($2) \
                      OR LOWER(address->>'email')=LOWER($2))) LIMIT 1";
-        let Ok(rows) = tx_factory
+        let rows = tx_factory
             .run_mailbox_read_pipelined(
                 &read_cap,
                 query,
@@ -790,12 +799,10 @@ impl Server {
                     (&department, Type::TEXT),
                 ],
             )
-            .await
-        else {
-            return LdapResultCode::NoSuchAttribute;
-        };
-        let Some(row) = rows.first() else {
-            return LdapResultCode::NoSuchAttribute;
+            .await;
+        let row = match compare_row(rows) {
+            Ok(row) => row,
+            Err(code) => return code,
         };
         let name = r.atype.to_ascii_lowercase();
         let matched = if name == "mail" {
@@ -813,8 +820,9 @@ impl Server {
                 "title" => 5,
                 _ => return LdapResultCode::NoSuchAttribute,
             };
-            let Ok(actual) = row.try_get::<_, String>(index) else {
-                return LdapResultCode::NoSuchAttribute;
+            let actual = match compare_value(row.try_get::<_, Option<String>>(index)) {
+                Ok(actual) => actual,
+                Err(code) => return code,
             };
             if actual.is_empty() {
                 return LdapResultCode::NoSuchAttribute;
@@ -876,11 +884,9 @@ impl Server {
                 .run_user_read_pipelined(&principal.user, query, params)
                 .await
         };
-        let Ok(rows) = rows else {
-            return LdapResultCode::NoSuchAttribute;
-        };
-        let Some(row) = rows.first() else {
-            return LdapResultCode::NoSuchAttribute;
+        let row = match compare_row(rows) {
+            Ok(row) => row,
+            Err(code) => return code,
         };
         let index = match r.atype.to_ascii_lowercase().as_str() {
             "cn" | "displayname" => 0,
@@ -891,8 +897,9 @@ impl Server {
             "title" => 5,
             _ => return LdapResultCode::NoSuchAttribute,
         };
-        let Ok(actual) = row.try_get::<_, String>(index) else {
-            return LdapResultCode::NoSuchAttribute;
+        let actual = match compare_value(row.try_get::<_, Option<String>>(index)) {
+            Ok(actual) => actual,
+            Err(code) => return code,
         };
         if actual.is_empty() {
             return LdapResultCode::NoSuchAttribute;
@@ -926,6 +933,17 @@ mod tests {
     use LdapSearchScope::{Base, OneLevel, Subtree};
 
     const DOMAIN: &str = "example.test";
+
+    #[test]
+    fn compare_distinguishes_failed_reads_from_absent_attributes() {
+        use LdapResultCode::{NoSuchAttribute, OperationsError};
+
+        assert_eq!(compare_row::<_, ()>(Ok(vec!["ada"])), Ok("ada"));
+        assert_eq!(compare_row::<&str, _>(Err(())), Err(OperationsError));
+        assert_eq!(compare_row::<&str, ()>(Ok(vec![])), Err(NoSuchAttribute));
+        assert_eq!(compare_value::<String, _>(Err(())), Err(OperationsError));
+        assert_eq!(compare_value::<String, ()>(Ok(None)), Err(NoSuchAttribute));
+    }
 
     fn request(scope: LdapSearchScope, filter: LdapFilter) -> LdapSearchRequest {
         LdapSearchRequest {
