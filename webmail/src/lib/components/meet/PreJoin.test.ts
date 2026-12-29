@@ -56,7 +56,9 @@ afterEach(() => {
 });
 
 describe('PreJoin', () => {
-	it('renders the denied-state help and still allows a receive-only join', async () => {
+	it('joins receive-only after denial without sending or clearing stale device IDs', async () => {
+		const devices = { audioDeviceId: 'old-mic', videoDeviceId: 'old-camera' };
+		localStorage.setItem('meet.devicePrefs', JSON.stringify({ ...devices, micOn: true, camOn: true }));
 		vi.stubGlobal('navigator', {
 			...navigator,
 			mediaDevices: {
@@ -73,7 +75,10 @@ describe('PreJoin', () => {
 		const joinReceiveOnlyBtn = await screen.findByText(/receive-only|without camera|without mic/i);
 		expect(joinReceiveOnlyBtn).toBeTruthy();
 		await fireEvent.click(joinReceiveOnlyBtn);
-		expect(onJoin).toHaveBeenCalledWith(expect.objectContaining({ micOn: false, camOn: false }));
+		expect(onJoin).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+			micOn: false, camOn: false, audioDeviceId: null, videoDeviceId: null,
+		}));
+		expect(JSON.parse(localStorage.getItem('meet.devicePrefs')!)).toMatchObject(devices);
 	});
 
 	it('renders the probe result and disables Join only via the `joining` prop, never the probe itself', async () => {
