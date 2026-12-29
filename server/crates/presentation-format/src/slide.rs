@@ -771,11 +771,15 @@ fn replace_paragraph(
     paragraph_index: usize,
     edit: ParagraphEdit<'_>,
 ) -> Result<String, TextEditFailure> {
-    let supplied: Vec<&str> = match edit {
-        ParagraphEdit::Single(text) => vec![text],
-        ParagraphEdit::Runs(texts) => texts.to_vec(),
+    let supplied = match &edit {
+        ParagraphEdit::Single(text) => std::slice::from_ref(text),
+        ParagraphEdit::Runs(texts) => *texts,
     };
-    for text in &supplied {
+    let mut remaining = crate::ooxml::MAX_XML_BYTES;
+    for text in supplied {
+        remaining = remaining.checked_sub(text.len()).ok_or_else(|| {
+            TextEditFailure::InvalidText("paragraph text exceeds the XML byte limit".to_owned())
+        })?;
         if !xml_valid_text(text) {
             return Err(TextEditFailure::InvalidText(
                 "text contains a character XML 1.0 cannot represent".to_owned(),
@@ -1351,6 +1355,19 @@ mod tests {
         AudienceContent, DisplayEvent, DisplayId, FocusTarget, ObjectId, SlideId,
         SlideshowController, SlideshowDeck,
     };
+
+    #[test]
+    fn repeated_run_text_is_bounded_before_splicing() {
+        let mut doc = editable(Fixture::placeholders().bytes());
+        let before = doc.to_bytes().unwrap();
+        let text = "x".repeat(crate::ooxml::MAX_XML_BYTES / 2 + 1);
+        assert!(matches!(
+            doc.set_paragraph_runs(SlideId(256), ObjectId(3), 1, &[&text, &text]),
+            Err(crate::EditError::InvalidText(detail)) if detail.contains("XML byte limit")
+        ));
+        assert!(!doc.can_undo());
+        assert_eq!(doc.to_bytes().unwrap(), before);
+    }
 
     #[test]
     fn hidden_text_stays_editable_by_identity_and_out_of_audience_frames() {

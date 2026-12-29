@@ -632,6 +632,12 @@ fn effective_placeholder_kind(ph: Node<'_, '_>) -> Option<PlaceholderKind> {
 /// OOXML `CT_Placeholder/@idx` defaults to `0` only when the attribute is
 /// absent; a present malformed value is rejected instead of coerced to `0`.
 fn parse_placeholder_idx(ph: Node<'_, '_>, part: &str) -> Result<u32, EditError> {
+    if ph
+        .parent_element()
+        .is_some_and(|nv| nv.children().any(|n| n != ph && is_el(n, PM_NS, "ph")))
+    {
+        return Err(invalid_edit(format!("{part}: duplicate p:ph in p:nvPr")));
+    }
     match ph.attribute("idx") {
         None => Ok(0),
         Some(raw) => raw.parse::<u32>().map_err(|_| {
@@ -2717,6 +2723,24 @@ mod tests {
         assert_eq!(doc.to_bytes().unwrap(), before);
         doc.set_placeholder_geometry(LAYOUT_PART, selector, Geometry::new(min, max, 0, max))
             .unwrap();
+    }
+
+    #[test]
+    fn duplicate_layout_binding_refuses_reapply_without_losing_redo() {
+        let mut deck = Fixture::standard();
+        let bindings = format!(r#"{BODY}<p:ph type="body" idx="bad"/>"#);
+        add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, &bindings));
+        let mut doc = editable(deck.bytes());
+        let before = doc.to_bytes().unwrap();
+        doc.set_slide_hidden(FIRST, true).unwrap();
+        assert!(doc.undo());
+        assert!(matches!(
+            doc.reapply_layout(FIRST, LAYOUT_PART),
+            Err(EditError::InvalidEdit(detail)) if detail.contains("duplicate p:ph")
+        ));
+        assert_eq!(doc.to_bytes().unwrap(), before);
+        assert!(doc.redo());
+        assert!(doc.snapshot().slides[0].hidden);
     }
 
     #[test]

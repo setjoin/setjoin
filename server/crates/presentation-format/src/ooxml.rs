@@ -131,7 +131,9 @@ pub(crate) fn children_named<'a, 'input>(
 /// silently dropping it.
 pub(crate) fn has_non_whitespace_text(node: Node<'_, '_>) -> bool {
     node.children()
-        .any(|child| child.is_text() && child.text().is_some_and(|text| !text.trim().is_empty()))
+        .filter(Node::is_text)
+        .filter_map(|child| child.text())
+        .any(|text| !text.trim_matches([' ', '\t', '\r', '\n']).is_empty())
 }
 
 /// Human-readable element name for read-only diagnostics.
