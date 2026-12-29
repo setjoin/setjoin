@@ -66,6 +66,30 @@ describe('SplitPane', () => {
 		expect(paneWrapperA().style.width).toBe('500px');
 	});
 
+	it('loads the new storage key and discards a drag started under the previous key', async () => {
+		localStorage.setItem('test.split', '0.3');
+		localStorage.setItem('test.other', '0.7');
+		const { container, rerender } = render(SplitPane, defaults());
+		await sizeContainer(container, 1000);
+		const original = screen.getByRole('separator');
+		await fireEvent.pointerDown(original, { clientX: 300, pointerId: 1 });
+		await fireEvent.pointerMove(original, { clientX: 350, pointerId: 1 });
+		expect(paneWrapperA().style.width).toBe('350px');
+
+		await rerender({ storageKey: 'test.other' });
+		const current = screen.getByRole('separator');
+		expect(paneWrapperA().style.width).toBe('699px');
+		await fireEvent.pointerMove(current, { clientX: 400, pointerId: 1 });
+		await fireEvent.pointerUp(current, { pointerId: 1 });
+		expect(paneWrapperA().style.width).toBe('699px');
+		expect(localStorage.getItem('test.other')).toBe('0.7');
+		expect(localStorage.getItem('test.split')).toBe('0.3');
+		await fireEvent.keyDown(current, { key: 'ArrowRight' });
+		expect(Number(localStorage.getItem('test.other'))).toBeCloseTo(715 / 999, 5);
+		await rerender({ storageKey: 'test.split' });
+		expect(paneWrapperA().style.width).toBe('300px');
+	});
+
 	it('grows pane A by 16px on ArrowRight and persists the new ratio', async () => {
 		const { container } = render(SplitPane, defaults());
 		await sizeContainer(container, 1000);

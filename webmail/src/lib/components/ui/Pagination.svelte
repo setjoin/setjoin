@@ -1,8 +1,9 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { formatNumber, t } from '$lib/i18n';
-	import { clampPage, pageCount, rangeBounds } from './pagination';
+	import { clampPage, pageCount, rangeBounds, validCount } from './pagination';
 
 	let {
 		page,
@@ -21,6 +22,7 @@
 	} = $props();
 
 	const uid = $props.id();
+	const sizes = $derived(new SvelteSet(pageSizeOptions.filter(validCount)));
 	const pages = $derived(pageCount(total, pageSize));
 	const current = $derived(clampPage(page, pages));
 	const bounds = $derived(rangeBounds(page, pageSize, total));
@@ -42,9 +44,13 @@
 		id="{uid}-size"
 		class="sj-pagination__select"
 		value={String(pageSize)}
-		onchange={(e) => onPageSizeChange?.(Number(e.currentTarget.value))}
+		disabled={sizes.size === 0}
+		onchange={(e) => {
+			const size = Number(e.currentTarget.value);
+			if (sizes.has(size)) onPageSizeChange?.(size);
+		}}
 	>
-		{#each pageSizeOptions as opt (opt)}
+		{#each sizes as opt (opt)}
 			<option value={String(opt)}>{opt}</option>
 		{/each}
 	</select>

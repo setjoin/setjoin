@@ -106,6 +106,28 @@ describe('ConfirmDestructive', () => {
 		expect(initial.onConfirm).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ title: 'Destroy a different resource' },
+		{ message: 'This destroys 50 things across 8 places.' },
+		{ confirmLabel: 'Destroy permanently' },
+	])('requires fresh confirmation when the same word applies to changed details %j', async (change) => {
+		const initial = props();
+		const { rerender } = render(ConfirmDestructive, initial);
+		const input = screen.getByRole('textbox');
+		await fireEvent.input(input, { target: { value: initial.confirmWord } });
+		const updated = { ...initial, ...change };
+		await rerender(updated);
+		expect(input).toHaveValue('');
+		const confirm = screen.getByRole('button', { name: updated.confirmLabel });
+		expect(confirm).toBeDisabled();
+		await fireEvent.click(confirm);
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(initial.onConfirm).not.toHaveBeenCalled();
+		await fireEvent.input(input, { target: { value: initial.confirmWord } });
+		await fireEvent.click(confirm);
+		expect(initial.onConfirm).toHaveBeenCalledTimes(1);
+	});
+
 	it('ignores composition, repeated and already handled Enter events', async () => {
 		const initial = props();
 		render(ConfirmDestructive, initial);

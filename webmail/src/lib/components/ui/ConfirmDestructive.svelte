@@ -51,14 +51,13 @@
 	// Every re-open or target change starts from a blank input — a typed word
 	// from a previous confirm must never carry over, while unrelated prop
 	// refreshes (such as toggling `busy`) preserve what the user typed.
-	let prevOpen = false;
-	let prevConfirmWord = '';
-	$effect(() => {
-		if (open && (!prevOpen || confirmWord !== prevConfirmWord)) {
+	let prevKey: string | undefined;
+	$effect.pre(() => {
+		const key = open ? JSON.stringify([title, message, confirmWord, confirmLabel]) : undefined;
+		if (key !== prevKey) {
+			prevKey = key;
 			typed = '';
 		}
-		prevOpen = open;
-		prevConfirmWord = confirmWord;
 	});
 
 	let canConfirm = $derived(!busy && typed.length > 0 && typed === confirmWord);

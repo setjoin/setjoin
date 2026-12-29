@@ -11,7 +11,7 @@ export function pageCount(total: number, pageSize: number): number {
 	return Math.ceil(total / pageSize);
 }
 
-function validCount(n: number): boolean {
+export function validCount(n: number): boolean {
 	return Number.isSafeInteger(n) && n > 0;
 }
 
