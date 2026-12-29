@@ -987,10 +987,15 @@ async fn move_rechecks_live_targets_after_a_concurrent_deletion() {
         inbox(client).await;
         let mut other = db.connect().await.unwrap();
         let tx = other.transaction().await.unwrap();
+        // Removing a membership lets MOVE take the mailbox lock and read
+        // the old snapshot. The source recheck must wait on this exact row.
         let blocker: i32 = tx
             .query_one(
-                "UPDATE messages SET is_deleted = true
-              WHERE mailbox_id = 9345021 AND id = 9345107 RETURNING pg_backend_pid()",
+                "DELETE FROM message_tags mt USING messages m, tags t
+                  WHERE (mt.message_id, mt.received_at) = (m.id, m.received_at)
+                    AND m.mailbox_id = 9345021 AND m.id = 9345107
+                    AND t.mailbox_id = m.mailbox_id AND t.name = 'Inbox' AND t.id = mt.tag_id
+                    AND mt.is_primary AND mt.imap_uid = 14 RETURNING pg_backend_pid()",
                 &[],
             )
             .await
@@ -1015,7 +1020,8 @@ async fn move_rechecks_live_targets_after_a_concurrent_deletion() {
             .unwrap()
             .get(0);
         assert!(intact);
-        client.send("r MOVE 5:3 Empty\r\n").await;
+        // UID 20 now occupies position 5. Retry the original targets by UID.
+        client.send("r UID MOVE 14:11 Empty\r\n").await;
         client
             .expect("retry", "* OK [COPYUID 6666 11 1] MOVE completed")
             .await;
@@ -1023,9 +1029,54 @@ async fn move_rechecks_live_targets_after_a_concurrent_deletion() {
         client.expect("retry", "r OK MOVE completed").await;
         client.send("u UID SEARCH ALL\r\n").await;
         client
-            .expect("UID 20 not pulled forward", "* SEARCH 3 5 12 14 20")
+            .expect("surviving source UIDs", "* SEARCH 3 5 12 20")
             .await;
         client.expect("source", "u OK SEARCH completed").await;
     })
+    .await;
+}
+
+#[tokio::test]
+async fn move_observes_a_concurrent_deleted_mark_before_selection() {
+    run_case(
+        "imap-move-mark-before-selection",
+        async |owner, client, db| {
+            inbox(client).await;
+            let mut other = db.connect().await.unwrap();
+            let tx = other.transaction().await.unwrap();
+            // V029 recoverable_item_capture takes FOR SHARE on the mailbox for
+            // is_deleted updates. MOVE therefore waits before reading positions.
+            let blocker: i32 = tx
+                .query_one(
+                    "UPDATE messages SET is_deleted = true
+                  WHERE mailbox_id = 9345021 AND id = 9345107 RETURNING pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            client.send("b MOVE 5:3 Empty\r\n").await;
+            wait_for_statement(
+                owner,
+                blocker,
+                "%FROM mailboxes WHERE id = $1 AND user_id = $2%FOR UPDATE%",
+            )
+            .await;
+            tx.commit().await.unwrap();
+            client
+                .expect("committed mark", "* OK [COPYUID 6666 11 1] MOVE completed")
+                .await;
+            client.expect("only UID 11", "* 3 EXPUNGE").await;
+            client.expect("move", "b OK MOVE completed").await;
+            client.send("d UID SEARCH DELETED\r\n").await;
+            client.expect("both marks retained", "* SEARCH 12 14").await;
+            client.expect("deleted", "d OK SEARCH completed").await;
+            client.send("u UID SEARCH ALL\r\n").await;
+            client
+                .expect("UID 20 not pulled forward", "* SEARCH 3 5 12 14 20")
+                .await;
+            client.expect("source", "u OK SEARCH completed").await;
+        },
+    )
     .await;
 }
