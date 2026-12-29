@@ -221,8 +221,8 @@ async fn accepted(response: Response<Body>, handles: &[u32], records: &[(RopCode
     }
 }
 
-async fn rejected(response: Response<Body>) {
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+async fn rejected_with(response: Response<Body>, status: StatusCode) {
+    assert_eq!(response.status(), status);
     assert_eq!(response.headers()["x-responsecode"], "1");
     assert!(response
         .into_body()
@@ -231,6 +231,10 @@ async fn rejected(response: Response<Body>) {
         .unwrap()
         .to_bytes()
         .is_empty());
+}
+
+async fn rejected(response: Response<Body>) {
+    rejected_with(response, StatusCode::FORBIDDEN).await;
 }
 
 async fn connected() -> Store {
@@ -330,12 +334,19 @@ async fn retained_failures_keep_previous_handles_and_allocator_until_revocation(
     }
     rejected(execute(&store, &release(4, 0), &[42, 42, 51], 22).await).await;
     rejected(execute(&store, &release(5, 0), &[42, 51], 18).await).await;
-    rejected(execute(&store, &login(7, 1), &[42, EMPTY], 512).await).await;
+    rejected_with(
+        execute(&store, &login(7, 1), &[42, EMPTY], 512).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
     let failed_producer = [login(6, 1), release(6, 1)].concat();
     rejected(execute(&store, &failed_producer, &[42, EMPTY], 512).await).await;
-    for id in [11, 12] {
+    for (id, status) in [
+        (11, StatusCode::SERVICE_UNAVAILABLE),
+        (12, StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
         let late = [release(4, 0), folder(5, 2, 1, id)].concat();
-        rejected(execute(&store, &late, &[42, 51, 50], 512).await).await;
+        rejected_with(execute(&store, &late, &[42, 51, 50], 512).await, status).await;
     }
     open(&store, 4, 42, 52).await;
     accepted(
