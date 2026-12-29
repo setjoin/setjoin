@@ -308,6 +308,33 @@ describe('PdfSet offline worker qualification (#1521, ARCH-048)', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it.each(['reply', 'crash'])('drops a delivered %s when the WASM opt-in is withdrawn', async outcome => {
+		const paint = capturePaint();
+		const held = heldWorker();
+		const data = { ...qualified(held, 1, verifiedContext()), pdfPhaseAEnabled: true };
+		const { container, rerender } = render(Page, { data });
+		const late = held.queuedReply();
+		new Uint8Array(held.job.memory.buffer).set(fresh);
+		if (outcome === 'reply') held.send();
+		else held.worker.dispatchEvent(new Event('error', { cancelable: true }));
+
+		const read = vi.fn(() => true);
+		const rollback = Object.defineProperty({ ...data }, 'pdfWasmEnabled', { get: read });
+		await rerender({ data: rollback });
+		late();
+		await flushRender();
+		expect(read).not.toHaveBeenCalled();
+		held.expectRetired();
+		expect(held.createWorker).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(paint).not.toHaveBeenCalled();
+		expect(container.querySelector('[aria-busy="true"], canvas')).toBeNull();
+		expect(screen.queryByText('Preview page 1')).toBeNull();
+		expect(screen.queryByText(/PDF preview unavailable/)).toBeNull();
+		expect(screen.getByRole('button', { name: 'Save redacted copy' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Export copy' })).toBeEnabled();
+	});
+
 	it('replaces a held page with isolated memory and paints only the new sequence 1', async () => {
 		const paint = capturePaint();
 		const old = heldWorker();
@@ -483,21 +510,24 @@ describe('PdfSet offline worker qualification (#1521, ARCH-048)', () => {
 		held.expectRetired();
 	});
 
-	it.each(['error', 'messageerror', 'post', 'malformed', 'size', 'sequence', 'failure', 'canvas'])(
+	it.each(['error', 'messageerror', 'post', 'null', 'malformed', 'size', 'sequence', 'failure', 'canvas'])(
 		'clears the channel and shows no page or text after %s failure', async failure => {
 			const paint = capturePaint();
 			const held = heldWorker();
 			if (failure === 'post') held.worker.postMessage.mockImplementation(() => { throw new Error('DataCloneError'); });
 			if (failure === 'canvas') vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
 			const { container } = render(Page, { data: qualified(held) });
+			const late = held.queuedReply();
 			switch (failure) {
 				case 'error': case 'messageerror': held.worker.dispatchEvent(new Event(failure)); break;
+				case 'null': held.send(null); break;
 				case 'malformed': held.send({ kind: 'tile', sequence: 1 }); break;
 				case 'size': held.send({ ...reply, tile: { ...reply.tile, width: 1 } }); break;
 				case 'sequence': held.send({ ...reply, sequence: 2 }); break;
 				case 'failure': held.send({ kind: 'failure', sequence: 1, reason: 'Trap' }); break;
 				case 'canvas': held.send(); break;
 			}
+			late();
 			await flushRender();
 			held.expectRetired();
 			expect(vi.getTimerCount()).toBe(0);

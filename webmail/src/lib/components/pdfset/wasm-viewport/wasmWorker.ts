@@ -20,7 +20,13 @@ export interface WasmQualification {
 function dispatch(job: WasmRenderContext, createWorker: WasmQualification['createWorker']) {
 	const { signal, request, admission, wasmPath, integrity, tile, memory } = job;
 	return new Promise<unknown>((resolve, reject) => {
-		const worker = createWorker();
+		let worker: WasmWorker;
+		try {
+			worker = createWorker();
+		} catch {
+			reject(new Error('Trap'));
+			return;
+		}
 		let retired = false;
 
 		// A queued event can outlive listener removal. Never look up a successor
@@ -28,12 +34,22 @@ function dispatch(job: WasmRenderContext, createWorker: WasmQualification['creat
 		function retire() {
 			if (retired) return false;
 			retired = true;
-			signal.removeEventListener('abort', abort);
-			worker.removeEventListener('message', reply);
-			worker.removeEventListener('error', fail);
-			worker.removeEventListener('messageerror', fail);
-			worker.terminate();
-			return true;
+			let clean = true;
+			try {
+				signal.removeEventListener('abort', abort);
+				worker.removeEventListener('message', reply);
+				worker.removeEventListener('error', fail);
+				worker.removeEventListener('messageerror', fail);
+			} catch {
+				clean = false;
+			}
+			try {
+				worker.terminate();
+			} catch {
+				clean = false;
+			}
+			if (!clean) reject(new Error('Trap'));
+			return clean;
 		}
 
 		function abort() {
@@ -41,7 +57,19 @@ function dispatch(job: WasmRenderContext, createWorker: WasmQualification['creat
 		}
 
 		function reply(event: Event) {
-			if (retire()) resolve((event as MessageEvent<unknown>).data);
+			if (!retire()) return;
+			try {
+				const data = (event as MessageEvent<unknown>).data;
+				// Promise resolution would invoke a thenable before the bridge
+				// can reject its extra fields, potentially substituting a tile.
+				if (typeof data === 'object' && data !== null && !('then' in data)) {
+					resolve(data);
+					return;
+				}
+			} catch {
+				// An unreadable event is also an invalid envelope.
+			}
+			reject(new Error('InvalidReply'));
 		}
 
 		function fail(event?: Event) {
@@ -68,10 +96,11 @@ export async function renderWorkerTile(
 	host: ReturnType<typeof createWasmHostAdapter>,
 	{ input, extent, createWorker }: WasmQualification
 ) {
-	let memory!: WebAssembly.Memory;
+	let context!: WasmRenderContext;
 	const { tile } = await host.render(input, extent, job => {
-		memory = job.memory;
+		context = job;
 		return dispatch(job, createWorker);
 	});
-	return new Uint8ClampedArray(memory.buffer, 0, tile.width * tile.height * 4).slice();
+	if (context.channelSignal.aborted) throw context.channelSignal.reason;
+	return new Uint8ClampedArray(context.memory.buffer, 0, tile.width * tile.height * 4).slice();
 }

@@ -154,15 +154,21 @@ export function openWasmViewport(
 		return frame;
 	}
 
-	function cancel(token: number) {
-		current(token);
+	function retire(token: number) {
+		if (!frame || token !== sequence) return false;
 		frame = undefined;
+		return true;
+	}
+
+	function cancel(token: number) {
+		if (!retire(token)) throw new Error('Stale');
 		return { kind: 'cancel', sequence } as const;
 	}
 
 	function finish(reply: unknown, usage: HostUsage): Tile {
 		if (!record(reply) || !dataProperty(reply, 'sequence')) throw new Error('InvalidReply');
 		const { sequence: token } = reply;
+		if (!integer(token, 1, U32_MAX)) throw new Error('InvalidReply');
 		const pending = current(token);
 		if (pending.ready) throw new Error('Stale');
 		// Retire the request before inspecting the outcome, including malformed replies.
@@ -203,6 +209,7 @@ export function openWasmViewport(
 			throw new Error('InvalidMessage');
 		}
 		const { sequence: token, kind } = message;
+		if (!integer(token, 1, U32_MAX)) throw new Error('InvalidMessage');
 		const { ready, extent } = current(token);
 		if (!ready) throw new Error('NotReady');
 		switch (kind) {
@@ -249,5 +256,5 @@ export function openWasmViewport(
 		}
 	}
 
-	return { begin, cancel, finish, validate };
+	return { begin, cancel, finish, retire, validate };
 }
