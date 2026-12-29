@@ -2,6 +2,46 @@ import { describe, it, expect } from 'vitest';
 import { taskFromEmail, computeListFilter, computeCounts, selectionFromUrl, isMonoBody, resendPrefill } from '$lib/stores/inboxModel';
 import { parseSearch } from '$lib/stores/searchQuery';
 import type { Mailbox, Email } from '$lib/types/jmap';
+import { tagChangeConfirmed, type TagChange } from './tagReceipt';
+
+describe('inbox tag changes', () => {
+	const create: TagChange = { create: { newTag: { name: 'Finance' } } };
+	const rename: TagChange = { update: { finance: { name: 'Budget' } } };
+	const remove: TagChange = { destroy: ['finance'] };
+	function confirmed(change: TagChange, result: object) {
+		return tagChangeConfirmed({ methodResponses: [['Mailbox/set', { accountId: 'primary', ...result }, 't1']] }, 'primary', change);
+	}
+
+	it('requires the requested creation key and a new ID', () => {
+		expect(confirmed(create, { created: { newTag: { id: 'finance' } } })).toBe(true);
+		expect(confirmed(create, { created: { other: { id: 'finance' } } })).toBe(false);
+		expect(confirmed(create, { created: { newTag: { id: '' } } })).toBe(false);
+	});
+
+	it('accepts null and object update patches only for the exact tag', () => {
+		expect(confirmed(rename, { updated: { finance: null } })).toBe(true);
+		expect(confirmed(rename, { updated: { finance: { name: 'Budget' } } })).toBe(true);
+		expect(confirmed(rename, { updated: { other: null } })).toBe(false);
+		expect(confirmed(rename, { updated: { finance: false } })).toBe(false);
+		expect(confirmed(rename, { updated: { finance: null }, notUpdated: { finance: { type: 'forbidden' } } })).toBe(false);
+	});
+
+	it('rejects missing, conflicting and foreign deletion receipts', () => {
+		expect(confirmed(remove, { destroyed: ['finance'] })).toBe(true);
+		expect(confirmed(remove, { notDestroyed: { finance: { type: 'mailboxHasEmail' } } })).toBe(false);
+		expect(confirmed(remove, { destroyed: ['other'] })).toBe(false);
+		expect(confirmed(remove, { destroyed: ['finance', 'other'] })).toBe(false);
+		expect(confirmed(remove, { accountId: 'shared', destroyed: ['finance'] })).toBe(false);
+	});
+
+	it('rejects method errors, mismatched call IDs and ambiguous envelopes', () => {
+		const result = { accountId: 'primary', destroyed: ['finance'] };
+		const call = ['Mailbox/set', result, 't1'];
+		for (const methodResponses of [[], [['error', { type: 'forbidden' }, 't1']], [['Mailbox/set', result, 't2']], [call, call]]) {
+			expect(tagChangeConfirmed({ methodResponses }, 'primary', remove)).toBe(false);
+		}
+	});
+});
 
 it('keeps shared message IDs out of personal tasks and carries personal follow-up times', () => {
 	const email = {
