@@ -154,16 +154,23 @@ fn check_pdf(bytes: &[u8]) -> Result<(), Denial> {
         .windows(5)
         .position(|w| w == b"%PDF-")
         .ok_or(Denial::InvalidPdf)?;
-    let [major, b'.', minor, separator, body @ ..] = &bytes[start + 5..] else {
+    let [major, b'.', minor, body @ ..] = &bytes[start + 5..] else {
         return Err(Denial::InvalidPdf);
     };
+    let whitespace = |byte: &u8| matches!(*byte, 0 | b'\t' | b'\n' | 12 | b'\r' | b' ');
     if !matches!((*major, *minor), (b'1', b'0'..=b'7') | (b'2', b'0'))
-        || !matches!(*separator, 0 | b'\t' | b'\n' | 12 | b'\r' | b' ')
+        || !body.first().is_some_and(whitespace)
     {
         return Err(Denial::InvalidPdf);
     }
-    let trailer = &body[body.len().saturating_sub(FRAME_WINDOW)..];
-    if !trailer.windows(5).any(|w| w == b"%%EOF") {
+    // Include the preceding line break when the marker starts at the window edge.
+    let trailer = &body[body.len().saturating_sub(FRAME_WINDOW + 1)..];
+    let last = trailer
+        .iter()
+        .rposition(|byte| !whitespace(byte))
+        .ok_or(Denial::InvalidPdf)?;
+    let end = &trailer[..=last];
+    if !end.ends_with(b"\n%%EOF") && !end.ends_with(b"\r%%EOF") {
         return Err(Denial::InvalidPdf);
     }
     Ok(())
