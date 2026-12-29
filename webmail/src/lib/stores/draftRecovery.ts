@@ -140,8 +140,8 @@ function toRecoveredDraft(live: ComposeLiveSnapshot): RecoveredDraft | null {
 	if (live.useVoting && Array.isArray(live.voteOptions)) {
 		const opts = live.voteOptions.map((v) => v.trim()).filter(Boolean);
 		if (opts.length > 0) draft.voteOptions = opts;
-		if (live.voteResponse) draft.voteResponse = live.voteResponse;
 	}
+	if (live.voteResponse) draft.voteResponse = live.voteResponse;
 	if (live.editingDraftId) draft.draftId = live.editingDraftId;
 	else if (live.recoveryDraft) {
 		draft.draftId = live.recoveryDraft.id;

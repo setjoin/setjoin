@@ -335,6 +335,47 @@ async fn dmarc_report_worker_builds_and_enqueues_mailto_report_and_skips_https()
 }
 
 #[tokio::test]
+async fn dmarc_report_worker_preserves_unattributed_and_mixed_pass_counts() {
+    use setjoin_mail_security::dmarc_rua_parser::parse_report;
+    use std::io::Read;
+
+    let max = i64::MAX;
+    for (pass, spf, dkim, records, aligned) in [
+        (2, 0, 0, 1, (2, 2)),
+        (2, 1, 1, 2, (1, 1)),
+        (4, 3, 2, 3, (3, 2)),
+        (max, max, max, 1, (max as u64, max as u64)),
+    ] {
+        let mut store = dmarc_report_store();
+        let data = store.report_data.get_mut("news.example.com").unwrap();
+        let row = &mut data.rows[0];
+        row.total = pass;
+        row.count_pass = pass;
+        row.spf_pass = spf;
+        row.dkim_pass = dkim;
+        let runner = DmarcReportRunner::new(store, "mx.example.test".into());
+        runner.tick().await;
+        let enqueued = runner.store().enqueued.lock().unwrap();
+        assert_eq!(enqueued.len(), 1);
+        let mail = mailparse::parse_mail(enqueued[0].raw.as_bytes()).unwrap();
+        let compressed = mail.subparts[1].get_body_raw().unwrap();
+        let mut xml = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut xml)
+            .unwrap();
+        let summary = parse_report(&xml).unwrap();
+        assert_eq!(summary.record_count, records);
+        assert_eq!(summary.message_count, pass as u64);
+        assert_eq!(summary.dmarc_pass, pass as u64);
+        assert_eq!((summary.spf_aligned, summary.dkim_aligned), aligned);
+        assert_eq!(
+            *runner.store().deleted.lock().unwrap(),
+            ["news.example.com"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_counts() {
     for (total, pass, fail, spf, dkim) in [
         (2, 1, 0, 1, 0),
@@ -342,6 +383,9 @@ async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_counts() {
         (2, 3, -1, 2, 1),
         (2, 2, 0, 3, 0),
         (2, 2, 0, 2, -1),
+        (2, 2, 0, 1, 0),
+        (2, 2, 0, 0, 1),
+        (4, 3, 1, 1, 1),
         (i64::MAX, i64::MAX, 1, i64::MAX, 0),
         (i64::MAX, i64::MAX, 0, i64::MAX, 0),
     ] {

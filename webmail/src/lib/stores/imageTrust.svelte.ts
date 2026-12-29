@@ -56,8 +56,10 @@ class ImageTrustStore {
 	// Bumped on optimistic local mutations. A load that started before a mutation
 	// must not overwrite that mutation with its older server snapshot.
 	#mutationEpoch = 0;
-	// Only the latest removal for an address can restore its optimistic row.
-	#removals = new SvelteMap<string, number>();
+	// Overlapping removals share the original row until every request settles.
+	#removals = new SvelteMap<string, {
+		pending: number; index: number; removed: TrustedSender | null; unconfirmed: boolean;
+	}>();
 	#additions = new SvelteMap<string, { pending: number }>();
 
 	has(sender: string): boolean {
@@ -150,43 +152,41 @@ class ImageTrustStore {
 	async remove(sender: string, signal?: AbortSignal): Promise<void> {
 		const s = sender.trim().toLowerCase();
 		// A pending GET may contain this sender even when the cache is empty.
-		const removal = ++this.#mutationEpoch;
-		const unconfirmed = this.#additions.delete(s);
-		this.#removals.set(s, removal);
-		const index = this.senders.findIndex((r) => r.sender === s);
-		const removed = index >= 0 ? this.senders[index] : null;
-		if (removed) {
-			this.senders = this.senders.filter((r) => r.sender !== s);
+		this.#mutationEpoch++;
+		let removal = this.#removals.get(s);
+		if (!removal) {
+			const index = this.senders.findIndex((r) => r.sender === s);
+			removal = {
+				pending: 0, index, removed: this.senders[index] ?? null, unconfirmed: this.#additions.delete(s)
+			};
+			this.#removals.set(s, removal);
+			if (removal.removed) this.senders = this.senders.filter((r) => r.sender !== s);
 		}
+		removal.pending++;
 		try {
 			await httpRequest(`/api/settings/trusted-senders/${encodeURIComponent(s)}`, {
 				method: 'DELETE',
 				loginRedirect: null,
 				signal
 			});
+			removal.removed = null;
 		} catch (e) {
-			if (this.#removals.get(s) === removal) {
-				if (!unconfirmed && isDefiniteServerRejection(e)) {
-					// Restore only this failed row at its original position, so another
-					// concurrent confirmed removal is never resurrected by a stale snapshot.
-					if (removed && !this.senders.some((r) => r.sender === s)) {
-						const next = [...this.senders];
-						next.splice(Math.min(index, next.length), 0, removed);
-						this.senders = next;
-					}
-				} else {
-					// The remote outcome is unknown and server trust may already be
-					// revoked. Keep the row removed and fail closed: invalidate the
-					// cache so auto-loading cannot use stale trust until a fresh GET.
-					this.loaded = false;
-				}
+			if (this.#removals.get(s) === removal && (removal.unconfirmed || !isDefiniteServerRejection(e))) {
+				removal.removed = null;
+				this.loaded = false;
 			}
 			throw e;
 		} finally {
-			if (this.#removals.get(s) === removal) {
+			if (this.#removals.get(s) === removal && --removal.pending === 0) {
 				this.#removals.delete(s);
 				// Also discard reads started while the DELETE was pending.
 				this.#mutationEpoch += 1;
+				const { removed, index } = removal;
+				if (removed && !this.has(s)) {
+					const next = [...this.senders];
+					next.splice(Math.min(index, next.length), 0, removed);
+					this.senders = next;
+				}
 			}
 		}
 	}

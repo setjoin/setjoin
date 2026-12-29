@@ -71,6 +71,28 @@ describe('effectiveCaps', () => {
 			endMailLogin();
 		}
 	});
+	it('does not retry withdrawn browser discovery when credentials rotate', async () => {
+		updateMailIdentity({
+			userId: 17, email: 'member@example.test', accountType: 'member', hasMailbox: true
+		}, true, false);
+		try {
+			const pending = Promise.withResolvers<Response>();
+			vi.mocked(httpRequest).mockReturnValueOnce(pending.promise)
+				.mockResolvedValueOnce(Response.json({ effectiveCapabilities: { apps: { mail: true } } }));
+			const loading = loadSessionStore();
+			jmapSession.set(null);
+			rotateMailCredentials();
+			pending.resolve(Response.json({ state: 'obsolete' }));
+			await loading;
+			expect(httpRequest).toHaveBeenCalledOnce();
+			expect(get(jmapSession)).toBeNull();
+			expect(get(effectiveCaps).enabledApps).toEqual([]);
+			expect(get(sessionResolved)).toBe(true);
+		} finally {
+			endMailLogin();
+		}
+	});
+
 	it.each([['logout', endMailLogin], ['rotation', rotateMailCredentials]] as const)('ignores stale discovery and completion after %s', async (_, invalidate) => {
 		const pending = Promise.withResolvers<Response>();
 		vi.mocked(httpRequest).mockReturnValueOnce(pending.promise);

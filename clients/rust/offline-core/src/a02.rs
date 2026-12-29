@@ -2083,7 +2083,7 @@ impl A02Session {
             )?;
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
-                    SET state = 'returned_to_draft', updated_at = ?1
+                    SET state = 'returned_to_draft', updated_at = MAX(updated_at, ?1)
                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                     AND state = 'unconfirmed'",
                 params![now_ms, self.owner_id, self.account_id, queue_id],

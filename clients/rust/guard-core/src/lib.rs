@@ -77,6 +77,18 @@ impl GuardCore {
         Ok(tx)
     }
 
+    // A wiped vault reads as empty even if encrypted rows are still present.
+    fn read_transaction<'a>(
+        &self,
+        conn: &'a Connection,
+    ) -> Result<Option<rusqlite::Transaction<'a>>, GuardError> {
+        match self.active_transaction(conn) {
+            Ok(tx) => Ok(Some(tx)),
+            Err(GuardError::Wiped) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn check_vault_key(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), GuardError> {
         let valid = match Self::meta_text(tx, "kek_check")? {
             Some(ct) => matches!(db::store::dec_text(&self.key, &ct).as_deref(), Ok("ok")),
@@ -125,7 +137,8 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        let uri = db::store::get_totp_uri(&conn, &self.key, &account_id)?;
+        let tx = self.read_transaction(&conn)?.ok_or(GuardError::NotFound)?;
+        let uri = db::store::get_totp_uri(&tx, &self.key, &account_id)?;
         let parsed = totp::parser::parse_otpauth_uri(&uri)?;
         totp::engine::generate(&parsed.totp)
     }
@@ -135,7 +148,10 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        db::store::list_totp_accounts(&conn, &self.key)
+        let Some(tx) = self.read_transaction(&conn)? else {
+            return Ok(Vec::new());
+        };
+        db::store::list_totp_accounts(&tx, &self.key)
     }
 
     pub fn remove_account(&self, account_id: String) -> Result<(), GuardError> {
@@ -204,13 +220,14 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        let enc_sk: Vec<u8> = conn
+        let no_key =
+            || GuardError::Crypto("no ECDH key — call get_or_create_ecdh_public_key first".into());
+        let tx = self.read_transaction(&conn)?.ok_or_else(no_key)?;
+        let enc_sk: Vec<u8> = tx
             .query_row("SELECT value FROM meta WHERE key='ecdh_sk_enc'", [], |r| {
                 r.get(0)
             })
-            .map_err(|_| {
-                GuardError::Crypto("no ECDH key — call get_or_create_ecdh_public_key first".into())
-            })?;
+            .map_err(|_| no_key())?;
         let sk_der = db::store::decrypt(&self.key, &enc_sk)?;
         let plain = ecdh::decrypt_ecies(&sk_der, &encrypted_payload)?;
         String::from_utf8(plain).map_err(|e| GuardError::Crypto(e.to_string()))
@@ -239,7 +256,8 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        let enc_sk: Vec<u8> = conn
+        let tx = self.active_transaction(&conn)?;
+        let enc_sk: Vec<u8> = tx
             .query_row("SELECT value FROM meta WHERE key='ecdh_sk_enc'", [], |r| {
                 r.get(0)
             })
@@ -257,7 +275,10 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        db::store::meta_get(&conn, &self.key, &key)
+        let Some(tx) = self.read_transaction(&conn)? else {
+            return Ok(None);
+        };
+        db::store::meta_get(&tx, &self.key, &key)
     }
 
     /// Secure key/value set — encrypts and persists the value, overwriting any prior entry.
@@ -757,7 +778,18 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        conn.execute("DELETE FROM meta WHERE key='wiped'", [])?;
+        let tx = conn.unchecked_transaction()?;
+        // Clearing a latch must never make pre-wipe secrets readable again.
+        tx.execute(
+            "DELETE FROM meta WHERE key='wiped'
+             AND NOT EXISTS(SELECT 1 FROM totp_accounts)
+             AND NOT EXISTS(SELECT 1 FROM vault_items)
+             AND NOT EXISTS(SELECT 1 FROM meta
+                            WHERE key IS NOT 'kdf_params' AND key IS NOT 'wiped')",
+            [],
+        )?;
+        Self::check_wipe(&tx)?;
+        tx.commit()?;
         self.state
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?

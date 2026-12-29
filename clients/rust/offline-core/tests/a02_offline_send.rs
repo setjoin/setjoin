@@ -2561,6 +2561,42 @@ fn a02_slow_inconclusive_lookup_preserves_newer_evidence() {
 }
 
 #[test]
+fn a02_delayed_return_keeps_newer_receipt_evidence_against_stale_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, session) = stage_sample(open_core(&dir, "a02-delayed-return"));
+    let inbox = SyntheticInbox::default();
+    let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+    session
+        .attempt_send_queued("q", &inbox, NOW_MS + 1)
+        .unwrap();
+    let mismatch = MockTransport::new(None);
+    mismatch.push_verify(Ok(true));
+    mismatch.push_lookup(ReceiptLookup::Committed {
+        receipt_id: "receipt".into(),
+        attachment_digest: "0".repeat(64),
+    });
+    assert!(matches!(
+        session.reconcile_unconfirmed("q", &mismatch, NOW_MS + 4),
+        Err(A02Error::Integrity(_))
+    ));
+    session
+        .return_unconfirmed_to_draft("q", "copy", true, NOW_MS + 2)
+        .unwrap();
+    let absent = SyntheticInbox::default();
+    let item = session
+        .reconcile_unconfirmed("q", &absent, NOW_MS + 3)
+        .unwrap();
+    assert_eq!(item.operation_id, queued.operation_id);
+    assert_eq!(item.state, A02OutboxState::ReturnedToDraft);
+    assert_eq!(item.updated_at, NOW_MS + 4);
+    assert_eq!(
+        item.last_error.as_deref(),
+        Some("receipt_integrity_mismatch")
+    );
+    assert!(absent.deliveries.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a02_late_receipt_after_return_preserves_the_newer_timestamp() {
     let dir = tempfile::tempdir().unwrap();
     let (_, session) = stage_sample(open_core(&dir, "a02-late-return"));

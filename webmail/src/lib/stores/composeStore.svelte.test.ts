@@ -1611,6 +1611,7 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 
 		async function expectBlocked(c: ComposeStore) {
 			expect(c[field]).toContain(query);
+			await expect(c.saveDraft(null)).resolves.toBe('skipped');
 			await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).rejects.toMatchObject({ reason: 'busy' });
 			expect(emailSet).not.toHaveBeenCalled();
 			expect(mailDraftReplace).not.toHaveBeenCalled();
@@ -1663,6 +1664,22 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 			expect(c.expandingGroup).toBe(false);
 			c.teardown();
 		});
+	});
+
+	it('skips draft replacement when a group is picked during discovery', async () => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.editingDraftId = 'original';
+		c.to = 'team@example.test';
+		c.onGalInput('to', c.to);
+		const saving = c.saveDraft(null);
+		vi.mocked(expandGroup).mockResolvedValueOnce([]);
+		await c.pickGroup({ id: 'g', name: c.to, memberCount: 1 });
+		await expect(saving).resolves.toBe('skipped');
+		expect(c.editingDraftId).toBe('original');
+		expect(c.draftSaving).toBe(false);
+		expect(emailSet).not.toHaveBeenCalled();
+		c.teardown();
 	});
 
 	it('blocks submission of an address-shaped group query until members replace it', async () => {

@@ -284,6 +284,18 @@ fn missing_authority_still_advances_time_past_grace() {
 }
 
 #[test]
+fn foreign_authority_cannot_reopen_grace_on_clock_rollback() {
+    let mut g = guard();
+    assert_eq!(check(100).run(&mut g, Online), Ok(()));
+    let mut c = check(110);
+    c.live.binding.owner += 1;
+    c.live.session_revoked = true;
+    assert_eq!(c.run(&mut g, Offline), Err(BindingMismatch));
+    assert_eq!(check(109).run(&mut g, Offline), Err(InvalidClock));
+    assert_eq!(check(110).run(&mut g, Offline), Err(OfflineExpired));
+}
+
+#[test]
 fn original_session_expiry_and_clock_bounds_override_grace() {
     let mut g = guard();
     for now in [i64::MIN, -1, 0, 99, i64::MAX] {
@@ -479,6 +491,34 @@ fn compromise_revokes_the_session_even_after_a_new_clean_attestation() {
             Err(Revoked)
         );
         assert_eq!(g.last_now, 102);
+    }
+}
+
+#[test]
+fn unavailable_authority_cannot_mask_current_posture_failures() {
+    for live in [None, Some(check(100).live)] {
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(101);
+        c.proof.compromised = true;
+        assert_eq!(
+            g.evaluate(c.actor, live, Some(c.policy), Some(c.proof), Offline, 101),
+            Err(Revoked)
+        );
+        assert_eq!(check(102).run(&mut g, Offline), Err(Revoked));
+        assert_eq!(check(102).run(&mut g, Online), Err(Revoked));
+
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(101);
+        c.proof.screen_lock_enabled = false;
+        assert_eq!(
+            g.evaluate(c.actor, live, Some(c.policy), Some(c.proof), Online, 101),
+            Err(Noncompliant)
+        );
+        assert_eq!(check(101).run(&mut g, Online), Err(InvalidAttestation));
+        assert_eq!(check(102).run(&mut g, Offline), Err(OfflineExpired));
+        assert_eq!(check(102).run(&mut g, Online), Ok(()));
     }
 }
 

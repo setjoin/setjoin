@@ -349,7 +349,10 @@ fn check_changes(previous: &Manifest, batch: &Batch<'_>, mut corrupt: u64) -> Re
         .collect();
     let plan = previous
         .plan_resume(previous.header(), &existing)
-        .map_err(|_| Error::InvalidCheckpoint)?;
+        .map_err(|error| match error {
+            crate::pst_import_manifest::Error::InvalidDestination => Error::InvalidReceipt,
+            _ => Error::InvalidCheckpoint,
+        })?;
     let mut pending = 0;
     let mut stopped = false;
     for ((key, old), new) in previous.items().iter().zip(batch.manifest.items().values()) {
@@ -1305,6 +1308,34 @@ mod tests {
             dest_message_id: 1,
             ..receipt(2)
         };
+        let mut skipped = Manifest::restore(&HEADER, &saved, first.head.checkpoint_sha256).unwrap();
+        skipped
+            .record_outcome(
+                "01",
+                ItemState::SkippedDuplicate {
+                    existing_dest_message_id: 1,
+                },
+            )
+            .unwrap();
+        let legacy = Head {
+            checkpoint_sha256: skipped.digest().unwrap(),
+            settled: 2,
+            ..first.head
+        };
+        assert_eq!(
+            validate(legacy, &original, archive(), &bytes(&skipped), None),
+            Err(Error::InvalidCheckpoint)
+        );
+        assert_eq!(
+            validate(
+                first.head,
+                &original,
+                archive(),
+                &saved,
+                Some(proposal(first.head, &skipped, &[reused]))
+            ),
+            Err(Error::InvalidReceipt)
+        );
         assert_eq!(
             validate(
                 first.head,

@@ -303,6 +303,41 @@ fn test_exec_batch_rejects_vacuum_into() {
 }
 
 #[test]
+fn failed_wipe_stays_incomplete_until_store_and_sidecars_are_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = core(&dir, "wipe-retry");
+    let path = dir.path().join("mail.db");
+    let journal = dir.path().join("mail.db-journal");
+    let open = |profile: &str| {
+        c.open_store(
+            "mail".into(),
+            path.to_string_lossy().into_owned(),
+            profile.into(),
+        )
+    };
+    open("standard").unwrap();
+    for profile_flip in [false, true] {
+        std::fs::create_dir(&journal).unwrap();
+        if profile_flip {
+            assert!(open("").is_err());
+        } else {
+            assert!(c.wipe("mail".into()).is_err());
+        }
+        assert!(!c.is_open("mail".into()));
+        assert!(c.wipe("mail".into()).is_err());
+        assert!(open("standard").is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(c.wipe("mail".into()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        std::fs::remove_file(&path).unwrap();
+        c.wipe("mail".into()).unwrap();
+        open("standard").unwrap();
+    }
+}
+
+#[test]
 fn test_wipe_removes_only_that_appkeys_file() {
     let dir = tempfile::tempdir().unwrap();
     let c = core(&dir, "p");

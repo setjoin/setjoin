@@ -79,7 +79,7 @@ export function mergeIntervals(intervals: BusyInterval[]): BusyInterval[] {
 
 /**
  * Split a time range into fixed-size buckets and mark each bucket
- * as free, busy, or tentative based on the provided merged busy intervals.
+ * as free, busy, or tentative based on intervals overlapping that bucket.
  */
 export function toBuckets(
 	busyIntervals: BusyInterval[],
@@ -89,7 +89,6 @@ export function toBuckets(
 ): BucketSlot[] {
 	if (!Number.isSafeInteger(bucketMinutes * 60) || bucketMinutes <= 0 ||
 		!busyIntervals.every(validInterval)) return [];
-	const merged = mergeIntervals(busyIntervals);
 	const buckets: BucketSlot[] = [];
 	const bucketMs = bucketMinutes * 60 * 1000;
 	const startTime = Date.parse(rangeStart);
@@ -100,14 +99,14 @@ export function toBuckets(
 
 		let status: BucketSlot['status'] = 'free';
 
-		for (const interval of merged) {
+		for (const interval of busyIntervals) {
 			const ivStart = Date.parse(interval.start);
 			const ivEnd = Date.parse(interval.end);
 
 			// Bucket overlaps busy interval if bucket start < iv end AND bucket end > iv start
 			if (t < ivEnd && end > ivStart) {
 				status = interval.status === 'tentative' ? 'tentative' : 'busy';
-				break;
+				if (status === 'busy') break;
 			}
 		}
 

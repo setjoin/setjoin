@@ -464,7 +464,9 @@ function calendarActorAccountId(
 	actor: CalendarActor
 ): string {
 	const accountId = session.primaryAccounts?.[CALENDAR_CAPABILITY];
+	const mail = session.primaryAccounts?.['urn:ietf:params:jmap:mail'];
 	if (!isPositiveBigIntId(accountId) || actor.accountId !== accountId ||
+		(mail !== undefined && mail !== accountId) ||
 		session.primaryAccounts?.[CONTACTS_CAPABILITY] !== accountId) {
 		throw new Error('Primary calendar account is unavailable');
 	}

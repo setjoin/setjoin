@@ -192,6 +192,37 @@ describe('imageTrust store', () => {
 		expect(imageTrust.loaded).toBe(false);
 	});
 
+	it.each([400, 500])('waits for both removals before rolling back a sender (last status %i)', async status => {
+		const alice = 'alice@example.test';
+		imageTrust.loaded = true;
+		imageTrust.senders = [sender(alice)];
+		const first = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(response({}, false, 400)));
+		const pending = imageTrust.remove(alice);
+		await expect(imageTrust.remove(alice.toUpperCase())).rejects.toThrow();
+		expect(imageTrust.has(alice)).toBe(false);
+		first.resolve(response({}, false, status));
+		await expect(pending).rejects.toThrow();
+		expect(imageTrust.senders).toEqual(status === 400 ? [sender(alice)] : []);
+		expect(imageTrust.loaded).toBe(status === 400);
+	});
+
+	it('discards a trusted-sender read while the first of two removals is still pending', async () => {
+		const alice = 'alice@example.test';
+		const first = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(response({}, false, 400))
+			.mockResolvedValueOnce(response({ senders: [sender(alice)] })));
+		const pending = imageTrust.remove(alice);
+		await expect(imageTrust.remove(alice)).rejects.toThrow();
+		await imageTrust.ensureLoaded();
+		first.resolve(response({}));
+		await pending;
+		expect(imageTrust.has(alice)).toBe(false);
+		expect(imageTrust.loaded).toBe(false);
+	});
+
 	it('does not restore a sender after a newer removal of the same address succeeded', async () => {
 		const alice = 'alice@example.test';
 		imageTrust.loaded = true;

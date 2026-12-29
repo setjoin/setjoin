@@ -131,6 +131,9 @@ fn refuse_foreign_partial_and_newer_stores_without_changing_them() {
         "ALTER TABLE recovery_uploads ADD COLUMN body BLOB",
         "ALTER TABLE messages ADD COLUMN unknown TEXT",
         "CREATE TRIGGER extra AFTER DELETE ON meta_mail BEGIN DELETE FROM action_queue; END",
+        "DROP INDEX idx_optional_jobs_due;
+         CREATE TRIGGER idx_optional_jobs_due AFTER DELETE ON meta_mail BEGIN SELECT 1; END;
+         CREATE INDEX idx_optional_jobs_due ON optional_jobs(state, retry_at_utc_ms)",
     ] {
         let db = Connection::open_in_memory().unwrap();
         legacy(&db, 2);

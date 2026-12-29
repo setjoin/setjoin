@@ -42,6 +42,7 @@ pub struct OfflineCore {
     // reaches open connections directly for the byte-plane import/fetch/push/
     // serve paths — it never re-keys or re-opens, only reads/writes rows.
     pub(crate) stores: Mutex<HashMap<String, (store::StoreConnection, String)>>,
+    pending_wipes: Mutex<HashMap<String, String>>,
     a01_workspace: a01::A01Workspace,
     a02_owner: Mutex<Option<Arc<str>>>,
     /// Loopback render servers, one per app_key (drive.rs, ARCH-017). pub(crate).
@@ -65,6 +66,7 @@ impl OfflineCore {
             guard,
             registered,
             stores: Mutex::new(HashMap::new()),
+            pending_wipes: Mutex::new(HashMap::new()),
             a01_workspace: a01::A01Workspace::default(),
             a02_owner: Mutex::new(None),
             serves: Mutex::new(HashMap::new()),
@@ -98,6 +100,7 @@ impl OfflineCore {
             .lock()
             .map_err(|_| OfflineError::Database("lock poisoned".into()))?;
 
+        self.check_pending_wipe(&app_key)?;
         let managed = self.registered && app_key == "mail";
         // Idempotent if the same app_key is already open with the same profile.
         // A profile flip may reset only an unmanaged store.
@@ -117,7 +120,7 @@ impl OfflineCore {
             // Profile changed: close the open connection and wipe the file.
             if let Some((conn, path)) = stores.remove(&app_key) {
                 drop(conn);
-                wipe_db_files(&path)?;
+                self.wipe_store_files(&app_key, &path)?;
             }
         }
 
@@ -136,7 +139,9 @@ impl OfflineCore {
             conn.execute_batch("PRAGMA journal_mode=WAL")?;
             conn
         } else {
-            open_cipher_init(&db_path, &profile, &key)?
+            open_cipher_init(&db_path, &profile, &key, || {
+                self.wipe_store_files(&app_key, &db_path)
+            })?
         };
         stores.insert(app_key, (store::StoreConnection::new(conn), db_path));
         Ok(())
@@ -305,6 +310,36 @@ impl OfflineCore {
         migrations::apply_migrations(conn, &app_key, target_version)
     }
 
+    fn wipe_store_files(&self, app_key: &str, path: &str) -> Result<(), OfflineError> {
+        if let Err(err) = wipe_db_files(path) {
+            self.pending_wipes
+                .lock()
+                .map_err(|_| OfflineError::Database("lock poisoned".into()))?
+                .insert(app_key.into(), path.into());
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    // Called under the stores lock. A retry cannot assume that a file now
+    // occupying a failed path still belongs to the closed store.
+    fn check_pending_wipe(&self, app_key: &str) -> Result<(), OfflineError> {
+        let mut pending = self
+            .pending_wipes
+            .lock()
+            .map_err(|_| OfflineError::Database("lock poisoned".into()))?;
+        if let Some(path) = pending.get(app_key) {
+            for suffix in STORE_SUFFIXES {
+                match std::fs::symlink_metadata(format!("{path}{suffix}")) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(OfflineError::Database("store wipe incomplete".into())),
+                }
+            }
+            pending.remove(app_key);
+        }
+        Ok(())
+    }
+
     /// Close + delete this appKey's store file (+ -wal/-shm/-journal).
     ///
     /// Only the named appKey's file is touched; other stores are unaffected.
@@ -323,19 +358,22 @@ impl OfflineCore {
             .stores
             .lock()
             .map_err(|_| OfflineError::Database("lock poisoned".into()))?;
+        self.check_pending_wipe(&app_key)?;
         if let Some((conn, path)) = guard.remove(&app_key) {
             if app_key == a01::MAIL_APP_KEY {
                 self.a01_workspace.invalidate(None);
                 self.invalidate_a02(None);
             }
             drop(conn); // close before deleting
-            wipe_db_files(&path)?;
+            self.wipe_store_files(&app_key, &path)?;
         }
         Ok(())
     }
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
+
+const STORE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 /// Delete the store file and its sidecars. The crash-window hot journal
 /// ("-journal") is included with WAL's "-wal"/"-shm" (OFFSTORE-WIPE-INCOMPLETE:
@@ -344,7 +382,7 @@ impl OfflineCore {
 /// swallowed — so `wipe()`/`open_store` cannot report success on a partial wipe.
 fn wipe_db_files(path: &str) -> Result<(), OfflineError> {
     let mut first_err: Option<std::io::Error> = None;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
+    for suffix in STORE_SUFFIXES {
         if let Err(e) = std::fs::remove_file(format!("{path}{suffix}")) {
             if e.kind() != std::io::ErrorKind::NotFound && first_err.is_none() {
                 first_err = Some(e);
@@ -390,6 +428,7 @@ fn open_cipher_init(
     db_path: &str,
     profile: &str,
     key: &[u8; 32],
+    wipe: impl FnOnce() -> Result<(), OfflineError>,
 ) -> Result<Connection, OfflineError> {
     let conn = Connection::open(db_path)?;
     cipher::apply_cipher(&conn, profile, key)?;
@@ -409,7 +448,7 @@ fn open_cipher_init(
             // ponytail: this path is speculative for A1 (only "standard" works today);
             // it's the correct behaviour when SM4 profile names evolve.
             drop(conn);
-            wipe_db_files(db_path)?;
+            wipe()?;
             let fresh = Connection::open(db_path)?;
             cipher::apply_cipher(&fresh, profile, key)?;
             schema::apply_generic(&fresh)?;
