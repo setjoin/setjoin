@@ -1,14 +1,8 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { compareInstants, instant } from './evidenceTime';
+
 // W22 Stage 0. Synthetic observations only. No timers, transports or product enablement.
 export type DisplayContext = Readonly<{ locale: string; timeZone: string }>;
-
-function instant(iso: string): number {
-	const match = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(iso);
-	if (!match) return NaN;
-	// Date.parse normalizes some nonexistent calendar days.
-	const day = new Date(match[1] + 'T00:00:00Z');
-	if (!Number.isFinite(day.getTime()) || !day.toISOString().startsWith(match[1])) return NaN;
-	return Date.parse(iso);
-}
 
 /** Keep the exact offset and fractional seconds for the time element. */
 export function displayTime(iso: string | null, context: DisplayContext) {
@@ -34,7 +28,7 @@ function observation<T>(read: Observation<T>, context: DisplayContext) {
 	const checkedAt = displayTime(read.checkedAt, context);
 	const dataAt = displayTime(last?.at ?? null, context);
 	const current = read.state === 'ready' && dataAt !== null && checkedAt !== null
-		&& instant(dataAt.dateTime) <= instant(checkedAt.dateTime);
+		&& compareInstants(dataAt.dateTime, checkedAt.dateTime) <= 0;
 	const stale = last !== null && !current;
 	const retry = !current && read.state !== 'restricted' && read.state !== 'loading';
 	return { value: last?.value, meta: { state: read.state, checkedAt, dataAt, stale, retry } };
@@ -100,13 +94,13 @@ export function fleetView(summary: Observation<Summary>, devices: Observation<Pa
 		Object.freeze({ platform: row.platform, count: count(row.count) })));
 	const ids = Object.freeze([...(page.value?.deviceIds ?? [])]);
 	const offset = count(page.value?.offset);
-	const end = offset === null ? null : offset + ids.length;
+	const end = offset === null ? null : count(offset + ids.length);
 	return Object.freeze({
 		scope: 'organization-read-only',
 		summary: Object.freeze({ ...stats.meta, platforms, total: count(stats.value?.total_devices) }),
 		devices: Object.freeze({
 			...page.meta, ids, limit: 50, offset,
-			first: offset !== null && ids.length ? offset + 1 : null,
+			first: offset !== null && end !== null && ids.length ? offset + 1 : null,
 			last: ids.length ? end : null, nextOffset: ids.length === 50 ? end : null
 		})
 	});
@@ -127,7 +121,7 @@ export function versionView(read: Observation<Version>, context: DisplayContext)
 	const advisory = value?.advisory;
 	const published = displayTime(advisory?.publishedAt ?? null, context);
 	const expires = displayTime(advisory?.expiresAt ?? null, context);
-	const expired = expires && instant(expires.dateTime) <= instant(read.checkedAt);
+	const expired = expires && compareInstants(expires.dateTime, read.checkedAt) <= 0;
 	// The release contract supplies no evidence of an unconfigured source.
 	const invalidTime = (advisory?.expiresAt && !expires) || (advisory?.publishedAt && !published);
 	const status = !advisory || invalidTime || advisory.status === 'unknown' ? 'unknown'
@@ -188,6 +182,9 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 	}
 	if (!validId(sequence) || sequence <= previous.sequence || !Number.isFinite(instant(at))) return previous;
 	if (previous.state === 'restricted' && event.type !== 'list') return previous;
+	if (previous.start === 'unconfirmed' && (event.type === 'accepted' || event.type === 'start-failed')) {
+		return previous;
+	}
 	const next = { ...previous, sequence };
 	switch (event.type) {
 		case 'start-failed': return Object.freeze({ ...next, start: 'failed' });
@@ -202,11 +199,11 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 		case 'poll':
 			if (event.row.id !== previous.trackedId) return previous;
 	}
-	const incoming = event.type === 'list' ? event.rows : [event.row];
-	const ids = new Set(incoming.map(row => row.id));
-	const byId = new Map(previous.rows.map(entry => [entry.row.id, entry.row] as const));
+	const incoming = event.type === 'list' ? [...event.rows] : [event.row];
+	const ids = new SvelteSet(incoming.map(row => row?.id));
+	const byId = new SvelteMap(previous.rows.map(entry => [entry.row.id, entry.row] as const));
 	const invalid = ids.size !== incoming.length || incoming.some(row => {
-		if (row.kind !== previous.kind || !validId(row.id)) return true;
+		if (row?.kind !== previous.kind || !validId(row.id)) return true;
 		const old = byId.get(row.id);
 		if (old && !active(old) && old.status !== row.status) return true;
 		if (old?.status === 'running' && row.status === 'pending') return true;
@@ -294,9 +291,8 @@ export function restoreView(
 	) {
 		return Object.freeze({ status, proved, drillPassed: status === 'passed', liveRestoreEnabled: false });
 	}
-	const now = instant(asOf);
 	if (!set?.verified || !present(set.recoverySetId) || !present(set.installationId)
-		|| !(instant(set.createdAt) <= now && now < instant(set.expiresAt))) {
+		|| !(compareInstants(set.createdAt, asOf) <= 0 && compareInstants(asOf, set.expiresAt) < 0)) {
 		return result('ineligible');
 	}
 	if (!drill || !present(drill.targetId) || drill.recoverySetId !== set.recoverySetId
@@ -305,13 +301,12 @@ export function restoreView(
 	}
 	if (drill.status === 'running' || drill.status === 'failed') return result(drill.status);
 	const proved = displayTime(drill.provedAt ?? null, context);
-	const proofTime = proved ? instant(proved.dateTime) : NaN;
 	if (drill.status !== 'completed' || !present(drill.proofId)
-		|| !(instant(set.createdAt) <= proofTime && proofTime <= now)
+		|| !proved || !(compareInstants(set.createdAt, proved.dateTime) <= 0 && compareInstants(proved.dateTime, asOf) <= 0)
 		|| !requiredChecks.every(key => drill.checks?.[key] === true)) {
 		return result('unverified');
 	}
-	return result(now - proofTime > 90 * 86_400_000 ? 'stale' : 'passed', proved);
+	return result(compareInstants(asOf, proved.dateTime, 90 * 86_400_000) > 0 ? 'stale' : 'passed', proved);
 }
 
 type Deployment = Readonly<{

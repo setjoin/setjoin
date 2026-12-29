@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 // One request covers one named combination. The owner submits it for independent review.
 const scopeFields = [
 	'scenario', 'combination', 'claim', 'environment', 'version', 'authorizationRef',
@@ -51,7 +53,7 @@ function present(value: string | undefined): boolean {
 
 function calendarDay(value: string): boolean {
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-	const date = new Date(value + 'T00:00:00Z');
+	const date = new SvelteDate(value + 'T00:00:00Z');
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
@@ -142,7 +144,8 @@ function signed(
 export function evaluateScenarioAcceptanceRequest(request: ScenarioAcceptanceRequest, asOf: string) {
 	const scope = snapshotScope(request.scope);
 	const evidence = Object.freeze(
-		request.evidence.map(snapshotEvidence).sort((a, b) => layers.indexOf(a.layer) - layers.indexOf(b.layer))
+		request.evidence.filter(row => row != null).map(snapshotEvidence)
+			.sort((a, b) => layers.indexOf(a.layer) - layers.indexOf(b.layer))
 	);
 	const ownerSignOff = snapshotReceipt(request.ownerSignOff);
 	const independentReview = snapshotReceipt(request.independentReview);
@@ -167,8 +170,10 @@ export function evaluateScenarioAcceptanceRequest(request: ScenarioAcceptanceReq
 			for (const problem of evidenceProblems(row, scope, asOf)) blockers.push(`${layer}:${problem}`);
 		}
 	}
-	if (evidence.some((row) => !layers.includes(row.layer))) blockers.push('unknown-layer');
-	if (new Set(evidence.map((row) => row.rawResultRef?.trim())).size !== evidence.length) {
+	if (evidence.length !== request.evidence.length || evidence.some((row) => !layers.includes(row.layer))) {
+		blockers.push('unknown-layer');
+	}
+	if (new SvelteSet(evidence.map((row) => row.rawResultRef?.trim())).size !== evidence.length) {
 		blockers.push('reused-result');
 	}
 

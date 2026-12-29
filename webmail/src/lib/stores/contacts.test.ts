@@ -230,6 +230,28 @@ describe('contacts store — find & merge duplicates', () => {
 		expect(byId['2'].displayName).toBe('Ann');
 	});
 
+	it('retires duplicate choices and older searches only after a confirmed contact edit', async () => {
+		await findDuplicates();
+		const previous = get(duplicates);
+		const change = { email: 'different@example.test' };
+		vi.mocked(client.contactSet).mockRejectedValueOnce(new Error('denied'));
+		await expect(updateContact('2', change)).rejects.toThrow('denied');
+		expect(get(duplicates)).toEqual(previous);
+		expect(get(duplicateContacts)['2'].displayName).toBe('Ann');
+
+		const delayed = Promise.withResolvers<Awaited<ReturnType<typeof client.contactFindDuplicates>>>();
+		vi.mocked(client.contactFindDuplicates).mockReturnValueOnce(delayed.promise);
+		const pending = findDuplicates();
+		const receipt: unknown = { updated: ['2'] };
+		vi.mocked(client.contactSet).mockResolvedValueOnce(receipt as Awaited<ReturnType<typeof client.contactSet>>);
+		await updateContact('2', change);
+		delayed.resolve(previous);
+		await pending;
+		expect(client.contactGet).toHaveBeenCalledOnce();
+		expect(get(duplicates)).toEqual([]);
+		expect(get(duplicateContacts)).toEqual({});
+	});
+
 	it('findDuplicates with no clusters clears the map without a contactGet', async () => {
 		(client.contactFindDuplicates as ReturnType<typeof vi.fn>).mockResolvedValueOnce([]);
 		await findDuplicates();

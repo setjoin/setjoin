@@ -1,4 +1,5 @@
 /** W12 (#902). Pure Stage-0 transitions over synthetic snapshots and normalized receipts. */
+import { SvelteSet } from 'svelte/reactivity';
 import { LOCATION_ROLES, type LocationRole } from '../stores/tagHelpers';
 
 export const webmail12 = Object.freeze({
@@ -214,7 +215,7 @@ function location(tag: MailTag): boolean {
 }
 
 export function validMailTags(tags: readonly MailTag[]): boolean {
-	return tags.every(tag => tag.id.trim() !== '') && new Set(tags.map(tag => tag.id)).size === tags.length &&
+	return [...tags].every(tag => !!tag?.id.trim()) && new SvelteSet(tags.map(tag => tag.id)).size === tags.length &&
 		tags.filter(location).length <= 1 &&
 		tags.filter(tag => tag.role === 'scheduled' || tag.role === 'snoozed').length <= 1;
 }
@@ -294,9 +295,12 @@ export function notificationClick(
 ) {
 	const id = click.messageId;
 	const focusId = id?.trim() ?? '';
-	const link = (value: string) => `/inbox?t=${encodeURIComponent(value)}`;
+	const focus = click.action === 'archive' && focusId ? focusId : click.threadId ?? focusId;
+	// In Unicode mode this range matches only unpaired surrogates, which cannot be URI encoded.
+	if (/[\uD800-\uDFFF]/u.test(focus)) return report(items, 'invalid', null, '/inbox?t=');
+	const link = `/inbox?t=${encodeURIComponent(focus)}`;
 	if (click.action !== 'archive' || !id || !focusId) {
-		return report(items, 'focus', null, link(click.threadId ?? focusId));
+		return report(items, 'focus', null, link);
 	}
 	if (inFlight.includes(id)) return report(items, 'in-flight');
 	const accountId = discovery?.primaryAccounts?.[MAIL];
@@ -306,6 +310,6 @@ export function notificationClick(
 		!accountId || !/^[1-9]\d{0,18}$/.test(accountId) ||
 		(accountId.length === 19 && accountId > '9223372036854775807') ||
 		!account || account.isPersonal !== true || account.isReadOnly !== false ||
-		!account.accountCapabilities?.[MAIL]) return report(items, 'session-failed', null, link(focusId));
-	return move(items, { accountId, messageId: id }, null, receipt, link(focusId));
+		!account.accountCapabilities?.[MAIL]) return report(items, 'session-failed', null, link);
+	return move(items, { accountId, messageId: id }, null, receipt, link);
 }

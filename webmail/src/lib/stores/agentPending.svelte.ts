@@ -36,6 +36,7 @@ class AgentPendingStore {
 	error = $state<string | null>(null);
 
 	#generation = 0;
+	#request = 0;
 	#inFlight: Promise<void> | null = null;
 
 	get generation(): number {
@@ -43,12 +44,13 @@ class AgentPendingStore {
 	}
 
 	async refresh(options: AgentPendingRefreshOptions = {}): Promise<void> {
-		if (this.#inFlight && !options.signal && !options.status && !options.limit) {
-			return this.#inFlight;
-		}
-		const gen = this.#generation;
+		if (options.signal?.aborted) return;
+		const isDefaultRefresh = !options.signal && options.status === undefined && options.limit === undefined;
+		if (this.#inFlight && isDefaultRefresh) return this.#inFlight;
+		// A filtered refresh supersedes any earlier badge read in the same login.
+		const request = ++this.#request;
+		this.#inFlight = null;
 		this.loading = true;
-		const isDefaultRefresh = !options.signal && !options.status && !options.limit;
 		const run = (async () => {
 			try {
 				const client = createEdgeClient({
@@ -64,7 +66,7 @@ class AgentPendingStore {
 					},
 					signal: options.signal,
 				});
-				if (gen !== this.#generation) return;
+				if (request !== this.#request || options.signal?.aborted) return;
 
 				if (response.status === 403) {
 					const problem = toEdgeProblemError(error, response);
@@ -92,15 +94,13 @@ class AgentPendingStore {
 				this.disabled = false;
 				this.error = null;
 			} catch (err) {
-				if (gen !== this.#generation) return;
+				if (request !== this.#request || options.signal?.aborted) return;
 				if ((err as { name?: string })?.name === 'AbortError') return;
 				this.error = err instanceof Error ? err.message : 'Failed to load pending actions';
 			} finally {
-				if (gen === this.#generation) {
+				if (request === this.#request) {
 					this.loading = false;
-					if (isDefaultRefresh) {
-						this.#inFlight = null;
-					}
+					this.#inFlight = null;
 				}
 			}
 		})();
@@ -113,6 +113,7 @@ class AgentPendingStore {
 
 	reset(): void {
 		this.#generation += 1;
+		this.#request += 1;
 		this.#inFlight = null;
 		this.actions = [];
 		this.pendingCount = 0;

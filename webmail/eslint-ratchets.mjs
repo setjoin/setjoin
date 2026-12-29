@@ -531,12 +531,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/lib/stores/calendarSubscriptions.svelte.ts": {
-		"occurrences": [
-			"new Date(lastFetchAt)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/lib/stores/composeStore.svelte.ts": {
 		"occurrences": [
 			"new Date(this.scheduledAt)",
@@ -565,40 +559,7 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Map()",
 			"new Map<string, InboxThread>()",
 			"new Map<string, InboxThread>()",
-			"new Map()",
-			"new Set()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/stores/reminders.svelte.ts": {
-		"occurrences": [
-			"new Date()",
-			"new Date()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/stores/scheduling.svelte.ts": {
-		"occurrences": [
-			"new Date(rangeStart)",
-			"new Date(rangeEnd)",
-			"new Date(t)",
-			"new Date(t + bucketMs)",
-			"new Date(interval.start)",
-			"new Date(interval.end)",
-			"new Date(timeRange.start)",
-			"new Date(timeRange.end)",
-			"new Date(iv.start)",
-			"new Date(iv.end)",
-			"new Date(iv.start)",
-			"new Date(iv.end)",
-			"new Date(startTime + runStart * bucketMs)",
-			"new Date(startTime + runEnd * bucketMs)",
-			"new Date(now)",
-			"new Date(now)",
-			"new Map()",
-			"new Map()",
-			"new Set()",
-			"new Set()"
+			"new Map()"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},

@@ -1,3 +1,5 @@
+import { compareInstants } from './evidenceTime';
+
 // W23 Stage 0. Only synthetic, public labels and audit references belong in fixtures.
 // No decision here grants access, persists an audit record or changes a live switch.
 export const posture = Object.freeze({ enabledByDefault: false, liveVerification: 'pending' });
@@ -155,7 +157,8 @@ export function saveOffice(review: OfficeReview, decision: Decision, receipt: Sa
 	const audit = approval(decision, 'office.manage');
 	const { providerId, expectedGeneration, reason } = review.fields;
 	if (!audit || audit.reason !== reason || !receipt || receipt.providerId !== providerId ||
-		receipt.generation !== expectedGeneration + 1 || !receipt.configSha256.trim() ||
+		!Number.isSafeInteger(receipt.generation) || receipt.generation !== expectedGeneration + 1 ||
+		!receipt.configSha256.trim() ||
 		receipt.routeState !== 'connected_inactive' || receipt.qualified !== false) return null;
 	const { generation, configSha256 } = receipt;
 	const edit = Object.freeze({ ...review.fields, expectedGeneration: generation });
@@ -179,7 +182,7 @@ export function reviewActivation(saved: Saved, activeId: string | null, check: Q
 		check.configSha256 === configSha256 && check.qualificationId === activeId &&
 		check.qualificationId.trim() !== '';
 	const status = !check ? 'pending' : !matches ? 'stale' : check.status !== 'passed' ? check.status
-		: Number.isFinite(nowMs) && Date.parse(check.expiresAt) > nowMs ? 'passed' : 'expired';
+		: Number.isSafeInteger(nowMs) && compareInstants(check.expiresAt, nowMs) > 0 ? 'passed' : 'expired';
 	const target = status === 'passed' && check ? Object.freeze({ providerId, generation, configSha256,
 		qualificationId: check.qualificationId, expiresAt: check.expiresAt,
 		buildId: saved.edit.buildId, scope: 'all' as const }) : null;
@@ -198,9 +201,10 @@ type ActivationReceipt = Readonly<{
 export function activateOffice(target: Activation, decision: Decision, nowMs: number,
 	receipt: ActivationReceipt | null, reloaded: (Provider & Readonly<{ routeState: string }>) | null) {
 	const audit = approval(decision, 'office.manage');
-	if (!audit || !Number.isFinite(nowMs) || !(Date.parse(target.expiresAt) > nowMs)) return null;
+	if (!audit || !Number.isSafeInteger(nowMs) || !(compareInstants(target.expiresAt, nowMs) > 0)) return null;
 	const enabled = receipt !== null && reloaded !== null && receipt.providerId === target.providerId &&
-		receipt.generation === target.generation + 1 && receipt.qualificationId === target.qualificationId &&
+		Number.isSafeInteger(receipt.generation) && receipt.generation === target.generation + 1 &&
+		receipt.qualificationId === target.qualificationId &&
 		receipt.scope.type === target.scope && Object.keys(receipt.scope).length === 1 &&
 		receipt.routeState === 'active_for_scope' && reloaded.routeState === receipt.routeState &&
 		reloaded.providerId === target.providerId && reloaded.generation === receipt.generation &&

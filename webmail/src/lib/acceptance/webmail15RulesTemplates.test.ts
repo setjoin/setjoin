@@ -43,6 +43,9 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 			expect(refresh).toMatchObject({ retry: true, showCreate: false, editor: { rows: [row], draft: row } });
 			expect(readList(refresh.editor, [row]).editor).toMatchObject({ phase: 'ready', draft: row });
 			expect(readList(refresh.editor, [row, row]).retry).toBe(true);
+			const incomplete = [row];
+			incomplete.length = 2;
+			expect(readList(refresh.editor, incomplete)).toMatchObject({ retry: true, editor: { rows: [row] } });
 		});
 
 		it(`${row.kind} requires explicit discard on new, switch and back`, () => {
@@ -127,6 +130,9 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 		expect(summary.actions[1].removeLabel).toBe('Remove action 2 (categorize) from Triage');
 		const invalid: QuickStep = { ...step, actions: [{ type: 'forward_to', params: { address: 'bad' } }] };
 		expect(simulateChange(editor(step, invalid), { operation: 'save', id: step.id }).result).toBe('blocked');
+		const actions = [...step.actions];
+		actions.length += 1;
+		expect(simulateChange(editor(step, { ...step, actions }), { operation: 'save', id: step.id }).result).toBe('blocked');
 		expect(Object.isFrozen(summary.actions[0])).toBe(true);
 		expect(Object.isFrozen(step.actions[0])).toBe(false);
 	});
@@ -159,6 +165,11 @@ describe('T35 • rule and signature fidelity', () => {
 	});
 
 	it('does not offer undo for delivery rules or unverified restore paths', () => {
+		const actions = [...rule.actions];
+		actions.length += 1;
+		expect(deletionReview({ ...rule, actions }).recovery).toBe('confirm-first');
+		expect(ruleControls({ ...rule, actions, enabled: false }, true))
+			.toMatchObject({ canToggle: false, canRestore: false, reason: 'cannot-round-trip' });
 		expect(ruleControls({ ...forwarding, enabled: false }, true)).toMatchObject({
 			canToggle: false, checked: false, reason: 'delivery-action'
 		});
@@ -323,10 +334,15 @@ describe('T65 • inert welcome mail', () => {
 		} as const;
 		for (const field of ['left', 'top', 'width', 'height', 'textWidth'] as const) {
 			const values = [NaN, Infinity, -Infinity];
+			if (field === 'textWidth') values.push(-1);
 			if (field === 'width' || field === 'height') values.push(0, -1);
 			for (const value of values) {
 				expect(welcomeLayout({ ...observation, test: { ...test, [field]: value } }).clipped).toEqual(['Test']);
 			}
+		}
+		for (const value of [NaN, Infinity, -Infinity]) {
+			expect(welcomeLayout({ ...observation, bodyBottom: value }).overlaps).toBe(true);
+			expect(welcomeLayout({ ...observation, caretBottom: value }).overlaps).toBe(true);
 		}
 	});
 

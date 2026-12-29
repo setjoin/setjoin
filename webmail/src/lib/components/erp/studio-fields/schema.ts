@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 // Preview metadata only. CompanyTx and authorization belong to the server.
 export const fieldTypes = Object.freeze(['text', 'number', 'date', 'boolean'] as const);
 export const triggers = Object.freeze(['filled', 'changed'] as const);
@@ -36,13 +38,17 @@ function member<T extends string>(values: readonly T[], value: unknown): value i
 }
 
 // There is no executable payload, destination, expression or user-defined operation.
-export function isWorkflow(value: unknown): value is Workflow {
-	return exactRecord(value, ['trigger', 'action'])
-		&& member(triggers, value.trigger)
-		&& member(actions, value.action);
+function readWorkflow(value: unknown): Workflow | undefined {
+	if (!exactRecord(value, ['trigger', 'action'])) return undefined;
+	const { trigger, action } = value;
+	return member(triggers, trigger) && member(actions, action) ? { trigger, action } : undefined;
 }
 
-const reserved = new Set([
+export function isWorkflow(value: unknown): value is Workflow {
+	return readWorkflow(value) !== undefined;
+}
+
+const reserved = new SvelteSet<string>([
 	'id', 'tenant', 'tenant_id', 'tenantid', 'company', 'company_id', 'companyid', 'user_id', 'owner_id',
 	'created_at', 'updated_at', 'constructor', 'prototype'
 ]);
@@ -53,37 +59,34 @@ const labelSyntax = /^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u;
 
 // Keys are opaque metadata, never SQL identifiers. Labels are display text only.
 export function validateSchema(input: unknown): SchemaResult {
-	if (!Array.isArray(input) || Reflect.ownKeys(input).length !== input.length + 1) {
-		return { ok: false, error: 'invalidField' };
-	}
+	if (!Array.isArray(input)) return { ok: false, error: 'invalidField' };
+	const count = Reflect.ownKeys(input).length - 1;
+	if (input.length !== count) return { ok: false, error: 'invalidField' };
 	const fields: StudioField[] = [];
-	const seen = new Set<string>();
+	// Validation runs inside a derived expression. Keep per-call bookkeeping nonreactive.
+	const seen: Partial<Record<string, true>> = Object.create(null);
 	// Read only dense data entries. Never invoke an input getter or a custom iterator.
-	for (let index = 0; index < input.length; index++) {
+	for (let index = 0; index < count; index++) {
 		const row: unknown = Object.getOwnPropertyDescriptor(input, index)?.value;
 		if (!exactRecord(row, ['key', 'label', 'type', 'required', 'workflow'])) {
 			return { ok: false, error: 'invalidField' };
 		}
-		const { key, label, type, required, workflow } = row;
+		const { key, label, type, required, workflow: rawWorkflow } = row;
 		if (typeof key !== 'string' || !/^[a-z][a-z0-9_]{0,31}$/.test(key) || reserved.has(key)) {
 			return { ok: false, error: 'invalidKey' };
 		}
-		if (seen.has(key)) return { ok: false, error: 'duplicateKey' };
+		if (seen[key]) return { ok: false, error: 'duplicateKey' };
 		if (typeof label !== 'string' || !labelLength.test(label) || !labelSyntax.test(label)) {
 			return { ok: false, error: 'invalidLabel' };
 		}
 		if (!member(fieldTypes, type) || typeof required !== 'boolean') {
 			return { ok: false, error: 'invalidField' };
 		}
-		if (workflow !== null && !isWorkflow(workflow)) {
-			return { ok: false, error: 'invalidWorkflow' };
-		}
+		const workflow = rawWorkflow === null ? null : readWorkflow(rawWorkflow);
+		if (workflow === undefined) return { ok: false, error: 'invalidWorkflow' };
 
-		seen.add(key);
-		fields.push({
-			key, label, type, required,
-			workflow: workflow && { trigger: workflow.trigger, action: workflow.action }
-		});
+		seen[key] = true;
+		fields.push({ key, label, type, required, workflow });
 	}
 	return { ok: true, fields };
 }

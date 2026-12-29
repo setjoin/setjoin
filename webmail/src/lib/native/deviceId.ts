@@ -1,4 +1,5 @@
-import { getNative, isNative } from './index';
+import { webFallbacks } from './fallbacks';
+import { getNative } from './index';
 
 /**
  * This device's canonical lifecycle identity: the native secure store's
@@ -8,7 +9,7 @@ import { getNative, isNative } from './index';
  * itself; nothing here invents a placeholder when it is absent.
  *
  * Canonical identity reads ONLY a real native shell's secure store
- * (`isNative()`): a plain browser has NO provisioned device identity, so
+ * on the same bridge instance: a plain browser has NO provisioned device identity, so
  * this returns null there. The web fallback secure store (XSS-readable
  * localStorage under 'sjn:device_id') may carry values for non-identity
  * plumbing, but it is never a canonical device id — binding a
@@ -18,10 +19,11 @@ import { getNative, isNative } from './index';
  * never a made-up constant.
  */
 export async function readOwnDeviceId(): Promise<string | null> {
-	if (!isNative()) return null; // no native shell → no canonical device identity
 	try {
-		const raw = await getNative().secureStore.get('device_id');
-		return raw ? raw : null;
+		const native = getNative();
+		if (native === webFallbacks) return null;
+		const raw = await native.secureStore.get('device_id');
+		return typeof raw === 'string' && /^[\x21-\x7e]+$/.test(raw) ? raw : null;
 	} catch {
 		return null;
 	}

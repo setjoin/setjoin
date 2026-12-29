@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { Mailbox } from '$lib/types/jmap';
+import type { JmapMethodResponse, Mailbox } from '$lib/types/jmap';
 import { ComposeStore, MAX_ATTACH_BYTES, INLINE_IMAGE_TYPES, SubmissionMarkerError, type EditorHandle } from './composeStore.svelte';
 import { MailWriteIssue } from './mailWrite';
 import { galSearch, contactQuery, contactGet, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet, mailboxGet } from '$lib/jmap/client';
@@ -109,6 +109,20 @@ describe('ComposeStore mailbox lookups', () => {
 		})));
 		expect(c.getDraftsId()).toBe((shared ?? 'own') + '-drafts');
 		expect(c.getSentId()).toBe((shared ?? 'own') + '-sent');
+	});
+
+	it('excludes user labels from Drafts and Sent even when the system folder is missing', () => {
+		const c = new ComposeStore();
+		const labels: Mailbox[] = [
+			{ ...MAILBOXES[0], id: 'label-drafts', tagType: 'user' },
+			{ ...MAILBOXES[1], id: 'label-sent', myRights: { mayRename: true } }
+		];
+		c.mailboxes = labels;
+		expect(c.getDraftsId()).toBeNull();
+		expect(c.getSentId()).toBeNull();
+		c.mailboxes = [...labels, ...MAILBOXES];
+		expect(c.getDraftsId()).toBe('mb-drafts');
+		expect(c.getSentId()).toBe('mb-sent');
 	});
 
 	it('refuses foreign or ambiguous system folders instead of choosing the first role', () => {
@@ -564,6 +578,62 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		c.mailtipsWarnings = [{ type: 'old' }];
 		await c.fetchMailTips();
 		expect(c.mailtipsWarnings).toEqual([]);
+	});
+
+	it.each(['success', 'failure'])('ignores late MailTips %s for superseded recipients', async outcome => {
+		const first = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn()
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(Response.json({ warnings: [{ type: 'current' }] })));
+		const c = new ComposeStore();
+		c.to = 'old@example.test';
+		const pending = c.fetchMailTips();
+		c.to = 'new@example.test';
+		await c.fetchMailTips();
+		expect(c.mailtipsWarnings).toEqual([{ type: 'current' }]);
+		if (outcome === 'success') first.resolve(Response.json({ warnings: [{ type: 'old' }] }));
+		else first.reject(new Error('offline'));
+		await pending;
+		expect(c.mailtipsWarnings).toEqual([{ type: 'current' }]);
+	});
+
+	it('does not run queued MailTips or DLP checks under a replacement mailbox', async () => {
+		vi.useFakeTimers();
+		const fetchMock = vi.fn().mockResolvedValue(Response.json({ warnings: [] }));
+		vi.stubGlobal('fetch', fetchMock);
+		const c = new ComposeStore();
+		c.to = 'old@example.test';
+		c.subject = 'previous mailbox';
+		c.debounceMailTips();
+		c.debounceDlpCheck();
+		c.switchSenderMailbox('new');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(fetchMock).not.toHaveBeenCalled();
+		c.teardown();
+	});
+
+	it.each(['reset', 'debounce', 'empty'])('retires pending MailTips on %s before another request', async action => {
+		vi.useFakeTimers();
+		const first = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn().mockReturnValueOnce(first.promise);
+		vi.stubGlobal('fetch', fetchMock);
+		const c = new ComposeStore();
+		c.to = 'old@example.test';
+		const pending = c.fetchMailTips();
+		if (action === 'reset') c.resetOwnedState();
+		else if (action === 'debounce') {
+			c.to = 'new@example.test';
+			c.debounceMailTips();
+		} else {
+			c.to = '';
+			c.mailtipsWarnings = [{ type: 'old' }];
+			await c.fetchMailTips();
+		}
+		first.resolve(Response.json({ warnings: [{ type: 'late' }] }));
+		await pending;
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(c.mailtipsWarnings).toEqual([]);
+		c.teardown();
 	});
 });
 
@@ -1486,8 +1556,10 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 	])('files $name on the accepted Sent id and retries only filing after an unconfirmed patch', async label => {
 		const c = new ComposeStore();
 		c.primaryId = 'owner';
-		const myRights = { mayAddItems: true, mayRemoveItems: true, mayRename: true };
-		c.mailboxes = [...MAILBOXES, label].map(folder => ({ ...folder, accountId: 'owner', myRights }));
+		c.mailboxes = [...MAILBOXES, label].map(folder => ({
+			...folder, accountId: 'owner',
+			myRights: { mayAddItems: true, mayRemoveItems: true, mayRename: folder.id === label.id }
+		}));
 		vi.mocked(loadSession).mockResolvedValue({
 			primaryAccounts: { 'urn:ietf:params:jmap:mail': 'owner' }, accounts: { owner: { isPersonal: true } },
 		} as never);
@@ -1734,6 +1806,29 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		expect(c.editingDraftId).toBe('prior');
 		expect(emailSet).toHaveBeenCalledTimes(1);
 		expect(recordSend).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ destroyed: ['stage', 'other'] },
+		{ destroyed: ['stage', 'stage'] },
+		{ destroyed: 'stage-suffix' },
+		{ destroyed: ['stage'], updated: { other: null } },
+		{ destroyed: ['stage'], notDestroyed: { stage: null } },
+		{ destroyed: ['stage'], notUpdated: [] },
+		{ destroyed: ['stage'], type: 'forbidden' },
+	])('stops before permanent deletion on an ambiguous staged destroy, case %#', async response => {
+		const c = new ComposeStore();
+		c.to = 'a@x.test';
+		c.mailboxes = MAILBOXES;
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { created: { 'email-1': { id: 'stage' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: response as JmapMethodResponse });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { notCreated: { 'sub-1': { type: 'overQuota', description: '' } } },
+		});
+		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 5)).rejects.toBeInstanceOf(SubmissionMarkerError);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(emailSet).toHaveBeenLastCalledWith(null, null, ['stage'], null, guarded);
 	});
 
 	it('rechecks the same login after the first staged destroy', async () => {
@@ -2139,6 +2234,26 @@ describe('ComposeStore upload lifecycle (WAVE-5 #3)', () => {
 		expect(c.batchTotal).toBe(0);
 	});
 
+	it('counts a cancelled upload only once when the remaining file starts', async () => {
+		const c = new ComposeStore();
+		const hash = Promise.withResolvers<string>();
+		vi.mocked(sha256Hex).mockReturnValueOnce(hash.promise);
+		const seen: number[][] = [];
+		vi.mocked(putBlob).mockImplementation(async () => {
+			seen.push([c.batchDone, c.batchTotal]);
+		});
+		const done = c.handleFiles(fileList(file('cancel.txt'), file('keep.txt')));
+		const id = c.attachments[0].uploadId!;
+		c.cancelUpload(id);
+		c.cancelUpload(id);
+		expect(c.batchTotal).toBe(1);
+		hash.resolve('sha-cancel');
+		await done;
+		expect(seen).toEqual([[0, 1]]);
+		expect(c.attachments).toMatchObject([{ name: 'keep.txt', status: 'done' }]);
+		expect([c.batchDone, c.batchTotal]).toEqual([0, 0]);
+	});
+
 	it('dedupe fast-path: an already-staged blob skips the PUT and jumps to 100', async () => {
 		const c = new ComposeStore();
 		c.attachments = [{ name: 'orig', size: 10, blobId: 'sha-dupe', type: 't' }]; // status absent = done
@@ -2363,6 +2478,22 @@ describe('ComposeStore.fetchDlpCheck / debounceDlpCheck', () => {
 		c.dlpTip = { violated: true, action: 'warn' };
 		await expect(c.fetchDlpCheck()).resolves.toBeUndefined();
 		expect(c.dlpTip).toEqual({ violated: true, action: 'warn' });
+	});
+
+	it('ignores an older clean verdict during the debounce for an edited draft', async () => {
+		vi.useFakeTimers();
+		const reply = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(reply.promise));
+		const c = new ComposeStore();
+		c.subject = 'first';
+		c.dlpTip = { violated: true, action: 'warn' };
+		const pending = c.fetchDlpCheck();
+		c.subject = 'second';
+		c.debounceDlpCheck();
+		reply.resolve(Response.json({ violated: false }));
+		await pending;
+		expect(c.dlpTip).toEqual({ violated: true, action: 'warn' });
+		c.teardown();
 	});
 
 	it('debounceDlpCheck coalesces rapid calls into exactly one fetch after 1s', () => {

@@ -318,6 +318,9 @@ describe('W14 T33 — independent device, account and privacy state', () => {
 			groupLabel: 'Wochentage', weekdays, soundLocale: 'de', mailLocale: 'de'
 		};
 		expect(accessFindings(view, 'de', prefs.dndDays)).toEqual([]);
+		const incomplete = weekdays.slice(0, 6);
+		incomplete.length = 7;
+		expect(accessFindings({ ...view, weekdays: incomplete }, 'de', prefs.dndDays)).toEqual(['weekdays']);
 		expect(accessFindings(view, 'zh', prefs.dndDays)).toEqual(['weekdays', 'option-language']);
 		expect(accessFindings(view, 'de', 127)).toEqual(['weekdays']);
 		expect(accessFindings({ ...view, weekdays: weekdays.map(day => ({ ...day, keyboard: false })) }, 'de', 5))

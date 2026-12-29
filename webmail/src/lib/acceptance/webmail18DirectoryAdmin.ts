@@ -98,7 +98,8 @@ export function assessDirectoryRead(
 	const { query, offset, surface, subjectId } = current;
 	const context = { query, offset, surface, subjectId };
 	if (!reply) return Object.freeze({ ...context, state: 'loading' } as const);
-	if (reply.state === 'failed' || reply.rows.some(row => !inTenant(identity, row)
+	if (reply.state === 'failed' || !Number.isSafeInteger(offset + reply.rows.length)
+		|| reply.rows.some(row => !inTenant(identity, row)
 		|| row.subjectId !== subjectId || row.surface !== surface)) {
 		return Object.freeze({ ...context, state: surface === 'scope-members' ? 'scope-unknown' : 'failed',
 			next: 'retry-read' } as const);

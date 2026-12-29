@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { webcrypto } from 'node:crypto';
 
 // auth.enrollpasskey.test.ts — the v7 §1.6 registration RESUME semantics at
 // the store boundary (r2 defect 9): a begin on a grant already bound to its
@@ -57,6 +58,7 @@ function beginResponse(body: Record<string, unknown>) {
 
 describe('enrollPasskey — §1.6 bound-grant resume', () => {
 	beforeEach(() => {
+		vi.stubGlobal('crypto', webcrypto);
 		mocks.httpRequest.mockReset();
 		mocks.httpRequest.mockImplementation(async (path: string) => {
 			if (path === '/auth/webauthn/register/begin') {
@@ -120,6 +122,37 @@ describe('enrollPasskey — §1.6 bound-grant resume', () => {
 		expect(finishCall).toBeTruthy();
 		const [, init] = finishCall as [string, { body: string }];
 		expect(JSON.parse(init.body).reauth_token).toBe('tok-1');
+	});
+
+	it('never reuses a cancelled ceremony for a different bound grant', async () => {
+		const create = vi.fn().mockResolvedValue(null);
+		vi.stubGlobal('navigator', { credentials: { create } });
+		mocks.httpRequest.mockResolvedValueOnce(beginResponse(BEGIN_OPTIONS))
+			.mockResolvedValueOnce(beginResponse({ status: 'bound' }));
+		await expect(enrollPasskey('first')).rejects.toThrow('Passkey enrollment cancelled');
+		await expect(enrollPasskey('second')).rejects.toBeInstanceOf(ReauthRequiredError);
+		expect(create).toHaveBeenCalledOnce();
+		expect(mocks.httpRequest).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['begin', 'gesture'])('retires a pending %s on session reset', async phase => {
+		const begin = Promise.withResolvers<Response>();
+		const gesture = Promise.withResolvers<unknown>();
+		const create = vi.fn().mockReturnValue(gesture.promise);
+		vi.stubGlobal('navigator', { credentials: { create } });
+		mocks.httpRequest.mockReturnValueOnce(begin.promise);
+		const pending = enrollPasskey('first');
+		await vi.waitFor(() => expect(mocks.httpRequest).toHaveBeenCalledOnce());
+		if (phase === 'gesture') {
+			begin.resolve(beginResponse(BEGIN_OPTIONS));
+			await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+		}
+		reset();
+		begin.resolve(beginResponse(BEGIN_OPTIONS));
+		gesture.resolve({ id: 'retired' });
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(create).toHaveBeenCalledTimes(phase === 'begin' ? 0 : 1);
+		expect(mocks.httpRequest).toHaveBeenCalledOnce();
 	});
 
 	it('requires a FRESH proof when a bound grant has no retained options (fresh page, dead retention)', async () => {

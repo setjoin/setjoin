@@ -137,6 +137,29 @@ describe('parseSearch', () => {
 		});
 	});
 
+	it('applies the same 1 TiB limit in every unit and preserves invalid bounds as text', () => {
+		const invalid = `larger:1025G smaller:1048577MB size:1073741825K size:1099511627777 size:${'9'.repeat(310)} size:bad`;
+		expect(parseSearch(`larger:1024G smaller:1099511627776 ${invalid}`, mboxes)).toEqual({
+			minSize: 1024 ** 4,
+			maxSize: 1024 ** 4,
+			text: invalid,
+		});
+	});
+
+	it('preserves unrepresentable relative dates without throwing or erasing other filters', () => {
+		const invalid = 'older_than:999999999y newer:3000y';
+		expect(parseSearch(`before:2026-01-01 ${invalid}`, mboxes)).toEqual({
+			before: '2026-01-01',
+			text: invalid,
+		});
+	});
+
+	it('treats inherited object names as unknown keywords', () => {
+		expect(parseSearch('is:constructor is:__proto__', mboxes)).toEqual({
+			text: 'is:constructor is:__proto__',
+		});
+	});
+
 	it('in:/label: are aliases of tag:', () => {
 		expect(parseSearch('in:finance', mboxes)).toEqual({ inMailbox: 'mb9' });
 		expect(parseSearch('label:Projects', mboxes)).toEqual({ inMailbox: 'mb10' });

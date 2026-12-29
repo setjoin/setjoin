@@ -62,6 +62,20 @@ describe('W16 T32 personal migration', () => {
 		}
 	});
 
+	it('never reopens a terminal job when a late running receipt arrives', () => {
+		for (const status of ['completed', 'failed', 'cancelled'] as const) {
+			const lastVerified = { ...latest, status };
+			for (const created of [undefined, 'unconfirmed'] as const) {
+				expect(personalMigration({ lastVerified, latest, created })).toMatchObject({
+					jobId: latest.id, phase: status, stale: true, next: 'check-status', actions: []
+				});
+			}
+			expect(personalMigration({ lastVerified, latest: { ...latest, id: '74' } })).toMatchObject({
+				jobId: '74', stale: false, next: 'track', actions: ['pause', 'cancel']
+			});
+		}
+	});
+
 	it('preserves creation after upload and refresh failures without replaying a multipart write', () => {
 		const created = { id: '74', upload: 'failed' } as const;
 		for (const read of [null, latest, empty]) {
@@ -205,6 +219,10 @@ describe('W16 T53 mailbox transfers and folders', () => {
 			exportFormat: 'eml', exportScope: 'whole-mailbox', sampleOwnership: 'unknown', completeExportVerified: false
 		});
 		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: [2, 2] } }).sampleOwnership).toBe('matched');
+		const incomplete = [2];
+		incomplete.length = 2;
+		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: incomplete } }))
+			.toMatchObject({ sampleOwnership: 'unknown', completeExportVerified: false });
 		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: [2, 1] } }))
 			.toMatchObject({ sampleOwnership: 'mismatch', outcome: 'wrong-mailbox' });
 		expect(mailboxTransfer({ ...input, reply: { ...reply, outcome: 'rejected' } }))
@@ -218,6 +236,13 @@ describe('W16 T53 mailbox transfers and folders', () => {
 		expect(folderStatus(captured, { ...reply, mailboxId: 1 }, review))
 			.toMatchObject({ folders: [], deleteReview: null });
 		expect(folderStatus(captured, { ...captured, folders: null }, review))
+			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
+		const conflicting = [folder, { ...folder, path: 'Archive' }];
+		const incomplete = [folder];
+		incomplete.length = 2;
+		expect(folderStatus(captured, { ...reply, folders: incomplete }, review))
+			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
+		expect(folderStatus(captured, { ...reply, folders: conflicting }, review))
 			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
 		expect(folderStatus(captured, reply, review).deleteReview).toMatchObject({
 			folder: { path: folder.path }, descendants: 'removed', messages: 'retained'
@@ -243,6 +268,9 @@ describe('W16 T54 source configuration and batch start', () => {
 		expect(jobsStatus(2, null, none)).toMatchObject({ status: 'stale', showSetup: false, retry: true });
 		expect(jobsStatus(2, read, read)).toMatchObject({ status: 'stale', rows: jobs, updatedAt: read.at });
 		expect(jobsStatus(1, { ...read, rows: [jobs[0], jobs[0]] }).status).toBe('unread');
+		const rows = [jobs[0]];
+		rows.length = 2;
+		expect(jobsStatus(1, { ...read, rows })).toMatchObject({ status: 'unread', retry: true, rows: [] });
 	});
 
 	it('requires positive safe sequences for both the request and the stale snapshot', () => {
@@ -282,9 +310,11 @@ describe('W16 T54 source configuration and batch start', () => {
 		expect(batchStart(current, { ...reply, ids: [73] })).toMatchObject({
 			status: 'partial', count: 1, retainTargets: true, checkJobs: true, canResubmit: false
 		});
-		for (const ids of [[], [73, '73'], [0], [secret], [73, 74, 75]]) {
+		const incomplete = [73];
+		incomplete.length = 2;
+		for (const ids of [[], incomplete, [73, '73'], [0], [secret], [73, 74, 75]]) {
 			expect(batchStart(current, { ...reply, ids })).toMatchObject({
-				status: 'unconfirmed', count: null, accepted: null, checkJobs: true, canResubmit: false
+				status: 'unconfirmed', count: null, accepted: null, retainTargets: true, checkJobs: true, canResubmit: false
 			});
 		}
 		expect(batchStart(current, { ...reply, outcome: 'pending' }).canResubmit).toBe(false);

@@ -44,11 +44,11 @@ export function installServiceWorkerGenerationCoordinator(
 	let disposed = false;
 	let painted = false;
 	const acknowledgedControllers = new WeakSet<ServiceWorker>();
-	let activatingBuildId: string | null = null;
+	let activating: { worker: ServiceWorker; buildId: string } | null = null;
 	let registration: ServiceWorkerRegistration | null = null;
 
 	const acknowledgeMounted = () => {
-		if (disposed || !painted || activatingBuildId) return;
+		if (disposed || !painted || activating) return;
 		const controller = serviceWorker.controller;
 		if (!controller || acknowledgedControllers.has(controller)) return;
 		controller.postMessage({
@@ -59,33 +59,43 @@ export function installServiceWorkerGenerationCoordinator(
 		acknowledgedControllers.add(controller);
 	};
 
+	const canActivate = () => !disposed && safe && document.visibilityState === 'visible' && !focusedWorkIsUnsafe();
+	const reloadOnce = (buildId: string) => {
+		const key = `setjoin-sw-reload-v1:${buildId}`;
+		if (sessionStorage.getItem(key) === '1') return;
+		sessionStorage.setItem(key, '1');
+		location.reload();
+	};
 	const maybeActivate = async () => {
-		if (disposed || !safe || document.visibilityState !== 'visible' || focusedWorkIsUnsafe()) return;
+		if (!canActivate()) return;
+		if (activating && activating.worker === serviceWorker.controller) {
+			reloadOnce(activating.buildId);
+			return;
+		}
 		registration ??= (await serviceWorker.getRegistration()) ?? null;
 		const waiting = registration?.waiting;
 		if (!waiting) return;
 		const buildId = await candidateBuildId();
-		if (!buildId || disposed || !safe || focusedWorkIsUnsafe()) return;
-		activatingBuildId = buildId;
+		if (!buildId || !canActivate() || registration?.waiting !== waiting) return;
+		if (activating?.worker === waiting && activating.buildId === buildId) return;
 		waiting.postMessage({
 			type: 'SETJOIN_ACTIVATE_CANDIDATE',
 			protocolVersion: SHELL_PROTOCOL_VERSION,
 			buildId,
 		});
+		activating = { worker: waiting, buildId };
 	};
 
 	const onStateChange = () => { void maybeActivate(); };
 	const onUpdateFound = () => registration?.installing?.addEventListener('statechange', onStateChange);
 	const onControllerChange = () => {
 		if (disposed || !serviceWorker.controller) return;
-		if (!activatingBuildId) {
+		if (!activating || activating.worker !== serviceWorker.controller) {
+			activating = null;
 			acknowledgeMounted();
 			return;
 		}
-		const key = `setjoin-sw-reload-v1:${activatingBuildId}`;
-		if (sessionStorage.getItem(key) === '1') return;
-		sessionStorage.setItem(key, '1');
-		location.reload();
+		if (canActivate()) reloadOnce(activating.buildId);
 	};
 	const onPotentialSafeBoundary = () => { void maybeActivate(); };
 
@@ -93,6 +103,7 @@ export function installServiceWorkerGenerationCoordinator(
 		if (disposed) return;
 		registration = ready;
 		registration.addEventListener('updatefound', onUpdateFound);
+		onUpdateFound();
 		// Two frames mean the Svelte tree has committed, painted, and reached the
 		// useful-shell acknowledgement point for this exact executable build.
 		requestAnimationFrame(() => {

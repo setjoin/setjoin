@@ -21,6 +21,9 @@ describe('W19 T40 — risk reset receipts', () => {
 		expect(Object.isFrozen(webmail19)).toBe(true);
 		expect(reviewRiskBatch([], true)).toBeNull();
 		expect(reviewRiskBatch([...targets, targets[0]], true)).toBeNull();
+		const incomplete = [...targets];
+		incomplete.length += 1;
+		expect(reviewRiskBatch(incomplete, true)).toBeNull();
 		expect(reviewRiskBatch(targets, false)).toBeNull();
 		expect(reviewRiskBatch([{ ...targets[0], user_id: 0 }], true)).toBeNull();
 		expect(reviewRiskBatch([{ ...targets[0], level: 'none' }], true)).toBeNull();
@@ -71,6 +74,15 @@ describe('W19 T40 — risk reset receipts', () => {
 		])).toEqual([]);
 	});
 
+	it.each([401, 403])('retires the batch even when HTTP %i arrives out of order', status => {
+		const plan = reviewRiskBatch(targets, true);
+		if (!plan) throw new Error('Missing selection');
+		const run = riskDisposition(plan, [{ user_id: 12, status }]);
+		expect(run.receipts.every(row => row.kind === 'skipped')).toBe(true);
+		expect(run.accessLost).toBe(true);
+		expect(riskRetrySelection(run, checks)).toEqual([]);
+	});
+
 	it('snapshots reviewed targets and refuses to assign an out-of-order reply to another user', () => {
 		const selected = targets.map(row => ({ ...row }));
 		const plan = reviewRiskBatch(selected, true);
@@ -96,6 +108,9 @@ describe('T40 — device lookup and waiting queue', () => {
 		expect(deviceLookup('11', '11', 'loading')).toBe('loading');
 		expect(deviceLookup('11', '11', 'failed')).toBe('failed');
 		expect(deviceLookup('11', '11', [other])).toBe('failed');
+		const overflow = String(Number.MAX_SAFE_INTEGER + 1);
+		expect(deviceLookup(overflow, overflow, [])).toBe('failed');
+		expect(deviceLookup(overflow, overflow, [{ ...device, user_id: Number(overflow) }])).toBe('failed');
 		expect(deviceLookup('11', '11', [])).toBe('empty');
 		expect(deviceLookup('11', '11', [device])).toBe('results');
 	});

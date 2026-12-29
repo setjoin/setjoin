@@ -187,14 +187,17 @@ export function assessNativeNotesRoundtrip(input: NativeNotesRoundtripInput) {
 	});
 	const expected = sample && approved ? original?.objects ?? [] : [];
 	const observed = evidence?.objects ?? [];
-	const validObject = (item: NoteObject) => nativeNotesFidelity.includes(item.kind) && identifier(item.objectId);
-	const fidelity = checklist(expected.filter(validObject), observed.filter(validObject));
+	const validObject = (item: NoteObject) => item != null && nativeNotesFidelity.includes(item.kind) && identifier(item.objectId);
+	const references = expected.filter(validObject);
+	const observations = observed.filter(validObject);
+	const fidelity = checklist(references, observations);
 	if (evidence) {
 		if (!identifier(evidence.reviewId) || typeof evidence.reviewAccepted !== 'boolean') blockers.push('missing-review');
 		else if (!evidence.reviewAccepted) blockers.push('review-rejected');
 		if (!cloudApproved) blockers.push('missing-cloud-approval');
 		if (Object.values(steps).some((step) => step !== 'recorded')) blockers.push('incomplete-roundtrip');
-		if (evidence.unknownObjectsPreserved !== true || !expected.every(validObject) || !observed.every(validObject)) {
+		if (evidence.unknownObjectsPreserved !== true || references.length !== expected.length
+			|| observations.length !== observed.length) {
 			blockers.push('unknown-objects');
 		}
 		if (evidence.permissionsPreserved !== true) blockers.push('permissions');

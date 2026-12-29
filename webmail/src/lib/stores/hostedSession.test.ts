@@ -93,6 +93,7 @@ describe('full desktop with unavailable initial pairing context', () => {
 	it.each([origin, 'http://localhost:4187', 'http://127.0.0.1:4187', 'http://[::1]:4187'])(
 		'publishes only the authenticated online representation at %s', async pageOrigin => {
 			const app = await start(pageOrigin);
+			const before = get(app.discoveryRevision);
 			const login = app.auth.captureMailLogin();
 			const source = discovery();
 			const response = reply(source);
@@ -103,6 +104,7 @@ describe('full desktop with unavailable initial pairing context', () => {
 				return response;
 			});
 			await app.loadSessionStore();
+			expect(get(app.discoveryRevision)).toBeGreaterThan(before);
 			expect(currentAtDispatch).toBe(true);
 			expect(request).toHaveBeenCalledOnce();
 			expect(request).toHaveBeenCalledWith(path, expect.objectContaining({

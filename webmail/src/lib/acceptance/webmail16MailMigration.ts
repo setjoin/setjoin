@@ -1,4 +1,5 @@
 /** #906. Synthetic observations only. No credentials, message bodies or write commands in views. */
+import { SvelteSet } from 'svelte/reactivity';
 import { parseLatestReceipt, type LatestReceipt } from '../../routes/settings/migration/latestReceipt';
 import { isTerminal, legalActions } from '../../routes/settings/migration/migrationChoices';
 import {
@@ -60,11 +61,12 @@ export function personalMigration(input: Readonly<{
 		? previous : null;
 	const expected = createdId ?? (fallback && !isTerminal(fallback.status) ? fallback.id : null);
 	const current = latest && latest.status !== 'none' ? latest : null;
-	const priorTerminal = input.created === 'unconfirmed' && previous !== null
-		&& previous.status !== 'none' && isTerminal(previous.status) && previous.id === current?.id;
+	const priorTerminal = previous && previous.status !== 'none' && isTerminal(previous.status)
+		&& previous.id === current?.id ? previous : null;
 	const verified = current !== null && (!created || createdId !== null)
+		&& (!priorTerminal || current.status === priorTerminal.status)
 		&& (expected === null || current.id === expected);
-	const job = verified ? current : fallback;
+	const job = verified ? current : fallback ?? (input.created === 'unconfirmed' ? priorTerminal : null);
 	const empty = latest?.status === 'none' && !input.created && !fallback;
 	return Object.freeze({
 		jobId: job?.id ?? createdId,
@@ -72,7 +74,7 @@ export function personalMigration(input: Readonly<{
 		progress: job ? progressOf(job, input.total) : null,
 		stale: !verified && job !== null,
 		actions: Object.freeze(verified ? legalActions(current.status) : []),
-		next: empty ? 'setup' : !verified || priorTerminal ? 'check-status'
+		next: empty ? 'setup' : !verified || (input.created === 'unconfirmed' && priorTerminal) ? 'check-status'
 			: isTerminal(current.status) ? 'review-result' : 'track',
 		// A failed multipart write can already have stored the ICS file.
 		upload: created?.upload === 'failed' ? 'failed-review-files' : created?.upload ?? 'none',
@@ -194,7 +196,8 @@ export function mailboxTransfer(input: Readonly<{
 	const sample = current?.outcome === 'confirmed' && current.kind === 'export'
 		? current.sampleMailboxIds : undefined;
 	const sampleOwnership = !sample?.length ? 'unknown'
-		: sample.every(id => id === target?.id) ? 'matched' : 'mismatch';
+		: sample.some(id => id !== target?.id) ? 'mismatch'
+		: [...sample].every(positive) ? 'matched' : 'unknown';
 	const outcome = !target || !valid || !positive(request) ? 'blocked'
 		: !current ? 'ready' : current.outcome !== 'confirmed' ? current.outcome
 		: sampleOwnership === 'mismatch' ? 'wrong-mailbox'
@@ -221,7 +224,9 @@ export function folderStatus(
 	review?: MailScope & Readonly<{ folderId: number; path: string }>
 ) {
 	const current = sameMailbox(scope, reply);
-	const valid = current && reply.folders?.every(f => f.mailboxId === scope.mailboxId && positive(f.id));
+	const valid = current && reply.folders
+		&& [...reply.folders].every(f => f?.mailboxId === scope.mailboxId && positive(f.id))
+		&& new SvelteSet(reply.folders.map(f => f.id)).size === reply.folders.length;
 	const folders = Object.freeze(valid && reply.folders
 		? reply.folders.map(({ id, path }) => Object.freeze({ id, path })) : []);
 	const chosen = review && sameMailbox(scope, review)
@@ -242,10 +247,10 @@ export function batchStart(
 	reply: SourceScope & Readonly<{ outcome: Outcome; status?: string; ids?: readonly unknown[] }>
 ) {
 	const matches = sameSource(current, reply);
-	const ids = matches && reply.outcome === 'confirmed' && reply.status === 'pending'
-		? reply.ids?.map(jobId) : undefined;
+	const ids = matches && reply.outcome === 'confirmed' && reply.status === 'pending' && Array.isArray(reply.ids)
+		? Array.from(reply.ids, jobId) : undefined;
 	const accepted = ids && ids.length > 0 && ids.length <= current.expected
-		&& ids.every((id): id is string => id !== null) && new Set(ids).size === ids.length
+		&& ids.every((id): id is string => id !== null) && new SvelteSet(ids).size === ids.length
 		? Object.freeze(ids) : null;
 	const status = !matches ? 'superseded' : reply.outcome !== 'confirmed' ? reply.outcome
 		: !accepted ? 'unconfirmed' : accepted.length === current.expected ? 'accepted' : 'partial';
@@ -263,8 +268,8 @@ type JobsRead = Readonly<{ sequence: number; at: string; rows: readonly AdminJob
 export function jobsStatus(sequence: number, read: JobsRead | null, lastGood?: JobsRead) {
 	const validSequence = positive(sequence);
 	const fresh = read?.sequence === sequence && validSequence
-		&& read.rows.every(row => positive(row.id) && positive(row.userId))
-		&& new Set(read.rows.map(row => row.id)).size === read.rows.length;
+		&& [...read.rows].every(row => row && positive(row.id) && positive(row.userId))
+		&& new SvelteSet(read.rows.map(row => row.id)).size === read.rows.length;
 	const snapshot = fresh ? read : validSequence && lastGood && positive(lastGood.sequence)
 		&& lastGood.sequence < sequence ? lastGood : null;
 	const rows = Object.freeze((snapshot?.rows ?? []).map(({ id, userId, source, status }) =>

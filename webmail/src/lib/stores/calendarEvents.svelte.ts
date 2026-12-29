@@ -104,7 +104,7 @@ async function readWindow(
 	return body;
 }
 
-// Only remember which earlier rows were masters. Re-read their details, and
+// Remember only IDs of earlier masters and detached exceptions. Re-read their details, and
 // discard the index on any change to the login, mailbox or CalendarEvent state.
 type SeriesIndex = Readonly<{
 	login: AbortSignal;
@@ -112,6 +112,7 @@ type SeriesIndex = Readonly<{
 	state: string;
 	through: number;
 	ids: readonly string[];
+	exceptions: ReadonlySet<string>;
 }>;
 
 // Do calendar arithmetic in the series' local clock, independent of the
@@ -291,6 +292,7 @@ async function readPersonalEvents(
 
 	const events: CalendarEvent[] = [];
 	const masters: string[] = [];
+	const exceptions = new SvelteSet<string>();
 	const priorMasters = new SvelteSet(cached?.ids);
 	const fetchRows = async (ids: string[], state: string) => {
 		const result = await readWindow(scope, 'CalendarEvent/get', { ids });
@@ -309,7 +311,11 @@ async function readPersonalEvents(
 			}
 			if (end <= after && rule) masters.push(event.id);
 			// A legacy detached row moved into the past still replaces its
-			// original slot in this window. Keep it until projection.
+			// original slot. A master-only index would lose it on reload.
+			if (cached?.exceptions.has(event.id) && (end > cached.through || !event.uid || !event.recurrenceId)) {
+				throw new Error('Inconsistent calendar exception');
+			}
+			if (end <= after && !rule && event.uid && event.recurrenceId) exceptions.add(event.id);
 			if (end < after && !rule && !event.recurrenceId) continue;
 			events.push(event);
 		}
@@ -347,13 +353,13 @@ async function readPersonalEvents(
 		if (!current()) return;
 	} while (!snapshot || queryIds.size < snapshot.total);
 	if (cached) {
-		const missing = cached.ids.filter(id => !queryIds.has(id));
+		const missing = [...cached.ids, ...cached.exceptions].filter(id => !queryIds.has(id));
 		for (let i = 0; i < missing.length; i += PAGE_SIZE) {
 			await fetchRows(missing.slice(i, i + PAGE_SIZE), cached.state);
 			if (!current()) return;
 		}
 	}
-	const index = published ? { login, accountId, state: snapshot.state, through: after, ids: masters } : undefined;
+	const index = published ? { login, accountId, state: snapshot.state, through: after, ids: masters, exceptions } : undefined;
 	return { events, index };
 }
 

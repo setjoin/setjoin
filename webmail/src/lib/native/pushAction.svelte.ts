@@ -11,7 +11,7 @@ interface PendingPushAction {
 	messageId: string;
 }
 
-let pending = $state<PendingPushAction | null>(null);
+let pending = $state.raw<PendingPushAction | null>(null);
 
 /**
  * Consumed by the inbox page once its deep-link restore (`?t=`) has resolved
@@ -25,17 +25,31 @@ export function consumePendingPushAction(): PendingPushAction | null {
 	return p;
 }
 
+async function openMessage(actionId: string, messageId: string): Promise<void> {
+	pending = null;
+	if (typeof messageId !== 'string' || !messageId.trim()) return;
+	const intent = actionId === 'archive' ? { actionId, messageId } : null;
+	try {
+		const target = `/inbox?t=${encodeURIComponent(messageId)}`;
+		pending = intent;
+		await goto(target);
+	} catch {
+		// A later tap may already own the pending action.
+		if (pending === intent) pending = null;
+	}
+}
+
 /** Registers the bridge callback. Returns an unsubscribe for onMount cleanup. */
 export function installPushActionHandler(): () => void {
 	const w = window as unknown as { __setjoinPushAction?: (actionId: string, messageId: string) => void };
-	w.__setjoinPushAction = (actionId, messageId) => {
-		if (actionId === 'archive') pending = { actionId, messageId };
-		// Every action (archive included) opens/focuses the message's thread —
-		// mirrors the SW's notificationclick routing (routeNotificationClick in
-		// service-worker.ts) so native and PWA push land on the same deep link.
-		void goto(`/inbox?t=${encodeURIComponent(messageId)}`);
+	pending = null;
+	const handler = (actionId: string, messageId: string) => {
+		if (w.__setjoinPushAction === handler) void openMessage(actionId, messageId);
 	};
+	w.__setjoinPushAction = handler;
 	return () => {
+		if (w.__setjoinPushAction !== handler) return;
+		pending = null;
 		delete w.__setjoinPushAction;
 	};
 }

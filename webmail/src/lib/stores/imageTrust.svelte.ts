@@ -5,6 +5,7 @@
 // HTML body always still passes DOMPurify sanitize (renderEmailBodyHTML); a
 // trusted sender never bypasses the sanitizer (see sanitize.test.ts).
 
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 import { typedFetch, httpRequest } from '$lib/http';
 import { registerAuthSessionTeardown } from '$lib/stores/auth';
 
@@ -55,6 +56,8 @@ class ImageTrustStore {
 	// Bumped on optimistic local mutations. A load that started before a mutation
 	// must not overwrite that mutation with its older server snapshot.
 	#mutationEpoch = 0;
+	// Only the latest removal for an address can restore its optimistic row.
+	#removals = new SvelteMap<string, number>();
 
 	has(sender: string): boolean {
 		const s = sender.trim().toLowerCase();
@@ -65,6 +68,7 @@ class ImageTrustStore {
 	reset(): void {
 		this.#generation += 1;
 		this.#mutationEpoch += 1;
+		this.#removals.clear();
 		this.#loading = null;
 		this.senders = [];
 		this.loaded = false;
@@ -85,7 +89,7 @@ class ImageTrustStore {
 				if (generation !== this.#generation) return;
 				// A local add/remove happened while this read was in flight; keep the
 				// newer local state instead of replacing it with the stale snapshot.
-				if (mutationEpoch !== this.#mutationEpoch) return;
+				if (mutationEpoch !== this.#mutationEpoch || this.#removals.size) return;
 				if (!isTrustedSenderList(data)) return;
 				this.senders = data.senders;
 				this.loaded = true;
@@ -106,10 +110,11 @@ class ImageTrustStore {
 		const s = sender.trim().toLowerCase();
 		if (!s) return;
 		const generation = this.#generation;
+		this.#removals.delete(s);
 		const had = this.has(s);
 		if (!had) {
 			this.#mutationEpoch += 1;
-			this.senders = [{ sender: s, createdAt: new Date().toISOString() }, ...this.senders];
+			this.senders = [{ sender: s, createdAt: new SvelteDate().toISOString() }, ...this.senders];
 		}
 		try {
 			await typedFetch('/api/settings/trusted-senders', {
@@ -139,11 +144,12 @@ class ImageTrustStore {
 	 */
 	async remove(sender: string, signal?: AbortSignal): Promise<void> {
 		const s = sender.trim().toLowerCase();
-		const generation = this.#generation;
+		// A pending GET may contain this sender even when the cache is empty.
+		const removal = ++this.#mutationEpoch;
+		this.#removals.set(s, removal);
 		const index = this.senders.findIndex((r) => r.sender === s);
 		const removed = index >= 0 ? this.senders[index] : null;
 		if (removed) {
-			this.#mutationEpoch += 1;
 			this.senders = this.senders.filter((r) => r.sender !== s);
 		}
 		try {
@@ -153,12 +159,11 @@ class ImageTrustStore {
 				signal
 			});
 		} catch (e) {
-			if (generation === this.#generation) {
+			if (this.#removals.get(s) === removal) {
 				if (isDefiniteServerRejection(e)) {
 					// Restore only this failed row at its original position, so another
 					// concurrent confirmed removal is never resurrected by a stale snapshot.
 					if (removed && !this.senders.some((r) => r.sender === s)) {
-						this.#mutationEpoch += 1;
 						const next = [...this.senders];
 						next.splice(Math.min(index, next.length), 0, removed);
 						this.senders = next;
@@ -167,11 +172,16 @@ class ImageTrustStore {
 					// The remote outcome is unknown and server trust may already be
 					// revoked. Keep the row removed and fail closed: invalidate the
 					// cache so auto-loading cannot use stale trust until a fresh GET.
-					this.#mutationEpoch += 1;
 					this.loaded = false;
 				}
 			}
 			throw e;
+		} finally {
+			if (this.#removals.get(s) === removal) {
+				this.#removals.delete(s);
+				// Also discard reads started while the DELETE was pending.
+				this.#mutationEpoch += 1;
+			}
 		}
 	}
 }

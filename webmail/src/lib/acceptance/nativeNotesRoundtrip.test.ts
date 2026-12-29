@@ -203,6 +203,13 @@ describe('E12 native notes synthetic round trip', () => {
 		}
 	});
 
+	it('blocks an empty object slot even when all identifiable objects match', () => {
+		const objects = [...original.objects];
+		objects.length += 1;
+		expect(observe({ objects }).blockers).toEqual(['unknown-objects']);
+		expect(assess({ ...input, original: { ...original, objects } }).blockers).toEqual(['unknown-objects']);
+	});
+
 	it('never infers a missing stroke from its sibling or accepts duplicate and extra objects', () => {
 		const extra = { ...ink, objectId: 'stroke-3' };
 		const report = observe({ objects: [...otherObjects, otherObjects[0], extra] });

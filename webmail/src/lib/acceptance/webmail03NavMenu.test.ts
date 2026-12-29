@@ -303,7 +303,9 @@ describe('W03 synthetic layout and feedback', () => {
 			expect(local.assist?.replyLocale).toBe(locale);
 			expect(assess(local, { ...phone, assist: { ...assist, replyLocale: locale } })).toEqual([]);
 		}
-		for (const change of [{ fontPx: 12 }, { darkContrast: 4.49 }, { lightContrast: NaN }, { forcedColorsUsable: false }]) {
+		expect(assess(nav, { ...phone, assist: { ...assist, lightContrast: 21, darkContrast: 21 } })).toEqual([]);
+		for (const change of [{ fontPx: 12 }, { darkContrast: 4.49 }, { lightContrast: NaN },
+			{ lightContrast: 21.01 }, { darkContrast: 21.01 }, { forcedColorsUsable: false }]) {
 			expect(assess(nav, { ...phone, assist: { ...assist, ...change } })).toEqual(['assist-readability']);
 		}
 		for (const change of [{ replyLocale: 'de' }, { announcements: ['history', 'reply', 'error'] },

@@ -26,9 +26,10 @@ impl Default for HttpLimits {
 
 impl HttpLimits {
     pub(crate) fn validate(self) -> Result<(), String> {
-        if self.read.is_zero()
-            || self.write.is_zero()
-            || self.idle.is_zero()
+        let now = Instant::now();
+        if [self.read, self.write, self.idle]
+            .into_iter()
+            .any(|limit| limit.is_zero() || now.checked_add(limit).is_none())
             || self.max_connections == 0
             || self.max_connections > tokio::sync::Semaphore::MAX_PERMITS
         {
@@ -178,6 +179,8 @@ impl Activity {
             let pending = state.pending_write.take().is_some();
             // Control frames (including PING ACKs) must never refresh idle.
             if state.response_unflushed && state.requests.is_empty() {
+                // Later HTTP/2 control writes must not reuse a finished response's deadline.
+                state.last_write = None;
                 state.idle_since = Instant::now();
                 state.response_unflushed = false;
                 return true;
@@ -471,5 +474,59 @@ impl HttpBody for ResponseBody {
     }
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unrepresentable_listener_deadlines() {
+        let limits = HttpLimits::default();
+        assert!(limits.validate().is_ok());
+        for invalid in [
+            HttpLimits {
+                read: Duration::MAX,
+                ..limits
+            },
+            HttpLimits {
+                write: Duration::MAX,
+                ..limits
+            },
+            HttpLimits {
+                idle: Duration::MAX,
+                ..limits
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_write_after_flush_has_its_own_budget_without_extending_idle() {
+        let limits = HttpLimits {
+            write: Duration::from_secs(5),
+            ..HttpLimits::default()
+        };
+        let activity = Activity::new(limits);
+        activity.input(true);
+        let (request, _) = activity.start(true);
+        let original = Instant::now() + limits.write;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(request);
+        activity.write_started();
+        assert_eq!(activity.state.borrow().pending_write, Some(original));
+        activity.write_flushed();
+        let idle_since = Instant::now();
+
+        tokio::time::advance(limits.write).await;
+        activity.write_started();
+        assert_eq!(
+            activity.state.borrow().pending_write,
+            Some(Instant::now() + limits.write)
+        );
+        activity.write_flushed();
+        assert_eq!(activity.state.borrow().idle_since, idle_since);
     }
 }
