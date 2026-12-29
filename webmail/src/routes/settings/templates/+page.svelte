@@ -46,7 +46,9 @@
 	function isDeleteConfirmed(value: unknown, id: string): boolean {
 		if (!value || typeof value !== 'object') return false;
 		const receipt = value as Record<string, unknown>;
-		return receipt.deleted === true && String(receipt.id) === String(id);
+		return receipt.deleted === true &&
+			(typeof receipt.id === 'string' || Number.isSafeInteger(receipt.id)) &&
+			String(receipt.id) === id;
 	}
 
 	function asTemplateRow(value: unknown): EmailTemplate | null {

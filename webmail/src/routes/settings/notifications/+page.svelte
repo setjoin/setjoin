@@ -42,12 +42,14 @@
 	let loading = $state(true);
 	let loadInFlight = false;
 	let loadError = $state('');
-	let saving = $state(false);
+	let submittedSnapshot = $state<string | null>(null);
+	const saving = $derived(submittedSnapshot !== null);
 	let error = $state('');
 
 	const lifecycle = new AbortController();
 
-	const isDirty = $derived(loaded && snapshot(edit) !== savedSnapshot);
+	const isDirty = $derived(loaded &&
+		(snapshot(edit) !== savedSnapshot || (saving && submittedSnapshot !== savedSnapshot)));
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	const soundOptions = $derived([
@@ -171,11 +173,10 @@
 	async function save() {
 		if (!loaded || loading || saving) return;
 		error = '';
-		saving = true;
 		// Confirm only this submitted version. The page stays editable, so any later
 		// change must still be shown as unsaved and survive cancel.
 		const submitted: NotificationEdit = { ...edit };
-		const submittedSnapshot = snapshot(submitted);
+		submittedSnapshot = snapshot(submitted);
 		try {
 			await httpRequest('/api/user/notification-preferences', {
 				method: 'PUT',
@@ -213,7 +214,7 @@
 			error = parseError(e).message;
 			logger.error('settings/notifications: failed to save', e);
 		} finally {
-			saving = false;
+			submittedSnapshot = null;
 		}
 	}
 

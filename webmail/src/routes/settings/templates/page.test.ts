@@ -354,6 +354,7 @@ describe('Templates settings page', () => {
 	it.each([
 		{ deleted: false, id: 'tpl-102' },
 		{ deleted: true, id: 'tpl-101' },
+		{ deleted: true, id: ['tpl-102'] },
 	])('keeps the row and reports the named failure for an unconfirmed receipt (%j)', async (receipt) => {
 		emailTemplateDelete.mockResolvedValueOnce(receipt);
 		render(TemplatesPage);

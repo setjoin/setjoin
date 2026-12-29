@@ -317,6 +317,13 @@ describe('notification settings workflows', () => {
 
 		// Edits made while the PUT is in flight are not folded into the submitted version.
 		await fireEvent.change(screen.getByLabelText('Notification sound'), {
+			target: { value: initial.push_sound },
+		});
+		await fireEvent.change(screen.getByLabelText('Notify me about'), {
+			target: { value: initial.mail_notifications },
+		});
+		expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+		await fireEvent.change(screen.getByLabelText('Notification sound'), {
 			target: { value: 'ping' },
 		});
 		await fireEvent.change(screen.getByLabelText('Notify me about'), {

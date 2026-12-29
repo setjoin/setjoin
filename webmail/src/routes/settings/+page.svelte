@@ -52,11 +52,11 @@
 
 	// ── Profile state ──
 	let displayName = $state('');
-	let profileSave = $state<AbortController | null>(null);
+	let profileSave = $state<{ request: AbortController; name: string } | null>(null);
 	let profileError = $state('');
 	let savedDisplayName = $state('');
 	let profileOwner: string | null = null;
-	onDestroy(() => profileSave?.abort());
+	onDestroy(() => profileSave?.request.abort());
 
 	// ── Appearance & language state ──
 	let theme = $state('light');
@@ -171,7 +171,8 @@
 		return e5Active ? e5ui.settings.view() : null;
 	});
 	const unsavedGuard = useUnsavedGuard(
-		() => Boolean(e5SettingsView?.dirty) || displayName !== savedDisplayName
+		() => Boolean(e5SettingsView?.dirty) || displayName !== savedDisplayName ||
+			(profileSave !== null && displayName !== profileSave.name)
 	);
 	const e5SaveConfigured = $derived(e5ui.settingsSaver !== null);
 	// Crossed-settings explanation (CAS-E5-CROSSED-NETWORK-ATTACHMENT): composed
@@ -287,7 +288,7 @@
 
 			const name = $user?.displayName || ($user?.email?.split('@')[0] ?? '');
 			if (profileOwner !== accountIdentity) {
-				untrack(() => profileSave?.abort());
+				untrack(() => profileSave?.request.abort());
 				profileSave = null;
 				profileError = '';
 				profileOwner = accountIdentity;
@@ -345,14 +346,14 @@
 	async function saveProfile() {
 		if (profileSave) return;
 		const request = new AbortController();
-		profileSave = request;
+		profileSave = { request, name: displayName };
 		profileError = '';
 		try {
 			await httpRequest('/api/user/profile', {
 				method: 'POST',
 				signal: request.signal,
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ display_name: displayName }),
+				body: JSON.stringify({ display_name: profileSave.name }),
 				onError: async (res) => {
 					const d = (await res.json().catch(() => ({}))) as { error?: string };
 					return d.error || 'Failed to save profile';
@@ -367,7 +368,7 @@
 			profileError = parseError(err).message;
 			logger.error('settings: profile save failed', err);
 		} finally {
-			if (profileSave === request) profileSave = null;
+			if (profileSave?.request === request) profileSave = null;
 		}
 	}
 
@@ -569,9 +570,9 @@
 		optInBusy = true;
 		optInError = '';
 		try {
-			if (await readOwnDeviceId() !== device || !current()) return;
+			if (await readOwnDeviceId() !== device || !current()) throw new Error('Device changed');
 			const reply = await offlineOptIn(checked);
-			if (!current() || await readOwnDeviceId() !== device || !current()) return;
+			if (!current() || await readOwnDeviceId() !== device || !current()) throw new Error('Device changed');
 			const next = parsePreviewProjection(reply.effectiveCapabilities?.offline);
 			if (!next || !session?.effectiveCapabilities || next.optIn !== checked) throw new Error('Invalid device response');
 			jmapSession.set({ ...session, effectiveCapabilities: {

@@ -94,6 +94,8 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		await fireEvent.input(name, { target: { value: 'Submitted' } });
 		await fireEvent.click(screen.getByRole('button', { name: /Save changes/ }));
 		await waitFor(() => expect(mocks.checkAuth).toHaveBeenCalledTimes(1));
+		await fireEvent.input(name, { target: { value: 'alice' } });
+		expect(unload()).toBe(false);
 		await fireEvent.input(name, { target: { value: 'Later draft' } });
 		refresh.resolve();
 		await screen.findByRole('button', { name: /Save changes/ });
