@@ -85,6 +85,49 @@ fn test_store_crud_and_fts() {
 }
 
 #[test]
+fn failed_profile_reopen_preserves_the_live_outbound_queue() {
+    use offline_core::OfflineError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let c = core(&dir, "reopen");
+    let path = dir.path().join("drive.db").to_string_lossy().into_owned();
+    let open = |profile: &str| c.open_store("drive".into(), path.clone(), profile.into());
+    open("standard").unwrap();
+    c.exec(
+        "drive".into(),
+        "INSERT INTO oc_outbound(payload) VALUES ('pending')".into(),
+        "[]".into(),
+    )
+    .unwrap();
+
+    assert!(matches!(open("unknown"), Err(OfflineError::Crypto(_))));
+    assert!(c.is_open("drive".into()));
+    open("standard").unwrap();
+    c.exec(
+        "drive".into(),
+        "UPDATE oc_meta SET value = 'unknown' WHERE key = 'cryptoProfile'".into(),
+        "[]".into(),
+    )
+    .unwrap();
+    assert!(matches!(open("unknown"), Err(OfflineError::Crypto(_))));
+    c.exec(
+        "drive".into(),
+        "DELETE FROM oc_meta WHERE key = 'cryptoProfile'".into(),
+        "[]".into(),
+    )
+    .unwrap();
+    assert!(matches!(open("standard"), Err(OfflineError::Database(_))));
+    let rows = c
+        .query(
+            "drive".into(),
+            "SELECT payload FROM oc_outbound".into(),
+            "[]".into(),
+        )
+        .unwrap();
+    assert_eq!(rows, r#"[{"payload":"pending"}]"#);
+}
+
+#[test]
 fn test_store_opens_only_with_correct_key() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mail.db").to_string_lossy().to_string();

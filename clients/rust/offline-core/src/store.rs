@@ -228,6 +228,32 @@ fn conn_gate_key(conn: &Connection) -> usize {
     std::ptr::from_ref(conn) as usize
 }
 
+// Keep the gate key stable when the store map grows, and retire it before
+// the allocator can reuse the connection's address.
+pub(crate) struct StoreConnection(Box<Connection>);
+
+impl StoreConnection {
+    pub(crate) fn new(conn: Connection) -> Self {
+        Self(Box::new(conn))
+    }
+}
+
+impl std::ops::Deref for StoreConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl Drop for StoreConnection {
+    fn drop(&mut self) {
+        if let Ok(mut consumed) = schema_init_slot().lock() {
+            consumed.remove(&conn_gate_key(self));
+        }
+    }
+}
+
 /// The authorized schema-initialization path — the ONLY way a multi-statement
 /// batch executes (med-offcore-sqlguard-001 r2).
 ///
@@ -569,6 +595,11 @@ pub fn query(conn: &Connection, sql: &str, params_json: &str) -> Result<String, 
             "statement not allowed: first keyword blocked".into(),
         ));
     }
+    if split_statements(sql).len() > 1 {
+        return Err(OfflineError::Database(
+            "multi-statement SQL is refused by query()".into(),
+        ));
+    }
     let params = parse_params(params_json)?;
     let mut stmt = conn.prepare(sql)?;
     let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
@@ -830,6 +861,21 @@ mod sql_guard_tests {
         );
     }
 
+    #[test]
+    fn query_rejects_multiple_statements_before_the_first_write() {
+        let c = conn();
+        let sql = "INSERT INTO t0 VALUES (?1) RETURNING x; DELETE FROM t0";
+        assert!(matches!(
+            query(&c, sql, "[1]"),
+            Err(OfflineError::Database(msg)) if msg.contains("multi-statement")
+        ));
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), "[]");
+        assert_eq!(
+            query(&c, "SELECT ';' AS x;", "[]").unwrap(),
+            r#"[{"x":";"}]"#
+        );
+    }
+
     /// The authorized init path is ONE-SHOT per connection: the first
     /// successful batch consumes the connection's gate; every later batch —
     /// even a benign, already-validated one — is refused. Single-statement
@@ -846,6 +892,33 @@ mod sql_guard_tests {
         assert_eq!(count_tables(&c, "g2"), 0, "refused batch must not run");
         // Ordinary single-statement execution is unaffected by the gate.
         exec(&c, "INSERT INTO g1 VALUES (1)", "[]").expect("single statements still run");
+    }
+
+    #[test]
+    fn growing_the_store_map_cannot_rearm_schema_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let guard = guard_core::GuardCore::new_with_key(path("guard.db"), [7; 32]).unwrap();
+        let core = crate::OfflineCore::new(guard);
+        core.open_store("drive".into(), path("drive.db"), "standard".into())
+            .unwrap();
+        let init = || {
+            core.exec_schema_init(
+                "drive".into(),
+                "INSERT INTO oc_outbound(payload) VALUES ('seed')".into(),
+            )
+        };
+        init().unwrap();
+        core.stores.lock().unwrap().reserve(64);
+        assert!(err_msg(init()).contains("one-shot"));
+        let rows = core
+            .query(
+                "drive".into(),
+                "SELECT payload FROM oc_outbound".into(),
+                "[]".into(),
+            )
+            .unwrap();
+        assert_eq!(rows, r#"[{"payload":"seed"}]"#);
     }
 
     /// A REJECTED batch must not consume the gate: the store stays

@@ -977,8 +977,9 @@ impl OfflineCore {
             ));
         }
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, owner_id, account_id)?;
-            conn.execute(
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, owner_id, account_id)?;
+            tx.execute(
                 "INSERT INTO a02_send_rights
                    (owner_id, account_id, sender_mailbox_id, can_send, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -998,6 +999,7 @@ impl OfflineCore {
                     updated_at
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
