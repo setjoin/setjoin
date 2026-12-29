@@ -57,6 +57,28 @@ describe('validateConsolidationPreview', () => {
 			.toEqual({ status: 'unavailable' });
 	});
 
+	it('withholds the total for canonically equivalent references', () => {
+		expect(check(
+			{ ...balance, reference: 'IC-\u00e9' },
+			{ ...balance, reference: 'IC-e\u0301' }
+		)).toEqual({ status: 'unavailable' });
+	});
+
+	it('rejects canonically equivalent companies while requiring exact grant membership', () => {
+		const creditorId = 'Caf\u00e9';
+		const debtorId = 'Cafe\u0301';
+		const grant = { ...scope, companyIds: ['North', creditorId, debtorId] };
+		expect(validateConsolidationPreview(true, grant, {
+			...snapshot, balances: [{ ...balance, creditorId, debtorId }]
+		})).toEqual({ status: 'unavailable' });
+
+		const report = { ...snapshot, balances: [{ ...balance, debtorId }] };
+		expect(validateConsolidationPreview(true, { ...scope, companyIds: ['North', creditorId] }, report))
+			.toEqual({ status: 'unavailable' });
+		expect(validateConsolidationPreview(true, { ...scope, companyIds: ['North', debtorId] }, report))
+			.toMatchObject({ status: 'matched', rows: [{ debtorId }] });
+	});
+
 	it('rejects an unpaired surrogate in a granted debtor ID but accepts a valid pair', () => {
 		function withDebtor(debtorId: string) {
 			return validateConsolidationPreview(true, { ...scope, companyIds: ['North', debtorId] }, {

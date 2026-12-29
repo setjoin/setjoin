@@ -85,8 +85,9 @@ export function validateConsolidationPreview(
 	for (const id of scope.companyIds) {
 		if (!validId(id)) return { status: 'unavailable' };
 	}
+	const companyKeys = new SvelteSet(scope.companyIds.map(id => id.normalize('NFC')));
+	if (companyKeys.size !== scope.companyIds.length) return { status: 'unavailable' };
 	const companies = new SvelteSet<string>(scope.companyIds);
-	if (companies.size !== scope.companyIds.length) return { status: 'unavailable' };
 	if (!companies.has(scope.activeCompanyId) || !snapshot || snapshot.scopeKey !== scope.scopeKey ||
 		snapshot.tenantId !== scope.tenantId || snapshot.activeCompanyId !== scope.activeCompanyId ||
 		!validDay(snapshot.asOf) || !Intl.supportedValuesOf?.('currency').includes(snapshot.currency) ||
@@ -115,7 +116,7 @@ export function validateConsolidationPreview(
 		else totalMinor += BigInt(eliminationMinor);
 		rows.push({ reference, creditorId, debtorId, receivableMinor, payableMinor, eliminationMinor });
 	}
-	const references = new SvelteSet(rows.map(row => row.reference));
+	const references = new SvelteSet(rows.map(row => row.reference.normalize('NFC')));
 	if (references.size !== rows.length) return { status: 'unavailable' };
 	return {
 		status: rows.length === 0 ? 'empty' : reviewCount > 0 ? 'review' : 'matched',
