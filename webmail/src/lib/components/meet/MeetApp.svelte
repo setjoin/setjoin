@@ -745,8 +745,9 @@
 				{/if}
 				<div class="meet-app__video-region" class:meet-app__video-region--collapsed={store.whiteboardOpen || presentationVisible}>
 					<MeetingRoom
-						localParticipant={store.room.room.localParticipant}
+						localParticipant={store.room.localParticipant}
 						remoteParticipants={store.room.participants}
+						mediaRevision={store.room.mediaRevision}
 						connectionQuality={store.room.connectionQuality}
 						raisedHands={store.room.raisedHands}
 						view={galleryView}

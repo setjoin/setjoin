@@ -56,6 +56,7 @@ vi.mock('livekit-client', () => {
 			Disconnected: 'disconnected',
 			ParticipantConnected: 'participantConnected',
 			ParticipantDisconnected: 'participantDisconnected',
+			TrackSubscribed: 'trackSubscribed',
 			ConnectionQualityChanged: 'connectionQualityChanged',
 			ActiveSpeakersChanged: 'activeSpeakersChanged',
 			DataReceived: 'dataReceived',
@@ -465,6 +466,39 @@ describe('MeetRoom — whiteboard data channel (F15 wb_sync chunking)', () => {
 
 // ── B3 Task 6: moveTo (breakout forced-move choreography) ───────────────────
 describe('MeetRoom — moveTo (breakout move choreography)', () => {
+	it('retires the old roster before waiting for disconnect and ignores its retained callbacks after a move', async () => {
+		const mr = new MeetRoom('vp8');
+		const old = lastRoom!;
+		const pending = Promise.withResolvers<undefined>();
+		old.disconnect.mockReturnValueOnce(pending.promise);
+		old.remoteParticipants.set('u:2', { identity: 'u:2' });
+		old.emit('connected');
+		expect(mr.participants.map((p) => p.identity)).toEqual(['u:2']);
+		expect(mr.localParticipant).toBe(old.localParticipant);
+		const lateTrack = old.handlers.get('trackSubscribed')![0];
+		const lateRoster = old.handlers.get('participantConnected')![0];
+		const moving = mr.moveTo('synthetic-child');
+		expect(mr.mediaRevision).toBeNull();
+		expect(mr.participants).toHaveLength(0);
+		lateRoster();
+		expect(mr.participants).toHaveLength(0);
+		pending.resolve(undefined);
+		await moving;
+		const child = lastRoom!;
+		expect(mr.localParticipant).toBe(child.localParticipant);
+		child.remoteParticipants.set('u:3', { identity: 'u:3' });
+		child.emit('connected');
+		const revision = mr.mediaRevision;
+		const roster = mr.participants;
+		lateTrack();
+		lateRoster();
+		expect(mr.mediaRevision).toBe(revision);
+		expect(mr.participants).toBe(roster);
+		expect(roster.map((p) => p.identity)).toEqual(['u:3']);
+		child.emit('trackSubscribed');
+		expect(mr.mediaRevision).not.toBe(revision);
+	});
+
 	it('disconnects the old room, connects the new token, and preserves mute/camera/blur state across the gap', async () => {
 		vi.stubGlobal('location', { host: 'mail.example.com', protocol: 'https:' });
 		const mr = new MeetRoom('vp9');

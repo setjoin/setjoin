@@ -12,12 +12,13 @@
 	//
 	// Takes plain derived arrays/maps rather than the whole MeetRoom instance
 	// — MeetApp is the integration point that reads room.participants/
-	// room.room.localParticipant/room.connectionQuality and passes them down,
+	// room.localParticipant/room.mediaRevision/room.connectionQuality and passes them down,
 	// which keeps this component trivially testable with plain fakes.
 	import { Track, ConnectionQuality, type Participant } from 'livekit-client';
 	import { getPresence } from '$lib/chat/api';
 	import type { LocalPresence } from '$lib/components/ui';
 	import { isExternalParticipant } from '$lib/meet/participantAttributes';
+	import { attachMedia, remoteMicrophones, videoFor } from '$lib/meet/playback';
 	import ParticipantTile from './ParticipantTile.svelte';
 	import CaptionsOverlay from './CaptionsOverlay.svelte';
 	import type { CaptionSegment } from '$lib/meet/room.svelte';
@@ -28,6 +29,7 @@
 	let {
 		localParticipant,
 		remoteParticipants,
+		mediaRevision = 0,
 		connectionQuality = {},
 		raisedHands = new Set<string>(),
 		presenceByIdentity,
@@ -42,6 +44,8 @@
 	}: {
 		localParticipant: Participant;
 		remoteParticipants: Participant[];
+		/** SDK track changes do not replace the Participant objects. */
+		mediaRevision?: number | null;
 		connectionQuality?: Record<string, ConnectionQuality>;
 		raisedHands?: Set<string>;
 		/** Optional explicit intra-org local presence map keyed by LiveKit identity. */
@@ -85,10 +89,18 @@
 		return map;
 	});
 
-	function hasScreenShare(p: Participant): boolean {
-		return [...p.videoTrackPublications.values()].some((pub) => pub.source === Track.Source.ScreenShare);
-	}
-	let screenSharer = $derived([...remoteParticipants, localParticipant].find(hasScreenShare) ?? null);
+	let microphones = $derived(mediaRevision === null ? [] : remoteMicrophones(remoteParticipants, localParticipant));
+	let remoteShare = $derived.by(() => {
+		if (mediaRevision === null) return;
+		for (const participant of remoteParticipants) {
+			if (participant.identity === localParticipant.identity) continue;
+			const track = videoFor(participant, Track.Source.ScreenShare);
+			if (track) return { participant, track };
+		}
+	});
+	// Keep the existing mirrored camera preview when we are the presenter.
+	let screenSharer = $derived(remoteShare?.participant ??
+		(mediaRevision !== null && localParticipant.isScreenShareEnabled ? localParticipant : null));
 
 	// Gallery cap: local always sorts last and is always visible (design #5) —
 	// only remotes can be pushed into the "+N more" overflow.
@@ -204,12 +216,19 @@
 
 <div class="meeting-room">
 	<div class="meeting-room__live-region" role="status" aria-live="polite">{announcement}</div>
+	<!-- Audio belongs to the room. Moving a tile, hiding it in overflow or
+	     changing stages must not interrupt its microphone. -->
+	{#each microphones as track (track)}
+		<audio autoplay {@attach (element) => attachMedia(element, track)}></audio>
+	{/each}
 
 	{#if screenSharer || view === 'speaker'}
 		<div class="meeting-room__stage">
 			<ParticipantTile
 				participant={speakerParticipant}
 				isLocal={speakerParticipant.identity === localParticipant.identity}
+				{mediaRevision}
+				screenTrack={remoteShare?.track}
 				quality={qualityFor(speakerParticipant)}
 				raisedHand={raisedHands.has(speakerParticipant.identity)}
 				presence={presenceFor(speakerParticipant)}
@@ -220,6 +239,7 @@
 				<ParticipantTile
 					participant={p}
 					isLocal={p.identity === localParticipant.identity}
+					{mediaRevision}
 					quality={qualityFor(p)}
 					raisedHand={raisedHands.has(p.identity)}
 					presence={presenceFor(p)}
@@ -229,14 +249,14 @@
 	{:else}
 		<div class="meeting-room__gallery" data-testid="gallery">
 			{#each visibleRemotes as p (p.identity)}
-				<ParticipantTile participant={p} quality={qualityFor(p)} raisedHand={raisedHands.has(p.identity)} presence={presenceFor(p)} />
+				<ParticipantTile participant={p} {mediaRevision} quality={qualityFor(p)} raisedHand={raisedHands.has(p.identity)} presence={presenceFor(p)} />
 			{/each}
 			{#if overflowCount > 0}
 				<div class="meeting-room__overflow" data-testid="gallery-overflow">
 					{t('meet.tile.overflow', { n: String(overflowCount) })}
 				</div>
 			{/if}
-			<ParticipantTile participant={localParticipant} isLocal quality={qualityFor(localParticipant)} presence={presenceFor(localParticipant)} />
+			<ParticipantTile participant={localParticipant} isLocal {mediaRevision} quality={qualityFor(localParticipant)} presence={presenceFor(localParticipant)} />
 		</div>
 	{/if}
 

@@ -104,6 +104,7 @@ vi.mock('livekit-client', () => {
 			Disconnected: 'disconnected',
 			ParticipantConnected: 'participantConnected',
 			ParticipantDisconnected: 'participantDisconnected',
+			TrackSubscribed: 'trackSubscribed',
 			ConnectionQualityChanged: 'connectionQualityChanged',
 			ActiveSpeakersChanged: 'activeSpeakersChanged',
 			DataReceived: 'dataReceived',
@@ -219,6 +220,44 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 
 		await vi.waitFor(() => expect(screen.getByText('You were removed from the meeting.')).toBeTruthy());
 		expectSinglePageHeading();
+	});
+
+	it('drops a guest viewer’s remote screen while waiting for the disconnect verdict', async () => {
+		const verdict = Promise.withResolvers<{ state: 'denied' }>();
+		guestJoinRequest.mockResolvedValue({ requestId: 7, secret: 'sec' });
+		guestPoll
+			.mockResolvedValueOnce({ state: 'admitted', token: 'tok', wsPath: '/rtc', expiresAt: 'later' })
+			.mockReturnValueOnce(verdict.promise);
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		await screen.findByText("Guests in this meeting can't see chat");
+		const live = roomState.lastRoom!;
+		const sharer = {
+			identity: 'u:7', name: 'Presenter', isCameraEnabled: false,
+			videoTrackPublications: new Map(), audioTrackPublications: new Map(),
+		};
+		live.remoteParticipants.set(sharer.identity, sharer);
+		live.emit('participantConnected', sharer);
+		await flushUI();
+		const track = { attach: vi.fn((element: HTMLMediaElement) => element), detach: vi.fn() };
+		const pub = { source: 'screen_share', videoTrack: track, isSubscribed: true };
+		sharer.videoTrackPublications.set('screen', pub);
+		live.emit('trackSubscribed', track, pub, sharer);
+		await flushUI();
+		const screenVideo = screen.getByTestId('tile-u:7').querySelector('video');
+		expect(screenVideo).toHaveClass('ptile__video--screen');
+		expect(track.attach).toHaveBeenCalledExactlyOnceWith(screenVideo);
+		expect(live.localParticipant.setScreenShareEnabled).not.toHaveBeenCalled();
+		live.emit('disconnected', 'PARTICIPANT_REMOVED');
+		await flushUI();
+		expect(track.detach).toHaveBeenCalledExactlyOnceWith(screenVideo);
+		expect(screenVideo?.isConnected).toBe(false);
+		live.emit('participantConnected', sharer);
+		live.emit('trackSubscribed', track, pub, sharer);
+		await flushUI();
+		expect(track.attach).toHaveBeenCalledOnce();
+		verdict.resolve({ state: 'denied' });
+		await screen.findByText('You were removed from the meeting.');
 	});
 
 	it('a Disconnected classified as expired (meeting ended) shows the ended terminal state', async () => {

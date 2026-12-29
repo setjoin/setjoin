@@ -7,22 +7,26 @@
 	// design #8: a "Guest" Badge on every `g:`-identity tile (the display
 	// name is guest-chosen and spoofable — the badge, not the name, is the
 	// authority a viewer can trust).
-	import { onDestroy } from 'svelte';
 	import { ConnectionQuality, Track, type Participant } from 'livekit-client';
 	import { Avatar, Badge, Tooltip, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import { isExternalParticipant } from '$lib/meet/participantAttributes';
+	import { attachMedia, videoFor } from '$lib/meet/playback';
 
 	let {
 		participant,
 		isLocal = false,
+		mediaRevision = 0,
+		screenTrack,
 		quality = ConnectionQuality.Unknown,
 		raisedHand = false,
 		presence = null,
 	}: {
 		participant: Participant;
 		isLocal?: boolean;
+		mediaRevision?: number | null;
+		screenTrack?: Track;
 		quality?: ConnectionQuality;
 		raisedHand?: boolean;
 		presence?: LocalPresence | null;
@@ -31,52 +35,11 @@
 	let isGuest = $derived(participant.identity.startsWith('g:'));
 	let isExternal = $derived(!isGuest && isExternalParticipant(participant));
 	let displayName = $derived(isLocal ? t('meet.tile.you') : participant.name || participant.identity);
-	let cameraOn = $derived(participant.isCameraEnabled);
-	let micOn = $derived(participant.isMicrophoneEnabled);
-
-	let videoEl = $state<HTMLVideoElement | undefined>();
-	let audioEl = $state<HTMLAudioElement | undefined>();
-
-	// Attaches/detaches the live MediaStreamTrack as publications change —
-	// livekit-client's Track.attach()/detach() is the documented way to bind
-	// a track to a media element (mirrors the SDK's own React/vanilla samples).
-	$effect(() => {
-		// Re-run whenever cameraOn flips (Participant is not itself a $state
-		// object — its isCameraEnabled getter reads live SDK state, so this
-		// effect re-derives from the reactive `cameraOn` local instead).
-		void cameraOn;
-		if (!videoEl) return;
-		const pub = [...participant.videoTrackPublications.values()].find((p) => p.source === Track.Source.Camera);
-		const track = pub?.videoTrack;
-		if (track && cameraOn) {
-			track.attach(videoEl);
-			return () => track.detach(videoEl!);
-		}
-		return undefined;
-	});
-
-	// Remote audio must be attached to actually hear it (browser autoplay
-	// policy aside — LiveKit's own docs call this out); the LOCAL participant
-	// never attaches its own mic back to itself.
-	$effect(() => {
-		void micOn;
-		if (isLocal || !audioEl) return;
-		const pub = [...participant.audioTrackPublications.values()].find((p) => p.source === Track.Source.Microphone);
-		const track = pub?.audioTrack;
-		if (track) {
-			track.attach(audioEl);
-			return () => track.detach(audioEl!);
-		}
-		return undefined;
-	});
-
-	onDestroy(() => {
-		if (videoEl) {
-			for (const pub of participant.videoTrackPublications.values()) pub.videoTrack?.detach(videoEl);
-		}
-		if (audioEl) {
-			for (const pub of participant.audioTrackPublications.values()) pub.audioTrack?.detach(audioEl);
-		}
+	let micOn = $derived(mediaRevision !== null && participant.isMicrophoneEnabled);
+	let videoTrack = $derived.by(() => {
+		if (mediaRevision === null) return;
+		if (!isLocal && screenTrack) return screenTrack;
+		if (participant.isCameraEnabled) return videoFor(participant, Track.Source.Camera, isLocal);
 	});
 
 	function connectionQualityClass(value: ConnectionQuality): 'poor' | 'good' | 'excellent' | 'unknown' {
@@ -97,8 +60,11 @@
 </script>
 
 <div class="ptile" data-testid={`tile-${participant.identity}`} class:ptile--self={isLocal}>
-	{#if cameraOn}
-		<video bind:this={videoEl} autoplay playsinline muted={isLocal} class="ptile__video" class:ptile__video--mirror={isLocal}
+	{#if videoTrack}
+		<video autoplay playsinline muted={isLocal} class="ptile__video"
+			class:ptile__video--mirror={isLocal}
+			class:ptile__video--screen={!isLocal && !!screenTrack}
+			{@attach (element) => attachMedia(element, videoTrack)}
 		></video>
 	{:else}
 		<div class="ptile__avatar-wrap">
@@ -110,10 +76,6 @@
 			/>
 		</div>
 	{/if}
-	{#if !isLocal}
-		<audio bind:this={audioEl} autoplay></audio>
-	{/if}
-
 	<div class="ptile__footer">
 		<span class="ptile__name">{displayName}</span>
 		{#if !micOn}
@@ -157,6 +119,9 @@
 	}
 	.ptile__video--mirror {
 		transform: scaleX(-1);
+	}
+	.ptile__video--screen {
+		object-fit: contain;
 	}
 	.ptile__avatar-wrap {
 		display: flex;

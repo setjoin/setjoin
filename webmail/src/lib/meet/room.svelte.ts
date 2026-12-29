@@ -283,6 +283,18 @@ export class MeetRoom {
 
 	connectionState = $state<MeetConnectionState>('disconnected');
 	participants = $state<RemoteParticipant[]>([]);
+	// SDK publications mutate in place. Refresh playback independently of
+	// the roster (which also drives presence requests and announcements).
+	// null retires the sinks immediately, even if SDK disconnect is pending.
+	mediaRevision = $state<number | null>(0);
+
+	// moveTo replaces the self preview. Keep the same derived reference on
+	// ordinary publication events so local presence is not polled again.
+	localParticipant = $derived.by(() => {
+		void this.mediaRevision;
+		return this.room.localParticipant;
+	});
+
 	// Media disconnect and the roster event travel independently. Remember
 	// member labels for this room only, without retaining participant objects.
 	#memberNames = new SvelteMap<string, string>();
@@ -368,35 +380,62 @@ export class MeetRoom {
 	}
 
 	#wireEvents(): void {
-		this.room
-			.on(RoomEvent.Connected, () => {
-				this.connectionState = 'connected';
-				this.#syncParticipants();
-			})
+		const room = this.room;
+		this.mediaRevision = 0;
+		const current = () => this.room === room && this.mediaRevision !== null;
+		const refreshMedia = () => {
+			if (this.room === room && this.mediaRevision !== null) this.mediaRevision++;
+		};
+		const refreshRoster = () => {
+			if (current()) this.#syncParticipants();
+		};
+		const connected = () => {
+			if (!current()) return;
+			this.connectionState = 'connected';
+			this.#syncParticipants();
+			refreshMedia();
+		};
+		room
+			.on(RoomEvent.Connected, connected)
 			.on(RoomEvent.Reconnecting, () => {
-				this.connectionState = 'reconnecting';
+				if (current()) this.connectionState = 'reconnecting';
 			})
-			.on(RoomEvent.Reconnected, () => {
-				this.connectionState = 'connected';
-			})
+			.on(RoomEvent.Reconnected, connected)
 			.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
+				if (this.room !== room) return;
 				this.connectionState = 'disconnected';
 				this.disconnectReason = reason != null ? String(reason) : null;
-				this.participants = [];
-				this.#memberNames.clear();
+				this.#retireMedia();
 			})
-			.on(RoomEvent.ParticipantConnected, () => this.#syncParticipants())
-			.on(RoomEvent.ParticipantDisconnected, () => this.#syncParticipants())
+			.on(RoomEvent.ParticipantConnected, refreshRoster)
+			.on(RoomEvent.ParticipantDisconnected, refreshRoster)
+			.on(RoomEvent.TrackPublished, refreshMedia)
+			.on(RoomEvent.TrackUnpublished, refreshMedia)
+			.on(RoomEvent.TrackSubscribed, refreshMedia)
+			.on(RoomEvent.TrackUnsubscribed, refreshMedia)
+			.on(RoomEvent.TrackSubscriptionPermissionChanged, refreshMedia)
+			.on(RoomEvent.TrackSubscriptionStatusChanged, refreshMedia)
+			.on(RoomEvent.TrackMuted, refreshMedia)
+			.on(RoomEvent.TrackUnmuted, refreshMedia)
+			.on(RoomEvent.LocalTrackPublished, refreshMedia)
+			.on(RoomEvent.LocalTrackUnpublished, refreshMedia)
 			.on(RoomEvent.ConnectionQualityChanged, (quality: ConnectionQuality, participant?: Participant) => {
-				const identity = participant?.identity ?? 'local';
+				if (!current()) return;
+				const identity = !participant || participant.identity === room.localParticipant.identity ? 'local' : participant.identity;
 				this.connectionQuality = { ...this.connectionQuality, [identity]: quality };
 			})
 			.on(RoomEvent.ActiveSpeakersChanged, (speakers: Participant[]) => {
-				this.dominantSpeakerId = speakers[0]?.identity ?? null;
+				if (current()) this.dominantSpeakerId = speakers[0]?.identity ?? null;
 			})
 			.on(RoomEvent.DataReceived, (payload: Uint8Array, participant?: RemoteParticipant) => {
 				this.#handleData(payload, participant);
 			});
+	}
+
+	#retireMedia(): void {
+		this.mediaRevision = null;
+		this.participants = [];
+		this.#memberNames.clear();
 	}
 
 	/** 2026-07-16 (B3b live-gate P0 1b): the captions bot joins UNHIDDEN
@@ -623,7 +662,7 @@ export class MeetRoom {
 	#teardownRoom(): Promise<void> {
 		for (const timer of this.#reactionTimers.values()) clearTimeout(timer);
 		this.#reactionTimers.clear();
-		this.#memberNames.clear();
+		this.#retireMedia();
 		return this.room.disconnect();
 	}
 

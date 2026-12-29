@@ -186,6 +186,7 @@ vi.mock('livekit-client', () => {
 			Disconnected: 'disconnected',
 			ParticipantConnected: 'participantConnected',
 			ParticipantDisconnected: 'participantDisconnected',
+			TrackSubscribed: 'trackSubscribed',
 			ConnectionQualityChanged: 'connectionQualityChanged',
 			ActiveSpeakersChanged: 'activeSpeakersChanged',
 			DataReceived: 'dataReceived',
@@ -388,6 +389,46 @@ describe('MeetApp signed-in join lifetime', () => {
 		} finally {
 			leaving.release();
 		}
+	});
+
+	it.each(['leave', 'kick', 'account switch', 'meeting end'])('retires a late inbound microphone on %s', async (exit) => {
+		join.mockResolvedValueOnce(grant);
+		openLink();
+		await clickPreJoinJoin();
+		await screen.findByTestId('leave');
+		const live = roomState.lastRoom!;
+		const peer = {
+			identity: 'g:7', name: 'Remote', isMicrophoneEnabled: true,
+			videoTrackPublications: new Map(), audioTrackPublications: new Map(),
+		};
+		live.remoteParticipants.set(peer.identity, peer);
+		live.emit('participantConnected', peer);
+		await flushUI();
+		const track = { attach: vi.fn((element: HTMLMediaElement) => element), detach: vi.fn() };
+		const pub = { source: 'microphone', isSubscribed: true, audioTrack: track };
+		peer.audioTrackPublications.set('microphone', pub);
+		live.emit('trackSubscribed', track, pub, peer);
+		await flushUI();
+		expect(track.attach).toHaveBeenCalledOnce();
+		const element = track.attach.mock.calls[0][0];
+		expect(element).toBeInstanceOf(HTMLAudioElement);
+		expect(element.isConnected).toBe(true);
+		expect(live.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalledWith(true);
+
+		if (exit === 'leave') await fireEvent.click(screen.getByTestId('leave'));
+		if (exit === 'kick') live.emit('disconnected', 4);
+		if (exit === 'account switch') user.set({ ...member, userId: 2, email: 'bob@example.test' });
+		if (exit === 'meeting end') capturedHandler!({ event: {
+			event: 'meeting_state', meetingId: m.meetingId, payload: { state: 'ended' },
+		} });
+		await flushUI();
+		expect(element.isConnected).toBe(false);
+		expect(track.detach).toHaveBeenCalledExactlyOnceWith(element);
+		live.emit('participantConnected', peer);
+		live.emit('trackSubscribed', track, pub, peer);
+		await flushUI();
+		expect(track.attach).toHaveBeenCalledOnce();
+		expect(screen.queryByTestId('leave')).toBeNull();
 	});
 
 	it('does not restore the previous account’s meeting list after a same-tick sign out and sign in', async () => {

@@ -392,8 +392,9 @@
 	<div class="sj-guestjoin-room">
 		<p class="sj-guestjoin-chat-notice">{t('meet.chat.guestNotice')}</p>
 		<MeetingRoom
-			localParticipant={room.room.localParticipant}
+			localParticipant={room.localParticipant}
 			remoteParticipants={room.participants}
+			mediaRevision={room.mediaRevision}
 			connectionQuality={room.connectionQuality}
 			raisedHands={room.raisedHands}
 			view={galleryView}
