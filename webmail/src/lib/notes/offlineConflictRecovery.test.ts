@@ -83,6 +83,21 @@ describe('offline note page access and editing', () => {
 		expect(openOfflinePage(scope, cached, { ...grant, permission: 'read' }, now, local))
 			.toStrictEqual({ state: 'edit-refused' });
 	});
+
+	it('does not drop or replace a corrupt persisted draft on cold open or reconnect', () => {
+		for (const fields of [
+			{ local: undefined }, { local: false }, { local: '' }, { local: { body: 'Unbound' } },
+			{ base: null }, { base: undefined }
+		]) {
+			const restored: CachedPage = JSON.parse(JSON.stringify({ ...edited, ...fields }));
+			expect(openOfflinePage(scope, restored, grant, now)).toStrictEqual(hidden);
+			expect(openOfflinePage(scope, restored, grant, now, local)).toStrictEqual(hidden);
+			expect(reconnectPage(scope, restored, checked)).toStrictEqual({ state: 'inconsistent-revision' });
+		}
+		const unbound: CachedPage = JSON.parse(JSON.stringify({ base, local }));
+		expect(openOfflinePage(scope, unbound, grant, now)).toStrictEqual(hidden);
+		expect(reconnectPage(scope, unbound, checked)).toStrictEqual(hidden);
+	});
 });
 
 describe('reconnect and conflict recovery', () => {
@@ -163,6 +178,15 @@ describe('reconnect and conflict recovery', () => {
 			expect(reconnectPage(scope, edited, checked, { kind: 'keep-local', reviewed: changed }))
 				.toStrictEqual({ state: 'stale-review', comparison: reviewed });
 		}
+	});
+
+	it('rejects incomplete reviews and never plans a conflict copy against an unchanged base', () => {
+		const reviewed = planned().comparison;
+		const incomplete: Resolution = JSON.parse(JSON.stringify({ kind: 'keep-both', reviewed: { scope } }));
+		expect(reconnectPage(scope, edited, checked, incomplete))
+			.toStrictEqual({ state: 'stale-review', comparison: review() });
+		expect(reconnectPage(scope, edited, { ...checked, remote: base }, { kind: 'keep-both', reviewed }))
+			.toStrictEqual({ state: 'conflict', comparison: reviewed });
 	});
 
 	it('invalidates explicit resolutions even when the new head matches the draft', () => {

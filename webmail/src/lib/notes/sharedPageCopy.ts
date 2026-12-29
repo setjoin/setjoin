@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { Member } from './types';
 
 type Reader = Readonly<Pick<Member, 'userId' | 'role'>>;
@@ -44,7 +45,8 @@ function validId(id: string): boolean {
 }
 
 function uniqueIds(ids: readonly string[]): ReadonlySet<string> | null {
-	const result = new Set<string>();
+	if (!Array.isArray(ids)) return null;
+	const result = new SvelteSet<string>();
 	for (const id of ids) {
 		if (!validId(id) || result.has(id)) return null;
 		result.add(id);
@@ -85,6 +87,7 @@ export function previewSharedPageCopy(input: SharedPageCopyInput) {
 		}
 		if (part.kind === 'mail-ref') {
 			if (selected.has(part.id) && input.includeMailRefs === true && part.authorCanRead === true
+				&& Array.isArray(part.authorizedReaderIds)
 				&& memberIds.every(id => part.authorizedReaderIds.includes(id))) {
 				mailRefIds.push(part.id);
 			} else {

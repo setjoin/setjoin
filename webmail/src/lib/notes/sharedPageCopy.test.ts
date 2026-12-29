@@ -70,6 +70,9 @@ describe('quick note to shared page (synthetic E05)', () => {
 		const duplicate = { ...target, members: [members[0], members[0]] };
 		expect(previewSharedPageCopy({ ...input, target: duplicate }))
 			.toStrictEqual({ kind: 'blocked', reason: 'invalid-audience' });
+		const shortIds = { ...target, members: [{ ...members[0], userId: 'a' }, { ...members[1], userId: 'b' }] };
+		expect(previewSharedPageCopy({ ...input, target: shortIds, audienceIds: 'ab' as unknown as string[] }))
+			.toStrictEqual({ kind: 'blocked', reason: 'invalid-audience' });
 	});
 
 	it('rejects ambiguous, unknown or empty selections without falling back to the whole note', () => {
@@ -104,6 +107,8 @@ describe('quick note to shared page (synthetic E05)', () => {
 		});
 		for (const ref of [
 			{ ...reference, authorCanRead: false },
+			{ ...reference, authorizedReaderIds: 'alice2,bobby' as unknown as string[] },
+			{ ...reference, authorizedReaderIds: null as unknown as string[] },
 			{ ...reference, authorizedReaderIds: ['alice'] },
 			{ ...reference, authorizedReaderIds: ['bob'] }
 		]) {

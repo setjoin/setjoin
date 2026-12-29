@@ -55,6 +55,7 @@ function sameScope(a: PageScope, b: PageScope): boolean {
 }
 
 function allowed(active: PageScope, page: CachedPage, access: Access): boolean {
+	if (!active || !page?.scope || !access.scope) return false;
 	return [active.accountId, active.deviceId, active.mailboxId, active.itemId].every(validId)
 		&& ['private', 'shared', 'mail-reference'].includes(active.surface)
 		&& sameScope(active, access.scope) && sameScope(active, page.scope)
@@ -66,11 +67,11 @@ function editable(access: Access): boolean {
 }
 
 function validVersion(value: Version): boolean {
-	return Number.isSafeInteger(value.revision) && value.revision > 0 && typeof value.body === 'string';
+	return Number.isSafeInteger(value?.revision) && value.revision > 0 && typeof value.body === 'string';
 }
 
 function validDraft(value: Draft): boolean {
-	return validId(value.operationId) && typeof value.body === 'string';
+	return validId(value?.operationId) && typeof value.body === 'string';
 }
 
 function scopeSnapshot({ accountId, deviceId, mailboxId, itemId, surface }: PageScope): PageScope {
@@ -92,11 +93,13 @@ export function openOfflinePage(
 	if (!grant || !allowed(active, page, grant) || !Number.isSafeInteger(nowMs) || nowMs < 0
 		|| !Number.isSafeInteger(grant.expiresAtMs) || nowMs >= grant.expiresAtMs) return hidden;
 	const canEdit = editable(grant);
-	const local = edit ?? page.local;
-	if (!validVersion(page.base) || (local && !validDraft(local))) return hidden;
+	// Only an explicit null represents a clean snapshot. Check it before replacing a draft.
+	if (!validVersion(page.base) || (page.local !== null && !validDraft(page.local))
+		|| (edit !== undefined && !validDraft(edit))) return hidden;
 	if (edit && (!canEdit || (page.local?.operationId === edit.operationId && page.local.body !== edit.body))) {
 		return Object.freeze({ state: 'edit-refused' } as const);
 	}
+	const local = edit ?? page.local;
 	const snapshot = Object.freeze({
 		scope: scopeSnapshot(active), base: versionSnapshot(page.base),
 		local: local ? draftSnapshot(local) : null
@@ -118,12 +121,14 @@ function sameDraft(a: Comparison, b: Comparison): boolean {
 }
 
 function sameReview(a: Comparison, b: Comparison): boolean {
+	if (!b?.scope || !b.base || !b.local || !b.remote) return false;
 	return sameDraft(a, b) && sameVersion(a.remote, b.remote);
 }
 
 function plan(comparison: Comparison, choice?: Resolution): Write | null {
 	const { local, remote } = comparison;
 	if (!choice && comparison.base.revision !== remote.revision) return null;
+	if (choice?.kind === 'keep-both' && comparison.base.revision === remote.revision) return null;
 	if (choice && choice.kind !== 'keep-both' && choice.kind !== 'keep-local'
 		&& !(choice.kind === 'merge' && typeof choice.body === 'string')) return null;
 	return Object.freeze({
@@ -166,7 +171,7 @@ export function reconnectPage(
 	if (!check || check === 'revoked' || !allowed(active, page, check)) return hidden;
 	const { base, local } = page;
 	const { remote, receipt } = check;
-	if (!validVersion(base) || !validVersion(remote) || (local && !validDraft(local))
+	if (!validVersion(base) || !validVersion(remote) || (local !== null && !validDraft(local))
 		|| !atOrBefore(base, remote)) {
 		return Object.freeze({ state: 'inconsistent-revision' } as const);
 	}
