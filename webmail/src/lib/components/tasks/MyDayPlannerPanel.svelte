@@ -20,7 +20,7 @@
 	let selected = $state(0);
 	const tabs = $state<HTMLButtonElement[]>([]);
 	let heading = $state<HTMLHeadingElement>();
-	let focusAfterEdit = $state<'plan' | 'filter' | null>(null);
+	let focusAfterEdit = $state<'plan' | 'filter' | HTMLLIElement | null>(null);
 
 	// Local edits last until the caller supplies a replacement snapshot or withdraws access.
 	let editState = $state.raw<{ base: MyDayPlanner; next: MyDayPlanner }>();
@@ -103,6 +103,8 @@
 			heading?.focus();
 		} else if (focusAfterEdit === 'filter') {
 			tabs[selected]?.focus();
+		} else if (focusAfterEdit && document.activeElement === document.body) {
+			focusAfterEdit.querySelector('input')?.focus();
 		}
 		focusAfterEdit = null;
 	});
@@ -218,12 +220,18 @@
 				<ol aria-label={view.rollover ? 'Unfinished tasks' : 'Planned tasks'}>
 					{#each view.planned as row, index (row.id)}
 						<li>
-							<label for="{uid}-task-{index}" class:done={row.done}>
-								<input type="checkbox" id="{uid}-task-{index}" checked={row.done} disabled={locked}
-									aria-label="{row.done ? 'Reopen' : 'Complete'} — {row.title}"
-									onchange={() => edit(row.done ? 'reopen' : 'complete', row.id)} />
-								<span>{row.title}</span>
-							</label>
+							{#key row.done}
+								<label for="{uid}-task-{index}" class:done={row.done}>
+									<input type="checkbox" id="{uid}-task-{index}" checked={row.done} disabled={locked}
+										aria-label="{row.done ? 'Reopen' : 'Complete'} — {row.title}"
+										onchange={(event) => {
+											const input = event.currentTarget;
+											if (document.activeElement === input) focusAfterEdit = input.closest('li');
+											edit(row.done ? 'reopen' : 'complete', row.id);
+										}} />
+									<span>{row.title}</span>
+								</label>
+							{/key}
 							<button type="button" class="btn btn--ghost" aria-label="Remove from My Day — {row.title}"
 								disabled={locked} onclick={() => edit('remove', row.id)}>Remove</button>
 						</li>

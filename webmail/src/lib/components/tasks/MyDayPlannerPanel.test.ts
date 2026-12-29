@@ -109,6 +109,7 @@ describe('My Day planner', () => {
 		expect(container.innerHTML).not.toMatch(privateFields);
 		await fireEvent.click(checkbox('Reopen — Review brief'));
 		expect(checkbox('Complete — Review brief')).not.toBeChecked();
+		expect(checkbox('Complete — Review brief')).toHaveFocus();
 		expect(onChange.mock.calls[2][0].sourceTasks[0]).toEqual({ id: 'a', status: 'needs-action' });
 		await activate(button('Remove from My Day — Review brief'), ' ');
 		expect(status()).toHaveTextContent('Removed Review brief from My Day.');
@@ -118,6 +119,28 @@ describe('My Day planner', () => {
 		expect(JSON.stringify(onChange.mock.calls)).not.toMatch(privateFields);
 		expect(planner.taskIds).toEqual([]);
 		expect(planner.sourceTasks[0].status).toBe('in-progress');
+	});
+
+	it.each(['Complete', 'Reopen'])('retires a held %s checkbox when a refresh reverses its action', async action => {
+		const open = plan(atMs, 'a');
+		const done = updateMyDayPlanner(open, { accountId, atMs, type: 'complete', taskId: 'a' });
+		const planner = action === 'Complete' ? open : done;
+		const onChange = vi.fn();
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks, atMs, onChange });
+		const first = checkbox(`${action} — Review brief`);
+		first.focus();
+		await fireEvent.keyDown(first, { key: ' ' });
+		await rerender({ planner: { ...planner } });
+		expect(first).toHaveFocus();
+
+		await rerender({ planner: action === 'Complete' ? done : open });
+		expect(first).not.toBeInTheDocument();
+		const next = checkbox(action === 'Complete' ? 'Reopen — Review brief' : 'Complete — Review brief');
+		expect(next).not.toHaveFocus();
+		expect(onChange).not.toHaveBeenCalled();
+		await activate(next, ' ');
+		expect(onChange).toHaveBeenCalledOnce();
+		expect(checkbox(`${action} — Review brief`)).toHaveFocus();
 	});
 
 	it.each(['Carry over', 'Start fresh'])('offers %s at account midnight for unfinished tasks only', async choice => {
