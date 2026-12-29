@@ -28,7 +28,8 @@ export type Snapshot = ExpenseSnapshot | { kind: 'revoked' };
 
 function validPolicy(snapshot: Snapshot | null | undefined): snapshot is ExpenseSnapshot {
 	return snapshot?.kind === 'available' &&
-		Number.isSafeInteger(snapshot.dailyLimitFen) && snapshot.dailyLimitFen >= 0;
+		Number.isSafeInteger(snapshot.dailyLimitFen) && snapshot.dailyLimitFen >= 0 &&
+		Array.isArray(snapshot.usedFapiao) && Array.isArray(snapshot.charges);
 }
 
 export function visibleSnapshot(
@@ -41,7 +42,8 @@ export function visibleSnapshot(
 		return null;
 	}
 	for (const key of ['tenantId', 'companyId', 'identityId'] as const) {
-		if (!scope[key]?.trim() || scope[key] !== snapshot[key]) return null;
+		const id = scope[key];
+		if (typeof id !== 'string' || !id.trim() || id !== snapshot[key]) return null;
 	}
 	return snapshot;
 }
@@ -95,7 +97,7 @@ function parseFen(value: string): bigint | null {
 const dayMs = 86_400_000;
 
 function utcDay(value: string): number | null {
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return null;
+	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return null;
 	const time = Date.parse(value + 'T00:00:00Z');
 	if (!Number.isFinite(time) || new SvelteDate(time).toISOString().slice(0, 10) !== value) return null;
 	return time / dayMs;
@@ -104,6 +106,7 @@ function utcDay(value: string): number | null {
 // Digital number, or legacy code followed by the number. Keep leading zeros.
 // Treat formatting variants conservatively as the same receipt.
 function fapiaoKey(value: string): string | null {
+	if (typeof value !== 'string') return null;
 	const digits = value.normalize('NFKC').replace(/[\s-]/g, '');
 	return /^(?:\d{18}|\d{20})$/.test(digits) ? digits : null;
 }
@@ -118,7 +121,7 @@ export function eligibleCharges(charges: readonly CardCharge[]): CardCharge[] {
 	}
 	return charges.filter((charge) =>
 		charge.id !== '' && charge.id === charge.id.trim() && counts.get(charge.id) === 1 &&
-		charge.status === 'posted' && charge.currency === 'CNY' &&
+		charge.status === 'posted' && charge.currency === 'CNY' && typeof charge.reference === 'string' &&
 		Number.isSafeInteger(charge.amountFen) && charge.amountFen > 0 &&
 		utcDay(charge.transactionDate) !== null
 	);

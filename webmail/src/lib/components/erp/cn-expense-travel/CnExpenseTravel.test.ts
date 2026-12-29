@@ -118,6 +118,21 @@ describe('CN travel expense preview', () => {
 		expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ reimbursementFen: 28345n }));
 	});
 
+	it('discards a reviewed claim when a refresh loses the invoice history list', async () => {
+		const { container, onPreview, rerender } = show();
+		await fillClaim();
+		await fireEvent.click(preview());
+		expect(screen.getByText('Reimbursement')).toBeVisible();
+
+		const incomplete = { ...snapshot, usedFapiao: '' } as unknown as ExpenseSnapshot;
+		await rerender({ snapshot: incomplete });
+		expect(container).toHaveTextContent(/^This preview is unavailable\.$/);
+		expect(container.querySelector('input, select, button, section')).toBeNull();
+		await rerender({ snapshot });
+		expectBlank();
+		expect(onPreview).toHaveBeenCalledTimes(1);
+	});
+
 	it('requires an explicit replacement when another posted charge has the same amount', async () => {
 		const { rerender, onPreview } = show();
 		await fillClaim();
