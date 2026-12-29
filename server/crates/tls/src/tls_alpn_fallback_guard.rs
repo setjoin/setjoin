@@ -226,6 +226,10 @@ impl<'a> Guard<'a> {
                 selected = Some(protocol);
             }
         }
+        // ClientHello.extensions must also fit the two-byte type and two-byte length.
+        if bytes > MAX_WIRE_BYTES - 4 {
+            return Err(Error::Aborted);
+        }
         if selected.is_none() || self.pinned.is_some_and(|pin| selected != pin) {
             return Err(Error::Downgraded);
         }
@@ -641,6 +645,21 @@ mod tests {
     }
 
     #[test]
+    fn client_hello_extensions_include_the_alpn_header() {
+        // 4 + 2 + 255 * (1 + 255) + (1 + 248) = 65535.
+        for (len, expected) in [(248, Ok(Decision::Retry)), (249, Err(Error::Aborted))] {
+            let mut names: Vec<_> = (0..255).map(|n| format!("{n:0255}")).collect();
+            names.push("x".repeat(len));
+            let list: Vec<_> = names.iter().map(String::as_bytes).collect();
+            let mut g = Guard::new(binding(), &list).unwrap();
+            assert_eq!(
+                g.check(binding(), State::Retry, REQUIRED, Some(&list), 0),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn extension_data_must_fit_the_tls_length_field() {
         // 2 + 255 * (1 + 255) + (1 + 252) = 65535.
         let mut names: Vec<_> = (0..255).map(|n| format!("{n:0255}")).collect();
@@ -649,8 +668,12 @@ mod tests {
             let list: Vec<_> = names.iter().map(String::as_bytes).collect();
             let mut g = Guard::new(binding(), &list).unwrap();
             assert_eq!(
-                g.check(binding(), State::Retry, REQUIRED, Some(&list), 0),
+                g.check(binding(), State::Retry, REQUIRED, Some(&list[..255]), 0),
                 Ok(Decision::Retry)
+            );
+            assert_eq!(
+                g.check(binding(), State::Retry, REQUIRED, Some(&list), 0),
+                Err(Error::Aborted)
             );
         }
         names.last_mut().unwrap().push('x');
