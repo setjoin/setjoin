@@ -121,12 +121,24 @@ impl Runtime {
 }
 
 async fn refresh(db: &dyn FedDb, flags: &AtomicBool) {
-    // Default to disabled and close admission on a failed authoritative reload.
-    let enabled=db.query("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.federation'),false)",&[])
-        .await.ok().and_then(|rows| rows.first().and_then(|r|r.try_get::<_,bool>(0).ok())).unwrap_or(false);
-    // Admission reads this cache immediately. The existing 20-second
-    // reconciliation cadence handles eviction.
-    flags.store(enabled, Ordering::Relaxed);
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let enabled = db
+            .query(
+                "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.federation'),false)",
+                &[],
+            )
+            .await
+            .ok()
+            .and_then(|rows| rows.first()?.try_get::<_, bool>(0).ok());
+        flags.store(enabled.unwrap_or(false), Ordering::Relaxed);
+        if enabled.is_some() {
+            return;
+        }
+        // The next configuration change may never come. Keep LISTEN active while retrying.
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
 }
 async fn feature_cache(
     db: Arc<dyn FedDb>,
@@ -168,5 +180,45 @@ async fn feature_cache(
         // Only a failed authoritative reload invalidates it.
         tokio::select! {biased; _=ctx.cancelled()=>return, _=tokio::time::sleep(backoff)=>{}}
         backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::BoxFut;
+    use tokio::sync::Notify;
+
+    struct FailedRead(Notify);
+
+    impl FedDb for FailedRead {
+        fn query<'a>(
+            &'a self,
+            _sql: &'a str,
+            _params: &'a [setjoin_pg::Param<'a>],
+        ) -> BoxFut<'a, Result<Vec<setjoin_pg::Row>, String>> {
+            Box::pin(async {
+                self.0.notify_one();
+                Err("snapshot unavailable".into())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_snapshot_closes_admission_and_retries_without_notification() {
+        let db = FailedRead(Notify::new());
+        let flags = AtomicBool::new(true);
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            _ = refresh(&db, &flags) => panic!("failed read completed the snapshot"),
+            _ = async {
+                db.0.notified().await;
+                assert!(!flags.load(Ordering::Relaxed));
+                db.0.notified().await;
+                assert!(started.elapsed() >= Duration::from_secs(1));
+                assert!(!flags.load(Ordering::Relaxed));
+            } => {}
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("snapshot retry stalled"),
+        }
     }
 }

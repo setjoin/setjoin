@@ -680,10 +680,16 @@ impl Service {
             let rctx = rctx.clone();
             tokio::spawn(async move { me.relay_room_ephemeral(&rctx, &origin, &payload).await });
         }));
-        self.senders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(peer.clone(), sender.clone());
+        {
+            let mut senders = self
+                .senders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A superseded accept task can start after its replacement registered.
+            if !stream.is_closed() {
+                senders.insert(peer.clone(), sender.clone());
+            }
+        }
         let r = if stream.is_closed() {
             Err(FedError::other("federation: stream closed before run"))
         } else {
@@ -869,4 +875,60 @@ fn spawn_listener(
         }
     });
     first_attempt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::sync::atomic::AtomicBool;
+
+    struct PendingDb;
+    impl FedDb for PendingDb {
+        fn query<'a>(
+            &'a self,
+            _sql: &'a str,
+            _params: &'a [setjoin_pg::Param<'a>],
+        ) -> BoxFut<'a, Result<Vec<setjoin_pg::Row>, String>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn late_start_of_superseded_stream_preserves_current_sender() {
+        let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("oracle/certs");
+        let identity = Identity::load(
+            certs.join("zulu.crt").to_str().unwrap(),
+            certs.join("zulu.key").to_str().unwrap(),
+        )
+        .unwrap();
+        let service = Service::new(
+            Config::new("zulu.test"),
+            Arc::new(PendingDb),
+            Arc::new(AtomicBool::new(true)),
+            identity,
+            Logger::discard(),
+        )
+        .unwrap();
+        let peer = "alpha.test";
+        let register = || {
+            let stream = Arc::new(PeerStream::new(
+                peer,
+                Hello::new(peer),
+                tokio::io::empty(),
+                tokio::io::sink(),
+            ));
+            service.register_stream(peer, &stream);
+            stream
+        };
+        let old = register();
+        let current = register();
+        let ctx = CancellationToken::new();
+        let mut run = std::pin::pin!(service.wire_and_run_registered(&ctx, current));
+        assert!(run.as_mut().now_or_never().is_none());
+        let live = service.senders.lock().unwrap()[peer].clone();
+        assert!(service.wire_and_run_registered(&ctx, old).await.is_err());
+        let remaining = service.senders.lock().unwrap().remove(peer);
+        assert!(remaining.is_some_and(|sender| same(&sender, &live)));
+    }
 }

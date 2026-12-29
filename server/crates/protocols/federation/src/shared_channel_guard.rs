@@ -339,7 +339,7 @@ impl Room {
         current_author: Option<AuthorGrant>,
         envelope: Envelope,
     ) -> Result<Accepted<'a>, Denial> {
-        self.check_policy(policy)?;
+        self.check_scope(policy.scope)?;
         self.check_scope(envelope.scope)?;
         let scope = self.scope;
         let origin = envelope.origin;
@@ -361,6 +361,12 @@ impl Room {
         if peer.peer_org != expected_peer {
             return Err(Denial::WrongPeer);
         }
+        // Record both withdrawals before any admission denial can short-circuit them.
+        let origin_state = self.require_member(policy, origin);
+        let recipient_state = self.require_recipient(policy, envelope.recipient);
+        if !policy.enabled {
+            return Err(Denial::Disabled);
+        }
         let required = AuthorGrant {
             scope,
             member: origin,
@@ -369,8 +375,8 @@ impl Room {
         if current_author != Some(required) || envelope.author.generation.0 == 0 {
             return Err(Denial::UnauthorizedAuthor);
         }
-        self.require_member(policy, origin)?;
-        self.require_recipient(policy, envelope.recipient)?;
+        origin_state?;
+        recipient_state?;
         peer.advance(envelope.peer_seq)?;
         Ok(Accepted {
             room: self,
@@ -774,6 +780,37 @@ mod tests {
                 c.room.park(c.scope, affected),
                 Err(Denial::InvalidTransition)
             );
+        }
+    }
+
+    #[test]
+    fn denied_relay_records_both_withdrawals_without_consuming_sequence() {
+        for reason in [
+            Denial::Revoked,
+            Denial::Disabled,
+            Denial::UnauthorizedAuthor,
+        ] {
+            let mut c = Case::new(WEST, EAST);
+            let withdrawn = Policy {
+                enabled: reason != Denial::Disabled,
+                ..policy(c.scope, &[])
+            };
+            if reason == Denial::UnauthorizedAuthor {
+                c.current = None;
+            }
+            assert_eq!(
+                c.room
+                    .verify(withdrawn, &mut c.peer, c.current, c.message)
+                    .map(|_| ()),
+                Err(reason)
+            );
+            assert_eq!(c.peer.last_applied(), 0);
+            assert_eq!(c.room.state(c.scope, EAST), Ok(State::Revoked));
+            assert_eq!(c.room.state(c.scope, WEST), Ok(State::Revoked));
+            let from_hub = Case::new(WEST, HUB);
+            c.message = from_hub.message;
+            c.current = from_hub.current;
+            c.denied(Denial::Revoked);
         }
     }
 
