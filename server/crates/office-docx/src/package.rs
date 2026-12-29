@@ -105,6 +105,27 @@ fn zip_error(error: ZipError) -> String {
     error.to_string()
 }
 
+// A ZIP64 directory can accompany ordinary (non-sentinel) EOCD counts.
+// Only follow a locator whose record ends exactly at the locator itself.
+fn zip64_entry_count(before_eocd: &[u8]) -> Option<usize> {
+    let (data, locator) = before_eocd.split_last_chunk::<20>()?;
+    if !locator.starts_with(b"PK\x06\x07") {
+        return None;
+    }
+    let offset = u64::from_le_bytes(locator[8..16].try_into().ok()?);
+    let record = data.get(usize::try_from(offset).ok()?..)?;
+    if record.len() < 56 || !record.starts_with(b"PK\x06\x06") {
+        return None;
+    }
+    let size = u64::from_le_bytes(record[4..12].try_into().ok()?);
+    if size != (record.len() - 12) as u64 {
+        return None;
+    }
+    let on_disk = u64::from_le_bytes(record[24..32].try_into().ok()?);
+    let total = u64::from_le_bytes(record[32..40].try_into().ok()?);
+    Some(usize::try_from(on_disk.max(total)).unwrap_or(usize::MAX))
+}
+
 /// Pre-read the EOCD entry count so a huge central directory is rejected
 /// before the ZIP reader allocates its entry table. A ZIP64 marker (`0xFFFF`)
 /// is treated as over the limit because any package that needs ZIP64 entry
@@ -121,6 +142,7 @@ pub(crate) fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
             let total = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
             let count = usize::from(on_disk.max(total));
             let count = if count == 0xFFFF { usize::MAX } else { count };
+            let count = count.max(zip64_entry_count(&bytes[..pos]).unwrap_or(0));
             let comment = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
             if bytes.len() - pos - 22 == comment {
                 // A second plausible record in the comment must never lower the bound.
@@ -1207,6 +1229,43 @@ mod tests {
                     declared: 2,
                     limit: 1
                 })
+            ));
+        }
+    }
+
+    #[test]
+    fn zip64_counts_cannot_be_masked_by_smaller_classic_counts() {
+        let mut bytes = archive(&[("a", b"x"), ("b", b"y")]);
+        let mut classic = bytes.split_off(bytes.len() - 22);
+        let offset = bytes.len() as u64;
+        bytes.extend_from_slice(b"PK\x06\x06");
+        bytes.extend_from_slice(&44u64.to_le_bytes());
+        bytes.extend_from_slice(&[45, 0, 45, 0]);
+        bytes.extend_from_slice(&[0; 8]);
+        let counts = bytes.len();
+        bytes.extend_from_slice(&[0; 16]);
+        for field in [&classic[12..16], &classic[16..20]] {
+            bytes.extend_from_slice(field);
+            bytes.extend_from_slice(&[0; 4]);
+        }
+        bytes.extend_from_slice(b"PK\x06\x07");
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        classic[8..12].copy_from_slice(&[1, 0, 1, 0]);
+        bytes.extend_from_slice(&classic);
+
+        let limits = Limits {
+            max_entries: 1,
+            ..Limits::default()
+        };
+        for (on_disk, total, expected) in [(2u64, 2u64, 2), (2, 1, 2), (1, 65_537, 65_537)] {
+            bytes[counts..counts + 8].copy_from_slice(&on_disk.to_le_bytes());
+            bytes[counts + 8..counts + 16].copy_from_slice(&total.to_le_bytes());
+            assert_eq!(declared_entry_count(&bytes), Some(expected));
+            assert!(matches!(
+                open_archive(&bytes, &limits),
+                Err(OpenError::TooManyEntries { declared, .. }) if declared == expected
             ));
         }
     }

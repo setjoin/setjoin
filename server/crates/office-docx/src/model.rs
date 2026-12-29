@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::error::{EditError, OpenError};
+use crate::error::{EditError, OpenError, SaveError};
 use crate::style_cascade::Visibility;
 
 /// Which run formatting properties this slice understands well enough to
@@ -291,41 +291,41 @@ impl Run {
     }
 
     pub(crate) fn render(&self, w_prefix: &str) -> String {
-        if !self.dirty {
-            return self.raw.clone();
-        }
         let mut out = String::new();
-        out.push_str(&self.open_tag);
-        if let Some(rpr) = &self.rpr_raw {
-            out.push_str(rpr);
+        self.write_xml(w_prefix, &mut |s| out.push_str(s));
+        out
+    }
+
+    fn write_xml(&self, w_prefix: &str, push: &mut impl FnMut(&str)) {
+        if !self.dirty {
+            push(&self.raw);
+            return;
         }
+        push(&self.open_tag);
+        if let Some(rpr) = &self.rpr_raw {
+            push(rpr);
+        }
+        let colon = if w_prefix.is_empty() { "" } else { ":" };
         for item in &self.items {
+            push("<");
+            push(w_prefix);
+            push(colon);
             match item {
                 RunItem::Text(text) => {
-                    out.push('<');
-                    out.push_str(&qualified(w_prefix, "t"));
-                    out.push_str(" xml:space=\"preserve\">");
-                    push_escaped_text(&mut out, text);
-                    out.push_str("</");
-                    out.push_str(&qualified(w_prefix, "t"));
-                    out.push('>');
+                    push("t xml:space=\"preserve\">");
+                    emit_escaped_text(text, push);
+                    push("</");
+                    push(w_prefix);
+                    push(colon);
+                    push("t>");
                 }
-                RunItem::Tab => {
-                    out.push('<');
-                    out.push_str(&qualified(w_prefix, "tab"));
-                    out.push_str("/>");
-                }
-                RunItem::Break => {
-                    out.push('<');
-                    out.push_str(&qualified(w_prefix, "br"));
-                    out.push_str("/>");
-                }
+                RunItem::Tab => push("tab/>"),
+                RunItem::Break => push("br/>"),
             }
         }
-        out.push_str("</");
-        out.push_str(&self.qname);
-        out.push('>');
-        out
+        push("</");
+        push(&self.qname);
+        push(">");
     }
 }
 
@@ -424,22 +424,21 @@ impl Paragraph {
         })
     }
 
-    pub(crate) fn render(&self, w_prefix: &str) -> String {
+    fn write_xml(&self, w_prefix: &str, push: &mut impl FnMut(&str)) {
         if !self.dirty {
-            return self.raw.clone();
+            push(&self.raw);
+            return;
         }
-        let mut out = String::new();
-        out.push_str(&self.open_tag);
+        push(&self.open_tag);
         if let Some(ppr) = &self.ppr_raw {
-            out.push_str(ppr);
+            push(ppr);
         }
         for run in &self.runs {
-            out.push_str(&run.render(w_prefix));
+            run.write_xml(w_prefix, push);
         }
-        out.push_str("</");
-        out.push_str(&self.qname);
-        out.push('>');
-        out
+        push("</");
+        push(&self.qname);
+        push(">");
     }
 }
 
@@ -606,17 +605,28 @@ impl EditableDocument {
         Ok(())
     }
 
-    pub(crate) fn render(&self) -> String {
-        let mut out = String::with_capacity(self.head.len() + self.tail.len() + 4096);
-        out.push_str(&self.head);
+    fn write_xml(&self, mut push: impl FnMut(&str)) {
+        push(&self.head);
         for (index, paragraph) in self.paragraphs.iter().enumerate() {
             if let Some(prefix) = self.prefixes.get(index) {
-                out.push_str(prefix);
+                push(prefix);
             }
-            out.push_str(&paragraph.render(&self.w_prefix));
+            paragraph.write_xml(&self.w_prefix, &mut push);
         }
-        out.push_str(&self.tail);
-        out
+        push(&self.tail);
+    }
+
+    pub(crate) fn render(&self, limit: usize) -> Result<String, SaveError> {
+        // A source prefix can be repeated for every edited tab or break.
+        // Count the exact expansion before allocating the output.
+        let mut bytes = 0usize;
+        self.write_xml(|s| bytes = bytes.saturating_add(s.len()));
+        if bytes > limit || bytes > isize::MAX as usize {
+            return Err(SaveError::DocumentTooLarge { bytes, limit });
+        }
+        let mut out = String::with_capacity(bytes);
+        self.write_xml(|s| out.push_str(s));
+        Ok(out)
     }
 }
 
@@ -687,14 +697,21 @@ fn is_valid_xml_char(character: char) -> bool {
 }
 
 pub(crate) fn push_escaped_text(out: &mut String, text: &str) {
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(character),
-        }
+    emit_escaped_text(text, &mut |s| out.push_str(s));
+}
+
+fn emit_escaped_text(text: &str, push: &mut impl FnMut(&str)) {
+    let mut start = 0;
+    for (index, ch) in text.match_indices(['&', '<', '>']) {
+        push(&text[start..index]);
+        push(match ch {
+            "&" => "&amp;",
+            "<" => "&lt;",
+            _ => "&gt;",
+        });
+        start = index + ch.len();
     }
+    push(&text[start..]);
 }
 
 /// Escape a value written inside a double-quoted XML attribute.
@@ -892,6 +909,38 @@ mod tests {
         OFFICE_DOCUMENT_REL, PACKAGE_RELS_NS, PACKAGE_RELS_PART, WML_NS,
     };
     use crate::{Document, RunDraft};
+
+    #[test]
+    fn expanded_prefix_is_counted_before_buffering_oversized_run_xml() {
+        let prefix = "p".repeat(4096);
+        let xml = format!(
+            "<{prefix}:document xmlns:{prefix}='{WML_NS}' xmlns:w='{WML_NS}'>\
+             <w:body><w:p></w:p></w:body></{prefix}:document>"
+        );
+        let mut doc = crate::wordml::parse_document_xml(&xml, Ok(super::Visibility::default()))
+            .expect("valid XML")
+            .editable
+            .expect("editable");
+        let count = 4096;
+        let draft = RunDraft::plain("\t\n".repeat(count));
+        doc.insert_run(0, 0, &draft).expect("insert run");
+        let limit = xml.len();
+        let bytes = limit
+            + format!("<{prefix}:r></{prefix}:r>").len()
+            + count * format!("<{prefix}:tab/><{prefix}:br/>").len();
+        doc.write_xml(|fragment| assert!(fragment.len() <= limit));
+        assert_eq!(
+            doc.render(limit),
+            Err(crate::SaveError::DocumentTooLarge { bytes, limit })
+        );
+        doc.set_paragraph_runs(0, &[RunDraft::plain("é<&>")])
+            .expect("retry");
+        let run = format!(
+            "<{prefix}:r><{prefix}:t xml:space=\"preserve\">é&lt;&amp;&gt;</{prefix}:t></{prefix}:r>"
+        );
+        let expected = xml.replace("</w:p>", &format!("{run}</w:p>"));
+        assert_eq!(doc.render(expected.len()), Ok(expected));
+    }
 
     #[test]
     fn keep_roundtrips_run_local_namespaces() -> Result<(), Box<dyn std::error::Error>> {

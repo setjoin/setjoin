@@ -1003,7 +1003,7 @@ mod tests {
         assert_eq!(doc.paragraphs[0].runs().len(), 5);
         assert_eq!(doc.paragraphs[0].text(), "ABCD");
         doc.delete_run(0, 0).expect("remove visible sibling");
-        let rendered = doc.render();
+        let rendered = doc.render(usize::MAX).expect("render");
         assert!(rendered.contains(&hidden));
         let reopened = parse_document_xml(&rendered, Ok(Visibility::default())).expect("reparse");
         assert_eq!(
