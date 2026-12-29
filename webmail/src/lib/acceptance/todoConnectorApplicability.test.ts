@@ -130,6 +130,10 @@ describe('Microsoft To Do connector applicability (#1059)', () => {
 			expect(evaluate(approved, { ...pull, source: other }).pull).toBe('unmapped');
 			const blank = { ...source, [key]: ' ' };
 			expect(evaluate(approved, { ...pull, source: blank }).pull).toBe('not-checked');
+			const localTasks = [local, { ...local, source: blank }];
+			expect(evaluate(approved, { ...pull, localTasks })).toMatchObject({
+				pull: 'not-checked', duplicateCount: null,
+			});
 		}
 	});
 

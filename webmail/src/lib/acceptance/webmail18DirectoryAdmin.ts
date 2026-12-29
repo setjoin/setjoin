@@ -199,7 +199,7 @@ const required = Object.freeze({
 
 function roleReview(operator: DirectoryOperator, change: Extract<DirectoryChange, { action: 'edit-role' }>) {
 	const { name, domain, proposedDomain, before, after } = change;
-	if (change.builtin || change.affectsActor || !name.trim() || domain === null || proposedDomain !== domain
+	if (change.builtin !== false || change.affectsActor !== false || !name.trim() || domain === null || proposedDomain !== domain
 		|| !after.length || hasMissingEntry(operator.domains) || new SvelteSet(after).size !== after.length) return null;
 	const grants = operator.domains.filter(d => inTenant(operator, d) && d.id === domain);
 	if (grants.length !== 1) return null;
@@ -233,7 +233,7 @@ function accountReview(operator: DirectoryOperator, change: AccountChange & Targ
 			const [row] = matches;
 			if (!row || matches.length !== 1) return null;
 			if (change.action === 'remove-alias') {
-				if (row.surface !== 'aliases' || row.primary || !row.address.trim()) return null;
+				if (row.surface !== 'aliases' || row.primary !== false || !row.address.trim()) return null;
 				return { name, email, aliasId: row.id, address: row.address, impact: 'stop-delivery-to-alias' };
 			}
 			if (row.surface !== 'app-passwords' || row.revokedAt !== null) return null;
@@ -259,7 +259,7 @@ function describeChange(operator: DirectoryOperator, change: DirectoryChange) {
 			return change.path.trim() && change.name.trim()
 				? { path: change.path, name: change.name.trim(), impact: 'rename-department' } : null;
 		case 'delete-peer':
-			return !change.enabled && change.domain.trim() ? { domain: change.domain, impact: 'remove-peer' } : null;
+			return change.enabled === false && change.domain.trim() ? { domain: change.domain, impact: 'remove-peer' } : null;
 		case 'revoke-invite':
 			return change.pending && change.recipient.trim() && validRef(change.inviteId)
 				? { recipient: change.recipient, inviteId: change.inviteId, impact: 'invalidate-invite' } : null;
@@ -297,7 +297,7 @@ export function reviewDirectoryChange(operator: DirectoryOperator, change: Direc
 				next: job.state === 'running' || job.state === 'status-unknown' ? 'read-status' : 'review-result'
 			} as const);
 		}
-		if (change.dirty) return Object.freeze({ state: 'preview-stale', next: 'save-and-preview' } as const);
+		if (change.dirty !== false) return Object.freeze({ state: 'preview-stale', next: 'save-and-preview' } as const);
 	}
 	const details = describeChange(operator, change);
 	if (!details) return Object.freeze({ state: 'blocked' } as const);
@@ -321,7 +321,7 @@ export function assessPolicyPreview(
 		|| !inTenant(operator, policy) || !inTenant(operator, sample) || !validId(sample.mailboxId)) {
 		return Object.freeze({ state: 'denied' } as const);
 	}
-	if (policy.dirty || !sameIdentity(operator, preview) || preview.id !== policy.id
+	if (policy.dirty !== false || !sameIdentity(operator, preview) || preview.id !== policy.id
 		|| preview.userId !== sample.id || preview.mailboxId !== sample.mailboxId
 		|| !policy.updatedAt.trim() || preview.updatedAt !== policy.updatedAt
 		|| preview.template !== policy.template || preview.conditions !== policy.conditions

@@ -209,7 +209,7 @@ export function activateOffice(target: Activation, decision: Decision, nowMs: nu
 	const enabled = receipt !== null && reloaded !== null && receipt.providerId === target.providerId &&
 		Number.isSafeInteger(receipt.generation) && receipt.generation === target.generation + 1 &&
 		receipt.qualificationId === target.qualificationId &&
-		receipt.scope.type === target.scope && Object.keys(receipt.scope).length === 1 &&
+		receipt.scope?.type === target.scope && Object.keys(receipt.scope).length === 1 &&
 		receipt.routeState === 'active_for_scope' && reloaded.routeState === receipt.routeState &&
 		reloaded.providerId === target.providerId && reloaded.generation === receipt.generation &&
 		reloaded.configSha256 === target.configSha256;
@@ -269,7 +269,8 @@ function subscription({ id, url, eventTypes, isActive }: Subscription) {
 export function subscriptions(result: ReadResult<Subscription>): Hooks {
 	const rows = typeof result === 'string' ? [] : result;
 	const valid = !hasMissingEntry(rows) && rows.every(row => Number.isSafeInteger(row.id) && row.id > 0 &&
-		fixtureUrl(row.url) && unique(row.eventTypes)) && new SvelteSet(rows.map(row => row.id)).size === rows.length;
+		typeof row.isActive === 'boolean' && fixtureUrl(row.url) && unique(row.eventTypes)) &&
+		new SvelteSet(rows.map(row => row.id)).size === rows.length;
 	const status: Hooks['status'] = typeof result === 'string' ? result
 		: !valid ? 'failed' : rows.length ? 'ready' : 'empty';
 	return Object.freeze({ status, rows: Object.freeze(valid ? rows.map(subscription) : []), log: null, review: null,
@@ -344,7 +345,7 @@ export function settleWebhook(state: Hooks, request: Request, receipt: HookRecei
 	if (!Number.isSafeInteger(id) || id < 1 || state.rows.some(row => row.id === id) ||
 		url !== review.url || !['self', 'organization'].includes(receipt.scope)) return failed;
 	const created = Object.freeze({ id, url, scope: receipt.scope });
-	if (!reloaded || reloaded.id !== id || reloaded.url !== url ||
+	if (!reloaded || reloaded.id !== id || reloaded.url !== url || typeof reloaded.isActive !== 'boolean' ||
 		reloaded.eventTypes.length !== review.eventTypes.length ||
 		!review.eventTypes.every(event => reloaded.eventTypes.includes(event))) {
 		return Object.freeze({ ...done, created, result: 'unconfirmed', oneTimeSecret });

@@ -184,6 +184,7 @@ export function reviewGrant(
 	preset: DrivePreset, scope: 'self' | 'subtree',
 ) {
 	if (view.data?.kind !== 'access' || picker.search?.target !== view.target || !picker.candidates.includes(subject) ||
+		picker.candidates.some(row => row !== subject && row.kind === subject.kind && row.id === subject.id) ||
 		(scope === 'subtree' && view.data.access.nodeKind === 'file') ||
 		!subject.id.trim() || !view.data.access.presets.includes(preset) || !nodeAccessDrawer(view)?.canManage) return null;
 	return Object.freeze({
@@ -263,7 +264,8 @@ export function shareRecipients(view: DriveView, current: ShareSnapshot, expecte
 
 export function selectAuditMember(view: DriveView, selected: Person) {
 	if (view.status !== 'ready' || view.data.kind !== 'members' || !selected.email.trim() || !Number.isSafeInteger(selected.id) ||
-		selected.id <= 0 || !view.data.rows.includes(selected)) return null;
+		selected.id <= 0 || !view.data.rows.includes(selected) ||
+		view.data.rows.some(row => row !== selected && row.id === selected.id)) return null;
 	return startDriveRead({
 		kind: 'audit', accountId: view.target.accountId, userId: selected.id, email: selected.email,
 	});
@@ -315,7 +317,7 @@ type Dialog = Readonly<{
 
 /** permitted includes the existing action-specific capability and retention decision. */
 export function reviewOperation(view: DriveView, operation: Operation, permitted: boolean): Dialog | null {
-	if (!permitted || view.status !== 'ready') return null;
+	if (permitted !== true || view.status !== 'ready') return null;
 	const { action } = operation;
 	if ('item' in operation && 'name' in operation) return null;
 	const item = 'item' in operation ? operation.item : null;
@@ -326,7 +328,8 @@ export function reviewOperation(view: DriveView, operation: Operation, permitted
 	} else if (item) {
 		if (view.data.kind !== 'folder' && view.data.kind !== 'trash') return null;
 		if ((action === 'trash') !== (view.data.kind === 'folder') ||
-			!view.data.rows.includes(item) || !item.nodeId.trim()) return null;
+			!view.data.rows.includes(item) || !item.nodeId.trim() ||
+			view.data.rows.some(row => row !== item && row.nodeId === item.nodeId)) return null;
 	} else if (view.data.kind !== 'folder' || !view.data.writable) return null;
 	return Object.freeze({
 		target: view.target, action, name, nodeId: item?.nodeId ?? null,
@@ -336,7 +339,7 @@ export function reviewOperation(view: DriveView, operation: Operation, permitted
 }
 
 export function submitOperation(view: DriveView, dialog: Dialog, decision: 'confirm' | 'cancel'): Dialog | null {
-	if (view.status !== 'ready' || dialog.target !== view.target || decision === 'cancel' ||
+	if (view.status !== 'ready' || dialog.target !== view.target || decision !== 'confirm' ||
 		(dialog.status !== 'review' && dialog.status !== 'failed')) return null;
 	return Object.freeze({ ...dialog, status: 'pending', error: null });
 }

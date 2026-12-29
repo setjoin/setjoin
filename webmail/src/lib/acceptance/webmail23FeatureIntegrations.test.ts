@@ -215,6 +215,7 @@ describe('W23 T63 Office setup and activation', () => {
 			expect(activateOffice(target, decision, now, receipt, active)).toBeNull();
 		}
 		for (const response of [null, { ...receipt, scope: { type: 'self' } },
+			{ ...receipt, scope: undefined as unknown as typeof receipt.scope },
 			{ ...receipt, qualificationId: 'q2' }, { ...receipt, generation: 1 }]) {
 			expect(required(activateOffice(target, manager, now, response, active)).enabled).toBe(false);
 		}
@@ -292,6 +293,13 @@ describe('W23 T66 synthetic webhook operations', () => {
 		const request = required(busy.pending);
 		for (const reloaded of [null, b, { ...newRow, eventTypes: ['mail.sent'] }]) {
 			expect(settleWebhook(busy, request, { ...receipt, reloaded }).result).toBe('unconfirmed');
+		}
+		for (const value of [undefined, 'false']) {
+			const reloaded = { ...newRow, isActive: value as unknown as boolean };
+			expect(subscriptions([reloaded])).toMatchObject({ status: 'failed', rows: [] });
+			const result = settleWebhook(busy, request, { ...receipt, reloaded });
+			expect(result.result).toBe('unconfirmed');
+			expect(result.rows).toBe(list.rows);
 		}
 		expect(settleWebhook(busy, request, {
 			...receipt, reloaded: { ...newRow, isActive: false }
