@@ -80,6 +80,7 @@ describe('FiscalPeriods', () => {
 		{ cause: 'foreign membership', patch: { membership: { ...membership, companyId: 'company-b' } } },
 		{ cause: 'stale actor membership', patch: { actorId: 'other' } },
 		{ cause: 'blank actor', patch: { actorId: '' } },
+		{ cause: 'invisible actor', patch: { actorId: '\u200b', membership: { ...membership, actorId: '\u200b' } } },
 		{ cause: 'revocation', patch: { membership: { ...membership, revoked: true } } },
 		{ cause: 'unscoped period', patch: { period: { ...closed, companyId: '' } } },
 		{ cause: 'foreign quotes', patch: { fx: { ...fx, companyId: 'company-b', maxAgeMs: 0 } } }

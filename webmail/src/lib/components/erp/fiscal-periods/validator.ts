@@ -81,8 +81,12 @@ export function utcInstant(value: string): number {
 	return Date.parse(value);
 }
 
+function hasText(value?: string): value is string {
+	return typeof value === 'string' && /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(value);
+}
+
 function validId(value?: string): value is string {
-	return typeof value === 'string' && value.length > 0 && value.trim() === value;
+	return hasText(value) && value.trim() === value;
 }
 
 /** Check scope before exposing any period or rate diagnostics. */
@@ -95,7 +99,7 @@ export function canAccessPeriod(scope?: CompanyScope, period?: FiscalPeriod, fx?
 }
 
 export function validPeriod(period?: FiscalPeriod): period is FiscalPeriod {
-	return !!period && validId(period.companyId) && typeof period.id === 'string' && !!period.id.trim() &&
+	return !!period && validId(period.companyId) && hasText(period.id) &&
 		['open', 'closing', 'closed'].includes(period.state) && utcDay(period.start) <= utcDay(period.end);
 }
 
@@ -186,7 +190,7 @@ export function validateTransition(change: Omit<Transition, 'at'>): Issue | null
 	if (nextState[period.state] !== to) return { code: 'invalidTransition' };
 	if (to === 'open') {
 		if (change.canReopen !== true) return { code: 'reopenDenied' };
-		if (typeof change.reason !== 'string' || !/[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(change.reason)) {
+		if (!hasText(change.reason)) {
 			return { code: 'reasonRequired' };
 		}
 	}
