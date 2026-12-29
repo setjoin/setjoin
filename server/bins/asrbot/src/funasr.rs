@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 pub const FINAL_DRAIN_GRACE: Duration = Duration::from_secs(5);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One recognition update. `degraded` is a synthetic marker (no text) emitted
 /// when the connection to the runtime drops.
@@ -147,7 +148,10 @@ pub(crate) async fn dial(url: &str) -> Result<Socket, wsdial::DialError> {
 impl Run {
     async fn run(&self, mut send_rx: mpsc::Receiver<Vec<u8>>) {
         loop {
-            match dial(&self.url).await {
+            let attempt = tokio::time::timeout(DIAL_TIMEOUT, dial(&self.url))
+                .await
+                .unwrap_or_else(|_| Err(wsdial::DialError("handshake timed out".into())));
+            match attempt {
                 Err(err) => {
                     log::warn(
                         "funasr dial failed",
@@ -343,6 +347,33 @@ impl StreamCloser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_handshake_degrades_and_retries_after_backoff() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(&format!("ws://{}", listener.local_addr().unwrap()));
+        let cancel = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        let mut stream = client.stream(cancel.clone(), 16000, "track");
+        let (_stalled, _) = tokio::time::timeout(DIAL_TIMEOUT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let marker = tokio::time::timeout(DIAL_TIMEOUT + RECONNECT_BACKOFF, stream.results.recv())
+            .await
+            .expect("stalled dial must degrade")
+            .unwrap();
+        assert!(marker.degraded);
+        let (_retry, _) = tokio::time::timeout(DIAL_TIMEOUT, listener.accept())
+            .await
+            .expect("stalled dial must retry")
+            .unwrap();
+        assert!(started.elapsed() >= DIAL_TIMEOUT + RECONNECT_BACKOFF);
+        cancel.cancel();
+        assert!(stream.results.recv().await.is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn close_wins_over_ready_retry_and_unblocked_degraded_marker() {

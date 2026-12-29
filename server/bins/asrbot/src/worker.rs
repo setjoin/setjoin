@@ -20,6 +20,7 @@ pub const VAD_THRESHOLD: f64 = 500.0;
 pub const VAD_HANGOVER_FRAMES: i64 = 25;
 /// How long a released slot waits for its result channel before moving on.
 pub const RESULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PCM_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HB_INTERVAL: Duration = Duration::from_secs(5);
 /// Exactly `{"t":"cc","hb":true}`: a reset-only keepalive, never a transcript line.
 pub const HB_FRAME_PAYLOAD: &[u8] = br#"{"t":"cc","hb":true}"#;
@@ -233,7 +234,12 @@ impl TrackWorker {
                 _ => {}
             }
             if let Some(slot) = &self.slot {
-                slot.sender.send(opus::pcm16le(&pcm)).await;
+                // A retrying recognizer may never consume another frame. Keep
+                // the worker able to observe silence and track termination.
+                let send = slot.sender.send(opus::pcm16le(&pcm));
+                if tokio::time::timeout(PCM_SEND_TIMEOUT, send).await.is_err() {
+                    self.release_slot().await;
+                }
             }
         }
         self.release_slot().await;

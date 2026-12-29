@@ -279,6 +279,31 @@ async fn speech_restart_drains_finals_and_publish_failure_is_non_terminal() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn full_pcm_queue_during_retries_cannot_strand_an_ended_track() {
+    let arbiter = FakeArbiter::new(&[true; 33]);
+    let (publish, frames) = collector();
+    let worker = TrackWorker::new(
+        "room",
+        "alice",
+        Box::new(FakeDecoder {
+            failed_payload: "",
+            decoded: Arc::default(),
+        }),
+        arbiter.clone(),
+        Arc::new(crate::funasr::Client::new("invalid")),
+        publish,
+    );
+    let cancel = CancellationToken::new();
+    let run = worker.run(cancel.clone(), reader("track", &["speech"; 33]));
+    tokio::time::timeout(PCM_SEND_TIMEOUT + RESULT_DRAIN_TIMEOUT, run)
+        .await
+        .expect("the 33rd frame must not block track cleanup");
+    assert!(!cancel.is_cancelled());
+    assert_eq!(*arbiter.removed.lock().unwrap(), vec!["track".to_owned()]);
+    assert!(frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn timed_out_final_cannot_publish_after_the_next_partial() {
     let recognizer = FakeRecognizer::new(vec![vec![res("old", true)], vec![res("new", false)]]);
     let (collect, frames) = collector();

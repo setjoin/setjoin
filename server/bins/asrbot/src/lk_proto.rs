@@ -311,11 +311,12 @@ fn de_enum<'de, D: Deserializer<'de>>(d: D, map: fn(&str) -> i32) -> Result<i32,
 }
 
 fn de_signal_target<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
-    de_enum(d, |s| match s {
-        "PUBLISHER" => SignalTarget::Publisher as i32,
-        "SUBSCRIBER" => SignalTarget::Subscriber as i32,
-        _ => 0,
-    })
+    match EnumWire::deserialize(d)? {
+        EnumWire::Int(n) => Ok(n),
+        EnumWire::Str("PUBLISHER") => Ok(SignalTarget::Publisher as i32),
+        EnumWire::Str("SUBSCRIBER") => Ok(SignalTarget::Subscriber as i32),
+        EnumWire::Str(_) => Err(serde::de::Error::custom("unknown signal target")),
+    }
 }
 
 fn de_participant_state<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {

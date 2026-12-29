@@ -538,6 +538,8 @@ impl Participants {
     }
 }
 
+const MAX_PENDING_CANDIDATES: usize = 256;
+
 /// Pending remote candidates per peer connection until its remote description exists.
 #[derive(Default)]
 struct Pending {
@@ -545,6 +547,32 @@ struct Pending {
     subscriber: Vec<RTCIceCandidateInit>,
     publisher_ready: bool,
     subscriber_ready: bool,
+}
+
+impl Pending {
+    fn route(
+        &mut self,
+        trickle: lk::TrickleRequest,
+    ) -> Result<Option<(lk::SignalTarget, RTCIceCandidateInit)>, LkError> {
+        let Ok(target) = lk::SignalTarget::try_from(trickle.target) else {
+            return Ok(None);
+        };
+        let Ok(init) = serde_json::from_str(&trickle.candidate_init) else {
+            return Ok(None);
+        };
+        let (ready, queue) = match target {
+            lk::SignalTarget::Publisher => (self.publisher_ready, &mut self.publisher),
+            lk::SignalTarget::Subscriber => (self.subscriber_ready, &mut self.subscriber),
+        };
+        if ready {
+            return Ok(Some((target, init)));
+        }
+        if queue.len() >= MAX_PENDING_CANDIDATES {
+            return Err(LkError("too many pending ICE candidates".into()));
+        }
+        queue.push(init);
+        Ok(None)
+    }
 }
 
 async fn run_loop(
@@ -657,22 +685,19 @@ async fn handle_signal(
                 }
             }
         }
-        Some(Resp::Trickle(t)) => {
-            let Ok(init) = serde_json::from_str::<RTCIceCandidateInit>(&t.candidate_init) else {
-                return false;
-            };
-            if t.target == lk::SignalTarget::Publisher as i32 {
-                if pending.publisher_ready {
-                    let _ = inner.publisher.add_ice_candidate(init).await;
-                } else {
-                    pending.publisher.push(init);
-                }
-            } else if pending.subscriber_ready {
-                let _ = inner.subscriber.add_ice_candidate(init).await;
-            } else {
-                pending.subscriber.push(init);
+        Some(Resp::Trickle(t)) => match pending.route(t) {
+            Ok(Some((lk::SignalTarget::Publisher, init))) => {
+                let _ = inner.publisher.add_ice_candidate(init).await;
             }
-        }
+            Ok(Some((lk::SignalTarget::Subscriber, init))) => {
+                let _ = inner.subscriber.add_ice_candidate(init).await;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn(&e.0, &[]);
+                return true;
+            }
+        },
         Some(Resp::Update(update)) => {
             for p in &update.participants {
                 participants.update(p);
@@ -819,6 +844,34 @@ async fn validate(room_url: &str, token: &str) -> Result<(), LkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_candidates_are_bounded_per_peer_and_reject_unknown_targets() {
+        let mut pending = Pending::default();
+        let candidate = |target| lk::TrickleRequest {
+            target,
+            candidate_init: r#"{"candidate":"candidate:1"}"#.into(),
+            ..Default::default()
+        };
+        assert!(serde_json::from_str::<lk::TrickleRequest>(r#"{"target":"OTHER"}"#).is_err());
+        assert!(pending.route(candidate(2)).unwrap().is_none());
+        assert!(pending.publisher.is_empty() && pending.subscriber.is_empty());
+        for target in [lk::SignalTarget::Publisher, lk::SignalTarget::Subscriber] {
+            for _ in 0..MAX_PENDING_CANDIDATES {
+                assert!(pending.route(candidate(target as i32)).unwrap().is_none());
+            }
+            assert!(pending.route(candidate(target as i32)).is_err());
+        }
+        assert_eq!(pending.publisher.len(), MAX_PENDING_CANDIDATES);
+        assert_eq!(pending.subscriber.len(), MAX_PENDING_CANDIDATES);
+        pending.publisher.clear();
+        pending.publisher_ready = true;
+        assert!(matches!(
+            pending.route(candidate(0)),
+            Ok(Some((lk::SignalTarget::Publisher, _)))
+        ));
+        assert!(pending.publisher.is_empty());
+    }
 
     #[tokio::test]
     async fn dropping_a_track_reader_stops_an_idle_pump_even_with_a_full_queue() {
