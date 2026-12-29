@@ -85,10 +85,15 @@ pub struct AuthorizedSession<'a> {
 
 impl AuthorizedSession<'_> {
     pub fn guard(&self) -> Result<&GuardCore, SessionError> {
-        self.session.guard.as_deref().ok_or(SessionError::Locked)
+        self.session
+            .guard
+            .as_deref()
+            .filter(|guard| !guard.is_wiped())
+            .ok_or(SessionError::Locked)
     }
 
     pub fn offline(&mut self) -> Result<&OfflineCore, SessionError> {
+        self.guard()?;
         self.session.cached_offline().map(|core| core.as_ref())
     }
 }
