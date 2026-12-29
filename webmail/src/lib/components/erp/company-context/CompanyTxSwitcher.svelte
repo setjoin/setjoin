@@ -53,7 +53,7 @@
 		if (new SvelteSet(names).size < names.length) return true;
 		// Tabs and line breaks can render as spaces even though the key strips them.
 		const spacedNames = companies.map(({ companyName }) =>
-			companyNameKey(companyName.replace(/[\p{White_Space}\u2800]/gu, ' '))
+			companyNameKey(companyName.replace(/[\p{White_Space}\u115F\u1160\u2800\u3164\uFFA0]/gu, ' '))
 		);
 		return new SvelteSet(spacedNames).size < spacedNames.length;
 	});
