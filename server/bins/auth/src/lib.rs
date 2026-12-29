@@ -458,6 +458,7 @@ impl AuthServer {
         if config.secret.is_empty() || config.issuer.is_empty() {
             return Err("JWT secret and issuer required".into());
         }
+        config.session_times()?;
         let app_pool = if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty()
         {
             app_pool.with_audit_keys(
@@ -866,11 +867,11 @@ impl AuthServer {
             | "/.well-known/oauth-authorization-server"
             | "/health"
             | "/ready"
-            | "/auth/password-policy"
             | "/auth/me"
             | "/auth/session/token"
             | "/auth/identity-links"
             | "/terms/pending" => Some("GET, HEAD"),
+            "/auth/password-policy" => Some("GET"),
             "/auth/login"
             | "/auth/refresh"
             | "/auth/logout"
@@ -1316,7 +1317,11 @@ impl AuthServer {
                     ),
                     None => Self::failure(503, "signing keys unavailable", &path),
                 },
-                "/auth/password-policy" if head => Self::failure(405, "Method not allowed", &path),
+                "/auth/password-policy" if head => {
+                    let mut reply = Self::failure(405, "Method not allowed", &path);
+                    set_header(reply.headers_mut(), "allow", "GET");
+                    reply
+                }
                 "/auth/password-policy" => {
                     match setjoin_identity::password_policy(&self.auth_db).await {
                         Ok(p) => {
@@ -1546,15 +1551,14 @@ impl AuthServer {
                     }
                 }
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let Ok((now, access_exp, refresh_exp)) = self.config.session_times() else {
+                return Self::failure(500, "token issue failed", &path);
+            };
             let family = context["family"]
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let mut claims = json!({"uid":session.user(),"email":context["email"],"typ":"refresh","fam":family,"iss":self.config.issuer,"sub":session.user().to_string(),"aud":["mailserver-gateway"],"nbf":now,"iat":now,"exp":now+self.config.refresh_seconds});
+            let mut claims = json!({"uid":session.user(),"email":context["email"],"typ":"refresh","fam":family,"iss":self.config.issuer,"sub":session.user().to_string(),"aud":["mailserver-gateway"],"nbf":now,"iat":now,"exp":refresh_exp});
             for key in ["cnf", "device", "sif", "auth_time"] {
                 if let Some(value) = session.claims().get(key).filter(|v| !v.is_null()) {
                     claims[key] = value.clone();
@@ -1574,7 +1578,7 @@ impl AuthServer {
             let new_hash = Sha256::digest(refresh.as_bytes()).to_vec();
             claims["jti"] = json!(Self::access_jti(&new_hash));
             claims["typ"] = json!("access");
-            claims["exp"] = json!(now + self.config.access_seconds);
+            claims["exp"] = json!(access_exp);
             if context["admin"] == true {
                 claims["admin"] = json!(true);
             }
@@ -1818,6 +1822,13 @@ impl AuthServer {
             || req.client_id.is_empty()
             || req.resource.is_empty()
             || req.scopes.is_empty()
+            // Each element must survive joining as one RFC 6749 §3.3 scope-token.
+            || req.scopes.iter().any(|scope| {
+                scope.is_empty()
+                    || scope
+                        .bytes()
+                        .any(|b| !b.is_ascii_graphic() || matches!(b, b'"' | b'\\'))
+            })
             || req.jti.is_empty()
         {
             return Err(AuthAuthorityError::Unauthorized(
@@ -2077,10 +2088,9 @@ impl AuthServer {
             Ok(id) => id,
             Err(reply) => return reply,
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let Ok((now, _, _)) = self.config.session_times() else {
+            return Self::failure(500, "token issue failed", &path);
+        };
         if proof.force_change {
             let claims = login::claims(
                 &proof,

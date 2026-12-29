@@ -364,6 +364,23 @@ async fn malformed_provider_requests_preserve_grants_and_tokens() -> Result<(), 
     let result = async {
         let session = grants::session(&env,false).await?;
         let form = ("content-type","application/x-www-form-urlencoded");
+        for path in ["/oauth/token", "/oauth/introspect", "/revoke"] {
+            for method in ["GET", "HEAD", "PUT", "PATCH"] {
+                let target = format!("{path}?field=%GG");
+                let reply = request(env.auth.addr, method, &target, String::new(), &[form]).await?;
+                let mut expected = plain(405, "Method Not Allowed");
+                expected.1["allow"] = json!("POST");
+                if path == "/oauth/token" {
+                    expected.1["cache-control"] = json!("no-store");
+                    expected.1["pragma"] = json!("no-cache");
+                }
+                if method == "HEAD" {
+                    expected.1["content-length"] = json!("19");
+                    expected.2 = json!("");
+                }
+                factors::verify(path, reply, expected)?;
+            }
+        }
         for (path, expected) in [
             ("/userinfo", plain(401,"access token missing")),
             ("/oauth/introspect", plain(401,"ErrorType=invalid_request Description=cannot parse form Parent=invalid request body")),

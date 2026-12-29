@@ -9,13 +9,15 @@ impl AuthServer {
         allow_json: bool,
     ) -> Result<(ClientProof, String), Response<Body>> {
         let path = req.uri().path().to_owned();
-        let ctype = req
+        let media_type = req
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
             .unwrap_or("")
-            .to_owned();
-        let json = allow_json && ctype.starts_with("application/json");
+            .trim();
+        let json = allow_json && media_type.eq_ignore_ascii_case("application/json");
+        let form = media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded");
         let header = req
             .headers()
             .get("authorization")
@@ -65,13 +67,7 @@ impl AuthServer {
         }
         issuance::form(query.as_bytes())
             .map_err(|_| Self::failure(400, "invalid request body", &path))?;
-        let fields = if ctype
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        {
+        let fields = if form {
             issuance::form(&raw).map_err(|_| Self::failure(400, "invalid request body", &path))?
         } else {
             Default::default()
@@ -317,6 +313,20 @@ impl AuthServer {
     }
 
     pub(super) async fn agent_token_mint(&self, req: Request<Body>) -> Response<Body> {
+        use setjoin_http_wire::input::{parse_json, Object};
+
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Mint {
+            user_id: Option<i64>,
+            email: String,
+            grant_id: String,
+            client_id: String,
+            resource: String,
+            scopes: Vec<String>,
+            jti: String,
+        }
+
         let path = req.uri().path().to_owned();
         if let Err(r) = self.internal(req.headers()) {
             return r;
@@ -325,36 +335,20 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid agent token mint body", &path),
         };
-        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+        let Ok(Object(input)) = parse_json::<Object<Mint>>(&raw) else {
             return Self::failure(400, "invalid json body", &path);
         };
-        let Some(user_id) = v.get("user_id").and_then(Value::as_i64) else {
+        let Some(user_id) = input.user_id else {
             return Self::failure(400, "user_id is required", &path);
         };
-        let str_field = |k: &str| {
-            v.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let scopes: Vec<String> = v
-            .get("scopes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
         let mint_req = setjoin_authz::auth_authority::AgentTokenMintRequest {
             user_id,
-            email: str_field("email"),
-            grant_id: str_field("grant_id"),
-            client_id: str_field("client_id"),
-            resource: str_field("resource"),
-            scopes,
-            jti: str_field("jti"),
+            email: input.email,
+            grant_id: input.grant_id,
+            client_id: input.client_id,
+            resource: input.resource,
+            scopes: input.scopes,
+            jti: input.jti,
         };
         match self.mint_agent_access_token(&mint_req) {
             Ok(resp) => Self::wire_json(
@@ -774,6 +768,32 @@ mod tests {
         let server = AuthServer::new(pool);
         *server.internal_key.write().unwrap() = key.to_owned();
         server
+    }
+
+    #[tokio::test]
+    async fn introspection_matches_the_complete_json_media_type() {
+        let key = uuid::Uuid::new_v4().to_string();
+        let server = server_with_internal_key(&key);
+        let request = |media_type: &str| {
+            Request::post("/auth/introspect")
+                .header("content-type", media_type)
+                .header("authorization", format!("Bearer {key}"))
+                .body(body(r#"{"token":"sample"}"#))
+                .unwrap()
+        };
+        let (_, token) = server
+            .token_request(request("Application/JSON \t; charset=utf-8"), true)
+            .await
+            .unwrap();
+        assert_eq!(token, "sample");
+        for media_type in ["application/jsonp", "application/json-patch+json"] {
+            let error = server
+                .token_request(request(media_type), true)
+                .await
+                .err()
+                .expect("different media type must not select JSON decoding");
+            assert_eq!(error.status(), 400);
+        }
     }
 
     #[tokio::test]

@@ -6,9 +6,9 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
+use setjoin_conformance::check;
 use setjoin_conformance::{fixture, harness::Db};
 use sha2::{Digest, Sha256};
-use setjoin_conformance::check;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 async fn check_unmatched_handoff() -> Result<(), Error> {
     let db = Db::for_case("IDLOGIN1-handoff").unwrap();
@@ -40,9 +40,8 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
             "../../../tests/conformance/identity-login/keys.json"
         ))?;
         let mut cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        cfg.signing_alg="ES256".into();
-        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)
-            .map_err(|e| e.0)?;
+        cfg.signing_alg = "ES256".into();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
             .with_threat_gate(db.worker_dsn())
@@ -56,7 +55,7 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                     .body(body(ca_raw))?,
             )
             .await;
-        verify_login(ca_resp,&c,&a,&email,None).await?;
+        verify_login(ca_resp, &c, &a, &email, None).await?;
         // Unmatched routes and method errors carry different Allow headers.
         for (method, target, want_status, want_allow, want_body) in [
             (
@@ -82,6 +81,20 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                 "Method Not Allowed\n",
             ),
             ("HEAD", "/auth/login", 405, Some("POST"), ""),
+            (
+                "POST",
+                "/auth/password-policy",
+                405,
+                Some("GET"),
+                "Method Not Allowed\n",
+            ),
+            (
+                "POST",
+                "/device/policy",
+                405,
+                Some("GET"),
+                "Method Not Allowed\n",
+            ),
             (
                 "POST",
                 "/health",
@@ -117,7 +130,13 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                 None,
                 "404 page not found\n",
             ),
-            ("GET", "/auth/agent/token", 404, None, "404 page not found\n"),
+            (
+                "GET",
+                "/auth/agent/token",
+                404,
+                None,
+                "404 page not found\n",
+            ),
             ("HEAD", "/admin/reload", 404, None, ""),
             (
                 "POST",
@@ -191,8 +210,8 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
 
         let mut internal_cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
         internal_cfg.internal_api_key = "handoff-internal-key".into();
-        let exec2 = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)
-            .map_err(|e| e.0)?;
+        let authorization = format!("Bearer {}", internal_cfg.internal_api_key);
+        let exec2 = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
         let internal_server = AuthServer::load(exec2, internal_cfg)
             .await?
             .with_threat_gate(db.worker_dsn())
@@ -231,6 +250,7 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                 .await;
             assert_eq!(reply.status().as_u16(), expected);
         }
+        check_agent_mint(&internal_server, &authorization, a.user, &email).await?;
         drop(internal_server);
         Ok::<_, Error>(())
     }
@@ -247,32 +267,123 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
     c.execute("INSERT INTO feature_toggles SELECT * FROM jsonb_populate_recordset(NULL::feature_toggles,$1::text::jsonb)",&[&flags]).await?;
     result
 }
-async fn verify_login(response:Response<setjoin_auth::Body>, c:&tokio_postgres::Client, account:&fixture::Account, email:&str, jkt:Option<&str>)->Result<(),Error>{
-    if response.status()!=200{return Err(format!("login status {}",response.status()).into())}
-    check::header(response.headers(),"content-type",Some("application/json"))?;
-    let (head,body)=response.into_parts();
-    let doc:Value=serde_json::from_slice(&body.collect().await?.to_bytes())?;
-    let access=doc["access_token"].as_str().ok_or("missing access token")?;
-    let refresh=doc["refresh_token"].as_str().ok_or("missing refresh token")?;
-    check::same("login body",&json!({"access_token":access,"refresh_token":refresh,"expires_in":3600}),&doc)?;
-    check::header(&head.headers,"set-cookie",Some(&format!("access_token={access}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict")))?;
-    let now=jiff::Timestamp::now().as_second();
-    let keys=common::fixture_keyset();
-    let mut family=None;
-    for (kind,token,seconds) in [("access",access,3600),("refresh",refresh,2_592_000)]{
-        let claims=Value::Object(keys.validate(token,"mailserver",now as f64).ok_or("invalid signature or issuer")?);
-        if claims["uid"]!=account.user || claims["typ"]!=kind || claims["email"]!=email
-            || claims["exp"]!=claims["iat"].as_i64().ok_or("missing issuance time")?+seconds
-            || claims.get("cnf").cloned()!=jkt.map(|value|json!({"jkt":value})){
+
+async fn check_agent_mint(
+    server: &AuthServer,
+    authorization: &str,
+    user: i64,
+    email: &str,
+) -> Result<(), Error> {
+    let input = json!({
+        "user_id": user, "email": email, "grant_id": "grant", "client_id": "client",
+        "resource": "mailserver-gateway", "jti": "request",
+        "scopes": ["mail:read", "mail:send"]
+    });
+    let request = |raw: String| {
+        Request::post("/auth/agent/token")
+            .header("authorization", authorization)
+            .header("content-type", "application/json")
+            .body(body(raw))
+    };
+    let reply = server.handle(request(input.to_string())?).await;
+    assert_eq!(reply.status(), 200);
+    let doc: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+    let token = doc["access_token"].as_str().ok_or("missing agent token")?;
+    let claims = common::fixture_keyset()
+        .validate(
+            token,
+            "mailserver",
+            jiff::Timestamp::now().as_second() as f64,
+        )
+        .ok_or("invalid agent signature or issuer")?;
+    assert_eq!(claims["uid"], user);
+    assert_eq!(claims["typ"], "agent_access");
+    assert_eq!(claims["aud"], json!(["mailserver-gateway"]));
+    assert_eq!(claims["scope"], "mail:read mail:send");
+
+    let mut invalid = vec![input.to_string().replacen('{', r#"{"user\u005fid":0,"#, 1)];
+    for scope in [
+        json!(1),
+        json!(""),
+        json!("mail:read mail:send"),
+        json!("a\"b"),
+        json!("a\\b"),
+    ] {
+        let mut bad = input.clone();
+        bad["scopes"][1] = scope;
+        invalid.push(bad.to_string());
+    }
+    for raw in invalid {
+        let reply = server.handle(request(raw)?).await;
+        assert_eq!(reply.status(), 400);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        let doc: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+        assert!(doc.get("access_token").is_none());
+    }
+    Ok(())
+}
+
+async fn verify_login(
+    response: Response<setjoin_auth::Body>,
+    c: &tokio_postgres::Client,
+    account: &fixture::Account,
+    email: &str,
+    jkt: Option<&str>,
+) -> Result<(), Error> {
+    if response.status() != 200 {
+        return Err(format!("login status {}", response.status()).into());
+    }
+    check::header(response.headers(), "content-type", Some("application/json"))?;
+    let (head, body) = response.into_parts();
+    let doc: Value = serde_json::from_slice(&body.collect().await?.to_bytes())?;
+    let access = doc["access_token"].as_str().ok_or("missing access token")?;
+    let refresh = doc["refresh_token"]
+        .as_str()
+        .ok_or("missing refresh token")?;
+    check::same(
+        "login body",
+        &json!({"access_token":access,"refresh_token":refresh,"expires_in":3600}),
+        &doc,
+    )?;
+    check::header(
+        &head.headers,
+        "set-cookie",
+        Some(&format!(
+            "access_token={access}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict"
+        )),
+    )?;
+    let now = jiff::Timestamp::now().as_second();
+    let keys = common::fixture_keyset();
+    let mut family = None;
+    for (kind, token, seconds) in [("access", access, 3600), ("refresh", refresh, 2_592_000)] {
+        let claims = Value::Object(
+            keys.validate(token, "mailserver", now as f64)
+                .ok_or("invalid signature or issuer")?,
+        );
+        if claims["uid"] != account.user
+            || claims["typ"] != kind
+            || claims["email"] != email
+            || claims["exp"] != claims["iat"].as_i64().ok_or("missing issuance time")? + seconds
+            || claims.get("cnf").cloned() != jkt.map(|value| json!({"jkt":value}))
+        {
             return Err("wrong login identity, binding or lifetime".into());
         }
-        let current=uuid::Uuid::parse_str(claims["fam"].as_str().ok_or("missing family")?)?;
-        if family.replace(current).is_some_and(|previous|previous!=current){return Err("different session families".into())}
-        let hash=Sha256::digest(token).to_vec();
-        if kind=="access"{
-            let id=claims["jti"].as_str().ok_or("no session identifier")?;
-            c.query_one("SELECT 1 FROM sessions WHERE user_id=$1 AND token_hash=$2 AND id=$3",&[&account.user,&hash,&id]).await?;
-        }else{
+        let current = uuid::Uuid::parse_str(claims["fam"].as_str().ok_or("missing family")?)?;
+        if family
+            .replace(current)
+            .is_some_and(|previous| previous != current)
+        {
+            return Err("different session families".into());
+        }
+        let hash = Sha256::digest(token).to_vec();
+        if kind == "access" {
+            let id = claims["jti"].as_str().ok_or("no session identifier")?;
+            c.query_one(
+                "SELECT 1 FROM sessions WHERE user_id=$1 AND token_hash=$2 AND id=$3",
+                &[&account.user, &hash, &id],
+            )
+            .await?;
+        } else {
             c.query_one("SELECT 1 FROM oauth_tokens WHERE user_id=$1 AND token_hash=$2 AND token_type='refresh' AND family_id=$3::text::uuid AND revoked_at IS NULL",
                 &[&account.user,&hash,&current.to_string()]).await?;
         }
@@ -344,9 +455,8 @@ async fn device_login_consumes_the_nonce() {
         .get(0);
     let result: Result<(), Error> = async {
         let mut cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        cfg.signing_alg="ES256".into();
-        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)
-            .map_err(|e| e.0)?;
+        cfg.signing_alg = "ES256".into();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
             .with_threat_gate(db.worker_dsn())
@@ -378,7 +488,7 @@ async fn device_login_consumes_the_nonce() {
                     .body(body(raw))?,
             )
             .await;
-        verify_login(response,&c,&a,&email,None).await?;
+        verify_login(response, &c, &a, &email, None).await?;
         let claimed: i64 = c
             .query_one(
                 "SELECT count(*) FROM device_auth_nonces WHERE device_id=$1 AND nonce=$2",
@@ -467,19 +577,21 @@ async fn a_single_dpop_key_binds_both_credentials_and_duplicates_fail() {
             "../../../tests/conformance/identity-login/keys.json"
         ))?;
         let mut cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        cfg.signing_alg="ES256".into();
-        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)
-            .map_err(|e| e.0)?;
+        cfg.signing_alg = "ES256".into();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
             .with_threat_gate(db.worker_dsn())
             .await?;
         let jwk = &f["jwks"]["keys"][0];
         // RFC 7638 includes just the public EC parameters, serialized in lexical order.
-        let canonical=json!({"crv":jwk["crv"],"kty":"EC","x":jwk["x"],"y":jwk["y"]});
-        let expected_jkt=URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.to_string()));
-        let since:String=c.query_one("SELECT clock_timestamp()::text",&[]).await?.get(0);
-        let before=common::factors::scoped_snapshot(&c,&[a.user],&[a.mailbox],&since).await?;
+        let canonical = json!({"crv":jwk["crv"],"kty":"EC","x":jwk["x"],"y":jwk["y"]});
+        let expected_jkt = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.to_string()));
+        let since: String = c
+            .query_one("SELECT clock_timestamp()::text", &[])
+            .await?
+            .get(0);
+        let before = common::factors::scoped_snapshot(&c, &[a.user], &[a.mailbox], &since).await?;
         let raw = format!(
             r#"{{"email":{},"password":"Password1!","dpop_jwk":{},"dpop_jwk":{{}}}}"#,
             serde_json::to_string(&email)?,
@@ -492,16 +604,36 @@ async fn a_single_dpop_key_binds_both_credentials_and_duplicates_fail() {
                     .body(body(raw))?,
             )
             .await;
-        let (status,fields,expected)=common::factors::problem(400,"/auth/login","invalid JSON");
-        if response.status().as_u16()!=status{return Err("duplicate dpop_jwk was accepted".into())}
-        check::header(response.headers(),"content-type",fields["content-type"].as_str())?;
-        check::same("duplicate binding problem",&expected,&serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?)?;
-        let after=common::factors::scoped_snapshot(&c,&[a.user],&[a.mailbox],&since).await?;
-        check::same("duplicate binding must leave state unchanged",&before,&after)?;
-        let input=json!({"email":email,"password":"Password1!","dpop_jwk":jwk});
-        let response=server.handle(Request::post("/auth/login?next=%2F").header("host","auth.idlogin1.test")
-            .body(body(input.to_string()))?).await;
-        verify_login(response,&c,&a,&email,Some(&expected_jkt)).await?;
+        let (status, fields, expected) =
+            common::factors::problem(400, "/auth/login", "invalid JSON");
+        if response.status().as_u16() != status {
+            return Err("duplicate dpop_jwk was accepted".into());
+        }
+        check::header(
+            response.headers(),
+            "content-type",
+            fields["content-type"].as_str(),
+        )?;
+        check::same(
+            "duplicate binding problem",
+            &expected,
+            &serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?,
+        )?;
+        let after = common::factors::scoped_snapshot(&c, &[a.user], &[a.mailbox], &since).await?;
+        check::same(
+            "duplicate binding must leave state unchanged",
+            &before,
+            &after,
+        )?;
+        let input = json!({"email":email,"password":"Password1!","dpop_jwk":jwk});
+        let response = server
+            .handle(
+                Request::post("/auth/login?next=%2F")
+                    .header("host", "auth.idlogin1.test")
+                    .body(body(input.to_string()))?,
+            )
+            .await;
+        verify_login(response, &c, &a, &email, Some(&expected_jkt)).await?;
         Ok(())
     }
     .await;

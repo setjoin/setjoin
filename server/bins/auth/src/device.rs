@@ -17,8 +17,7 @@ const CHALLENGE_READ: usize = (1 << 20) + 1;
 const WIPE_REASON: &str = "Administrator requested remote wipe";
 
 impl AuthServer {
-    /// Go mounts exactly `GET /device/policy` (GET also serves HEAD) and
-    /// `POST /device/checkin`; any other method is the mux's 405.
+    /// HEAD reaches the policy proof check before its 405. Only GET serves policy.
     pub(super) async fn device_trust(&self, req: Request<Body>) -> Response<Body> {
         let policy = req.uri().path() == "/device/policy";
         let head = req.method() == Method::HEAD;
@@ -31,7 +30,7 @@ impl AuthServer {
         let text = "Method Not Allowed\n";
         let mut reply = Response::builder()
             .status(405)
-            .header("allow", if policy { "GET, HEAD" } else { "POST" })
+            .header("allow", if policy { "GET" } else { "POST" })
             .header("content-type", "text/plain; charset=utf-8")
             .header("x-content-type-options", "nosniff");
         if head {
@@ -73,7 +72,9 @@ impl AuthServer {
         };
         // The guard has already claimed the nonce; Go's handler then refuses HEAD.
         if head {
-            return failure(405, "method not allowed", true);
+            let mut reply = failure(405, "method not allowed", true);
+            super::set_header(reply.headers_mut(), "allow", "GET");
+            return reply;
         }
         let Some(policy) = device_trust::effective_policy(&self.app_db, &device).await else {
             return failure(500, "internal error", false);

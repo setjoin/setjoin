@@ -168,6 +168,15 @@ impl AuthServer {
     }
     async fn oidc_oauth_admitted(&self, mut req: Request<Body>) -> Response<Body> {
         let method = req.method().clone();
+        // RFC 6749 §3.2, RFC 7662 §2.1 and RFC 7009 §2.1 require POST.
+        if method != Method::POST
+            && matches!(
+                req.uri().path(),
+                "/oauth/token" | "/oauth/introspect" | "/revoke"
+            )
+        {
+            return self.oidc_finish(&req, Self::mux_reply(&req, Some("POST")));
+        }
         let mut fields = match request_form(&mut req).await {
             Ok(fields) => fields,
             Err(error) => {

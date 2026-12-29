@@ -1,6 +1,6 @@
 //! Device proof, policy and check-in through the dedicated auth listener.
 use crate::common;
-use common::listener::{auth_server,gateway};
+use common::listener::{auth_server, gateway};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
@@ -334,7 +334,7 @@ impl Seed {
     }
     async fn effects(&self, c: &Client) -> Result<Value, Err> {
         let users = [self.a.user, self.b.user];
-        let ids = [self.dev_a,self.dev_b];
+        let ids = [self.dev_a, self.dev_b];
         let raw: String = c.query_one("SELECT jsonb_build_object(
           'devices',(SELECT jsonb_agg(d ORDER BY d.id) FROM devices d WHERE d.user_id=ANY($1)),
           'policies',(SELECT jsonb_agg(p ORDER BY p.id) FROM device_policy p WHERE p.device_id=ANY($2) OR p.device_id IS NULL),
@@ -369,7 +369,10 @@ async fn run(route: &'static str, kind: &'static str) -> Result<(), Err> {
     let Some(db) = Db::for_case("DEVICE341-http") else {
         return Ok(());
     };
-    let app = db.app.clone().ok_or("DB_APP_DSN is required for check-in heartbeat under RLS")?;
+    let app = db
+        .app
+        .clone()
+        .ok_or("DB_APP_DSN is required for check-in heartbeat under RLS")?;
     let c = db.connect().await?;
     c.query_one(
         "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
@@ -403,11 +406,11 @@ async fn exercise(
     let seed = Seed::create(c, &master, kind).await?;
     let outcome = async {
         let exec = setjoin_pg::AppPool::from_dsn(app, 4).map_err(|e| e.0)?;
-        let auth = auth_server(
-            Arc::new(AuthServer::load(exec, Config::for_secret(master.clone())).await?),
-        )
+        let auth = auth_server(Arc::new(
+            AuthServer::load(exec, Config::for_secret(master.clone())).await?,
+        ))
         .await;
-        let gw = gateway(auth.addr,false).await;
+        let gw = gateway(auth.addr, false).await;
         let observed = observe(db, c, &seed, gw.addr, route, kind).await;
         gw.close().await;
         auth.close().await;
@@ -419,7 +422,7 @@ async fn exercise(
     outcome.and(cleaned)
 }
 
-#[derive(Clone,Copy)]
+#[derive(Clone, Copy)]
 enum ResultKind {
     Policy,
     NotModified,
@@ -430,28 +433,40 @@ enum ResultKind {
     Head,
 }
 impl ResultKind {
-    fn expected(kind:&str) -> Self {
+    fn expected(kind: &str) -> Self {
         match kind {
-            "prelude" | "success" | "repeat" | "prefix-id" | "skew-inside" |
-            "stale-etag" | "wipe" | "wipe-etag" | "group" | "nonce-purge" |
-            "nonce-max" | "current-version" | "event-cap" => Self::Policy,
+            "prelude" | "success" | "repeat" | "prefix-id" | "skew-inside" | "stale-etag"
+            | "wipe" | "wipe-etag" | "group" | "nonce-purge" | "nonce-max" | "current-version"
+            | "event-cap" => Self::Policy,
             "not-modified" => Self::NotModified,
-            "invalid-input" | "malformed-id" | "malformed-json" | "oversize" |
-            "duplicate-id" | "folded-keys" => Self::MissingId,
+            "invalid-input" | "malformed-id" | "malformed-json" | "oversize" | "duplicate-id"
+            | "folded-keys" => Self::MissingId,
             "invalid-events" | "null-event" | "positional-event" => Self::InvalidBody,
             "event-flood" => Self::TooManyEvents,
             "head" => Self::Head,
-            "cross-tenant" | "missing-proof" | "bad-hmac" | "expired" |
-            "future-skew" | "revoked" | "body-digest" | "cross-endpoint-nonce" |
-            "nonce-too-long" | "unknown-key" | "corrupt-envelope" | "no-secret" |
-            "legacy-secret" => Self::Refused,
+            "cross-tenant"
+            | "missing-proof"
+            | "bad-hmac"
+            | "expired"
+            | "future-skew"
+            | "revoked"
+            | "body-digest"
+            | "cross-endpoint-nonce"
+            | "nonce-too-long"
+            | "unknown-key"
+            | "corrupt-envelope"
+            | "no-secret"
+            | "legacy-secret" => Self::Refused,
             _ => panic!("no device contract for {kind}"),
         }
     }
 }
 
-fn fresh(value:&Value, start:i64) -> Result<jiff::Timestamp,Err> {
-    let timestamp = value.as_str().ok_or("missing timestamp")?.parse::<jiff::Timestamp>()?;
+fn fresh(value: &Value, start: i64) -> Result<jiff::Timestamp, Err> {
+    let timestamp = value
+        .as_str()
+        .ok_or("missing timestamp")?
+        .parse::<jiff::Timestamp>()?;
     if !(start..=now()).contains(&timestamp.as_second()) {
         return Err("timestamp outside request interval".into());
     }
@@ -460,153 +475,228 @@ fn fresh(value:&Value, start:i64) -> Result<jiff::Timestamp,Err> {
 
 // FNV-1a 64 test vectors for the V001 global policy plus the exact keys
 // installed above, with device > department > global priority.
-fn policy(kind:&str)->(Value,i64,bool) {
+fn policy(kind: &str) -> (Value, i64, bool) {
     let mut map = json!({"copy_paste":"allow","screen_capture":"allow","encryption":"required",
         "watermark":"false","notification_profile":"push","max_offline_days":"30",
         "gofree341_lock_timeout":"300","gofree341_note":"<b>&ok</b>"});
     match kind {
-        "wipe"|"wipe-etag" => (map,1144166866287859359,true),
+        "wipe" | "wipe-etag" => (map, 1144166866287859359, true),
         "group" => {
-            map["gofree341_layer"]=json!("device");
-            map["gofree341_group_only"]=json!("d");
-            map["gofree341_global_only"]=json!("g");
-            (map,4363677796059842237,false)
+            map["gofree341_layer"] = json!("device");
+            map["gofree341_group_only"] = json!("d");
+            map["gofree341_global_only"] = json!("g");
+            (map, 4363677796059842237, false)
         }
-        _ => (map,1144165766776231148,false)
+        _ => (map, 1144165766776231148, false),
     }
 }
 
 struct Call<'a> {
-    seed:&'a Seed,
-    step:&'a Step,
-    kind:&'a str,
-    nonce:&'a str,
+    seed: &'a Seed,
+    step: &'a Step,
+    kind: &'a str,
+    nonce: &'a str,
     result: ResultKind,
 }
 impl Call<'_> {
-    fn check_response(&self, response:(u16,Value,String), start:i64)->Result<(),Err> {
+    fn check_response(&self, response: (u16, Value, String), start: i64) -> Result<(), Err> {
         let (status, headers, raw) = response;
         let (want_status, error) = match self.result {
-            ResultKind::Policy => (200,None),
-            ResultKind::NotModified => (304,None),
-            ResultKind::MissingId => (400,Some("device_id is required")),
-            ResultKind::InvalidBody => (400,Some("invalid request body")),
-            ResultKind::TooManyEvents => (400,Some("too many events")),
-            ResultKind::Refused => (401,Some("device authentication failed")),
-            ResultKind::Head => (405,Some("method not allowed")),
+            ResultKind::Policy => (200, None),
+            ResultKind::NotModified => (304, None),
+            ResultKind::MissingId => (400, Some("device_id is required")),
+            ResultKind::InvalidBody => (400, Some("invalid request body")),
+            ResultKind::TooManyEvents => (400, Some("too many events")),
+            ResultKind::Refused => (401, Some("device authentication failed")),
+            ResultKind::Head => (405, Some("method not allowed")),
         };
-        if status != want_status { return Err(format!("expected HTTP {want_status}, got {status}").into()); }
-        if want_status==304 {
-            check::same("304 headers",&json!({}),&headers)?;
-            if !raw.is_empty(){return Err("304 carried a body".into())}
+        if status != want_status {
+            return Err(format!("expected HTTP {want_status}, got {status}").into());
+        }
+        if want_status == 304 {
+            check::same("304 headers", &json!({}), &headers)?;
+            if !raw.is_empty() {
+                return Err("304 carried a body".into());
+            }
             return Ok(());
         }
-        let mut wanted_headers=json!({"content-type":"application/json","cache-control":"no-store"});
-        let wanted=if let Some(message)=error {
+        let mut wanted_headers =
+            json!({"content-type":"application/json","cache-control":"no-store"});
+        if want_status == 405 {
+            wanted_headers["allow"] = json!("GET");
+        }
+        let wanted = if let Some(message) = error {
             json!({"error":message})
         } else {
-            let (policies,version,wipe)=policy(self.kind);
-            wanted_headers["etag"]=json!(version.to_string());
-            wanted_headers["cache-control"]=json!("private, max-age=300");
-            if self.step.method=="POST" {
-                let mut reply=json!({"policy_version":version,"policy":policies,"wipe_requested":wipe});
-                if self.kind=="current-version"{reply["policy"]=Value::Null;}
-                if wipe {reply["wipe_reason"]=json!("Administrator requested remote wipe");}
+            let (policies, version, wipe) = policy(self.kind);
+            wanted_headers["etag"] = json!(version.to_string());
+            wanted_headers["cache-control"] = json!("private, max-age=300");
+            if self.step.method == "POST" {
+                let mut reply =
+                    json!({"policy_version":version,"policy":policies,"wipe_requested":wipe});
+                if self.kind == "current-version" {
+                    reply["policy"] = Value::Null;
+                }
+                if wipe {
+                    reply["wipe_reason"] = json!("Administrator requested remote wipe");
+                }
                 reply
             } else {
-                let body:Value=serde_json::from_str(&raw)?;
-                fresh(&body["updated_at"],start)?;
-                if !body["updated_at"].as_str().unwrap().ends_with('Z'){return Err("non-UTC policy time".into())}
+                let body: Value = serde_json::from_str(&raw)?;
+                fresh(&body["updated_at"], start)?;
+                if !body["updated_at"].as_str().unwrap().ends_with('Z') {
+                    return Err("non-UTC policy time".into());
+                }
                 json!({"device_id": self.seed.dev_a,"policies":policies,"policy_version":version,
                     "updated_at":body["updated_at"],"wipe_requested":wipe})
             }
         };
-        if self.step.method=="HEAD" {
-            wanted_headers["content-length"]=json!((wanted.to_string().len()+1).to_string());
-            if !raw.is_empty(){return Err("HEAD carried a body".into())}
+        if self.step.method == "HEAD" {
+            wanted_headers["content-length"] = json!((wanted.to_string().len() + 1).to_string());
+            if !raw.is_empty() {
+                return Err("HEAD carried a body".into());
+            }
         } else {
-            check::same("device reply",&wanted, &serde_json::from_str(&raw)?)?;
+            check::same("device reply", &wanted, &serde_json::from_str(&raw)?)?;
         }
-        check::same("device headers",&wanted_headers,&headers)?;
+        check::same("device headers", &wanted_headers, &headers)?;
         Ok(())
     }
-    fn check_effects(&self, mut wanted: Value, after:&Value, start:i64)->Result<(),Err> {
-        let device=self.seed.dev_a;
+    fn check_effects(&self, mut wanted: Value, after: &Value, start: i64) -> Result<(), Err> {
+        let device = self.seed.dev_a;
         // The proof spends the nonce before the handler sees an invalid event
         // or a HEAD request. An oversized list is rejected before any proof.
-        if matches!(self.result,ResultKind::Policy|ResultKind::NotModified|ResultKind::InvalidBody|ResultKind::Head) {
-            let mut actual=after["nonces"].clone();
-            let row=check::row_mut(&mut actual,"nonce",&json!(self.nonce))?;
-            let claimed=fresh(&row["claimed_at"],start)?;
-            let expires=row["expires_at"].as_str().ok_or("missing expiry")?.parse::<jiff::Timestamp>()?;
-            if expires!=claimed.checked_add(jiff::SignedDuration::from_secs(660))? {return Err("wrong nonce lifetime".into())}
-            let nonces=wanted["nonces"].as_array_mut().ok_or("nonces")?;
-            if self.kind=="nonce-purge" {
-                if nonces.len()!=1 ||nonces[0]["nonce"]!=self.nonce {return Err("missing expired claim".into())}
+        if matches!(
+            self.result,
+            ResultKind::Policy
+                | ResultKind::NotModified
+                | ResultKind::InvalidBody
+                | ResultKind::Head
+        ) {
+            let mut actual = after["nonces"].clone();
+            let row = check::row_mut(&mut actual, "nonce", &json!(self.nonce))?;
+            let claimed = fresh(&row["claimed_at"], start)?;
+            let expires = row["expires_at"]
+                .as_str()
+                .ok_or("missing expiry")?
+                .parse::<jiff::Timestamp>()?;
+            if expires != claimed.checked_add(jiff::SignedDuration::from_secs(660))? {
+                return Err("wrong nonce lifetime".into());
+            }
+            let nonces = wanted["nonces"].as_array_mut().ok_or("nonces")?;
+            if self.kind == "nonce-purge" {
+                if nonces.len() != 1 || nonces[0]["nonce"] != self.nonce {
+                    return Err("missing expired claim".into());
+                }
                 nonces.clear();
             }
             nonces.push(json!({"device_id":device,"nonce":self.nonce,"claimed_at":row["claimed_at"],"expires_at":row["expires_at"]}));
-            nonces.sort_by(|a,b|a["nonce"].as_str().cmp(&b["nonce"].as_str()));
+            nonces.sort_by(|a, b| a["nonce"].as_str().cmp(&b["nonce"].as_str()));
         }
-        if self.step.method=="POST" && matches!(self.result,ResultKind::Policy|ResultKind::NotModified){
-            let mut devices=after["devices"].clone();
-            let seen=&check::row_mut(&mut devices,"id",&json!(device))?["last_seen"];
-            fresh(seen,start)?;
-            let actor=check::row_mut(&mut wanted["devices"],"id",&json!(device))?;
-            if &actor["last_seen"]==seen{return Err("heartbeat did not advance".into())}
-            actor["last_seen"]=seen.clone();
-            let input:Value=serde_json::from_str(&self.step.payload)?;
-            let events=wanted["events"].as_array_mut().ok_or("events")?;
-            let mut previous=events.last().and_then(|e|e["id"].as_i64()).unwrap_or(0);
+        if self.step.method == "POST"
+            && matches!(self.result, ResultKind::Policy | ResultKind::NotModified)
+        {
+            let mut devices = after["devices"].clone();
+            let seen = &check::row_mut(&mut devices, "id", &json!(device))?["last_seen"];
+            fresh(seen, start)?;
+            let actor = check::row_mut(&mut wanted["devices"], "id", &json!(device))?;
+            if &actor["last_seen"] == seen {
+                return Err("heartbeat did not advance".into());
+            }
+            actor["last_seen"] = seen.clone();
+            let input: Value = serde_json::from_str(&self.step.payload)?;
+            let events = wanted["events"].as_array_mut().ok_or("events")?;
+            let mut previous = events.last().and_then(|e| e["id"].as_i64()).unwrap_or(0);
             for event in input["events"].as_array().into_iter().flatten() {
-                let row=&after["events"][events.len()];
-                let id=row["id"].as_i64().filter(|&i|i>previous).ok_or("event missing or out of order")?;
-                previous=id;
+                let row = &after["events"][events.len()];
+                let id = row["id"]
+                    .as_i64()
+                    .filter(|&i| i > previous)
+                    .ok_or("event missing or out of order")?;
+                previous = id;
                 events.push(json!({"id":id,"device_id":device,"event_type":event["type"],"event_data":{"data":event["data"]},
                     "created_at":seen,"severity":"info","details":{},"occurred_at":seen}));
             }
         }
-        check::same("device effects",&wanted,after)?;
+        check::same("device effects", &wanted, after)?;
         Ok(())
     }
-    async fn send(&self,db:&Db,c:&Client,addr:std::net::SocketAddr)->Result<(),Err> {
-        let mut stream=db.listen("session_revoke").await?;
-        let before=self.seed.effects(c).await?;
-        let start=now();
-        let p=self.step;
-        let reply=request(addr,p.method,&p.uri,&p.payload,&p.headers).await?;
-        self.check_response(reply,start)?;
-        self.check_effects(before,&self.seed.effects(c).await?,start)?;
-        if !stream.drain(c).await?.is_empty() {return Err("unexpected revocation".into())}
+    async fn send(&self, db: &Db, c: &Client, addr: std::net::SocketAddr) -> Result<(), Err> {
+        let mut stream = db.listen("session_revoke").await?;
+        let before = self.seed.effects(c).await?;
+        let start = now();
+        let p = self.step;
+        let reply = request(addr, p.method, &p.uri, &p.payload, &p.headers).await?;
+        self.check_response(reply, start)?;
+        self.check_effects(before, &self.seed.effects(c).await?, start)?;
+        if !stream.drain(c).await?.is_empty() {
+            return Err("unexpected revocation".into());
+        }
         Ok(())
     }
 }
 
-async fn observe(db:&Db, c:&Client,s:&Seed,addr:std::net::SocketAddr, route:&str,kind:&str)->Result<(),Err>{
-    let nonce=main_nonce(route,kind);
-    let prelude=match kind {
-        "not-modified"|"current-version"=>Some(route),
-        "wipe-etag"|"cross-endpoint-nonce"=>Some("policy"),
-        _=>None,
+async fn observe(
+    db: &Db,
+    c: &Client,
+    s: &Seed,
+    addr: std::net::SocketAddr,
+    route: &str,
+    kind: &str,
+) -> Result<(), Err> {
+    let nonce = main_nonce(route, kind);
+    let prelude = match kind {
+        "not-modified" | "current-version" => Some(route),
+        "wipe-etag" | "cross-endpoint-nonce" => Some("policy"),
+        _ => None,
     };
-    let mut tag=None;
-    if let Some(first)=prelude {
-        let initial=if kind=="cross-endpoint-nonce"{nonce.clone()}else{format!("{nonce}-prelude")};
-        let p=step(first,"prelude",s,None,&initial);
-        Call{seed:s,step:&p,kind:"prelude",nonce:&initial,result:ResultKind::Policy}.send(db,c,addr).await?;
-        tag=Some(policy("prelude").1.to_string());
-        if kind=="wipe-etag"{
-            c.execute("UPDATE devices SET wipe_requested=true WHERE id=$1 AND user_id=$2",&[&s.dev_a,&s.a.user]).await?;
+    let mut tag = None;
+    if let Some(first) = prelude {
+        let initial = if kind == "cross-endpoint-nonce" {
+            nonce.clone()
+        } else {
+            format!("{nonce}-prelude")
+        };
+        let p = step(first, "prelude", s, None, &initial);
+        Call {
+            seed: s,
+            step: &p,
+            kind: "prelude",
+            nonce: &initial,
+            result: ResultKind::Policy,
+        }
+        .send(db, c, addr)
+        .await?;
+        tag = Some(policy("prelude").1.to_string());
+        if kind == "wipe-etag" {
+            c.execute(
+                "UPDATE devices SET wipe_requested=true WHERE id=$1 AND user_id=$2",
+                &[&s.dev_a, &s.a.user],
+            )
+            .await?;
         }
     }
-    let p=step(route,kind,s,tag.as_deref(),&nonce);
-    let call=Call{seed:s,step:&p,kind,nonce:&nonce,result:ResultKind::expected(kind)};
-    call.send(db,c,addr).await?;
-    if kind=="repeat"{
-        Call{result:ResultKind::Refused,..call}.send(db,c,addr).await?;
+    let p = step(route, kind, s, tag.as_deref(), &nonce);
+    let call = Call {
+        seed: s,
+        step: &p,
+        kind,
+        nonce: &nonce,
+        result: ResultKind::expected(kind),
+    };
+    call.send(db, c, addr).await?;
+    if kind == "repeat" {
+        Call {
+            result: ResultKind::Refused,
+            ..call
+        }
+        .send(db, c, addr)
+        .await?;
     }
-    let (status,_,metrics)=request(addr,"GET","/_gateway/metrics","",&[]).await?;
-    if status!=200 || !setjoin_conformance::active_metrics(&metrics){return Err("invalid host metrics".into());}
+    let (status, _, metrics) = request(addr, "GET", "/_gateway/metrics", "", &[]).await?;
+    if status != 200 || !setjoin_conformance::active_metrics(&metrics) {
+        return Err("invalid host metrics".into());
+    }
     Ok(())
 }
 

@@ -267,18 +267,8 @@ impl Config {
         if c.profile == CryptoProfile::Smx && c.sm2_pem.is_none() {
             return Err("SM2_PRIVATE_KEY_FILE required for smx".into());
         }
-        if c.access_seconds <= 0 || c.access_seconds > 2592000 {
-            return Err("JWT_EXPIRY must be greater than zero and no more than 720h".into());
-        }
-        if c.refresh_seconds <= 0 {
-            return Err("JWT_REFRESH_EXPIRY must be greater than zero".into());
-        }
-        if c.secret.len() < min_secret
-            || c.issuer.is_empty()
-            || c.access_seconds <= 0
-            || c.access_seconds > 2592000
-            || c.refresh_seconds <= 0
-        {
+        c.session_times()?;
+        if c.secret.len() < min_secret || c.issuer.is_empty() {
             return Err("invalid JWT configuration".into());
         }
         let auth = get("AUTHSERVER_URL", "authserver.url");
@@ -338,6 +328,28 @@ impl Config {
             interval_min: 15,
         };
         Ok(c)
+    }
+
+    /// Check issuance, access expiry and refresh expiry at load and again at rotation.
+    pub(super) fn session_times(&self) -> Result<(i64, i64, i64), &'static str> {
+        if self.access_seconds <= 0 || self.access_seconds > 2_592_000 {
+            return Err("JWT_EXPIRY must be greater than zero and no more than 720h");
+        }
+        if self.refresh_seconds <= 0 {
+            return Err("JWT_REFRESH_EXPIRY must be greater than zero");
+        }
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .ok_or("invalid JWT clock")?;
+        let access = now
+            .checked_add(self.access_seconds)
+            .ok_or("JWT_EXPIRY exceeds the timestamp range")?;
+        let refresh = now
+            .checked_add(self.refresh_seconds)
+            .ok_or("JWT_REFRESH_EXPIRY exceeds the timestamp range")?;
+        Ok((now, access, refresh))
     }
 
     /// Effective JWT signing algorithm matching `AuthServer::sign` dispatch (#268, #758).
@@ -409,6 +421,19 @@ fn go_bool(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_lifetime_must_fit_the_absolute_expiration() {
+        let mut cfg = Config::for_secret(String::new());
+        let (issued, access, refresh) = cfg.session_times().unwrap();
+        assert_eq!(access - issued, 3600);
+        assert_eq!(refresh - issued, 2_592_000);
+        cfg.refresh_seconds = duration("9223372036854775807s").unwrap();
+        assert_eq!(
+            cfg.session_times(),
+            Err("JWT_REFRESH_EXPIRY exceeds the timestamp range")
+        );
+    }
 
     #[test]
     fn effective_signing_alg_reflects_profile_and_sm2_key() {
