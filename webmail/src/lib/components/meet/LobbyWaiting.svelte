@@ -102,6 +102,7 @@
 			// Clearing the timer cannot cancel an already dispatched poll.
 			if (attempt.stopped) return;
 			if (res.state === 'admitted') {
+				attempt.stopped = true;
 				phase = 'admitted';
 				onAdmitted(
 					{ token: res.token, wsPath: res.wsPath, expiresAt: res.expiresAt },

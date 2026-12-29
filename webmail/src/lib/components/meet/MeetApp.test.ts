@@ -1943,6 +1943,10 @@ describe('MeetApp — banned/re-admit (B1 live-gate ledger fix 2)', () => {
 		if (disconnectedFirst) {
 			roomState.lastRoom!.remoteParticipants.delete('u:2');
 			roomState.lastRoom!.emit('participantDisconnected');
+		} else {
+			await fireEvent.click(screen.getByLabelText('Participants'));
+			await fireEvent.click(screen.getByText('Remove'));
+			expect(screen.getByTestId('kick-confirm')).toBeTruthy();
 		}
 
 		capturedHandler!({
@@ -1950,8 +1954,11 @@ describe('MeetApp — banned/re-admit (B1 live-gate ledger fix 2)', () => {
 			event: { event: 'participant_kicked', meetingId: 310, payload: { identity: 'u:2' } },
 		});
 
-		await fireEvent.click(screen.getByLabelText('Participants'));
+		if (disconnectedFirst) await fireEvent.click(screen.getByLabelText('Participants'));
 		await vi.waitFor(() => expect(screen.getByText('Removed from this meeting')).toBeTruthy());
+		expect(screen.queryByTestId('kick-confirm')).toBeNull();
+		expect(screen.queryByText('Remove')).toBeNull();
+		expect(screen.queryByText(/make co-host/i)).toBeNull();
 		const removed = screen.getByText('Re-admit').closest('li');
 		expect(removed).toHaveTextContent('Bob');
 		expect(screen.queryByText('u:2')).toBeNull();

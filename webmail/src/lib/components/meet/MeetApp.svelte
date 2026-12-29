@@ -405,7 +405,7 @@
 	// roster-with-roles read route if the UI ever needs to render it accurately.
 	let sheetParticipants = $derived<SheetParticipant[]>(
 		store.room
-			? store.room.participants.map((p) => ({
+			? store.room.participants.filter((p) => !(p.identity in store.bannedMembers)).map((p) => ({
 					identity: p.identity,
 					displayName: p.name || p.identity,
 					role: p.identity.startsWith('g:') ? ('guest' as const) : ('member' as const),

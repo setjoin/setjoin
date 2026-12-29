@@ -95,6 +95,7 @@ describe('PreJoin', () => {
 
 		const joinReceiveOnlyBtn = await screen.findByText(/receive-only|without camera|without mic/i);
 		expect(joinReceiveOnlyBtn).toBeTruthy();
+		expect(Room.getLocalDevices).not.toHaveBeenCalled();
 		await fireEvent.click(joinReceiveOnlyBtn);
 		expect(onJoin).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
 			micOn: false, camOn: false, audioDeviceId: null, videoDeviceId: null,
@@ -157,6 +158,28 @@ describe('PreJoin', () => {
 		expect(onJoin).toHaveBeenCalledWith(expect.objectContaining({ blurEnabled: true }));
 	});
 
+	it('clears the blur indicator and join choice if the replacement camera cannot apply blur', async () => {
+		isBlurAvailable.mockReturnValue(true);
+		const cameras: MediaDeviceInfo[] = ['desk', 'laptop'].map((id) => ({
+			kind: 'videoinput', deviceId: id, label: id, groupId: '', toJSON: () => ({}),
+		}));
+		vi.mocked(Room.getLocalDevices).mockResolvedValueOnce([]).mockResolvedValueOnce(cameras);
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: async () => fakeStream() } });
+		const onJoin = vi.fn();
+		render(PreJoin, { onJoin });
+		const camera = await screen.findByRole('combobox', { name: 'Camera' });
+		const blur = screen.getByRole('button', { name: 'Background blur off' });
+		await fireEvent.click(blur);
+		expect(blur).toHaveAttribute('aria-pressed', 'true');
+
+		setBlur.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+		await fireEvent.change(camera, { target: { value: 'laptop' } });
+		await vi.waitFor(() => expect(blur).toHaveAttribute('aria-pressed', 'false'));
+		expect(setBlur).toHaveBeenLastCalledWith(expect.any(FakeLocalVideoTrack), true);
+		await fireEvent.click(screen.getByRole('button', { name: 'Join' }));
+		expect(onJoin).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ videoDeviceId: 'laptop', blurEnabled: false }));
+	});
+
 	it('locks the submitted media controls and cannot restart the stopped preview while joining', async () => {
 		const devices = (kind: MediaDeviceKind): MediaDeviceInfo[] =>
 			['desk', 'laptop'].map((id) => ({ kind, deviceId: id, label: id, groupId: '', toJSON: () => ({}) }));
@@ -171,6 +194,7 @@ describe('PreJoin', () => {
 		const { rerender } = render(PreJoin, { onJoin });
 		const mic = await screen.findByRole('combobox', { name: 'Microphone' });
 		const camera = screen.getByRole('combobox', { name: 'Camera' });
+		expect(vi.mocked(Room.getLocalDevices).mock.calls).toEqual([['audioinput', false], ['videoinput', false]]);
 		await fireEvent.click(screen.getByRole('button', { name: 'Unmute' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Start video' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Join' }));

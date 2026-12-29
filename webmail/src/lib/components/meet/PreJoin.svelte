@@ -103,11 +103,12 @@
 			const rawTrack = previewStream?.getVideoTracks()[0];
 			if (!rawTrack) return;
 			const lvt = new LocalVideoTrack(rawTrack);
-			if (blurOn) await setBlur(lvt, true);
+			const applied = !blurOn || await setBlur(lvt, true);
 			if (generation !== blurGeneration) {
 				releaseBlur(lvt);
 				return;
 			}
+			if (!applied) blurOn = false;
 			localVideoTrack = lvt;
 		} catch {
 			// Blur wrapping must never regress the core device-permission flow
@@ -116,7 +117,7 @@
 			// mistaken for a camera/mic permission failure). The plain
 			// srcObject path (videoEl's $effect, when localVideoTrack is null)
 			// keeps the preview working regardless.
-			if (generation === blurGeneration) localVideoTrack = null;
+			if (generation === blurGeneration) blurOn = false;
 		}
 	}
 
@@ -198,11 +199,11 @@
 	}
 
 	async function loadDevices(generation: number): Promise<void> {
-		if (generation !== previewGeneration) return;
+		if (generation !== previewGeneration || deviceState !== 'granted') return;
 		try {
-			const audio = await Room.getLocalDevices('audioinput');
+			const audio = await Room.getLocalDevices('audioinput', false);
 			if (generation !== previewGeneration) return;
-			const video = await Room.getLocalDevices('videoinput');
+			const video = await Room.getLocalDevices('videoinput', false);
 			if (generation !== previewGeneration) return;
 			audioInputs = audio;
 			videoInputs = video;
@@ -305,7 +306,7 @@
 				variant={blurOn ? 'secondary' : 'ghost'}
 				aria-pressed={blurOn}
 				onclick={toggleBlur}
-				disabled={controlsDisabled}
+				disabled={controlsDisabled || !localVideoTrack}
 			>
 				<Icon name="Sparkles" size={16} />
 				{blurOn ? t('meet.prejoin.blurOn') : t('meet.prejoin.blurOff')}
