@@ -25,7 +25,7 @@ use setjoin_search::{
     reauthorize_drive_candidates, reauthorize_mail_candidates, tier1_chat_candidates,
     tier1_drive_candidates, tier1_mail_candidates, CandidateQuery, DocCorpus, DocumentKey,
     IndexDocument, MailReauthFilter, NormalizedQuery, ScopeHint, SearchConfig, SearchError,
-    SearchTier, SearchVisibility, TantivySearchEngine,
+    SearchTier, SearchVisibility, TantivySearchEngine, MAX_SCOPE_IDS,
 };
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
@@ -692,6 +692,21 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
             "Tier-1 mail must exclude tenant B and deleted/compliance-only rows"
         );
 
+        let mut wrong = q_cjk.clone();
+        wrong.scope_hint = ScopeHint::Channels(vec![]);
+        assert!(tier1_mail_candidates(&mut tx, &wrong, caps)
+            .await
+            .expect("incompatible mailbox scope")
+            .keys
+            .is_empty());
+        wrong.scope_hint = ScopeHint::Mailbox(mb_a);
+        wrong.corpus = DocCorpus::Chat;
+        assert!(tier1_mail_candidates(&mut tx, &wrong, caps)
+            .await
+            .expect("wrong mail corpus")
+            .keys
+            .is_empty());
+
         // S/MIME V029 C7: searching encrypted body ciphertext MUST return 0 hits!
         let q_smime = CandidateQuery {
             corpus: DocCorpus::Mail,
@@ -852,6 +867,24 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
             .expect("tier1 chat empty scope");
         assert!(empty_t1.keys.is_empty());
 
+        let mut scoped = q_floor.clone();
+        scoped.scope_hint = ScopeHint::Spaces(vec![]);
+        assert!(tier1_chat_candidates(&mut tx, &scoped, caps)
+            .await
+            .expect("incompatible channel scope")
+            .keys
+            .is_empty());
+        let mut channels = vec![ch_b; MAX_SCOPE_IDS];
+        channels.push(ch_floor);
+        scoped.scope_hint = ScopeHint::Channels(channels);
+        assert_eq!(
+            tier1_chat_candidates(&mut tx, &scoped, caps)
+                .await
+                .expect("cap distinct channels")
+                .keys,
+            floor_t1.keys
+        );
+
         // ComplianceOnly rejected on user-scoped Tier-1 Chat.
         let mut q_comp = q_floor.clone();
         q_comp.visibility = SearchVisibility::ComplianceOnly;
@@ -933,6 +966,14 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
             .keys
             .is_empty());
 
+        let mut wrong = q_drive.clone();
+        wrong.scope_hint = ScopeHint::GlobalCompliance;
+        assert!(tier1_drive_candidates(&mut tx, &wrong, caps)
+            .await
+            .expect("global scope on user search")
+            .keys
+            .is_empty());
+
         let mut q_comp = q_drive.clone();
         q_comp.visibility = SearchVisibility::ComplianceOnly;
         assert!(matches!(
@@ -959,6 +1000,17 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
             .expect("reauth drive");
         assert_eq!(auth_drive.len(), 1);
         assert_eq!(auth_drive[0].id, node_a_live);
+        let invalid_version = DocumentKey::DriveFile {
+            space_id: space_a,
+            id: node_a_live,
+            sub_id: 0,
+        };
+        assert!(
+            reauthorize_drive_candidates(&mut tx, &[invalid_version], None)
+                .await
+                .expect("invalid version")
+                .is_empty()
+        );
         tx.finish().await.expect("finish");
     }
 

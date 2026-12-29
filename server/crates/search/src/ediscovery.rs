@@ -939,6 +939,17 @@ fn tokenized_like_patterns(raw_kw: &str) -> Vec<String> {
 }
 
 fn parse_ediscovery_query(val: &serde_json::Value) -> Result<ParsedEdiscoveryQuery, SearchError> {
+    if !val.is_object() {
+        return Err(SearchError::Internal("invalid eDiscovery query".to_owned()));
+    }
+    for field in ["keywords", "kql", "fromAddr", "dateFrom", "dateTo"] {
+        if val
+            .get(field)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err(SearchError::Internal(format!("invalid eDiscovery {field}")));
+        }
+    }
     let keywords = val
         .get("keywords")
         .and_then(serde_json::Value::as_str)
@@ -975,19 +986,20 @@ fn parse_ediscovery_query(val: &serde_json::Value) -> Result<ParsedEdiscoveryQue
                 .map_err(|e| SearchError::Internal(format!("invalid dateTo {s:?}: {e}")))
         })
         .transpose()?;
+    // Only omission means unrestricted. Never discard or round a supplied ID.
     let mailbox_ids = val
         .get("mailboxIds")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_f64().map(|f| f as i64))
-                        .filter(|n| *n > 0)
-                })
-                .collect::<Vec<_>>()
+        .map(|value| {
+            let invalid = || SearchError::Internal("invalid eDiscovery mailboxIds".to_owned());
+            value
+                .as_array()
+                .filter(|ids| !ids.is_empty())
+                .ok_or_else(invalid)?
+                .iter()
+                .map(|id| id.as_i64().filter(|n| *n > 0).ok_or_else(invalid))
+                .collect::<Result<Vec<_>, _>>()
         })
-        .filter(|v| !v.is_empty());
+        .transpose()?;
 
     Ok(ParsedEdiscoveryQuery {
         keywords,
@@ -1014,4 +1026,43 @@ fn col<T: for<'a> tokio_postgres::types::FromSql<'a>>(
 ) -> Result<T, SearchError> {
     row.try_get(idx)
         .map_err(|e| SearchError::Database(format!("ediscovery column {idx} decode failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn saved_search_requires_exact_positive_mailbox_ids() -> Result<(), SearchError> {
+        assert_eq!(parse_ediscovery_query(&json!({}))?.mailbox_ids, None);
+        let scoped = json!({"mailboxIds": [7, i64::MAX]});
+        assert_eq!(
+            parse_ediscovery_query(&scoped)?.mailbox_ids,
+            Some(vec![7, i64::MAX])
+        );
+        for ids in [
+            json!(null),
+            json!(7),
+            json!([]),
+            json!([0]),
+            json!([-1]),
+            json!(["7"]),
+            json!([7, null]),
+            json!([7, 8.5]),
+            json!([u64::MAX]),
+        ] {
+            let query = json!({"mailboxIds": ids, "keywords": "invoice"});
+            assert!(parse_ediscovery_query(&query).is_err(), "{query}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_saved_filters_cannot_become_an_unfiltered_scan() {
+        assert!(parse_ediscovery_query(&json!([])).is_err());
+        for field in ["keywords", "kql", "fromAddr", "dateFrom", "dateTo"] {
+            assert!(parse_ediscovery_query(&json!({(field): []})).is_err());
+        }
+    }
 }

@@ -6,7 +6,7 @@
 
 use crate::model::{
     BoxFuture, CandidateBatch, CandidateQuery, DocCorpus, DocumentKey, EngineHealth, ScopeHint,
-    SearchEngine, SearchError, SearchTier, SearchVisibility, MAX_SCOPE_IDS,
+    SearchEngine, SearchError, SearchTier, SearchVisibility,
 };
 use jiff::Timestamp;
 use setjoin_pg::{AppPool, MailboxTx, Param, ReadOnly, Row, Type, UserTx};
@@ -128,6 +128,16 @@ fn reject_compliance_visibility(visibility: SearchVisibility) -> Result<(), Sear
     Ok(())
 }
 
+fn empty_batch() -> CandidateBatch {
+    CandidateBatch {
+        keys: Vec::new(),
+        generation: 0,
+        continuation: None,
+        tier: SearchTier::Tier1Pg,
+        degraded: false,
+    }
+}
+
 /// Tier-1 PG baseline mail candidate search executed strictly inside `MailboxTx<ReadOnly>`
 /// (`AppPool`, `setjoin_app`, `NOBYPASSRLS`).
 ///
@@ -144,16 +154,8 @@ pub async fn tier1_mail_candidates(
 ) -> Result<CandidateBatch, SearchError> {
     reject_compliance_visibility(query.visibility)?;
     let mailbox_id = tx.mailbox().get();
-    if let ScopeHint::Mailbox(hint_id) = query.scope_hint {
-        if hint_id != mailbox_id {
-            return Ok(CandidateBatch {
-                keys: Vec::new(),
-                generation: 0,
-                continuation: None,
-                tier: SearchTier::Tier1Pg,
-                degraded: false,
-            });
-        }
+    if query.corpus != DocCorpus::Mail || query.scope_hint != ScopeHint::Mailbox(mailbox_id) {
+        return Ok(empty_batch());
     }
 
     let raw_query = query.terms.raw().to_owned();
@@ -256,20 +258,9 @@ pub async fn tier1_chat_candidates(
 ) -> Result<CandidateBatch, SearchError> {
     reject_compliance_visibility(query.visibility)?;
 
-    let channel_filter: Option<Vec<i64>> = match &query.scope_hint {
-        ScopeHint::Channels(ids) => {
-            if ids.is_empty() {
-                return Ok(CandidateBatch {
-                    keys: Vec::new(),
-                    generation: 0,
-                    continuation: None,
-                    tier: SearchTier::Tier1Pg,
-                    degraded: false,
-                });
-            }
-            Some(ids.iter().take(MAX_SCOPE_IDS).copied().collect())
-        }
-        _ => None,
+    let channel_filter = match (query.corpus, query.scope_hint.normalized()) {
+        (DocCorpus::Chat, ScopeHint::Channels(ids)) if !ids.is_empty() => ids,
+        _ => return Ok(empty_batch()),
     };
 
     let user_id = tx.actor().get();
@@ -369,20 +360,9 @@ pub async fn tier1_drive_candidates(
 ) -> Result<CandidateBatch, SearchError> {
     reject_compliance_visibility(query.visibility)?;
 
-    let space_filter: Option<Vec<i64>> = match &query.scope_hint {
-        ScopeHint::Spaces(ids) => {
-            if ids.is_empty() {
-                return Ok(CandidateBatch {
-                    keys: Vec::new(),
-                    generation: 0,
-                    continuation: None,
-                    tier: SearchTier::Tier1Pg,
-                    degraded: false,
-                });
-            }
-            Some(ids.iter().take(MAX_SCOPE_IDS).copied().collect())
-        }
-        _ => None,
+    let space_filter = match (query.corpus, query.scope_hint.normalized()) {
+        (DocCorpus::Drive, ScopeHint::Spaces(ids)) if !ids.is_empty() => ids,
+        _ => return Ok(empty_batch()),
     };
 
     let user_id = tx.actor().get();

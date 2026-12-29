@@ -128,7 +128,7 @@ pub fn verify_rpc_request(
     let ts_secs = ts_raw
         .parse::<i64>()
         .map_err(|_| RpcAuthError::InvalidTimestamp)?;
-    if now_secs.saturating_sub(ts_secs).abs() > MAX_RPC_CLOCK_SKEW_SECS {
+    if now_secs.abs_diff(ts_secs) > MAX_RPC_CLOCK_SKEW_SECS.unsigned_abs() {
         return Err(RpcAuthError::TimestampOutOfWindow);
     }
     let sig_raw = sig_header

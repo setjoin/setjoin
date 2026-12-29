@@ -402,8 +402,8 @@ impl NormalizedQuery {
             });
         }
         if input
-            .bytes()
-            .any(|b| b == 0 || (b < 0x20 && !b.is_ascii_whitespace()))
+            .chars()
+            .any(|c| c.is_control() && !c.is_ascii_whitespace())
         {
             return Err(QueryValidationError::ControlCharacter);
         }
