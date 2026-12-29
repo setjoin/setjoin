@@ -95,6 +95,7 @@ describe('sales order confirmation', () => {
 		{ ...fulfillment, companyId: 'other' },
 		{ ...fulfillment, orderId: 'SO-43' },
 		{ ...fulfillment, deliveryId: ' ' },
+		{ ...fulfillment, deliveryId: '\u200b' },
 		{ ...fulfillment, deliveryId: 'DL-\r\n12' },
 		{ ...fulfillment, invoiceId: '' },
 		{ ...fulfillment, invoiceId: 'INV-\u202e51' },
@@ -111,6 +112,7 @@ describe('sales order confirmation', () => {
 		{ currency: 'US' },
 		{ lines: [] },
 		{ lines: [order.lines[0], order.lines[0]] },
+		{ lines: [{ ...discounted.lines[1], lineId: '\u200b \u2060' }] },
 		...[
 			{ quantity: 0 }, { quantity: -1 }, { quantity: 1.5 },
 			{ lineId: '' }, { lineId: 'L-\u202e21' },

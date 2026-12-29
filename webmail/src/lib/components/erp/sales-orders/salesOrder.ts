@@ -48,7 +48,8 @@ export interface SalesOrderInput {
 export type ConfirmationRequest = Pick<FulfillmentLink, 'orderId' | 'deliveryId' | 'invoiceId'>;
 
 function validId(value: string): boolean {
-	return typeof value === 'string' && value.length > 0 && value.trim() === value &&
+	return typeof value === 'string' && value.trim() === value &&
+		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) &&
 		!/[\p{Cc}\p{Bidi_Control}]/u.test(value);
 }
 
