@@ -84,6 +84,10 @@
 	const blocker = $derived(change && validateTransition(change));
 	const fxIssue = $derived(preview && validateFxRates(fx));
 
+	function preventRepeatedEnter(event: KeyboardEvent) {
+		if (event.key === 'Enter' && event.repeat) event.preventDefault();
+	}
+
 	function advance(event?: MouseEvent) {
 		// The same button hosts the next action after a successful transition.
 		if (advancing || (event && event.detail > 1) || !authorized || !preview || !change) return;
@@ -170,7 +174,7 @@
 				{#if preview.period.state === 'closed' && canReopen === true}
 					<Input label={labels.reason} required bind:value={reason} />
 				{/if}
-				<div class="row">
+				<div class="row" onkeydowncapture={preventRepeatedEnter}>
 					<Button disabled={blocker !== null} onclick={advance}>
 						{labels.action[preview.period.state]}
 					</Button>
