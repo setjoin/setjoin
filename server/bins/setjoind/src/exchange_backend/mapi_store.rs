@@ -78,7 +78,10 @@ impl RetainedMapiStore {
         mailbox: MailboxId,
         replica: [u8; 16],
     ) -> std::result::Result<Self, String> {
-        if tenant <= 0 || replica == [0; 16] {
+        if tenant <= 0
+            || replica == [0; 16]
+            || replica == super::mailbox_guid_bytes(tenant, mailbox)
+        {
             return Err("invalid test replica".into());
         }
         Ok(Self {
@@ -605,9 +608,7 @@ impl Reader {
                 // slots remain absent, never aliases of the one valid FID.
                 let mut folder_ids = [0; 13];
                 folder_ids[4] = wire_id(snapshot.folder).map_err(|_| Forbidden)?;
-                let guid = mailbox_guid(snapshot.tenant, snapshot.mailbox);
-                let guid =
-                    u128::from_str_radix(&guid.replace('-', ""), 16).map_err(|_| Unavailable)?;
+                let guid = super::mailbox_guid_bytes(snapshot.tenant, snapshot.mailbox);
                 Ok(mapi::Reply::Execute {
                     handles,
                     responses: vec![rop::Response::Logon {
@@ -615,7 +616,7 @@ impl Reader {
                         folder_ids,
                         store: rop::LogonStore::Private {
                             response_flags: 0,
-                            mailbox_guid: wire_guid(guid.to_be_bytes()),
+                            mailbox_guid: wire_guid(guid),
                             repl_id: PRIVATE_REPLICA,
                             repl_guid: self.replica,
                             logon_time: logon_time(),

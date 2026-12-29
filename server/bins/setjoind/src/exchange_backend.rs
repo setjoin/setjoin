@@ -248,7 +248,7 @@ impl ProductionExchangeBackend {
 
 // Native mailboxes use a namespaced UUIDv8 over the same stable identifiers
 // as the private legacy DN. An AD user object GUID is a different identity.
-fn mailbox_guid(tenant: i64, mailbox: MailboxId) -> String {
+fn mailbox_guid_bytes(tenant: i64, mailbox: MailboxId) -> [u8; 16] {
     let mut hash = digest::Context::new(&digest::SHA256);
     hash.update(b"Setjoin.Exchange.Mailbox.v1\0");
     hash.update(&tenant.to_be_bytes());
@@ -258,6 +258,11 @@ fn mailbox_guid(tenant: i64, mailbox: MailboxId) -> String {
     bytes.copy_from_slice(&hash.as_ref()[..16]);
     bytes[6] = bytes[6] & 0x0f | 0x80;
     bytes[8] = bytes[8] & 0x3f | 0x80;
+    bytes
+}
+
+fn mailbox_guid(tenant: i64, mailbox: MailboxId) -> String {
+    let bytes = mailbox_guid_bytes(tenant, mailbox);
     let hex = format!("{:032x}", u128::from_be_bytes(bytes));
     format!(
         "{}-{}-{}-{}-{}",
@@ -1699,6 +1704,12 @@ async fn recheck_leases(leases: &[Arc<InboxLease>], live: Option<(&Account, &str
     false
 }
 
+fn subscription_lifetime(now: jiff::Timestamp, expires_at: i64) -> Option<std::time::Duration> {
+    const SECOND: i128 = 1_000_000_000;
+    let remaining = i128::from(expires_at) * SECOND - now.as_nanosecond();
+    (remaining > 0).then(|| std::time::Duration::from_nanos(remaining.min(1800 * SECOND) as u64))
+}
+
 fn subscription_response(id: Option<&str>) -> String {
     let (name, field) = match id {
         Some(id) => (
@@ -1766,19 +1777,19 @@ impl AccountHost {
         let id = setjoin_pg::operation_hex(OperationId(
             response::random_operation().ok_or(unavailable)?,
         ));
-        let lifetime = auth
-            .expires_at()
-            .ok_or(unavailable)?
-            .saturating_sub(jiff::Timestamp::now().as_second())
-            .clamp(0, 1800) as u64;
-        let expires = tokio::time::Instant::now()
-            .checked_add(std::time::Duration::from_secs(lifetime))
-            .ok_or(unavailable)?;
-        let handle = streaming::Subscription::new(&self.principal, &id, 0, lifetime, 128)
+        let expires_at = auth.expires_at().ok_or(unavailable)?;
+        let started = tokio::time::Instant::now();
+        let lifetime =
+            subscription_lifetime(jiff::Timestamp::now(), expires_at).ok_or(unavailable)?;
+        let expires = started.checked_add(lifetime).ok_or(unavailable)?;
+        // Only the adapter takes whole seconds. The lease gates delivery at the exact deadline.
+        let seconds = lifetime.as_secs() + u64::from(lifetime.subsec_nanos() != 0);
+        let handle = streaming::Subscription::new(&self.principal, &id, 0, seconds, 128)
             .map_err(|_| unavailable)?;
         let mut registry = ews.subscriptions.lock().await;
         registry.retain(|_, lease| lease.active());
-        if registry.len() >= 512
+        if tokio::time::Instant::now() >= expires
+            || registry.len() >= 512
             || registry.contains_key(&id)
             || registry
                 .values()
@@ -2940,6 +2951,29 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "route-tests")]
+    #[test]
+    fn retained_mapi_replica_must_differ_from_the_native_mailbox_guid() {
+        let factory = factory();
+        let actor = ActorId::new(17).unwrap();
+        let mailbox = MailboxId::new(29).unwrap();
+        let store = |replica| {
+            mapi_store::RetainedMapiStore::new(
+                &factory,
+                Arc::new(RefusingGate(None)),
+                5,
+                actor,
+                mailbox,
+                replica,
+            )
+        };
+        let guid = mailbox_guid(5, mailbox).replace('-', "");
+        let mut replica = u128::from_str_radix(&guid, 16).unwrap().to_be_bytes();
+        assert!(store(replica).is_err());
+        replica[15] ^= 1;
+        assert!(store(replica).is_ok());
+    }
+
     #[test]
     fn guid_selector_is_native_to_one_mailbox_and_never_replaces_an_anchor() {
         let guid = mailbox_guid(5, MailboxId::new(29).unwrap());
@@ -3530,6 +3564,27 @@ mod tests {
         let xml = availability::encode_response(&request, &[view]).unwrap();
         assert!(xml.contains("<t:MergedFreeBusy>210</t:MergedFreeBusy>"));
         assert!(!xml.contains("07:15:00"));
+    }
+
+    #[test]
+    fn subscription_lifetime_never_rounds_past_token_expiry() {
+        use std::time::Duration;
+
+        let now = "2026-01-01T00:00:00.750Z".parse::<jiff::Timestamp>().unwrap();
+        let second = now.as_second();
+        assert_eq!(subscription_lifetime(now, second), None);
+        assert_eq!(
+            subscription_lifetime(now, second + 1),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            subscription_lifetime(now, second + 1800),
+            Some(Duration::from_millis(1_799_250))
+        );
+        assert_eq!(
+            subscription_lifetime(now, second + 1801),
+            Some(Duration::from_secs(1800))
+        );
     }
 
     #[test]
