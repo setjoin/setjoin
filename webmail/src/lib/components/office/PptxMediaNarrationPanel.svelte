@@ -109,9 +109,20 @@
 		};
 	}
 
-	const source = $derived({ slideId, readOnly, revoked, rows: revoked ? [] : clips.map(draft) });
-	let previous = untrack(() => source);
-	let rows = $state(previous.rows);
+	function sameClips(left: readonly PptxMediaClip[], right: readonly PptxMediaClip[]) {
+		return left.length === right.length && left.every((clip, index) => {
+			const other = right[index];
+			return clip.objectId === other.objectId && clip.name === other.name && clip.kind === other.kind
+				&& clip.durationMs === other.durationMs && clip.startMs === other.startMs && clip.endMs === other.endMs
+				&& clip.volume === other.volume && clip.muted === other.muted && clip.looping === other.looping
+				&& clip.autoplay === other.autoplay && clip.captions?.language === other.captions?.language
+				&& clip.captions?.webvtt === other.captions?.webvtt;
+		});
+	}
+
+	const source = $derived({ slideId, readOnly, revoked, clips: revoked ? [] : $state.snapshot(clips) });
+	let prevKey = untrack(() => source);
+	let rows = $state(prevKey.clips.map(draft));
 	let selected = $state(0);
 	let current = $derived(rows[selected]);
 	let dirty = $derived(rows.some(changed));
@@ -125,13 +136,16 @@
 
 	// A host can publish clips while its save or recording is still pending.
 	$effect(() => {
-		if (source === previous) return;
+		if (source === prevKey) return;
+		const previous = prevKey;
+		prevKey = source;
 		const reset = source.slideId !== previous.slideId
 			|| (source.readOnly && !previous.readOnly) || (source.revoked && !previous.revoked);
-		previous = source;
+		if (!reset && (sameClips(source.clips, previous.clips) ||
+			untrack(() => sameClips(source.clips, rows.map(row => row.original))))) return;
 		const selectedId = untrack(() => current?.original.objectId);
-		rows = source.rows;
-		selected = reset ? 0 : Math.max(0, source.rows.findIndex(row => row.original.objectId === selectedId));
+		rows = source.clips.map(draft);
+		selected = reset ? 0 : Math.max(0, source.clips.findIndex(clip => clip.objectId === selectedId));
 		editor = undefined;
 		if (!reset) return;
 		untrack(() => pending?.controller.abort());

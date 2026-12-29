@@ -247,6 +247,26 @@ describe('DOCX mail merge', () => {
 		expect(onDispatch).not.toHaveBeenCalled();
 	});
 
+	it.each(['Email', 'name', ' '])('blocks ambiguous column %j even when the preview values would match', async header => {
+		const { rerender, onPrepare, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		expect(button('Dispatch batch')).toBeEnabled();
+		await rerender({ sources: [{
+			...csv, headers: [...csv.headers, header],
+			rows: csv.rows.map(row => ({ ...row, cells: [...row.cells, 'other@example.org'] }))
+		}] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+		await click('Back');
+		expect(button('Prepare batch')).toBeDisabled();
+		await click('Back');
+		expect(button('Preview recipients')).toBeDisabled();
+		expect(screen.getByRole('alert')).toHaveTextContent('blank or duplicate column names');
+		expect(onPrepare).toHaveBeenCalledOnce();
+	});
+
 	it('invalidates approval when an excluded row shares a prepared row number', async () => {
 		const { rerender, onPrepare, onDispatch } = setup();
 		await prepare();

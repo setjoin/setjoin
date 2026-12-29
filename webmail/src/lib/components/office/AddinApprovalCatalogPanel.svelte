@@ -27,10 +27,18 @@
 		blocked: { label: 'Blocked', variant: 'danger' }
 	} as const;
 
+	function supportedHost(host: AddinHost) {
+		return typeof host === 'string' && host !== 'unsupported' && Object.hasOwn(hostNames, host);
+	}
+
+	function reviewKey(entry: AddinCatalogEntry) {
+		return JSON.stringify([entry.id, entry.version, entry.name, entry.hosts, entry.scopes, entry.usesAI, entry.externalData]);
+	}
+
 	function actionFor(entry: AddinCatalogEntry): AddinAction | null {
 		if (entry.status === 'approved') return 'revoke';
 		if (entry.status !== 'pending' && entry.status !== 'revoked') return null;
-		if (!entry.hosts.length || entry.hosts.includes('unsupported')) return null;
+		if (!entry.hosts.length || !entry.hosts.every(supportedHost)) return null;
 		return 'approve';
 	}
 </script>
@@ -55,6 +63,7 @@
 	let review = $state.raw<{ entry: AddinCatalogEntry; action: AddinAction } | null>(null);
 	let saving = $state(false);
 	let feedbackFor = $state.raw<AddinCatalogEntry | null>(null);
+	let prevKey = '';
 	let notice = $state('');
 	let error = $state('');
 
@@ -63,7 +72,7 @@
 	const visible = $derived(addins.filter(entry => {
 		if (statusFilter !== 'all' && entry.status !== statusFilter) return false;
 		return !term || [entry.name, entry.id, ...entry.scopes, ...entry.hosts,
-			...entry.hosts.map(host => hostNames[host])]
+			...entry.hosts.map(host => supportedHost(host) ? hostNames[host] : hostNames.unsupported)]
 			.some(value => value.toLowerCase().includes(term));
 	}));
 
@@ -86,9 +95,10 @@
 	$effect(() => {
 		const subject = feedbackFor;
 		if (subject && (!canManage || !addins.some(item =>
-			item.id === subject.id && item.version === subject.version && item.name === subject.name
+			item.id === subject.id && reviewKey(item) === prevKey
 		))) {
 			feedbackFor = null;
+			prevKey = '';
 			notice = '';
 			error = '';
 		}
@@ -102,6 +112,7 @@
 	function beginReview(entry: AddinCatalogEntry, action: AddinAction) {
 		if (saving || !isCurrent(entry, action)) return;
 		feedbackFor = null;
+		prevKey = '';
 		error = '';
 		notice = '';
 		review = { entry, action };
@@ -112,6 +123,7 @@
 		const { entry, action } = review;
 		review = null;
 		saving = true;
+		prevKey = reviewKey(entry);
 		feedbackFor = entry;
 		notice = `Saving decision for ${entry.name}…`;
 		void restoreFocus();
@@ -139,7 +151,8 @@
 		<div class="line">
 			<span>Hosts</span>
 			{#each entry.hosts as host (host)}
-				<Badge label={hostNames[host]} variant={host === 'unsupported' ? 'danger' : 'info'} />
+				{@const supported = supportedHost(host)}
+				<Badge label={supported ? hostNames[host] : hostNames.unsupported} variant={supported ? 'info' : 'danger'} />
 			{:else}
 				<Badge label="Unsupported" variant="danger" />
 			{/each}

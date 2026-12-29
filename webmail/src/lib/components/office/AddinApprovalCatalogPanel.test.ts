@@ -101,6 +101,17 @@ describe('AddinApprovalCatalogPanel', () => {
 		expect(button('Approve Mail sorter')).toBeEnabled();
 	});
 
+	it.each(['other', 'constructor'])('treats an unknown host %s as unsupported even alongside Word', async host => {
+		const hosts: AddinCatalogEntry['hosts'] = ['word', host as AddinCatalogEntry['hosts'][number]];
+		render(AddinApprovalCatalogPanel, {
+			addins: [{ ...pending, hosts }, { ...approved, hosts }], isAdmin: true, onDecision: () => true
+		});
+		await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'unsupported' } });
+		expect(row(pending.name).getByText('Unsupported')).toBeInTheDocument();
+		expect(row(pending.name).queryByRole('button')).toBeNull();
+		expect(button('Revoke Ledger sync')).toBeEnabled();
+	});
+
 	it('traps keyboard focus and cancels without submitting on Escape or Cancel', async () => {
 		const onDecision = vi.fn(() => true);
 		render(AddinApprovalCatalogPanel, { addins, isAdmin: true, onDecision });
@@ -172,6 +183,20 @@ describe('AddinApprovalCatalogPanel', () => {
 		expect(await screen.findByText('Revoked access for Ledger sync.')).toBeInTheDocument();
 		expect(button('Approve Brief writer')).toBeEnabled();
 		expect(onDecision).toHaveBeenCalledExactlyOnceWith(approved, 'revoke');
+	});
+
+	it('discards late approval feedback when scopes change under the same ID and version', async () => {
+		const result = Promise.withResolvers<boolean>();
+		const { rerender } = render(AddinApprovalCatalogPanel, {
+			addins, isAdmin: true, onDecision: () => result.promise
+		});
+		await fireEvent.click(button('Approve Brief writer'));
+		await fireEvent.click(button('Confirm approval'));
+		await rerender({ addins: [{ ...pending, scopes: ['document.write'] }] });
+		expect(button('Approve Brief writer')).toBeDisabled();
+		await act(() => result.resolve(true));
+		expect(screen.queryByText('Approved Brief writer.')).toBeNull();
+		expect(button('Approve Brief writer')).toBeEnabled();
 	});
 
 	it('discards an in-flight result when the reviewed catalog is removed', async () => {

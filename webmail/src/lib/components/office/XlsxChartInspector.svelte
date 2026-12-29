@@ -122,7 +122,8 @@
 		});
 		return copy;
 	}
-	let draft = $derived(createDraft(revoked ? undefined : chart, readOnly || revoked));
+	const unsupported = $derived(!revoked && (!types.includes(chart.type) || !positions.includes(chart.legend)));
+	let draft = $derived(createDraft(revoked || unsupported ? undefined : chart, readOnly || revoked || unsupported));
 	let disabled = $derived(draft.locked || draft.saving);
 	let pie = $derived(draft.type === 'pie');
 	let manual = $derived(!pie && !draft.auto);
@@ -254,7 +255,7 @@
 <Drawer open mode="overlay" size="wide" title="Chart inspector" lightDismiss={false}
 	onClose={() => { if (!draft.saving) onCancel(); }}>
 	<div class="inspector">
-		{#if !revoked}
+		{#if !revoked && !unsupported}
 			<figure>
 				<figcaption>
 					<strong>{draft.title.trim() || 'Untitled chart'}</strong>
@@ -412,14 +413,15 @@
 			</div>
 		{/if}
 		<p role="status" aria-live="polite" aria-atomic="true" class:problem={!!error && !draft.locked}>
-			{revoked ? 'Access to this chart was revoked.' : readOnly ? 'Read-only chart.' : draft.saving ? 'Saving chart…'
+			{revoked ? 'Access to this chart was revoked.' : unsupported ? 'Unsupported chart type or legend position.'
+				: readOnly ? 'Read-only chart.' : draft.saving ? 'Saving chart…'
 				: error || `${visible.length} of ${draft.series.length} series visible.`}
 		</p>
 		{#if draft.failed}<p class="problem" role="alert">Could not save the chart. Try again.</p>{/if}
 	</div>
 	{#snippet footer()}
 		<Button variant="secondary" onclick={onCancel} disabled={draft.saving}>{draft.locked ? 'Done' : 'Cancel'}</Button>
-		{#if !revoked}
+		{#if !revoked && !unsupported}
 			<Button disabled={disabled || !!error} onclick={() => void save()}>Save chart</Button>
 		{/if}
 	{/snippet}
