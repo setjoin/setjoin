@@ -461,9 +461,11 @@ def main():
     args = parser.parse_args()
     cases = load_cases()
     if args.group == "wire":
+        from exchange import check_inventory
         from wire_checks import check_wire
 
         check_wire(args.binary, observe)
+        check_inventory(args.binary, observe)
         office_inspection(args.binary)
         return
     if args.group == "self-test":

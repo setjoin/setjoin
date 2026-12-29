@@ -1,5 +1,8 @@
 //! Frozen Exchange assessment package, available without a server.
+mod inventory;
+
 use crate::client::{json_text, Failure};
+use inventory::Inventory;
 use serde_json::{json, Value};
 const PHASE: &str = "V1A assessment only — replacement readiness not established";
 const REGISTRY: &[u8] = include_bytes!("exchange_registry_v1.json");
@@ -105,7 +108,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             &format!("{}/bundle.sja", f.get("output")),
             format!("{}\n", pretty(&b)).as_bytes(),
         )?;
-        reports(f.get("output"), &b, &r)?;
+        reports(f.get("output"), &b, &r, None)?;
         if f.boolean("json") {
             println!(
                 "{}",
@@ -135,7 +138,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         let (b, _) = read_bundle(path)?;
         let mut counts = std::collections::BTreeMap::new();
         for p in b.probes.as_deref().unwrap_or_default() {
-            *counts.entry(p.state.clone()).or_insert(0) += 1;
+            *counts.entry(p.assessment(None).0).or_insert(0) += 1;
         }
         if f.boolean("json") {
             println!(
@@ -165,15 +168,28 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         let f = crate::flags::parse(
             "exchange assess report",
             a,
-            &["output", "format"],
+            &["output", "format", "inventory"],
             &[],
             false,
         );
-        let path=path.or_else(||f.positional.first().map(String::as_str)).filter(|_|!f.get("output").is_empty()).ok_or_else(||Failure::from("usage: mailctl exchange assess report <bundle.sja> --output <new-dir> [--format html,json]").exit(2))?;
+        let path = path
+            .or_else(|| f.positional.first().map(String::as_str))
+            .filter(|_| !f.get("output").is_empty())
+            .ok_or_else(|| {
+                Failure::from(concat!(
+                    "usage: mailctl exchange assess report <bundle.sja> --output <new-dir> ",
+                    "[--format html,json] [--inventory <independent-counts.json>]"
+                ))
+                .exit(2)
+            })?;
         let (b, _) = read_bundle(path)?;
+        let inventory = f
+            .set("inventory")
+            .then(|| Inventory::read(f.get("inventory"), &b))
+            .transpose()?;
         let r = serde_json::from_slice(REGISTRY).unwrap();
         mkdir(f.get("output"))?;
-        reports(f.get("output"), &b, &r)?;
+        reports(f.get("output"), &b, &r, inventory.as_ref())?;
         println!("Reports written to {}", f.get("output"));
         return Ok(());
     }
@@ -196,7 +212,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         let (b, _) = read_bundle(path)?;
         let mut counts = std::collections::BTreeMap::new();
         for p in b.probes.as_deref().unwrap_or_default() {
-            *counts.entry(p.diagnostic_id.clone()).or_insert(0) += 1;
+            *counts.entry(p.assessment(None).1).or_insert(0) += 1;
         }
         let support = json!({"schemaVersion":"setjoin.exchange.support/v1","originDigest":b.origin_digest,"versions":{"registry":b.registry_version,"catalog":b.catalog_version,"collector":b.collector_version},"diagnosticCounts":counts,"redaction":"raw facts, identities, credentials and documents excluded"});
         crate::offline::private_new(
@@ -259,12 +275,12 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         mkdir(f.get("output"))?;
         let path = format!("{}/bundle.sja", f.get("output"));
         crate::offline::private_new(&path, format!("{}\n", pretty(&b)).as_bytes())?;
-        if let Err(e) = read_bundle(&path) {
+        // Use the same canonical facts as a subsequent report of this bundle.
+        let (b, _) = read_bundle(&path).inspect_err(|_| {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_dir(f.get("output"));
-            return Err(e);
-        }
-        reports(f.get("output"), &b, &r)?;
+        })?;
+        reports(f.get("output"), &b, &r, None)?;
         println!("Importable V1A bundle written to {} on {}/{}; live Exchange evidence remains unassessed until the collector output is captured in an approved support cell.",f.get("output"),std::env::consts::OS,match std::env::consts::ARCH{"x86_64"=>"amd64","aarch64"=>"arm64","loongarch64"=>"loong64",a=>a});
         return Ok(());
     }
@@ -449,24 +465,40 @@ fn serialized<T: serde::Serialize>(v: &T) -> String {
 fn pretty<T: serde::Serialize>(v: &T) -> String {
     crate::part_b::ordered_pretty(&serialized(v))
 }
-fn reports(dir: &str, b: &Bundle, r: &Value) -> Result<(), Failure> {
+fn reports(dir: &str, b: &Bundle, r: &Value, inventory: Option<&Inventory>) -> Result<(), Failure> {
     let probes = b.probes.as_deref().unwrap_or_default();
-    let rows=r["capabilities"].as_array().unwrap().iter().map(|c|{
-        let p=probes.iter().find(|p|Some(p.capability_id.as_str())==c["id"].as_str());
-        json!({"capabilityId":c["id"],"outcome":c["outcome"],"category":c["category"],"mappingMaximum":c["mappingMaximum"],"claimMaximum":c["claimMaximum"],"state":p.map(|p|p.state.as_str()).unwrap_or("unassessed"),"diagnosticId":p.map(|p|p.diagnostic_id.as_str()).unwrap_or("COLLECT-003")})
-    }).collect::<Vec<_>>();
+    let rows = r["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let (state, diagnostic) = probes
+                .iter()
+                .find(|p| c["id"] == p.capability_id)
+                .map(|p| p.assessment(inventory))
+                .unwrap_or(("unassessed", "COLLECT-003"));
+            json!({
+                "capabilityId": c["id"], "outcome": c["outcome"], "category": c["category"],
+                "mappingMaximum": c["mappingMaximum"], "claimMaximum": c["claimMaximum"],
+                "state": state, "diagnosticId": diagnostic
+            })
+        })
+        .collect::<Vec<_>>();
     let complete = probes.len() == rows.len()
-        && probes
+        && rows
             .iter()
-            .all(|p| matches!(p.state.as_str(), "complete" | "complete_zero"));
+            .all(|row| matches!(row["state"].as_str(), Some("complete" | "complete_zero")));
     let report = json!({"schemaVersion":"setjoin.exchange.report/v1","phase":b.phase,"replacementReady":false,"originDigest":b.origin_digest,"registryDigest":b.registry_digest,"complete":complete,"rows":rows});
     let manifest = json!({"schemaVersion":"setjoin.exchange.manifest/v1","originDigest":b.origin_digest,"registryDigest":b.registry_digest,"included":["report.json","report.html","receipt.json"],"omitted":["raw facts","identities","credentials","customer documents"]});
     let receipt = json!({"schemaVersion":"setjoin.exchange.receipt/v1","kind":"local-report","originDigest":b.origin_digest,"signatureStatus":if b.importable{"integrity_only_sha256"}else{"unsigned_fixture"},"importable":b.importable});
-    for (name, v) in [
+    for (name, mut v) in [
         ("report.json", report),
         ("manifest.json", manifest),
         ("receipt.json", receipt),
     ] {
+        if let Some(inventory) = inventory {
+            v["inventoryDigest"] = json!(inventory.digest);
+        }
         crate::offline::private_new(
             &format!("{dir}/{name}"),
             format!("{}\n", json_text(&v, true)).as_bytes(),
@@ -489,6 +521,10 @@ fn reports(dir: &str, b: &Bundle, r: &Value) -> Result<(), Failure> {
     html.push_str(&escape(&b.phase));
     html.push_str("。未知不是零；本报告不构成替代就绪声明。</p><p>Origin digest: <code>");
     html.push_str(&escape(&b.origin_digest));
+    if let Some(inventory) = inventory {
+        html.push_str("</code></p><p>Inventory digest: <code>");
+        html.push_str(&inventory.digest);
+    }
     html.push_str(concat!(
         r#"</code></p><div class="results" role="region" tabindex="0" aria-label="Exchange 替代评估结果">"#,
         "<table><thead><tr><th>ID</th><th>Outcome</th><th>State</th></tr></thead><tbody>",

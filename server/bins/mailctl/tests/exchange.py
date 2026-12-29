@@ -163,7 +163,7 @@ def verify_report_landmarks(page, locale):
     assert "<script" not in page and "<link" not in page
 
 
-def verify_v1_html(raw, digest, rows):
+def verify_v1_html(raw, digest, rows, inventory_digest=None):
     verify_report_landmarks(raw, "zh-CN")
     # CSS is presentation. Validate the encoded text, metadata, table header,
     # all cells and document boundaries independently of its layout.
@@ -178,6 +178,8 @@ def verify_v1_html(raw, digest, rows):
     assert "<" not in style and ".warning{" in style and "table{" in style
     warning = PHASE + "。未知不是零；本报告不构成替代就绪声明。"
     intro = f'<h1>Exchange 替代评估 / Exchange replacement assessment</h1><p class="warning">{warning}</p><p>Origin digest: <code>{digest}</code></p>'
+    if inventory_digest:
+        intro += f"<p>Inventory digest: <code>{inventory_digest}</code></p>"
     header = "<table><thead><tr><th>ID</th><th>Outcome</th><th>State</th></tr></thead><tbody>"
 
     def cells(row):
@@ -198,8 +200,6 @@ def verify_v1_html(raw, digest, rows):
 
 
 def reports(got, doc, output, out, include_bundle):
-    directory = output.removeprefix("$HOME/") + "/"
-    digest = doc["originDigest"]
     probe_by_id = {p["capabilityId"]: p for p in doc["probes"]}
     assert len(probe_by_id) == len(doc["probes"]) == len(CAPABILITIES) == 31
     rows = []
@@ -219,12 +219,18 @@ def reports(got, doc, output, out, include_bundle):
                 diagnosticId=probe["diagnosticId"],
             )
         )
+    check_reports(got, doc, output, out, include_bundle, rows, complete=False)
+
+
+def check_reports(got, doc, output, out, include_bundle, rows, *, complete, proof=None):
+    directory = output.removeprefix("$HOME/") + "/"
+    digest = doc["originDigest"]
     report = {
         "schemaVersion": "setjoin.exchange.report/v1",
         "originDigest": digest,
         "registryDigest": V1["sourceDigest"],
         "phase": PHASE,
-        "complete": False,
+        "complete": complete,
         "replacementReady": False,
         "rows": rows,
     }
@@ -244,6 +250,9 @@ def reports(got, doc, output, out, include_bundle):
         if doc["importable"]
         else "unsigned_fixture",
     }
+    if proof:
+        for artifact in (report, manifest, receipt):
+            artifact["inventoryDigest"] = sha(proof)
     files = {
         directory + name + ".json": pretty(ordered(data))
         for name, data in zip(
@@ -255,8 +264,150 @@ def reports(got, doc, output, out, include_bundle):
     remaining = dict(got["files"])
     page = remaining.pop(directory + "report.html")
     assert page["mode"] == 0o600
-    verify_v1_html(page["body"], digest, rows)
+    verify_v1_html(page["body"], digest, rows, sha(proof) if proof else None)
     check(dict(got, files=remaining), out=out, files=files)
+
+
+def check_inventory(binary, observe):
+    """Discovery catalog, COLLECT-004. Empty reads require independent proof."""
+    first, second = "EX-PUBLIC-FOLDERS", "EX-ROOM-LISTS"
+    probes = [
+        {
+            "capabilityId": c["id"],
+            "state": "complete_zero" if c["id"] == first else "complete",
+            "diagnosticId": "COLLECT-OK",
+            "safeFacts": {"count": 0 if c["id"] in (first, second) else 1},
+        }
+        for c in CAPABILITIES
+    ]
+    source = {
+        "schemaVersion": "setjoin.exchange.collector-output/v1",
+        "supportCellId": CELL["id"],
+        "collectedAt": "2026-08-23T00:00:00Z",
+        "probes": probes,
+    }
+    bundle = build_bundle(source)
+    raw = serialized(bundle, True)
+    output = "$HOME/check"
+    prefix = ["exchange", "assess"]
+    artifacts = [
+        "check/report.json",
+        "check/report.html",
+        "check/receipt.json",
+        "check/manifest.json",
+    ]
+
+    def rows(unknown):
+        result = []
+        for c in CAPABILITIES:
+            key = c["id"]
+            state = "complete_zero" if key in (first, second) else "complete"
+            result.append(
+                {
+                    "capabilityId": key,
+                    "category": c["category"],
+                    "outcome": c["outcome"],
+                    "claimMaximum": c["claimMaximum"],
+                    "mappingMaximum": c["mappingMaximum"],
+                    "state": "unassessed" if key in unknown else state,
+                    "diagnosticId": "COLLECT-004" if key in unknown else "COLLECT-OK",
+                }
+            )
+        return result
+
+    got = observe(
+        binary,
+        {
+            "args": [*prefix, "collect", "--input", "$HOME/source", "--output", output],
+            "files": {"source": compact(source)},
+            "capture_files": [*artifacts, "check/bundle.sja"],
+        },
+    )
+    out = f"Importable V1A bundle written to {output} on {RUNTIME}; live Exchange evidence remains unassessed until the collector output is captured in an approved support cell.\n"
+    check_reports(got, bundle, output, out, True, rows({first, second}), complete=False)
+
+    def read(*args, proof=None, capture=()):
+        files = {"bundle.sja": raw}
+        if proof is not None:
+            files["proof"] = proof
+            args = (*args, "--inventory", "$HOME/proof")
+        return observe(
+            binary,
+            {"args": [*prefix, *args], "files": files, "capture_files": capture},
+        )
+
+    path = "$HOME/bundle.sja"
+    info = read("inspect", path, "--json")
+    assert info["exit"] == 0 and not info["requests"] and not info["stderr"]
+    assert json.loads(info["stdout"])["counts"] == {"complete": 29, "unassessed": 2}
+    info = read("diagnose", path, "--output", "$HOME/support", capture=["support"])
+    assert info["exit"] == 0 and not info["requests"] and not info["stderr"]
+    assert json.loads(info["files"]["support"]["body"])["diagnosticCounts"] == {
+        "COLLECT-OK": 29,
+        "COLLECT-004": 2,
+    }
+    args = ("report", path, "--output", output)
+    all_zero = build_bundle(
+        dict(
+            source,
+            probes=[
+                dict(p, state="complete_zero", safeFacts={"count": 0}) for p in probes
+            ],
+        )
+    )
+    check_reports(
+        observe(
+            binary,
+            {
+                "args": [*prefix, *args],
+                "files": {"bundle.sja": serialized(all_zero, True)},
+                "capture_files": artifacts,
+            },
+        ),
+        all_zero,
+        output,
+        f"Reports written to {output}\n",
+        False,
+        rows({c["id"] for c in CAPABILITIES}),
+        complete=False,
+    )
+    inventory = {
+        "schemaVersion": "setjoin.exchange.inventory-check/v1",
+        "originDigest": bundle["originDigest"],
+        "counts": {first: 0, second: 0},
+    }
+    for counts, unknown in [
+        (None, {first, second}),
+        ({first: 0}, {second}),
+        ({first: 1, second: 0}, {first}),
+        ({first: 0, second: 0}, set()),
+        # The same evidence must reproduce every byte in a fresh output directory.
+        ({first: 0, second: 0}, set()),
+    ]:
+        proof = pretty(dict(inventory, counts=counts)) if counts else None
+        check_reports(
+            read(*args, proof=proof, capture=artifacts),
+            bundle,
+            output,
+            f"Reports written to {output}\n",
+            False,
+            rows(unknown),
+            complete=not unknown,
+            proof=proof,
+        )
+
+    stale = pretty(dict(inventory, originDigest=all_zero["originDigest"]))
+    for invalid, reason in [
+        (stale, "inventory does not match bundle"),
+        (raw, "invalid independent inventory"),
+        (" " * 16385, "cannot read independent inventory"),
+    ]:
+        failed(
+            read(*args, proof=invalid, capture=artifacts),
+            f"COLLECT-004: {reason}",
+            code=5,
+            files=dict.fromkeys(artifacts),
+        )
 
 
 def assess(case, got):
