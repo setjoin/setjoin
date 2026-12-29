@@ -28,7 +28,9 @@
 	// the authorized invoice set invalidate even a still-selected number.
 	const fence = $derived(view && JSON.stringify([
 		view.scope.tenantId, view.scope.companyId, view.scope.identityId,
-		view.originals.map(item => [item.number, item.vatRate, item.redLetterStatus])
+		view.originals
+			.map(item => [item.number, item.vatRate, item.redLetterStatus] as const)
+			.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
 	]));
 
 	let kind = $state('blue');
