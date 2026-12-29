@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V034 install, reducer reload and role replay must agree.
+# V034 with V036 replacements, reducer reload and role replay must agree.
 set -euo pipefail
 if (($# > 1)) || [[ $# == 1 && $1 != --self-test ]]; then
   echo "Usage: $0 [--self-test]" >&2
@@ -8,7 +8,6 @@ fi
 cd "$(dirname "$0")/../.."
 migration=sql/dbschema/V034__erp_phase2_migration_consolidation.sql
 reducer=sql/reducers/erp_phase2_migration_consolidation.sql
-test_file=sql/tests/erp_phase2_migration_consolidation.pg
 
 check_protections() {
   local ddl table policy signature
@@ -123,14 +122,13 @@ if grep -Ei 'SET[[:space:]]+ROLE|apply_worker_ownership[[:space:]]*\(|to_regproc
   exit 1
 fi
 grep -Fxq 'INSERT INTO public.schema_migrations (version) VALUES (34);' "$migration"
-grep -Fxq "SELECT plan($(grep -Ec '^SELECT (is|ok|throws_ok|lives_ok)\(' "$test_file"));" "$test_file"
-diff -u "$reducer" <(sed -n '/^-- ERP Phase 2 (#1992)\./,/^GRANT EXECUTE ON FUNCTION public.erp_custom_field_define/p' "$migration")
+python3 -B scripts/guards/erp_reducer_replay.py V034 "$@"
 diff -u <(
   sed -n '/^REVOKE ALL ON TABLE public.erp_migration_batches /,/^GRANT USAGE ON SEQUENCE public.erp_custom_fields_field_id_seq/p' "$migration"
   sed -n '/^REVOKE ALL ON FUNCTION public.erp_phase2_member/,$p' "$reducer"
 ) \
   <(sed -n '/^    REVOKE ALL ON TABLE public.erp_migration_batches /,/^    GRANT EXECUTE ON FUNCTION public.erp_custom_field_define/p' scripts/provision-roles.sql | sed 's/^    //')
-echo 'V034 policies, business checks, FK indexes, reducers, provisioning and pgTAP plan agree.'
+echo 'V034 and V036 policies, business checks, FK indexes, reducers, provisioning and pgTAP plans agree.'
 
 if [[ ${1:-} == --self-test ]]; then
   for mutation in '/erp_migration_batches FORCE ROW LEVEL SECURITY/s/^/-- /' \
