@@ -198,6 +198,27 @@ fn named_formulas_and_unpopulated_range_endpoints_are_checked() {
 }
 
 #[test]
+fn repeated_formula_prefixes_stay_invalid_after_normalization() -> setjoin_spreadsheet::Result<()> {
+    PROFILE.check_formula("= 1=1")?;
+    for formula in ["==1", "= =1", "===1"] {
+        assert!(matches!(
+            PROFILE.check_formula(formula),
+            Err(RecalcError::Syntax(_))
+        ));
+        let mut book = computed();
+        book.set_formula(0, a1("D1"), formula)?;
+        let (error, _) = refused(&mut book, RecalcMode::Full, PROFILE, &CancelToken::new());
+        assert!(matches!(error, RecalcError::Syntax(_)));
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(
+            reopened.evaluate_cell(0, a1("D1"))?,
+            CellValue::Error("#VALUE!".into())
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn syntax_and_cycles_are_distinct_from_limits_and_preserve_caches() {
     let mut book = computed();
     let token = CancelToken::new();
