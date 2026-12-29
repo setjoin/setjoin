@@ -294,6 +294,7 @@ impl Budget {
         };
         let mut seen = Vec::new();
         seen.try_reserve(allowed.len()).map_err(|_| Capacity)?;
+        let mut has_primary = false;
         for item in items {
             let fields = item.as_object().ok_or(InvalidValue)?;
             if fields.is_empty() || fields.len() > allowed.len() {
@@ -314,6 +315,12 @@ impl Budget {
                 self.charge(field.len())?;
                 if field == "primary" {
                     self.boolean(Some(scalar))?;
+                    if scalar.as_bool() == Some(true) {
+                        if has_primary {
+                            return Err(InvalidValue);
+                        }
+                        has_primary = true;
+                    }
                 } else {
                     self.text(Some(scalar))?;
                 }
@@ -499,6 +506,24 @@ mod tests {
             check(User, &[replace("name.givenName.extra", json!("A"))]),
             Err(PathTooDeep)
         );
+    }
+
+    #[test]
+    fn email_primary_is_unique_per_patch_value() {
+        for verb in ["add", "replace"] {
+            let emails = |primary| {
+                op(
+                    verb,
+                    "emails",
+                    Some(json!([
+                        {"value":"a@example.org","primary":true},
+                        {"value":"b@example.org","PRIMARY":primary}
+                    ])),
+                )
+            };
+            assert_eq!(check(User, &[emails(true)]), Err(InvalidValue));
+            assert_eq!(check(User, &[emails(false), emails(false)]), Ok(()));
+        }
     }
 
     #[test]

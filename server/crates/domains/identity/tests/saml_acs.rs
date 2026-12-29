@@ -540,6 +540,22 @@ fn clock_skew_cannot_make_empty_or_reversed_conditions_valid() {
     }
 }
 #[test]
+fn conditions_reject_duplicate_one_time_use() {
+    let idp = rsa_idp();
+    let spec = SigSpec::new(idp);
+    let o = Opts::default();
+    let check = |count| {
+        let conditions = "<saml:OneTimeUse/>".repeat(count);
+        let a = assertion(&o, &template(1, &o.assertion_id, &spec)).replace(
+            "</saml:Conditions>",
+            &format!("{conditions}</saml:Conditions>"),
+        );
+        run(&sign(&response(&o, "", &a), 1, &spec), idp)
+    };
+    ok(check(1));
+    assert_eq!(class(check(2)), "conditions");
+}
+#[test]
 fn condition_bounds_preserve_fractional_seconds_at_the_skew_limit() {
     let idp = rsa_idp();
     let spec = SigSpec::new(idp);
@@ -555,6 +571,22 @@ fn condition_bounds_preserve_fractional_seconds_at_the_skew_limit() {
     };
     ok(check(NOW + 120, "000"));
     assert_eq!(class(check(NOW + 120, "001")), "conditions");
+}
+#[test]
+fn bearer_lifetime_limit_includes_fractional_seconds() {
+    let idp = rsa_idp();
+    let spec = SigSpec::new(idp);
+    let limit = NOW + 24 * 3600 + setjoin_identity::saml_acs::SKEW;
+    let o = Opts {
+        scd_not_on_or_after: limit,
+        ..Opts::default()
+    };
+    assert_eq!(ok(run(&signed(&o), idp)).not_on_or_after, limit);
+    let end = instant(limit);
+    let late = format!("{}.001Z", end.trim_end_matches('Z'));
+    let a = assertion(&o, &template(1, &o.assertion_id, &spec)).replace(&end, &late);
+    let xml = sign(&response(&o, "", &a), 1, &spec);
+    assert_eq!(class(run(&xml, idp)), "conditions");
 }
 #[test]
 fn a_confirmation_that_outlives_its_window_is_refused_on_its_own() {

@@ -34,7 +34,7 @@ enum Token {
     Atom(String),
     Quoted(String),
     Literal(Vec<u8>),
-    Nil,
+    Nil(String),
     List(Vec<Token>),
 }
 
@@ -180,7 +180,7 @@ impl<'a> Parser<'a> {
                 }
                 let s = String::from_utf8_lossy(&out).into_owned();
                 if s.eq_ignore_ascii_case("NIL") {
-                    Some(Token::Nil)
+                    Some(Token::Nil(s))
                 } else {
                     Some(Token::Atom(s))
                 }
@@ -547,6 +547,10 @@ fn fetch_uid(token: &Token) -> Option<u32> {
     let Token::Atom(value) = token else {
         return None;
     };
+    nz_number(value)
+}
+
+fn nz_number(value: &str) -> Option<u32> {
     if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -606,10 +610,8 @@ fn uid_code(responses: &[Vec<Seg>], key: &str) -> Result<Option<u32>, String> {
         }
         let value = code[name.len()..]
             .split_once(']')
-            .map(|(value, _)| value.trim())
-            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|n| *n != 0)
+            .and_then(|(value, _)| value.strip_prefix(' '))
+            .and_then(nz_number)
             .ok_or_else(|| format!("invalid {key}"))?;
         if found.is_some_and(|previous| previous != value) {
             return Err(format!("conflicting {key}"));
@@ -822,11 +824,14 @@ impl ImapConnector {
             let (Some(Token::List(attrs)), Some(delim), Some(name)) =
                 (p.value(), p.value(), p.value())
             else {
-                continue;
+                return Err("invalid IMAP LIST response".into());
             };
             let attrs: Vec<String> = attrs.iter().filter_map(Token::text).collect();
             let delimiter = delim.text().unwrap_or_default();
-            let Some(name) = name.text() else { continue };
+            let name = match name {
+                Token::Nil(name) => name,
+                other => other.text().ok_or("invalid IMAP LIST mailbox")?,
+            };
             let name = utf7_decode(&name);
             if attrs.iter().any(|a| a.eq_ignore_ascii_case("\\Noselect")) {
                 continue;
@@ -928,6 +933,9 @@ impl ImapConnector {
                 };
                 if !kind.eq_ignore_ascii_case("FETCH") {
                     continue;
+                }
+                if nz_number(&sequence).is_none() {
+                    return Err("invalid IMAP FETCH sequence".into());
                 }
                 let Some(Token::List(fields)) = p.value() else {
                     return Err("invalid IMAP FETCH list".into());
@@ -1097,6 +1105,7 @@ mod tests {
             "OK status [UIDVALIDITY 7]",
             "NO [UIDVALIDITY 7]",
             "OK [UIDVALIDITY 0]",
+            "OK [UIDVALIDITY 07]",
             "OK [UIDVALIDITY 4294967296]",
             "OK [UIDVALIDITY 7",
         ] {
@@ -1111,10 +1120,42 @@ mod tests {
             ..saved
         };
         assert!(FolderStatus::examine(&responses, Some(&exhausted)).is_err());
+        responses[1] = line("OK [UIDNEXT 04]");
+        assert!(FolderStatus::examine(&responses, Some(&saved)).is_err());
         responses[1] = line("OK [UIDNEXT 3]");
         assert!(FolderStatus::examine(&responses, Some(&saved)).is_err());
         responses[1] = line("OK [UIDVALIDITY 8]");
         assert!(FolderStatus::check_namespace(&responses, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn incomplete_list_cannot_publish_a_partial_folder_inventory() {
+        for row in [r#"* LIST () "/""#, r#"* LIST () "/" ()"#] {
+            let (client, mut peer) = tokio::io::duplex(1024);
+            let mut conn = Conn::new(Box::new(client));
+            let reply = format!("* LIST () \"/\" INBOX\r\n{row}\r\na1 OK listed\r\n");
+            peer.write_all(reply.as_bytes()).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let result = ImapConnector::list_folders(&mut conn).await;
+            assert!(
+                matches!(result, Err(e) if e.starts_with("invalid IMAP LIST")),
+                "{row}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_preserves_nil_as_a_mailbox_name() -> Result<(), String> {
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let mut conn = Conn::new(Box::new(client));
+        peer.write_all(b"* LIST () NIL nIl\r\na1 OK listed\r\n")
+            .await
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        let folders = ImapConnector::list_folders(&mut conn).await?;
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "nIl");
+        Ok(())
     }
 
     #[tokio::test]
@@ -1164,7 +1205,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_fetch_never_advances_the_uid_range() {
-        for fields in [
+        let invalid_fields = [
             r#"UID 4294967297 RFC822 "bad""#,
             r#"UID -4294967295 RFC822 "bad""#,
             r#"UID 0 RFC822 "bad""#,
@@ -1180,7 +1221,13 @@ mod tests {
             r#"UID 1 RFC822 "bad" FLAGS (\Seen"#,
             r#"UID 1 RFC822 "bad") (UID 2"#,
             "UID 1 RFC822 NIL",
-        ] {
+        ];
+        let invalid_sequences = ["0", "01", "4294967296"].map(|n| (n, r#"UID 1 RFC822 "bad""#));
+        for (sequence, fields) in invalid_fields
+            .into_iter()
+            .map(|fields| ("1", fields))
+            .chain(invalid_sequences)
+        {
             let mut connector = ImapConnector::new(ImapConfig::default(), Dialer::system());
             let (client, mut peer) = tokio::io::duplex(1024);
             connector.session = Some(Session {
@@ -1198,14 +1245,14 @@ mod tests {
                 next_uid: 1,
             });
             let reply = format!(
-                "* 2 FETCH (UID 2 RFC822 \"two\")\r\n* 1 FETCH ({fields})\r\na1 OK fetched\r\n\
+                "* 2 FETCH (UID 2 RFC822 \"two\")\r\n* {sequence} FETCH ({fields})\r\na1 OK fetched\r\n\
                  * OK FETCH in progress\r\n* 1 FETCH (FLAGS (\\Seen))\r\n\
                  * 1 FETCH (BODY[] {{3}}\r\none UID 1)\r\n\
                  * 2 FETCH (UID 2 RFC822 \"two\")\r\na2 OK fetched\r\n"
             );
             peer.write_all(reply.as_bytes()).await.unwrap();
             peer.shutdown().await.unwrap();
-            assert!(connector.next_batch().await.is_err(), "{fields}");
+            assert!(connector.next_batch().await.is_err(), "{sequence} {fields}");
             let batch = connector.next_batch().await.unwrap().unwrap();
             assert_eq!(batch.items.len(), 2);
             assert_eq!(batch.items[0].object_id, "imap:INBOX:7:1");

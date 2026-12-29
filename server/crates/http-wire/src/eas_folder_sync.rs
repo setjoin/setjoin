@@ -520,6 +520,8 @@ pub fn validate_change_ids(previous: SyncKey, nodes: &[Node<'_>]) -> Result<(), 
         return Err(Error::Malformed);
     }
     let mut seen = BTreeSet::new();
+    let mut previous_count = 0;
+    let mut current_count = 0;
     for entry in entries {
         let Node::Element(change) = entry else {
             return Err(Error::Malformed);
@@ -537,6 +539,12 @@ pub fn validate_change_ids(previous: SyncKey, nodes: &[Node<'_>]) -> Result<(), 
         check_change_id(change.tag, id, full)?;
         if !seen.insert(id) {
             return Err(Error::DuplicateId);
+        }
+        // Updates occupy a slot in both snapshots.
+        previous_count += usize::from(change.tag != ADD);
+        current_count += usize::from(change.tag != DELETE);
+        if previous_count > MAX_FOLDERS || current_count > MAX_FOLDERS {
+            return Err(Error::TooManyFolders);
         }
     }
     Ok(())
@@ -1044,6 +1052,7 @@ mod tests {
             };
             assert_eq!(key, &value(SYNC_KEY, "8"));
             assert_eq!(delta.tag, CHANGES);
+            assert_eq!(validate_change_ids(KEY, &doc.root.children[2..]), Ok(()));
             assert_eq!(delta.children[0], value(COUNT, &(2 * size).to_string()));
             assert_eq!(delta.children.len(), 1 + 2 * size);
             for (i, node) in delta.children[1..].iter().enumerate() {
@@ -1098,6 +1107,35 @@ mod tests {
             new.encode_success(SyncKey(8), Success::Created("b")),
             Err(Error::DuplicateId)
         );
+    }
+
+    #[test]
+    fn raw_folder_changes_bound_both_snapshots_including_updates() {
+        let ids: Vec<_> = (1..=MAX_FOLDERS).map(|i| i.to_string()).collect();
+        let count = (MAX_FOLDERS + 1).to_string();
+        for tag in [ADD, DELETE] {
+            let mut children = vec![value(COUNT, &count)];
+            for (id, kind) in ids
+                .iter()
+                .map(|id| (id.as_str(), tag))
+                .chain([("retained", UPDATE)])
+            {
+                let mut fields = vec![value(SERVER_ID, id)];
+                if kind != DELETE {
+                    fields.extend([
+                        value(PARENT_ID, ROOT),
+                        value(DISPLAY_NAME, id),
+                        value(TYPE, "12"),
+                    ]);
+                }
+                children.push(Node::Element(element(kind, fields)));
+            }
+            let changes = Node::Element(element(CHANGES, children));
+            assert_eq!(
+                validate_change_ids(KEY, &[changes]),
+                Err(Error::TooManyFolders)
+            );
+        }
     }
 
     #[test]

@@ -157,6 +157,30 @@ def check_assessment_boundaries(binary, observe, cases):
     fixtures = {c["name"]: c for c in cases}
     attest = fixtures["c-exchange-a0-attest"]
     args = attest["args"]
+    retention = args.index("--retention-days")
+    omitted = [*args[:retention], *args[retention + 2 :]]
+    failed(
+        observe(binary, dict(attest, args=omitted)),
+        "--retention-days is required",
+        files={"receipt.json": None},
+    )
+    zero_args = args.copy()
+    zero_args[retention + 1] = "0"
+    zero = dict(attest, args=zero_args)
+    issued = observe(binary, zero)
+    a0(zero, issued)
+    raw_receipt = issued["files"]["receipt.json"]["body"]
+    files = {**attest["files"], "receipt.json": raw_receipt}
+    verify = dict(fixtures["c-exchange-a0-verify-receipt"], files=files)
+    a0(verify, observe(binary, verify))
+    for field in ("retentionDays", "importable"):
+        receipt = json.loads(raw_receipt)
+        del receipt[field]
+        incomplete = {**files, "receipt.json": compact(receipt)}
+        failed(
+            observe(binary, dict(verify, files=incomplete)),
+            f"decode A0 receipt: missing field `{field}`",
+        )
     kind = args.index("--kind")
     for replacement in ([], ["--kind", "unknown"], ["--kind", "decision-use"]):
         invalid_args = [*args[:kind], *replacement, *args[kind + 2 :]]
@@ -211,6 +235,22 @@ def check_assessment_boundaries(binary, observe, cases):
             files=dict.fromkeys(case.get("capture_files", [])) or None,
         )
 
+    for action, name, diagnostic in (
+        ("collect", "collector.json", "COLLECT-001"),
+        ("import", "bundle.sja", "IMPORT-003"),
+    ):
+        case = fixtures[f"c-exchange-{action}"]
+        document = json.loads(case["files"][name])
+        first, *rest = document["probes"]
+        for malformed in (
+            list(document.values()),
+            dict(document, probes=[list(first.values()), *rest]),
+        ):
+            got = observe(binary, dict(case, files={name: compact(malformed)}))
+            assert got["exit"] == 5 and got["stderr"].startswith(f"Error: {diagnostic}:")
+            assert not got["requests"] and not got["stdout"]
+            assert got.get("files", {}) == dict.fromkeys(case.get("capture_files", []))
+
     case = fixtures["c-exchange-import"]
     prefix = ["exchange", "assess", "import"]
     path = "$HOME/bundle.sja"
@@ -257,6 +297,8 @@ def check_assessment_boundaries(binary, observe, cases):
         ('{"stored":false}', 10, invalid),
         ('{"stored":"true"}', 10, invalid),
         (compact({"runId": receipt["id"]}), 10, invalid),
+        (compact({"runGeneration": generation + 1}), 10, invalid),
+        (compact({"runGeneration": generation + 2, "stored": True}), 10, invalid),
         ('{"error":"denied"}', 10, invalid),
         ('{"stored":true,"error":"denied"}', 10, invalid),
         (compact(dict(artifact, error="denied")), 10, invalid),

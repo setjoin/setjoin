@@ -304,7 +304,7 @@ impl LegacyProtoBlockGuard {
     }
 
     fn validate(&mut self, user: impl Into<User>, live: Live, now: i64) -> Result<i64, Denial> {
-        // Defer quarantine until advance applies the verified limits to existing grants.
+        // Defer quarantine until the verified limits apply to existing grants.
         match self.observe(live.binding, live.state) {
             Err(Denial::Blocked) if matches!(live.state, State::Quarantined) => {}
             result => result?,
@@ -326,17 +326,21 @@ impl LegacyProtoBlockGuard {
 
     // Tightening runs from original issuance, even on another protocol's
     // sign-in. A later relaxation cannot restore time to an existing grant.
-    fn advance(&mut self, now: i64, limit: i64, state: State) -> Result<(), Denial> {
+    fn tighten_windows(&mut self, limit: i64) -> Result<(), Denial> {
+        for window in self.windows.iter_mut().flatten() {
+            let cap = window
+                .issued_at
+                .checked_add(limit)
+                .ok_or(Denial::InvalidClock)?;
+            window.expires_at = window.expires_at.min(cap);
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, now: i64, state: State) -> Result<(), Denial> {
         for slot in &mut self.windows {
-            if let Some(window) = slot {
-                let cap = window
-                    .issued_at
-                    .checked_add(limit)
-                    .ok_or(Denial::InvalidClock)?;
-                window.expires_at = window.expires_at.min(cap);
-                if now >= window.expires_at {
-                    *slot = None;
-                }
+            if slot.is_some_and(|window| now >= window.expires_at) {
+                *slot = None;
             }
         }
         self.last_now = now;
@@ -390,6 +394,8 @@ impl LegacyProtoBlockGuard {
         audit: impl FnOnce(AuditEvent) -> AuditOutcome,
     ) -> Result<(), Denial> {
         let limit = self.validate(target, live, now)?;
+        authorize(self.binding)?;
+        self.tighten_windows(limit)?;
         if !(1..=limit).contains(&request.ttl_secs) {
             return Err(Denial::InvalidTtl);
         }
@@ -397,8 +403,7 @@ impl LegacyProtoBlockGuard {
             .checked_add(request.ttl_secs)
             .filter(|end| *end <= MAX_UNIX_SECONDS)
             .ok_or(Denial::InvalidClock)?;
-        authorize(self.binding)?;
-        self.advance(now, limit, live.state)?;
+        self.advance(now, live.state)?;
         let slot = self
             .windows
             .get_mut(request.protocol as usize)
@@ -443,7 +448,8 @@ impl LegacyProtoBlockGuard {
         audit: impl FnOnce(AuditEvent) -> AuditOutcome,
     ) -> Result<(), Denial> {
         let limit = self.validate(user, live, now)?;
-        self.advance(now, limit, live.state)?;
+        self.tighten_windows(limit)?;
+        self.advance(now, live.state)?;
         let Some(protocol) = protocol.required_exemption()? else {
             return Ok(());
         };
@@ -805,6 +811,35 @@ mod tests {
         );
         assert_eq!(
             guard.check(user(1), live(), Protocol::RpcMapi, 115, no_audit),
+            Err(Denial::Blocked)
+        );
+    }
+
+    #[test]
+    fn rejected_grant_still_shortens_existing_exemptions() {
+        let mut guard = granted();
+        let short = Live {
+            policy: Some(Policy {
+                max_exemption_ttl_secs: 10,
+                ..POLICY
+            }),
+            ..live()
+        };
+        let rpc = Request {
+            protocol: Legacy::RpcMapi,
+            ..REQUEST
+        };
+        assert_eq!(
+            guard.issue(user(1), short, rpc, 108, authorize, no_audit),
+            Err(Denial::InvalidTtl)
+        );
+        assert_eq!(
+            guard.check(user(1), live(), Protocol::RpcMapi, 109, no_audit),
+            Err(Denial::Blocked)
+        );
+        assert_eq!(guard.check(user(1), live(), IMAP, 109, committed), Ok(()));
+        assert_eq!(
+            guard.check(user(1), live(), IMAP, 110, no_audit),
             Err(Denial::Blocked)
         );
     }

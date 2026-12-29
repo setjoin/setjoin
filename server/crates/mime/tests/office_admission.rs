@@ -2441,6 +2441,75 @@ fn duplicate_content_type_defaults_cannot_hide_active_content() {
 }
 
 #[test]
+fn opc_content_types_require_bound_names_and_direct_entries() {
+    let assess = |types: &str| {
+        let bytes = zip(&[
+            ("[Content_Types].xml".to_owned(), types.as_bytes().to_vec()),
+            ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        run("types.docx", &bytes)
+    };
+    let mapping = format!(r#"PartName="/word/document.xml" ContentType="{WORD_CT}""#);
+    let valid = format!(
+        r#"<c:Types xmlns:c="{CT_NS}" xmlns:m="{CT_NS}"><m:Override {mapping}></m:Override></c:Types>"#
+    );
+    assert_eq!(assess(&valid).outcome, AdmissionOutcome::Editable);
+    for types in [
+        format!(r#"<Types><Override {mapping}/></Types>"#),
+        format!(r#"<x:Types xmlns:x="urn:other" xmlns="{CT_NS}"><Override {mapping}/></x:Types>"#),
+        format!(r#"<Types xmlns="{CT_NS}"><Override xmlns="" {mapping}/></Types>"#),
+        format!(r#"<Types xmlns="{CT_NS}"><x:Override {mapping}/></Types>"#),
+        format!(r#"<Types xmlns="{CT_NS}"><Wrapper><Override {mapping}/></Wrapper></Types>"#),
+        format!(
+            r#"<Types xmlns="{CT_NS}"><Default xmlns="urn:other" Extension="xml" ContentType="{WORD_CT}"/></Types>"#
+        ),
+        format!(
+            r#"<Types xmlns="{CT_NS}"><Default Extension="bin" ContentType="application/octet-stream"><Override {mapping}/></Default></Types>"#
+        ),
+    ] {
+        assert_blocked(&assess(&types), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn opc_relationships_require_bound_names_and_direct_entries_in_every_part() {
+    let assess = |rels: &str| {
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml".to_owned(),
+                content_types(&[("word/document.xml", WORD_CT)]),
+            ),
+            ("_rels/.rels".to_owned(), rels.as_bytes().to_vec()),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        run("root.docx", &bytes)
+    };
+    let link = format!(r#"Id="r1" Type="{REL_NS}/officeDocument" Target="word/document.xml""#);
+    let valid = format!(
+        r#"<r:Relationships xmlns:r="{PKG_REL_NS}"><Relationship xmlns="{PKG_REL_NS}" {link}/></r:Relationships>"#
+    );
+    assert_eq!(assess(&valid).outcome, AdmissionOutcome::Editable);
+    for rels in [
+        "<Relationships/>".to_owned(),
+        format!(r#"<Relationships xmlns="{REL_NS}"><Relationship {link}/></Relationships>"#),
+        format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}"><Wrapper><Relationship {link}/></Wrapper></Relationships>"#
+        ),
+        format!(
+            r#"<r:Relationships xmlns:r="{PKG_REL_NS}"><r:Relationship xmlns:r="urn:other" {link}/></r:Relationships>"#
+        ),
+        format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}"><Relationship Id="r2" Type="{REL_NS}/image" Target="a.png"><Relationship {link}></Relationship></Relationship></Relationships>"#
+        ),
+    ] {
+        assert_blocked(&assess(&rels), AdmissionReason::InvalidXml);
+        let bytes = docx_with(&[("word/_rels/document.xml.rels", rels.as_bytes())]);
+        assert_blocked(&run("secondary.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
 fn content_type_attributes_must_be_unqualified_and_case_sensitive() {
     for mapping in [
         format!(r#"<Override x:PartName="/word/document.xml" ContentType="{WORD_CT}"/>"#),

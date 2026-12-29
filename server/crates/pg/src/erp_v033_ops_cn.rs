@@ -57,7 +57,8 @@ impl OpsCnTx<'_> {
             .query(sql, &params)
             .await?
             .try_into()
-            .map_err(|_| StatementFailure::refused("expected one ERP reducer result"))?;
+            .map_err(|_| StatementFailure::refused("expected one ERP reducer result"))
+            .inspect_err(|error| self.tx.record_statement_failure(error))?;
         Ok(row)
     }
 
@@ -66,6 +67,7 @@ impl OpsCnTx<'_> {
             .await?
             .try_get(0)
             .map_err(|e| StatementFailure::from_db(&e))
+            .inspect_err(|error| self.tx.record_statement_failure(error))
     }
 
     pub async fn erp_bom_edge_add(
@@ -224,4 +226,19 @@ impl OpsCnTx<'_> {
         )
         .await
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn caught_ops_cn_result_error_rolls_back() {
+    crate::tests::assert_erp_result_rollback(33, async |tx, scope, sql| {
+        OpsCnTx {
+            tx,
+            tenant_id: scope.tenant_id.get(),
+            company_id: scope.company_id.get(),
+        }
+        .id(sql, &[])
+        .await
+    })
+    .await;
 }

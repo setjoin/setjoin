@@ -335,7 +335,7 @@ fn predicate(clause: &Clause, kind: RuleKind) -> Result<Node, &'static str> {
                 address(value)?;
             } else if name == "SenderDomainIs" && !valid_domain(value) {
                 return Err("provide an exact sender domain without wildcards");
-            } else if matches!(name, "SubjectContainsWords" | "FromAddressContainsWords")
+            } else if (fields.contains(&"subject") || fields.contains(&"from_addr"))
                 && value.chars().any(char::is_control)
             {
                 return Err("supply subject and sender search terms without control characters");
@@ -714,6 +714,8 @@ mod tests {
     fn malformed_header_search_terms_block_the_stop_and_later_drafts() {
         for name in [
             "ExceptIfSubjectContainsWords",
+            "SubjectOrBodyContainsWords",
+            "ExceptIfSubjectOrBodyContainsWords",
             "ExceptIfFromAddressContainsWords",
         ] {
             let mut stop = rule(InboxRule, 1);

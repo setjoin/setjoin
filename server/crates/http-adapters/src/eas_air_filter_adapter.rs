@@ -3504,6 +3504,11 @@ mod tests {
             orphan,
             vec![property(4, 0x26, "sparse")],
             vec![
+                property(4, 0x06, "1"),
+                property(4, 0x27, "20261201T000000Z"),
+                property(4, 0x12, "20261201T100000Z"),
+            ],
+            vec![
                 property(4, 0x27, "20261201T090000Z"),
                 property(4, 0x12, "20261201T100001Z"),
             ],
@@ -3578,6 +3583,33 @@ mod tests {
         assert_eq!(checkpoint(&ctx)?.item_key("cal"), last);
         assert_eq!(checkpoint(&ctx)?.high_water(), last);
         assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unfiltered_all_day_events_require_local_midnight_without_expansion() -> TestResult {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let zone = STANDARD.encode(eastern_zone());
+        // The spring transition puts the two local midnights 23 hours apart.
+        for (start, end, expected) in [
+            ("20260308T050000Z", "20260309T040000Z", Ok(true)),
+            ("20260308T040000Z", "20260309T040000Z", Err(BAD)),
+            ("20260308T050000Z", "20260309T050000Z", Err(BAD)),
+        ] {
+            let mut fields = vec![
+                property(4, 0x05, &zone),
+                property(4, 0x06, "1"),
+                property(4, 0x27, start),
+                property(4, 0x12, end),
+            ];
+            let master_end = utc(end).map_err(diagnostic)?;
+            let check = |data: &[Node<'_>]| {
+                calendar::eligible(data, true, master_end, None, &mut Default::default())
+            };
+            assert_eq!(check(&fields), expected);
+            fields.push(node(4, 0x1b, vec![property(4, 0x1c, "0")]));
+            assert_eq!(check(&fields), expected);
+        }
         Ok(())
     }
 

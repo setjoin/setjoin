@@ -461,9 +461,10 @@ impl TantivySearchEngine {
 
     /// Reload a newer epoch or a purge published within the current epoch.
     pub fn reload_if_disk_epoch_advanced(&self) -> Result<bool, SearchError> {
-        let snapshot = self.state.loaded.load_full();
+        let disk = self.state.read_disk_manifest_checked()?;
+        let snapshot = self.state.loaded.load();
         let loaded = snapshot.as_ref().as_ref();
-        let Some(disk) = self.state.read_disk_manifest_checked()? else {
+        let Some(disk) = disk else {
             if loaded.is_some() {
                 return Err(SearchError::Unavailable(
                     "search manifest CURRENT missing".to_owned(),
@@ -474,7 +475,27 @@ impl TantivySearchEngine {
         if loaded.is_some_and(|old| old.manifest.rebuild_fence() == disk.rebuild_fence()) {
             return Ok(false);
         }
-        let current = self.try_load_current()?;
+        drop(snapshot);
+        self.reload_after_fence_change()
+    }
+
+    fn reload_after_fence_change(&self) -> Result<bool, SearchError> {
+        let _guard = self
+            .state
+            .write_mutex
+            .lock()
+            .map_err(|_| SearchError::Internal("write mutex poisoned".to_owned()))?;
+        let snapshot = self.state.loaded.load_full();
+        let loaded = snapshot.as_ref().as_ref();
+        if let Some(old) = loaded {
+            let disk = self.state.read_disk_manifest_checked()?.ok_or_else(|| {
+                SearchError::Unavailable("search manifest CURRENT missing".to_owned())
+            })?;
+            if old.manifest.rebuild_fence() == disk.rebuild_fence() {
+                return Ok(false);
+            }
+        }
+        let current = self.try_load_current_locked()?;
         if let Some(old) = loaded {
             if !self.state.read_only && old.manifest.epoch < current.epoch {
                 old.mark_for_cleanup();
@@ -526,6 +547,10 @@ impl TantivySearchEngine {
             .write_mutex
             .lock()
             .map_err(|_| SearchError::Internal("write mutex poisoned".to_owned()))?;
+        self.try_load_current_locked()
+    }
+
+    fn try_load_current_locked(&self) -> Result<EpochManifest, SearchError> {
         if self.state.read_only {
             return self.try_load_current_read_only();
         }
@@ -2210,6 +2235,29 @@ impl SearchIndexer for TantivySearchEngine {
 mod tests {
     use super::*;
     use crate::{DocCorpus, NormalizedQuery, ScopeHint, SearchVisibility};
+
+    #[test]
+    fn queued_reload_reuses_the_already_published_reader() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let writer = TantivySearchEngine::open_or_degraded(config.clone());
+        writer.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let reader = TantivySearchEngine::open_or_degraded(config.clone());
+        let verifier = TantivySearchEngine::open_read_only(config).expect("read only");
+        let stage = writer.begin_rebuild().expect("stage");
+        let next = writer.commit_rebuild_online(stage, None).expect("publish");
+
+        for engine in [reader, verifier] {
+            let winner = engine.load_snapshot();
+            assert_eq!(engine.current_manifest().as_ref(), Some(&next));
+            // Resume a second caller that passed the first check before the swap.
+            assert!(!engine.reload_after_fence_change().expect("queued reload"));
+            assert!(Arc::ptr_eq(&winner, &engine.load_snapshot()));
+        }
+    }
 
     #[test]
     fn failed_publication_removes_only_its_epoch_before_unlocking() {

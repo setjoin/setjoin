@@ -4,6 +4,7 @@ mod inventory;
 use crate::client::{json_text, Failure};
 use inventory::Inventory;
 use serde_json::{json, Value};
+use setjoin_contracts::json::Object;
 const PHASE: &str = "V1A assessment only — replacement readiness not established";
 const REGISTRY: &[u8] = include_bytes!("exchange_registry_v1.json");
 
@@ -251,11 +252,12 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             schema_version: String,
             support_cell_id: String,
             collected_at: String,
+            #[serde(deserialize_with = "object_probes")]
             probes: Option<Vec<Probe>>,
         }
         let raw = crate::offline::bounded(f.get("input"), 16 << 20)
             .map_err(|e| Failure::from(format!("COLLECT-001: {e}")).exit(5))?;
-        let c: Collector = crate::offline::strict(&raw)
+        let Object(c) = crate::offline::strict::<Object<Collector>>(&raw)
             .map_err(|e| Failure::from(format!("COLLECT-001: {e}")).exit(5))?;
         if c.schema_version != "setjoin.exchange.collector-output/v1" {
             return Err(Failure::from("COLLECT-001: unsupported collector output schema").exit(7));
@@ -366,9 +368,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             .map_err(api_exit)?;
         let artifact: Value =
             crate::offline::strict(&response).map_err(|e| Failure::from(e).exit(6))?;
-        let committed = artifact["runGeneration"]
-            .as_i64()
-            .is_some_and(|g| generation.checked_add(1).is_some_and(|next| g >= next));
+        let committed = (artifact.get("runId").is_some() || artifact.get("run_id").is_some())
+            && artifact["runGeneration"]
+                .as_i64()
+                .is_some_and(|g| generation.checked_add(1).is_some_and(|next| g >= next));
         if artifact.get("error").is_some()
             || ["runId", "run_id"]
                 .into_iter()
@@ -409,6 +412,11 @@ struct Probe {
     #[serde(serialize_with = "bundle_facts")]
     safe_facts: Option<std::collections::BTreeMap<String, Value>>,
 }
+fn object_probes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Probe>>, D::Error> {
+    use serde::Deserialize;
+    let probes = Option::<Vec<Object<Probe>>>::deserialize(d)?;
+    Ok(probes.map(|rows| rows.into_iter().map(|Object(p)| p).collect()))
+}
 fn empty_facts(v: &Option<std::collections::BTreeMap<String, Value>>) -> bool {
     v.as_ref().is_none_or(|v| v.is_empty())
 }
@@ -426,6 +434,7 @@ struct Bundle {
     collector_version: String,
     collected_at: String,
     origin_digest: String,
+    #[serde(deserialize_with = "object_probes")]
     probes: Option<Vec<Probe>>,
 }
 // Exchange V1 origin digests bind safe facts as IEEE-754 numbers. Keep
@@ -588,7 +597,7 @@ fn mkdir(path: &str) -> Result<(), Failure> {
 fn read_bundle(path: &str) -> Result<(Bundle, Vec<u8>), Failure> {
     let raw = crate::offline::bounded(path, 64 << 20)
         .map_err(|e| Failure::from(format!("IMPORT-003: {e}")).exit(5))?;
-    let mut b: Bundle = crate::offline::strict(&raw)
+    let Object(mut b) = crate::offline::strict::<Object<Bundle>>(&raw)
         .map_err(|e| Failure::from(format!("IMPORT-003: {e}")).exit(5))?;
     if b.schema_version != "setjoin.exchange.bundle/v1" {
         return Err(Failure::from("IMPORT-001: unsupported bundle schema").exit(7));

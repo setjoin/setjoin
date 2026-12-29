@@ -66,6 +66,20 @@ pub(super) fn eligible(
                 .map_err(|_| BAD)
         })
         .transpose()?;
+    let expand = recurrence.is_some() && (cutoff.is_some() || exceptions.is_some());
+    let zone = zone
+        .as_ref()
+        .filter(|_| expand || (all_day && times.is_some()))
+        .map(time_zone)
+        .transpose()?
+        .unwrap_or(TimeZone::UTC);
+    if all_day {
+        for boundary in [start, end].into_iter().flatten() {
+            if zone.to_datetime(instant(boundary)?).time() != Time::midnight() {
+                return Err(BAD);
+            }
+        }
+    }
     let Some(recurrence) = recurrence else {
         if exceptions.is_some() {
             return Err(BAD);
@@ -75,14 +89,9 @@ pub(super) fn eligible(
     let rule = pattern(recurrence)?;
     // Unfiltered Sync still accepts a partial change or an open rule.
     // A newly supplied exception list always needs a proven original set.
-    if cutoff.is_none() && exceptions.is_none() {
+    if !expand {
         return Ok(true);
     }
-    let zone = zone
-        .as_ref()
-        .map(time_zone)
-        .transpose()?
-        .unwrap_or(TimeZone::UTC);
     let master = instant(start.ok_or(BAD)?)?..instant(end.ok_or(BAD)?)?;
     let mut edits = exceptions.map(overrides).transpose()?.unwrap_or_default();
     let last = rule.last_end(master, &zone, all_day, &mut edits, budget)?;
@@ -241,7 +250,6 @@ impl Pattern {
         let dtend = zone.to_datetime(master.end);
         let span = dtend.duration_since(dtstart);
         if !span.is_positive()
-            || (all_day && (dtstart.time() != Time::midnight() || dtend.time() != Time::midnight()))
             || zone.to_ambiguous_timestamp(dtend).unambiguous().ok() != Some(master.end)
         {
             return Err(BAD);

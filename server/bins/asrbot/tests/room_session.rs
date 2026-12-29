@@ -87,7 +87,16 @@ async fn mismatched_room_ends_before_negotiation_or_recognition() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_leave_before_the_first_offer_gets_a_client_leave() {
-    use futures_util::{SinkExt, StreamExt};
+    assert_early_leave(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_leave_before_join_gets_a_client_leave_without_validation() {
+    assert_early_leave(false).await;
+}
+
+async fn assert_early_leave(send_join: bool) {
+    use futures_util::{FutureExt, SinkExt, StreamExt};
     use prost::Message as _;
     use setjoin_asrbot::lk_proto as lk;
     use tokio_tungstenite::tungstenite::Message;
@@ -109,7 +118,9 @@ async fn server_leave_before_the_first_offer_gets_a_client_leave() {
             "participant": {"sid": "PA_bot"},
             "subscriberPrimary": true
         }});
-        socket.send(Message::text(join.to_string())).await.unwrap();
+        if send_join {
+            socket.send(Message::text(join.to_string())).await.unwrap();
+        }
         socket.send(Message::text(r#"{"leave":{}}"#)).await.unwrap();
         let reply = socket.next().await.unwrap().unwrap().into_data();
         assert!(matches!(
@@ -126,6 +137,7 @@ async fn server_leave_before_the_first_offer_gets_a_client_leave() {
     tokio::time::timeout(CONNECT_TIMEOUT, async { tokio::join!(peer, run) })
         .await
         .expect("server Leave must end the join without waiting for a peer connection");
+    assert!(listener.accept().now_or_never().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -138,6 +150,24 @@ async fn local_participant_disconnect_without_leave_stops_media() {
     let message = tokio_tungstenite::tungstenite::Message::text(
         r#"{"update":{"participants":[{"sid":"PA_bot","state":"DISCONNECTED"}]}}"#,
     );
+    assert_media_stopped(Some(message)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_join_cannot_leave_a_disconnected_bot_running() {
+    let join = serde_json::json!({"join": {
+        "room": {"name": "meeting-1"},
+        "participant": {"sid": "PA_bot", "state": "DISCONNECTED"}
+    }});
+    let message = tokio_tungstenite::tungstenite::Message::text(join.to_string());
+    assert_media_stopped(Some(message)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_participant_state_cannot_overwrite_a_disconnect() {
+    // Update with one participant (PA_bot), DISCONNECTED followed by ACTIVE.
+    let frame = b"\x2a\x0e\x0a\x0c\x0a\x06PA_bot\x18\x03\x18\x02";
+    let message = tokio_tungstenite::tungstenite::Message::binary(frame.to_vec());
     assert_media_stopped(Some(message)).await;
 }
 

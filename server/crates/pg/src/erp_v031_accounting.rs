@@ -128,6 +128,7 @@ impl AccountingTx<'_> {
             Some(row) if rows.is_empty() && row.len() == 1 => Ok(row),
             _ => Err(StatementFailure::refused("expected one ERP reducer result")),
         }
+        .inspect_err(|error| self.tx.record_statement_failure(error))
     }
 
     async fn scalar<T: FromSqlOwned>(
@@ -139,6 +140,7 @@ impl AccountingTx<'_> {
             .await?
             .try_get(0)
             .map_err(|e| StatementFailure::from_db(&e))
+            .inspect_err(|error| self.tx.record_statement_failure(error))
     }
 
     pub async fn erp_account_create(
@@ -218,7 +220,9 @@ impl AccountingTx<'_> {
             )
             .await?;
         if row.columns()[0].type_() != &Type::VOID {
-            return Err(StatementFailure::refused("expected void fiscal transition"));
+            let error = StatementFailure::refused("expected void fiscal transition");
+            self.tx.record_statement_failure(&error);
+            return Err(error);
         }
         Ok(())
     }
@@ -325,4 +329,13 @@ impl ToSql for JournalLines<'_> {
     }
 
     to_sql_checked!();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn caught_accounting_result_error_rolls_back() {
+    crate::tests::assert_erp_result_rollback(31, async |tx, scope, sql| {
+        AccountingTx { tx, scope }.scalar::<i64>(sql, &[]).await
+    })
+    .await;
 }

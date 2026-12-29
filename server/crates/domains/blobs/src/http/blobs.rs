@@ -262,12 +262,17 @@ pub async fn upload_blob_with_config(
             hasher.update(&data);
         }
     }
-    if file.flush().await.is_err()
-        || store
-            .put_file(&temp_key, &temporary.0, size as u64, &content_type)
-            .await
-            .is_err()
+    if file.flush().await.is_err() {
+        return reply(500, "upload failed\n");
+    }
+    if store
+        .put_file(&temp_key, &temporary.0, size as u64, &content_type)
+        .await
+        .is_err()
     {
+        let _ = store
+            .delete_blob_checked(&temp_key, DEFAULT_S3_HTTP_TIMEOUT)
+            .await;
         return reply(500, "upload failed\n");
     }
     if format!("{:x}", hasher.finalize()) != hash {

@@ -207,6 +207,7 @@ impl TrackWorker {
     pub async fn run(mut self, cancel: CancellationToken, mut track: Box<dyn RtpReader>) {
         let cancel = track.worker_token(&cancel);
         let track_id = track.id();
+        let mut vad_removed = false;
         loop {
             if cancel.is_cancelled() {
                 break;
@@ -233,6 +234,7 @@ impl TrackWorker {
                 }
             };
             let holds = self.vad.update(&track_id, vad::energy(&pcm));
+            vad_removed = false;
             match (holds, self.slot.is_some()) {
                 (true, false) => self.acquire_slot(&cancel, &track_id),
                 (false, true) => self.release_slot().await,
@@ -243,12 +245,17 @@ impl TrackWorker {
                 // the worker able to observe silence and track termination.
                 let send = slot.sender.send(opus::pcm16le(&pcm));
                 if tokio::time::timeout(PCM_SEND_TIMEOUT, send).await.is_err() {
+                    // The track may go idle without ever sending a silence frame.
+                    self.vad.remove(&track_id);
+                    vad_removed = true;
                     self.release_slot().await;
                 }
             }
         }
         self.release_slot().await;
-        self.vad.remove(&track_id);
+        if !vad_removed {
+            self.vad.remove(&track_id);
+        }
         if let Some(release) = self.release.take() {
             release();
         }
