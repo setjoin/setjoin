@@ -356,6 +356,35 @@ async fn bundled_inventory_serves_the_provider_lifecycle() {
 }
 
 #[tokio::test]
+async fn userinfo_rejects_multiple_bearer_token_methods() -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let env = grants::Env::start(false).await?;
+    let result = async {
+        let issued = tokens::fresh(&env).await?;
+        let bearer = format!("Bearer {}", issued.access);
+        let headers = [
+            ("authorization", bearer.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ];
+        for (method, path, payload) in [
+            ("GET", "/userinfo?access%5Ftoken=other", ""),
+            ("POST", "/userinfo", "access_token=other"),
+        ] {
+            let mut expected = grants::plain(400, "multiple access token methods");
+            expected.1["www-authenticate"] =
+                json!(r#"Bearer realm="authserver", error="invalid_request""#);
+            env.send(method, path, payload.into(), &headers)
+                .await?
+                .verify(expected)?;
+        }
+        tokens::profile(&env, &issued, true).await
+    }
+    .await;
+    env.close().await?;
+    result
+}
+
+#[tokio::test]
 async fn provider_rejects_query_tokens_before_rotation_or_revocation() -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
     let env = grants::Env::start(false).await?;

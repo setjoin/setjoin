@@ -378,6 +378,26 @@ fn refuses_session_statement_text_on_pooled_reads() -> Result<(), GuardError> {
 }
 
 #[test]
+fn refuses_logical_wal_messages_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT pg_logical_emit_message(false, $1::text, $2::text)",
+            "SELECT pg_catalog.PG_LOGICAL_EMIT_MESSAGE(true, $1::text, $2::bytea, false)",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT pg_current_wal_lsn()")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_backend_cancellation_and_termination_on_pooled_reads() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for pool in [Request, Worker] {

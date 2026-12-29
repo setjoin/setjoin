@@ -115,6 +115,16 @@ pub struct Room {
     inner: Arc<Inner>,
 }
 
+impl Drop for Room {
+    fn drop(&mut self) {
+        // An aborted runner cannot await disconnect. Wake the detached signal loop
+        // so its Arc cannot keep the peers and room pipeline alive indefinitely.
+        if !self.inner.closed.is_cancelled() {
+            self.inner.signal.failed.cancel();
+        }
+    }
+}
+
 struct Inner {
     signal: SignalSink,
     local_sid: String,
@@ -170,11 +180,14 @@ impl SignalSink {
                 .await
                 .map_err(err)
         };
+        // Revoking the first speaker can drop a pending publisher offer mid-write.
+        // An interrupted write has no confirmed outcome, just like a timeout.
+        let unfinished = self.failed.clone().drop_guard();
         let result = tokio::time::timeout(SIGNAL_WRITE_TIMEOUT, write)
             .await
             .unwrap_or_else(|_| Err(LkError("LiveKit signal write timed out".into())));
-        if result.is_err() {
-            self.failed.cancel();
+        if result.is_ok() {
+            let _ = unfinished.disarm();
         }
         result
     }
@@ -425,11 +438,11 @@ impl Room {
     ) -> Result<Room, LkError> {
         // A half-built room (sockets, peer connections, the read loop) is torn down on every
         // failure path, including the timeout that drops the join future.
-        let started: Arc<Mutex<Option<Arc<Inner>>>> = Arc::new(Mutex::new(None));
+        let mut started = None;
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let outcome = tokio::time::timeout_at(
             deadline,
-            Self::join(room_url, room_name, token, events, options, started.clone()),
+            Self::join(room_url, room_name, token, events, options, &mut started),
         )
         .await;
         let failure = match outcome {
@@ -438,8 +451,8 @@ impl Room {
             Ok(Err(first)) => first,
             Err(_) => LkError("could not connect: timed out".into()),
         };
-        let half_built = started.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(inner) = half_built {
+        if let Some(room) = started {
+            let inner = &room.inner;
             // A Leave during negotiation has no connected Room owner to answer it.
             if inner.server_left.load(Ordering::SeqCst) {
                 let _ = tokio::time::timeout_at(deadline, inner.signal.leave()).await;
@@ -464,7 +477,7 @@ impl Room {
         token: &str,
         events: Arc<dyn RoomEvents>,
         options: Options,
-        started: Arc<Mutex<Option<Arc<Inner>>>>,
+        started: &mut Option<Room>,
     ) -> Result<Option<Room>, LkError> {
         if room_url.is_empty() {
             return Err(LkError("url not provided".into()));
@@ -579,7 +592,9 @@ impl Room {
         for p in &join.other_participants {
             participants.update(p);
         }
-        *started.lock().unwrap_or_else(|e| e.into_inner()) = Some(inner.clone());
+        *started = Some(Room {
+            inner: inner.clone(),
+        });
         tokio::spawn(run_loop(inner.clone(), stream, pc_rx, participants));
 
         if !join.subscriber_primary || join.fast_publish {
@@ -588,7 +603,7 @@ impl Room {
         inner
             .wait_connected(if join.subscriber_primary { 1 } else { 0 })
             .await?;
-        Ok(Some(Room { inner }))
+        Ok(started.take())
     }
 
     /// Publish one data packet the way `LocalParticipant.PublishDataPacket(UserData(p))` does:
@@ -655,10 +670,11 @@ impl Inner {
             .await
             .map_err(err)?;
         let local = self.publisher.local_description().await.unwrap_or(offer);
-        self.negotiated.store(true, Ordering::SeqCst);
         self.signal
             .send(Req::Offer(session_description(&local)))
-            .await
+            .await?;
+        self.negotiated.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn wait_connected(&self, which: usize) -> Result<(), LkError> {
@@ -1163,6 +1179,28 @@ async fn validate(room_url: &str, token: &str) -> Result<(), LkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_publisher_offer_fails_the_signal_before_reuse() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (io, _peer) = tokio::io::duplex(128);
+        let socket = Socket::from_raw_socket(Box::new(io), Role::Client, None).await;
+        let (sink, _stream) = socket.split();
+        let signal = SignalSink::new(sink);
+        let answer = Req::Answer(lk::SessionDescription::default());
+        assert!(signal.send(answer).await.is_ok());
+        let offer = || signal.send(Req::Offer(lk::SessionDescription::default()));
+        {
+            let _busy = signal.sink.lock().await;
+            let pending = offer();
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert!(!signal.failed.is_cancelled());
+        }
+        assert!(signal.failed.is_cancelled());
+        assert!(offer().await.is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stalled_signal_write_ends_delivery_and_bounds_leave_and_close() {

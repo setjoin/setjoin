@@ -396,23 +396,35 @@ fn extensions(reader: &mut SliceReader<'_>) -> Result<(Number, Option<Number>), 
     Ok((current.ok_or(Denial::InvalidNumber)?, base))
 }
 
-fn entry_extensions(reader: &mut SliceReader<'_>) -> Result<(), Denial> {
+fn entry_extensions(reader: &mut SliceReader<'_>) -> Result<bool, Denial> {
+    let mut reason = None;
     loop {
-        let (oid, critical, _) = read_extension(reader)?;
+        let (oid, critical, value) = read_extension(reader)?;
         // certificateIssuer belongs only on indirect CRLs.
         if critical || oid.as_bytes() == [0x55, 0x1d, 29] {
             return Err(Denial::Malformed);
         }
+        if oid.as_bytes() == [0x55, 0x1d, 21] {
+            // RFC 5280 §5.3.1 defines a single DER ENUMERATED, skipping 7.
+            match value {
+                [0x0a, 1, code @ (0..=6 | 8..=10)] if reason.is_none() => reason = Some(*code),
+                _ => return Err(Denial::Malformed),
+            }
+        }
         if reader.is_finished() {
-            return Ok(());
+            return Ok(reason == Some(8));
         }
     }
 }
 
 // Direct lists only. Borrow canonical serials for this admission only.
 // Charge the next entry before decoding it or growing the set.
-fn entries<'a>(reader: &mut SliceReader<'a>, limit: usize) -> Result<HashSet<&'a [u8]>, Denial> {
+fn entries<'a>(
+    reader: &mut SliceReader<'a>,
+    limit: usize,
+) -> Result<(HashSet<&'a [u8]>, bool), Denial> {
     let mut seen = HashSet::new();
+    let mut has_removal = false;
     if reader.is_finished() {
         return Err(Denial::Malformed);
     }
@@ -431,7 +443,7 @@ fn entries<'a>(reader: &mut SliceReader<'a>, limit: usize) -> Result<HashSet<&'a
             }
             time(entry)?;
             if !entry.is_finished() {
-                entry.sequence(entry_extensions)?;
+                has_removal |= entry.sequence(entry_extensions)?;
             }
             seen.try_reserve(1).map_err(|_| Denial::Capacity)?;
             // Match raw_serial() including canonical DER sign padding.
@@ -441,7 +453,7 @@ fn entries<'a>(reader: &mut SliceReader<'a>, limit: usize) -> Result<HashSet<&'a
             Ok(())
         })?;
     }
-    Ok(seen)
+    Ok((seen, has_removal))
 }
 
 struct Parsed<'a> {
@@ -499,10 +511,10 @@ fn parse(der: &[u8], policy: Policy) -> Result<Parsed<'_>, Denial> {
             }
             let this_update = time(fields)?;
             let next_update = time(fields)?;
-            let serials = if Tag::peek(fields)? == Tag::Sequence {
+            let (serials, has_removal) = if Tag::peek(fields)? == Tag::Sequence {
                 fields.sequence(|r| entries(r, policy.max_revoked_entries))?
             } else {
-                HashSet::new()
+                (HashSet::new(), false)
             };
             let wrapper = AnyRef::decode(fields)?;
             let explicit = Tag::ContextSpecific {
@@ -513,6 +525,10 @@ fn parse(der: &[u8], policy: Policy) -> Result<Parsed<'_>, Denial> {
                 return Err(Denial::Malformed);
             }
             let (number, base) = AnyRef::from_der(wrapper.value())?.sequence(extensions)?;
+            // removeFromCRL is a delta instruction, never a complete-list revocation.
+            if has_removal && base.is_none() {
+                return Err(Denial::Malformed);
+            }
             Ok(Parsed {
                 update: Update {
                     number,
@@ -546,6 +562,7 @@ mod tests {
         ..POLICY
     };
     const PIN: [u8; 32] = [42; 32];
+    const ISSUER: &[u8] = b"\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01X";
 
     fn binding() -> Binding {
         Binding::new(7, 3, Generation(2), PIN).unwrap()
@@ -575,21 +592,25 @@ mod tests {
         wrap(Tag::Sequence, &data)
     }
 
-    // Synthetic CertificateList framing. Signature verification is upstream.
     fn list(times: &[u8], serials: &[u8], extensions: &[u8]) -> Vec<u8> {
+        let mut entries = Vec::new();
+        for serial in serials {
+            let mut entry = serial.to_der().unwrap();
+            entry.extend(utc(0));
+            entries.extend(wrap(Tag::Sequence, &entry));
+        }
+        list_with_entries(times, &entries, extensions)
+    }
+
+    // Synthetic CertificateList framing. Signature verification is upstream.
+    fn list_with_entries(times: &[u8], entries: &[u8], extensions: &[u8]) -> Vec<u8> {
         let algorithm = [0x30, 5, 6, 3, 0x2b, 0x65, 0x70];
         let mut tbs = vec![2, 1, 1];
         tbs.extend(algorithm);
-        tbs.extend(b"\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01X");
+        tbs.extend(ISSUER);
         tbs.extend(times);
-        if !serials.is_empty() {
-            let mut entries = Vec::new();
-            for serial in serials {
-                let mut entry = serial.to_der().unwrap();
-                entry.extend(utc(0));
-                entries.extend(wrap(Tag::Sequence, &entry));
-            }
-            tbs.extend(wrap(Tag::Sequence, &entries));
+        if !entries.is_empty() {
+            tbs.extend(wrap(Tag::Sequence, entries));
         }
         let explicit = Tag::ContextSpecific {
             constructed: true,
@@ -903,6 +924,33 @@ mod tests {
         assert_eq!(check(&mut guard(), &der, POLICY, start + 1), Err(Expired));
     }
 
+    fn reason(code: u8) -> Vec<u8> {
+        vec![0x30, 10, 6, 3, 0x55, 0x1d, 21, 4, 3, 0x0a, 1, code]
+    }
+
+    #[test]
+    fn remove_from_crl_requires_a_delta_and_cannot_advance_a_complete_list() {
+        let entry = |serial: u8, code: u8| {
+            let mut data = serial.to_der().unwrap();
+            data.extend(utc(0));
+            data.extend(wrap(Tag::Sequence, &reason(code)));
+            wrap(Tag::Sequence, &data)
+        };
+        let times = [utc(0), utc(100)].concat();
+        let base = list_with_entries(&times, &entry(1, 6), &extension(20, false, &[1]));
+        let changes = [entry(1, 8), entry(2, 1)].concat();
+        let number = extension(20, false, &[2]);
+        let invalid = list_with_entries(&times, &changes, &number);
+        let mut g = guard();
+        assert_eq!(check(&mut g, &base, POLICY, 0), Ok(()));
+        assert_eq!(check_complete(&base, ISSUER, &[1], 0), Err(Revoked));
+        assert_eq!(check(&mut g, &invalid, POLICY, 0), Err(Malformed));
+        assert_eq!(check_complete(&invalid, ISSUER, &[1], 0), Err(Malformed));
+        let delta = [number, extension(27, true, &[1])].concat();
+        let valid = list_with_entries(&times, &changes, &delta);
+        assert_eq!(check(&mut g, &valid, POLICY, 0), Ok(()));
+    }
+
     #[test]
     fn direct_entries_refuse_indirect_critical_and_malformed_extensions() {
         let count = |extensions: &[u8]| {
@@ -910,12 +958,16 @@ mod tests {
             entry.extend(utc(0));
             entry.extend(wrap(Tag::Sequence, extensions));
             let encoded = wrap(Tag::Sequence, &entry);
-            entries(&mut SliceReader::new(&encoded).unwrap(), 1).map(|set| set.len())
+            entries(&mut SliceReader::new(&encoded).unwrap(), 1).map(|(set, _)| set.len())
         };
         assert_eq!(count(&extension(99, false, &[1])), Ok(1));
         for bad in [
             vec![],
             vec![1],
+            extension(21, false, &[8]),
+            reason(7),
+            reason(11),
+            [reason(1), reason(8)].concat(),
             extension(29, false, &[1]),
             extension(99, true, &[1]),
         ] {

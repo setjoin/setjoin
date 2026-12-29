@@ -36,12 +36,16 @@ fn main() -> io::Result<()> {
             &format!("#[serde(deserialize_with = \"deserialize_optional_non_null\")]\n    {field}"),
         )?;
     }
-    let bindings = "pub extra: BTreeMap<String, Option<String>>";
-    replace_once(
-        &mut source,
-        bindings,
-        &format!("#[serde(deserialize_with = \"crate::wire::unique_rule_map\")]\n    {bindings}"),
-    )?;
+    for field in [
+        "pub extra: BTreeMap<String, Option<String>>",
+        "pub app_entitlements: BTreeMap<String, bool>",
+    ] {
+        replace_once(
+            &mut source,
+            field,
+            &format!("#[serde(deserialize_with = \"crate::wire::unique_rule_map\")]\n    {field}"),
+        )?;
+    }
     let preferences = "pub extra: BTreeMap<String, serde_json::Value>";
     replace_once(
         &mut source,

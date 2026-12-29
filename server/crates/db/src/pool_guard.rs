@@ -222,6 +222,8 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "merge",
         "share",
         "pg_notify",
+        // Nontransactional logical messages remain in WAL even after rollback.
+        "pg_logical_emit_message",
         "pg_cancel_backend",
         "pg_terminate_backend",
         "pg_advisory_lock",

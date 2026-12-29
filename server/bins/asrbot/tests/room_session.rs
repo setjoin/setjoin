@@ -141,6 +141,31 @@ async fn assert_early_leave(send_join: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_a_connected_runner_releases_the_pipeline_without_a_server_leave() {
+    let funasr = FakeFunasr::start("p", "f").await;
+    let sfu = FakeSfu::start(SfuOptions::default()).await;
+    let client = Arc::new(Client::new(&funasr.url()));
+    let retained = Arc::downgrade(&client);
+    let sessions = Sessions::with_parts(&sfu.url(), 1, client, loopback_options());
+    let run = sessions.run(
+        CancellationToken::new(),
+        "meeting-1".into(),
+        "room-token".into(),
+    );
+    tokio::select! {
+        _ = run => panic!("room ended before the runner was dropped"),
+        _ = wait_for("published data", || !sfu.observed.lock().unwrap().data.is_empty()) => {}
+    }
+    drop(sessions);
+    tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        wait_for("room pipeline release", || retained.upgrade().is_none()),
+    )
+    .await
+    .expect("the signal loop retained the dropped runner's pipeline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_leave_cancels_media_and_releases_the_room_pipeline() {
     assert_media_stopped(None).await;
 }

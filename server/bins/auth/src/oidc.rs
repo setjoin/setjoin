@@ -68,9 +68,7 @@ async fn request_form(req: &mut Request<Body>) -> Result<BTreeMap<String, String
             "refresh_token",
             "scope",
         ],
-        "/oauth/introspect" | "/revoke" => {
-            &["token", "token_type_hint", "client_id", "client_secret"]
-        }
+        "/oauth/introspect" | "/revoke" => super::issuance::TOKEN_FORM_FIELDS,
         _ => &[],
     };
     let misplaced = body_only.iter().any(|name| fields.contains_key(*name));
@@ -323,7 +321,19 @@ impl AuthServer {
                     v.get(..7)
                         .is_some_and(|s| s.eq_ignore_ascii_case("Bearer "))
                 })
-                .map(|v| &v[7..])
+                .map(|v| &v[7..]);
+            // RFC 6750 §§2, 3.1: a request must use only one bearer token transport.
+            if token.is_some() && fields.contains_key("access_token") {
+                let mut reply = Self::oidc_plain(400, "multiple access token methods");
+                reply.headers_mut().insert(
+                    "www-authenticate",
+                    hyper::header::HeaderValue::from_static(
+                        r#"Bearer realm="authserver", error="invalid_request""#,
+                    ),
+                );
+                return self.oidc_finish(&req, reply);
+            }
+            let token = token
                 .unwrap_or_else(|| fields.get("access_token").map(String::as_str).unwrap_or(""));
             match oidc::access(key, cipher, &issuer, token) {
                 None => Self::oidc_plain(401, "access token invalid"),

@@ -52,6 +52,13 @@ fn component_marker(line: &str) -> String {
     }
 }
 
+fn is_recurrence_id(line: &str) -> bool {
+    line.trim()
+        .split([';', ':'])
+        .next()
+        .is_some_and(|key| key.trim_end().eq_ignore_ascii_case("RECURRENCE-ID"))
+}
+
 fn skip_timezone_line(
     marker: &str,
     in_tz: &mut bool,
@@ -88,6 +95,7 @@ fn component_blocks(data: &str) -> (Vec<String>, bool) {
     let mut current = String::new();
     let mut in_calendar = false;
     let mut in_tz = false;
+    let mut misplaced_id = false;
     let mut depth = 0usize;
     let mut lines = data.split_inclusive('\n').peekable();
     let mut offset = 0;
@@ -130,6 +138,8 @@ fn component_blocks(data: &str) -> (Vec<String>, bool) {
         }
         if depth > 0 {
             current.push_str(line);
+        } else if is_recurrence_id(trimmed) {
+            misplaced_id = true;
         }
         if matches!(marker, "END:VEVENT" | "END:VTODO" | "END:VJOURNAL") {
             if depth == 0 {
@@ -141,7 +151,8 @@ fn component_blocks(data: &str) -> (Vec<String>, bool) {
             }
         }
     }
-    (components, depth == 0 && !in_tz && !in_calendar)
+    let complete = depth == 0 && !in_tz && !in_calendar && !misplaced_id;
+    (components, complete)
 }
 
 /// Return logical content lines using the same continuation handling as
@@ -247,6 +258,9 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
         if skip_timezone_line(line, &mut in_tz, current.is_some())? {
             continue;
         }
+        if (current.is_none() || in_alarm) && is_recurrence_id(raw) {
+            return Err("misplaced RECURRENCE-ID");
+        }
         if matches!(line, "BEGIN:VCALENDAR" | "END:VCALENDAR") {
             calendar_boundary(lines, index, line, &mut calendar_start)?;
             continue;
@@ -312,6 +326,9 @@ fn finalize(event: &mut Event) -> Result<(), &'static str> {
     }
     if event.recurrence_id.is_some() && event.migration.contains_key("rdate") {
         return Err("RDATE on detached occurrence");
+    }
+    if event.recurrence_id.is_some() && !event.exdates.is_empty() {
+        return Err("EXDATE on detached occurrence");
     }
     if event.title.is_empty() {
         event.title = "Untitled".into();
@@ -875,15 +892,7 @@ pub fn split_and_parse(data: &[u8]) -> (Vec<Event>, usize) {
         let lines = unfold(&component);
         // A dropped or duplicate identity would turn an exception into
         // another master or remove it from the next subscription snapshot.
-        let slots = lines
-            .iter()
-            .filter(|line| {
-                line.trim()
-                    .split([';', ':'])
-                    .next()
-                    .is_some_and(|key| key.trim_end().eq_ignore_ascii_case("RECURRENCE-ID"))
-            })
-            .count();
+        let slots = lines.iter().filter(|line| is_recurrence_id(line)).count();
         match parse_object_lines(&lines) {
             Ok(objects) => {
                 let Ok([event]) = <[Event; 1]>::try_from(objects) else {
@@ -1081,6 +1090,16 @@ fn recurrence_parser(name: &str) -> Option<impl Fn(&str) -> Option<i64>> {
     let has_tz = timezone.is_some();
     let to_utc = wall_to_utc(timezone.unwrap_or(""));
     Some(move |value: &str| {
+        // Slot keys have whole-second precision. Truncating a fraction can
+        // move or cancel a different occurrence.
+        if value.split_once('.').is_some_and(|(_, fraction)| {
+            fraction
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .any(|b| b != b'0')
+        }) {
+            return None;
+        }
         if date_only {
             parse_date(value)
         } else if has_tz {
@@ -1106,6 +1125,9 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
         let marker = component_marker(line);
         if skip_timezone_line(&marker, &mut in_timezone, current.is_some())? {
             continue;
+        }
+        if current.is_none() && is_recurrence_id(line) {
+            return Err("misplaced RECURRENCE-ID");
         }
         let property = line.split([';', ':']).next().unwrap_or("");
         if property.trim_end().eq_ignore_ascii_case("METHOD") {
@@ -1197,6 +1219,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
             marker if !marker.is_empty() => {
                 return Err("invalid VEVENT nesting");
             }
+            _ if alarm && is_recurrence_id(line) => return Err("misplaced RECURRENCE-ID"),
             _ if alarm => continue,
             _ => {}
         }
@@ -1703,13 +1726,20 @@ mod tests {
         for (field, error) in [
             ("RRULE:FREQ=DAILY;COUNT=2", "RRULE on detached occurrence"),
             ("RDATE:20260310T150000Z", "RDATE on detached occurrence"),
+            ("EXDATE:20260310T150000Z", "EXDATE on detached occurrence"),
         ] {
             for moved in [
                 MOVED.replace("RECURRENCE-ID", &format!("{field}\nRECURRENCE-ID")),
                 MOVED.replace("END:VEVENT", &format!("{field}\nEND:VEVENT")),
             ] {
                 assert_eq!(parse_component(&moved).unwrap_err(), error);
-                let (events, errors) = split_and_parse(format!("{MASTER}{moved}").as_bytes());
+                let body = format!("{MASTER}{moved}");
+                assert_eq!(parse_objects(&body).unwrap_err(), error);
+                assert_eq!(
+                    parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap_err(),
+                    error
+                );
+                let (events, errors) = split_and_parse(body.as_bytes());
                 assert!(events.is_empty());
                 assert_eq!(errors, 1);
             }
@@ -1861,6 +1891,8 @@ mod tests {
             "UID:u\nRDATE;TZID=America/New_York:20260302T090000,20260303T090000+0100",
             "UID:u\nEXDATE:20260302T090000Z,bad",
             "UID:u\nEXDATE:20260302T090000.invalidZ",
+            "UID:u\nEXDATE:20260302T090000Z,20260303T090000.001Z",
+            "UID:u\nRDATE:20260302T090000.5+0100",
             "UID:u\nRDATE:bad,20260302T090000Z",
             "UID:u\nRDATE:00010101T000000Z",
             "UID:u\nRDATE:20260302T090000Z,",
@@ -2160,6 +2192,7 @@ mod tests {
             "20260228T120000Z,bad",
             "20260228T120000Z,",
             "20260228T120000,5Z",
+            "20260228T120000.5Z",
             "20260228T120000.badZ",
             "20260228T120000+2400",
             "20260228T120000-0060",
@@ -2185,6 +2218,36 @@ mod tests {
             let (events, errors) = split_and_parse(body.as_bytes());
             assert!(events.is_empty(), "{id:?}");
             assert_eq!(errors, 1, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn misplaced_recurrence_id_cannot_turn_a_cancellation_into_a_series_cancel() {
+        let event = "BEGIN:VEVENT\nUID:u\nSTATUS:CANCELLED\nEND:VEVENT\n";
+        let id = "recurre\r\n nce-id;VALUE=DATE-TIME:20260302T090000.000Z\n";
+        let valid = event.replace("END:VEVENT", &format!("{id}END:VEVENT"));
+        let (_, cancel) = parse_itip(&format!("METHOD:CANCEL\n{valid}")).unwrap();
+        assert_eq!(
+            cancel.recurrence_id.map(rfc3339).as_deref(),
+            Some("2026-03-02T09:00:00Z")
+        );
+        let alarm = format!("BEGIN:VALARM\n{id}END:VALARM\nEND:VEVENT");
+        for body in [
+            format!("{id}{event}"),
+            format!("{event}{id}"),
+            event.replace("END:VEVENT", &alarm),
+        ] {
+            assert_eq!(
+                parse_itip(&format!("METHOD:CANCEL\n{body}")).unwrap_err(),
+                "misplaced RECURRENCE-ID"
+            );
+            assert_eq!(
+                parse_component(&body).unwrap_err(),
+                "misplaced RECURRENCE-ID"
+            );
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty());
+            assert_eq!(errors, 1);
         }
     }
 

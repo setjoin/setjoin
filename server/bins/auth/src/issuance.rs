@@ -2,6 +2,10 @@
 use super::*;
 use base64::Engine;
 use setjoin_identity::issuance::{self, ClientProof};
+
+pub(super) const TOKEN_FORM_FIELDS: &[&str] =
+    &["token", "token_type_hint", "client_id", "client_secret"];
+
 impl AuthServer {
     async fn token_request(
         &self,
@@ -65,9 +69,12 @@ impl AuthServer {
             }
             return Ok((internal, token.into()));
         }
-        issuance::form(query.as_bytes())
+        let query = issuance::form(query.as_bytes())
             .map_err(|_| Self::failure(400, "invalid request body", &path))?;
         let fields = if form {
+            if TOKEN_FORM_FIELDS.iter().any(|key| query.contains_key(*key)) {
+                return Err(Self::failure(400, "invalid request body", &path));
+            }
             issuance::form(&raw).map_err(|_| Self::failure(400, "invalid request body", &path))?
         } else {
             Default::default()
@@ -766,6 +773,34 @@ mod tests {
         let server = AuthServer::new(pool);
         *server.internal_key.write().unwrap() = key.to_owned();
         server
+    }
+
+    #[tokio::test]
+    async fn token_forms_reject_body_parameters_in_the_query() {
+        let key = uuid::Uuid::new_v4().to_string();
+        let server = server_with_internal_key(&key);
+        for (path, allow_json) in [("/auth/introspect", true), ("/auth/revoke", false)] {
+            let request = |query: &str| {
+                Request::post(format!("{path}?{query}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(body("token=sample"))
+                    .unwrap()
+            };
+            for name in ["%74oken", "token_type_hint", "client_id", "client%5Fsecret"] {
+                let error = server
+                    .token_request(request(&format!("{name}=other")), allow_json)
+                    .await
+                    .err()
+                    .expect("query parameter must invalidate the form");
+                assert_eq!(error.status(), 400, "{path} {name}");
+            }
+            let (_, token) = server
+                .token_request(request("trace=other"), allow_json)
+                .await
+                .unwrap();
+            assert_eq!(token, "sample");
+        }
     }
 
     #[tokio::test]

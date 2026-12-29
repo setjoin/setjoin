@@ -225,6 +225,28 @@ mod tests {
     }
 
     #[test]
+    fn guest_entitlements_reject_duplicate_app_keys() -> Result<(), serde_json::Error> {
+        let wire = r#"{
+            "id":1,"displayName":"Guest","invitedEmail":"guest@example.test",
+            "status":"active","effectiveStatus":"active","expiresAt":null,
+            "sponsorUserId":2,"sponsorDisplayName":"Sponsor","sponsorNeedsReview":false,
+            "profileId":null,"profileName":null,"channelGrantCount":0,
+            "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z",
+            "invitedBy":null,"invitedByEmail":null,"pendingInvite":null,
+            "inviteHistory":[],"inviteHistoryHasMore":false,"channelGrants":[],
+            "appEntitlements":{"drive":false,"chat":true}
+        }"#;
+        let guest: GuestDetail = serde_json::from_str(wire)?;
+        assert_eq!(guest.app_entitlements.get("drive"), Some(&false));
+        assert_eq!(guest.app_entitlements.get("chat"), Some(&true));
+        for duplicate in ["drive", r#"dr\u0069ve"#] {
+            let invalid = wire.replace("chat", duplicate);
+            assert!(serde_json::from_str::<GuestDetail>(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_forwarding_fields_cannot_fall_back_to_bindings() -> Result<(), serde_json::Error> {
         for wire in [
             r#"{"address":"first","address":"second"}"#,

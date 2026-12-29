@@ -13,9 +13,7 @@ pub(crate) fn bootstrap(path: &Path) -> Result<Option<Zeroizing<String>>, String
         Ok(info) => {
             safe(&info)?;
             if info.len() > 0 {
-                if info.permissions().mode() & 0o077 != 0 {
-                    tighten_permissions(path, &info).map_err(|e| e.to_string())?;
-                }
+                tighten_permissions(path, &info).map_err(|e| e.to_string())?;
                 return Ok(None);
             }
         }
@@ -46,6 +44,8 @@ fn tighten_permissions(path: &Path, original: &fs::Metadata) -> std::io::Result<
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    // Even a private, nonempty file can be a prefix that populate will roll back.
+    file.try_lock_shared()?;
     let current = file.metadata()?;
     if !current.is_file()
         || current.len() == 0
@@ -54,7 +54,10 @@ fn tighten_permissions(path: &Path, original: &fs::Metadata) -> std::io::Result<
     {
         return Err(std::io::Error::other("secret file changed before chmod"));
     }
-    file.set_permissions(Permissions::from_mode(0o600))
+    if current.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 fn populate(
@@ -206,6 +209,25 @@ mod tests {
             "secret file replaced during bootstrap"
         );
         assert_eq!(content, b"replacement\n");
+    }
+
+    #[test]
+    fn bootstrap_refuses_a_partial_config_until_the_writer_finishes() {
+        let path = std::env::temp_dir().join(format!("boot-{}", super::hex(16).unwrap()));
+        let mut writer = super::open(&path).unwrap();
+        writer.write_all(b"partial").unwrap();
+        let busy = super::bootstrap(&path);
+        writer.write_all(b" line\n").unwrap();
+        writer
+            .set_permissions(fs::Permissions::from_mode(0o400))
+            .unwrap();
+        drop(writer);
+        let finished = super::bootstrap(&path);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        fs::remove_file(path).unwrap();
+        assert!(busy.is_err());
+        assert!(matches!(finished, Ok(None)));
+        assert_eq!(mode & 0o777, 0o400);
     }
 
     #[test]

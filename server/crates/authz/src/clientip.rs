@@ -147,8 +147,12 @@ fn rightmost_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(entry);
-    let entry = entry.split('%').next()?;
-    entry.parse::<IpAddr>().ok().map(canonical)
+    let ip = match entry.split_once('%') {
+        Some((addr, zone)) if !zone.trim().is_empty() => IpAddr::V6(addr.parse().ok()?),
+        Some(_) => return None,
+        None => entry.parse().ok()?,
+    };
+    Some(canonical(ip))
 }
 
 /// Removes client-supplied identity headers and sets the gateway's own.
@@ -229,6 +233,19 @@ mod tests {
             resolve(ip("127.0.0.1"), &h, &trusted).client_ip,
             ip("127.0.0.1")
         );
+    }
+
+    #[test]
+    fn invalid_forwarded_zones_fall_back_to_peer() {
+        let peer = ip("192.0.2.1");
+        let trusted = TrustedProxies::parse("192.0.2.1").unwrap();
+        for last in ["203.0.113.9%eth0", "2001:db8::7%", "[2001:db8::7%]"] {
+            let h = headers(&[
+                ("x-forwarded-for", "198.51.100.4"),
+                ("x-forwarded-for", last),
+            ]);
+            assert_eq!(resolve(peer, &h, &trusted).client_ip, peer, "{last}");
+        }
     }
 
     #[test]
