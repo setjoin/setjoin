@@ -44,7 +44,7 @@
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
   import RouteBoundaryTitle from '$lib/components/RouteBoundaryTitle.svelte';
-  import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/tour.svelte';
+  import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/request.svelte';
   import {
     TOUR_HOST_CONTEXT,
     type InboxReadiness,
@@ -100,7 +100,7 @@
   let showShortcutsDialog = $state(false);
   let overlayAttempt = $state(0);
   const overlayRequested = $derived(drawerOpen || showCommandPalette || showShortcutsDialog);
-  function dismissPendingOverlay() {
+  function dismissOverlays() {
     drawerOpen = false;
     showCommandPalette = false;
     showShortcutsDialog = false;
@@ -156,9 +156,7 @@
 		!page.url.pathname.startsWith('/drive')
 	);
   let tourHostBlocked = $derived(
-    drawerOpen ||
-    showCommandPalette ||
-    showShortcutsDialog ||
+    overlayRequested ||
     composeSurfaceOpen ||
     (touPendingList !== null && touPendingList.length > 0) ||
     $riskRemediation.pending
@@ -774,6 +772,11 @@
     !isOwnedPublicMainRoute
   );
 
+  // A late import must not reopen a previous shell's request after sign-out.
+  $effect(() => {
+    if (!showAuthenticatedShell) dismissOverlays();
+  });
+
   // A5 (#697): validate and surface 401 draft recovery snapshot only inside the
   // authenticated non-guest, non-impersonating shell; purge immediately on
   // guest session, owner mismatch, expired TTL, or malformed JSON.
@@ -987,7 +990,7 @@
        paint independently. Keep first-use focus and Escape in the shared trap. -->
   {#key overlayAttempt}
     {#await import('$lib/components/shellOverlays')}
-      <Dialog open={overlayRequested} title={t('common.loading')} onClose={dismissPendingOverlay}>
+      <Dialog open={overlayRequested} title={t('common.loading')} onClose={dismissOverlays}>
         <Spinner size={20} label={t('common.loading')} />
       </Dialog>
     {:then Overlays}
@@ -1031,8 +1034,7 @@
         />
       {/if}
     {:catch}
-      <Dialog open={overlayRequested} title={t('errors.boundary.title')} onClose={dismissPendingOverlay}>
-        <p role="alert">{t('errors.boundary.body')}</p>
+      <Dialog open={overlayRequested} title={t('errors.boundary.title')} onClose={dismissOverlays}>
         <Button onclick={() => overlayAttempt++}>{t('common.retry')}</Button>
       </Dialog>
     {/await}

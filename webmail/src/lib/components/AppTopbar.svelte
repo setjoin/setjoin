@@ -6,7 +6,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import QuickCommandBar from './QuickCommandBar.svelte';
 	import { t } from '$lib/i18n';
-	import { formatShortcutById, isApplePlatform } from '$lib/shortcuts/registry';
+	import { COMMAND_PALETTE_SHORTCUT, formatShortcut, isApplePlatform } from '$lib/shortcuts/format';
 
 	interface Props {
 		title: string;
@@ -31,7 +31,7 @@
 	}: Props = $props();
 
 	let resolvedPlaceholder = $derived(searchPlaceholder ?? t('common.search'));
-	let shortcutHint = $derived(formatShortcutById('global.command_palette', apple));
+	let shortcutHint = $derived(formatShortcut(COMMAND_PALETTE_SHORTCUT, apple));
 	let isFocused = $state(false);
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
