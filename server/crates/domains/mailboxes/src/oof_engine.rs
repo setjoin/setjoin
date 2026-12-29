@@ -175,7 +175,7 @@ fn sender_address(path: &str) -> Option<&str> {
         return None;
     }
     let (local, domain) = address.split_once('@')?;
-    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+    if !(1..=64).contains(&local.len()) || domain.is_empty() || domain.contains('@') {
         return None;
     }
     Some(address)
@@ -332,6 +332,22 @@ mod tests {
             );
         }
         assert!(engine.evaluate(0, incoming("other@example.org")).is_ok());
+    }
+
+    #[test]
+    fn oversized_local_part_does_not_reserve_a_reply() {
+        let mut engine = OofEngine::new(MAILBOX, SETTINGS, 1);
+        let local = "x".repeat(64);
+        let oversized = format!("<{local}x@example.net>");
+        assert_eq!(
+            engine.evaluate(0, incoming(&oversized)),
+            Err(Suppression::InvalidReversePath)
+        );
+        let valid = format!("{local}@example.net");
+        assert_eq!(
+            engine.evaluate(0, incoming(&valid)).map(|reply| reply.to),
+            Ok(valid.as_str())
+        );
     }
 
     #[test]
