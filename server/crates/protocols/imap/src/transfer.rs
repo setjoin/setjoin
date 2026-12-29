@@ -347,36 +347,31 @@ async fn transfer_in_tx(
             ],
         )
         .await?;
-    // MOVE targets exclude deleted rows. RFC 9051
-    // `* <seq> EXPUNGE` sequence numbers are 1-based over ALL messages in the
-    // selected folder (including unexpunged \Deleted rows, matching SELECT/FETCH).
+    // Unexpunged \Deleted rows still occupy positions and can be the
+    // sequence or UID '*' endpoint. Resolve the set before skipping them.
     // A NULL imap_uid no longer fails the entire mailbox (#227); it decodes as 0.
-    let mut selectable = Vec::with_capacity(rows.len());
+    let mut snapshot = Vec::with_capacity(rows.len());
     let mut recvs = Vec::with_capacity(rows.len());
-    let mut full_seqs = Vec::with_capacity(rows.len());
-    for (full_idx, row) in rows.iter().enumerate() {
+    for (idx, row) in rows.iter().enumerate() {
         let (Ok(id), Ok(uid), Ok(recv), Ok(deleted)) = (
             row.try_get::<_, i64>(0),
             row.try_get::<_, Option<i64>>(1),
-            row.try_get::<_, String>(2),
+            row.try_get::<_, &str>(2),
             row.try_get::<_, bool>(3),
         ) else {
             return Err(Abort::Failed);
         };
-        if deleted {
-            continue;
-        }
-        let sel_seq = selectable.len() as i64 + 1;
-        selectable.push(Msg {
+        snapshot.push(Msg {
             id,
             uid: uid.unwrap_or(0),
-            seq: sel_seq,
+            seq: idx as i64 + 1,
+            deleted,
             ..Msg::default()
         });
         recvs.push(recv);
-        full_seqs.push(full_idx as i64 + 1);
     }
-    let targets = resolve_seq_set(ranges, &selectable, is_uid);
+    let mut targets = resolve_seq_set(ranges, &snapshot, is_uid);
+    targets.retain(|m| !m.deleted);
     if targets.is_empty() {
         return Ok(moved);
     }
@@ -389,17 +384,17 @@ async fn transfer_in_tx(
         ids: targets.iter().map(|m| m.id).collect(),
         recvs: targets
             .iter()
-            .map(|m| recvs[m.seq as usize - 1].clone())
+            .map(|m| recvs[m.seq as usize - 1].to_owned())
             .collect(),
         sources: targets.iter().map(|m| m.uid).collect(),
     };
-    let mut expunged_seqs = Vec::with_capacity(targets.len());
-    for (gone, m) in targets.iter().enumerate() {
-        let full_seq = full_seqs[m.seq as usize - 1];
-        expunged_seqs.push((full_seq - gone as i64).max(1));
-    }
     moved.sources = input.sources.clone();
-    moved.expunged_seqs = expunged_seqs;
+    // Each preceding removal shifts subsequent EXPUNGE positions down by one.
+    moved.expunged_seqs = targets
+        .iter()
+        .enumerate()
+        .map(|(gone, m)| m.seq - gone as i64)
+        .collect();
 
     // Canonical order: mailbox, selected messages and memberships, then
     // tags. Check all source identities again before any removal.
@@ -567,11 +562,10 @@ impl Session {
         };
         let ranges = parse_seq_set(set);
         if ranges.is_empty()
-            || (!mov
-                && (set.split([',', ':']).any(|n| n.starts_with('0'))
-                    || ranges
-                        .iter()
-                        .any(|r| r.lo > i64::from(u32::MAX) || r.hi > i64::from(u32::MAX))))
+            || set.split([',', ':']).any(|n| n.starts_with('0'))
+            || ranges
+                .iter()
+                .any(|r| r.lo > i64::from(u32::MAX) || r.hi > i64::from(u32::MAX))
         {
             self.reply(tag, "BAD Invalid sequence number");
             return;

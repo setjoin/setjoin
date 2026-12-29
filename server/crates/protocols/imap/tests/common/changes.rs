@@ -68,21 +68,9 @@ impl Mailbox {
         let moving = verb == "MOVE";
         let mut replies = vec![];
         let rows = self.rows();
-        let targets = if moving {
-            let mut active: Vec<Row> = rows
-                .iter()
-                .copied()
-                .filter(|m| !self.letters[&m.id].flags.is_deleted)
-                .collect();
-            for (i, m) in active.iter_mut().enumerate() {
-                m.seq = i as i64 + 1;
-            }
-            targets(&active, set_text, uid)?
-        } else {
-            let mut selected = targets(&rows, set_text, uid)?;
-            selected.retain(|m| !self.letters[&m.id].flags.is_deleted);
-            selected
-        };
+        // A retained deletion is addressable until EXPUNGE, including at '*'.
+        let mut targets = targets(&rows, set_text, uid)?;
+        targets.retain(|m| !self.letters[&m.id].flags.is_deleted);
         let name = name.trim_matches('"');
         let dest = self.find(name);
         if !targets.is_empty() && dest.is_none() && self.known_leaf(name) {

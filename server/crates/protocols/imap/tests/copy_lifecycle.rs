@@ -744,3 +744,168 @@ async fn hierarchy_transfers_through_quoted_aliases_and_tracks_parent_rename() {
         assert_eq!(rows[2].get::<_, i64>(1), 9345101);
     }).await;
 }
+
+// RFC 9051 §2.3.1.2 and §6.4.8. Skipping a \Deleted target must never
+// redirect its sequence number (or '*') to the next live message.
+async fn inbox_with_deleted_endpoints(client: &mut Peer) {
+    inbox(client).await;
+    client.send("p UID MOVE 11:3,5 Dup\r\n").await;
+    client
+        .expect("prefix", "* OK [COPYUID 7777 3,5,11 1,2,3] MOVE completed")
+        .await;
+    for _ in 0..3 {
+        client.expect("prefix removal", "* 1 EXPUNGE").await;
+    }
+    client.expect("prefix", "p OK MOVE completed").await;
+    client
+        .send("d UID STORE 20 +FLAGS.SILENT (\\Deleted)\r\n")
+        .await;
+    client.expect("mark last", "d OK STORE completed").await;
+    client.send("u UID SEARCH ALL\r\n").await;
+    client.expect("full view", "* SEARCH 12 14 20").await;
+    client.expect("full view", "u OK SEARCH completed").await;
+    client.send("v UID SEARCH DELETED\r\n").await;
+    client.expect("deleted endpoints", "* SEARCH 12 20").await;
+    client
+        .expect("deleted endpoints", "v OK SEARCH completed")
+        .await;
+}
+
+#[tokio::test]
+async fn move_resolves_positions_before_skipping_deleted_targets() {
+    run_case("imap-move-sequences", async |owner, client, _| {
+        inbox_with_deleted_endpoints(client).await;
+        // The live bytes already fill the mailbox. Moving a membership is free.
+        owner
+            .execute(
+                "UPDATE mailboxes SET used_bytes = 7973, quota_bytes = 7973 WHERE id = 9345021",
+                &[],
+            )
+            .await
+            .unwrap();
+        for command in ["MOVE 1", "MOVE *", "UID MOVE *", "UID MOVE 4294967295:*"] {
+            client.send(format!("n {command} Empty\r\n")).await;
+            client.expect(command, "n OK MOVE completed").await;
+        }
+        for command in [
+            "MOVE 2,3:",
+            "MOVE 2,01",
+            "UID MOVE 14,0",
+            "UID MOVE 14,4294967296",
+        ] {
+            client.send(format!("x {command} Empty\r\n")).await;
+            client
+                .expect(command, "x BAD Invalid sequence number")
+                .await;
+        }
+
+        client.send("m MOVE 3:2,2 Empty\r\n").await;
+        client
+            .expect("only UID 14", "* OK [COPYUID 6666 14 1] MOVE completed")
+            .await;
+        client.expect("original position", "* 2 EXPUNGE").await;
+        client.expect("move", "m OK MOVE completed").await;
+        client.send("r MOVE 3:2,2 Empty\r\n").await;
+        client.expect("retry", "r OK MOVE completed").await;
+        client.send("a UID SEARCH ALL\r\n").await;
+        client.expect("both marks retained", "* SEARCH 12 20").await;
+        client.expect("source", "a OK SEARCH completed").await;
+
+        // Three prefix removals, one STORE and exactly one new source removal.
+        let committed: bool = owner
+            .query_one(
+                "SELECT mb.used_bytes = mb.quota_bytes AND mb.used_bytes = 7973
+                    AND mb.jmap_email_state = 5 AND dest.total_count = 1 AND dest.imap_uid_next = 2
+                    AND mt.imap_uid = 1 AND m.id = 9345107 AND NOT m.is_deleted
+                    AND j.entity_id = m.id AND j.op = 'updated' AND j.imap_uid = 14
+                    AND j.collection_id = src.id
+               FROM mailboxes mb
+               JOIN tags src ON src.mailbox_id = mb.id AND src.name = 'Inbox'
+               JOIN tags dest ON dest.mailbox_id = mb.id AND dest.name = 'Empty'
+               JOIN message_tags mt ON mt.tag_id = dest.id AND mt.is_primary
+               JOIN messages m ON (m.id,m.received_at) = (mt.message_id,mt.received_at)
+                              AND m.mailbox_id = mb.id
+               JOIN jmap_changes_journal j ON j.mailbox_id = mb.id AND j.datatype = 'email'
+                                           AND j.state_seq > 4
+              WHERE mb.id = 9345021",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(committed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn uid_move_star_and_vanished_use_the_full_selected_view() {
+    run_case("imap-uid-move-star", async |_, client, _| {
+        inbox_with_deleted_endpoints(client).await;
+        client.send("q ENABLE QRESYNC\r\n").await;
+        client.expect("enable", "* ENABLED QRESYNC CONDSTORE").await;
+        client.expect("enable", "q OK ENABLE completed").await;
+        client.send("n UID MOVE * Sent\r\n").await;
+        client
+            .expect("deleted last UID", "n OK MOVE completed")
+            .await;
+        client.send("m UID MOVE *:13,14:20,14 Sent\r\n").await;
+        client
+            .expect("overlap", "* OK [COPYUID 1000 14 1] MOVE completed")
+            .await;
+        client.expect("only the moved UID", "* VANISHED 14").await;
+        client.expect("move", "m OK MOVE completed").await;
+        client.send("r UID MOVE *:13,14:20,14 Sent\r\n").await;
+        client.expect("retry", "r OK MOVE completed").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn move_rechecks_live_targets_after_a_concurrent_deletion() {
+    run_case("imap-move-stale-source", async |owner, client, db| {
+        inbox(client).await;
+        let mut other = db.connect().await.unwrap();
+        let tx = other.transaction().await.unwrap();
+        let blocker: i32 = tx
+            .query_one(
+                "UPDATE messages SET is_deleted = true
+              WHERE mailbox_id = 9345021 AND id = 9345107 RETURNING pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        // Positions 3..5 contain UIDs 11, 12 (already deleted) and 14 (changing).
+        client.send("b MOVE 5:3 Empty\r\n").await;
+        wait_for_statement(owner, blocker, "%FOR UPDATE OF m, mt%").await;
+        tx.commit().await.unwrap();
+        client.expect("stale batch", "b NO MOVE failed").await;
+        let intact: bool = owner
+            .query_one(
+                "SELECT mb.jmap_email_state = 0 AND t.imap_uid_next = 1 AND t.total_count = 0
+                    AND NOT EXISTS (SELECT FROM jmap_changes_journal WHERE mailbox_id = mb.id)
+                    AND NOT EXISTS (SELECT FROM mailbox_audit_log
+                                     WHERE mailbox_id = mb.id AND action = 'imap_move')
+               FROM mailboxes mb JOIN tags t ON t.mailbox_id = mb.id
+              WHERE mb.id = 9345021 AND t.name = 'Empty'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(intact);
+        client.send("r MOVE 5:3 Empty\r\n").await;
+        client
+            .expect("retry", "* OK [COPYUID 6666 11 1] MOVE completed")
+            .await;
+        client.expect("only UID 11", "* 3 EXPUNGE").await;
+        client.expect("retry", "r OK MOVE completed").await;
+        client.send("u UID SEARCH ALL\r\n").await;
+        client
+            .expect("UID 20 not pulled forward", "* SEARCH 3 5 12 14 20")
+            .await;
+        client.expect("source", "u OK SEARCH completed").await;
+    })
+    .await;
+}
