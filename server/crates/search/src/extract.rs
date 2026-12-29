@@ -26,7 +26,7 @@ use zip::result::ZipError;
 use zip::ZipArchive;
 
 /// Current schema extractor version stamped into `public.search_extracted_text`.
-pub const EXTRACTOR_VERSION: i16 = 4;
+pub const EXTRACTOR_VERSION: i16 = 5;
 
 /// Hard input payload cap (20 MiB). Inputs larger than this yield `TruncatedLimit`.
 pub const MAX_EXTRACT_INPUT_BYTES: usize = 20 * 1024 * 1024;
@@ -1209,6 +1209,7 @@ fn append_ooxml_text(event: Event<'_>, out: &mut String) -> Result<(), ()> {
 
 fn extract_ooxml_word_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
     let mut reader = XmlReader::from_reader(xml);
+    reader.config_mut().expand_empty_elements = true;
     let mut buf = Vec::new();
     let mut in_text = false;
     loop {
@@ -1220,12 +1221,7 @@ fn extract_ooxml_word_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                     in_text = true;
                 } else if local == b"p" && !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                let qname = e.name();
-                let local = xml_local_name(qname.as_ref());
-                if local == b"tab" {
+                } else if local == b"tab" {
                     out.push(' ');
                 } else if local == b"br" || local == b"cr" {
                     out.push('\n');
@@ -1586,7 +1582,11 @@ fn parse_pdf_content_stream(stream: &[u8], out: &mut String) {
         if b == b'[' {
             i += 1;
             while i < n && stream[i] != b']' {
-                if stream[i] == b'(' {
+                if stream[i] == b'%' {
+                    while i < n && stream[i] != b'\n' && stream[i] != b'\r' {
+                        i += 1;
+                    }
+                } else if stream[i] == b'(' {
                     let (decoded, next) = parse_pdf_literal_string(stream, i);
                     if in_text_obj && !decoded.is_empty() {
                         pending_strings.push(decoded);
@@ -1896,6 +1896,21 @@ mod tests {
     }
 
     #[test]
+    fn word_run_separators_accept_paired_and_empty_elements() {
+        let docx = make_zip(&[(
+            "word/document.xml",
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:r>
+                <w:t>A</w:t><w:tab></w:tab><w:t>B</w:t><w:br></w:br><w:t>C</w:t><w:cr></w:cr>
+                <w:t>D</w:t><w:tab/><w:t>E</w:t><w:br/><w:t>F</w:t><w:cr/><w:t>G</w:t>
+                </w:r></w:p></w:body></w:document>"#,
+        )]);
+        let result = extract_bytes(&docx, None, Some("report.docx"));
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(result.extracted_text.as_deref(), Some("A B\nC\nD E\nF\nG"));
+    }
+
+    #[test]
     fn rich_text_runs_preserve_words_and_explicit_boundaries() {
         let xlsx = make_zip(&[
             (
@@ -2042,6 +2057,17 @@ mod tests {
         let r = extract_bytes(&scanned_pdf, Some("application/pdf"), Some("scan.pdf"));
         assert_eq!(r.status, ExtractionStatus::Unsupported);
         assert_eq!(r.extracted_text, None);
+    }
+
+    #[test]
+    fn pdf_text_arrays_skip_comments_but_keep_literal_percent_signs() {
+        let pdf = make_minimal_pdf(
+            b"BT [(Fore) % (draft) ] ET\r(cast) % <4142>\n( 100%)] TJ ET",
+            false,
+        );
+        let result = extract_bytes(&pdf, None, None);
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(result.extracted_text.as_deref(), Some("Forecast 100%"));
     }
 
     #[test]

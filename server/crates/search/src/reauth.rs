@@ -621,6 +621,7 @@ pub async fn reauthorize_admin_mail_candidates(
     let mut msg_sub_ids: Vec<i64> = Vec::new();
     let mut msg_ords: Vec<i64> = Vec::new();
     let mut neg_candidates: HashMap<DocumentKey, usize> = HashMap::new();
+    let mut fire_times = Vec::new();
 
     for (ord, key) in candidates.iter().enumerate() {
         match key {
@@ -635,8 +636,11 @@ pub async fn reauthorize_admin_mail_candidates(
                 msg_sub_ids.push(0);
                 msg_ords.push(i64::try_from(ord).unwrap_or(i64::MAX));
             }
-            DocumentKey::Mail { id, .. } if *id < 0 => {
+            DocumentKey::Mail {
+                id, received_at, ..
+            } if *id < 0 => {
                 neg_candidates.entry(key.clone()).or_insert(ord);
+                fire_times.push(*received_at);
             }
             DocumentKey::MailAttachment {
                 mailbox_id,
@@ -752,16 +756,40 @@ pub async fn reauthorize_admin_mail_candidates(
     if !neg_candidates.is_empty() {
         let date_from = filter.date_from;
         let date_to = filter.date_to;
-        let sql = "SELECT id::text, action_kind, fire_at, payload::text, mailbox_id \
-                     FROM public.scheduled_actions \
-                    WHERE status IN ('pending', 'enqueued', 'processing', 'failed') \
-                      AND ($1::bigint[] IS NULL OR mailbox_id = ANY($1::bigint[])) \
-                      AND ($2::timestamptz IS NULL OR fire_at >= $2) \
-                      AND ($3::timestamptz IS NULL OR fire_at <= $3)";
-        let params: [Param<'_>; 3] = [
+        let sql = "WITH actions AS ( \
+                       SELECT id, action_kind, fire_at, payload, mailbox_id, \
+                              coalesce(payload->>'message_id', payload->>'messageId') AS draft_id, \
+                              coalesce(payload->>'received_at', payload->>'receivedAt') AS draft_ts \
+                         FROM public.scheduled_actions \
+                        WHERE status IN ('pending', 'enqueued', 'processing', 'failed') \
+                          AND fire_at = ANY($5::timestamptz[]) \
+                          AND ($1::bigint[] IS NULL OR mailbox_id = ANY($1::bigint[])) \
+                          AND ($2::timestamptz IS NULL OR fire_at >= $2) \
+                          AND ($3::timestamptz IS NULL OR fire_at <= $3) \
+                   ) \
+                   SELECT a.id::text, a.action_kind, a.fire_at, a.payload::text, a.mailbox_id, \
+                          d.subject, d.from_addr \
+                     FROM actions a \
+                     LEFT JOIN LATERAL ( \
+                         SELECT m.id, coalesce(m.subject, '') AS subject, m.from_addr, m.is_deleted \
+                           FROM public.messages m \
+                          WHERE a.action_kind = 'send' AND m.mailbox_id = a.mailbox_id \
+                            AND m.id = CASE WHEN a.draft_id ~ '^[[:space:]]*[+]?[0-9]+[[:space:]]*$' \
+                                             AND pg_input_is_valid(a.draft_id, 'bigint') \
+                                            THEN a.draft_id::bigint END \
+                            AND (a.draft_ts IS NULL OR m.received_at = \
+                                 CASE WHEN pg_input_is_valid(a.draft_ts, 'timestamptz') \
+                                      THEN a.draft_ts::timestamptz END) \
+                          ORDER BY m.received_at DESC LIMIT 1 \
+                     ) d ON true \
+                    WHERE a.action_kind <> 'send' OR a.draft_id IS NULL \
+                       OR (d.id IS NOT NULL AND ($4::boolean OR d.is_deleted = false))";
+        let params: [Param<'_>; 5] = [
             (&filter.mailbox_ids, Type::INT8_ARRAY),
             (&date_from, Type::TIMESTAMPTZ),
             (&date_to, Type::TIMESTAMPTZ),
+            (&filter.include_deleted, Type::BOOL),
+            (&fire_times, Type::TIMESTAMPTZ_ARRAY),
         ];
         let rows = tx.query(sql, &params).await.map_err(|e| {
             SearchError::Database(format!(
@@ -811,17 +839,26 @@ pub async fn reauthorize_admin_mail_candidates(
             {
                 continue;
             }
-            let subject = payload_json
-                .get("subject")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&action_kind)
-                .to_owned();
-            let from_addr = payload_json
-                .get("from")
-                .or_else(|| payload_json.get("from_addr"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let draft_subject: Option<String> = row
+                .try_get(5)
+                .map_err(|e| SearchError::Database(format!("decode draft subject: {e}")))?;
+            let (subject, from_addr) = if let Some(subject) = draft_subject {
+                let from_addr: String = row
+                    .try_get(6)
+                    .map_err(|e| SearchError::Database(format!("decode draft sender: {e}")))?;
+                (subject, from_addr)
+            } else {
+                let subject = payload_json
+                    .get("subject")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&action_kind);
+                let from_addr = payload_json
+                    .get("from")
+                    .or_else(|| payload_json.get("from_addr"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                (subject.to_owned(), from_addr.to_owned())
+            };
             if let Some(ref needle) = from_needle {
                 if !from_addr.to_lowercase().contains(needle) {
                     continue;

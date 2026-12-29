@@ -367,6 +367,38 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
     let sched_doc_id = scheduled_action_doc_id(&sched_uuid);
     let rev_doc_id = chat_revision_doc_id(cm2_id);
 
+    let mut scheduled_mail = Vec::new();
+    for (mailbox_id, message_id, received_at) in [
+        (mb_a, serde_json::json!(live_mail_id), live_mail_ts),
+        (mb_b, serde_json::json!(live_mail_id), live_mail_ts),
+        (mb_a, serde_json::json!(live_mail_id), Timestamp::UNIX_EPOCH),
+        (
+            mb_a,
+            serde_json::json!(format!("0x{live_mail_id:x}")),
+            live_mail_ts,
+        ),
+    ] {
+        let payload = serde_json::json!({
+            "message_id": message_id,
+            "received_at": received_at.to_string(),
+        });
+        let row = owner
+            .query_one(
+                "INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at, payload, status) \
+                 VALUES ($1, 'send', now() + interval '1 hour', $2::text::jsonb, 'pending') \
+                 RETURNING id::text, fire_at",
+                &[&mailbox_id, &payload.to_string()],
+            )
+            .await
+            .expect("scheduled mail");
+        let id: String = row.try_get(0).expect("action id");
+        scheduled_mail.push(DocumentKey::Mail {
+            mailbox_id,
+            id: scheduled_action_doc_id(&id),
+            received_at: row.try_get(1).expect("fire time"),
+        });
+    }
+
     let sp_id: i64 = owner
         .query_one(
             "INSERT INTO public.drive_spaces (name, classification, owner_user_id) \
@@ -530,6 +562,25 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         assert!(mail_hits
             .iter()
             .any(|h| h.id == held_mail_id && h.is_deleted && h.held));
+
+        for from_addr in [None, Some("ALICE@example.test".to_owned())] {
+            let hits = reauthorize_admin_mail_candidates(
+                &mut atx,
+                &scheduled_mail,
+                &AdminMailReauthFilter {
+                    mailbox_ids: Some(vec![mb_a, mb_b]),
+                    from_addr,
+                    ..AdminMailReauthFilter::default()
+                },
+            )
+            .await
+            .expect("scheduled draft reauth");
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].is_scheduled);
+            assert_eq!(hits[0].mailbox_id, mb_a);
+            assert_eq!(hits[0].subject, "Live Mail 558");
+            assert_eq!(hits[0].from_addr, "alice@example.test");
+        }
 
         for (mailbox_id, allowed) in [(mb_a, vec![]), (mb_b, vec![mb_a])] {
             let hits = reauthorize_admin_mail_candidates(
