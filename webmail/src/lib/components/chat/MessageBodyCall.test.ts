@@ -5,6 +5,8 @@
 // not this genre's own) — every other call-card behavior lives here.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { clearToasts, toasts } from '$lib/components/ui';
 import MessageBodyCall from './MessageBodyCall.svelte';
 import { jmapSession } from '$lib/stores/session';
 import { goto } from '$app/navigation';
@@ -53,10 +55,40 @@ function callMsg(over: Partial<ChatMessage> = {}): StoreMessage {
 
 afterEach(() => {
 	vi.clearAllMocks();
+	clearToasts();
 	jmapSession.set(null);
 });
 
 describe('MessageBodyCall', () => {
+	it.each(['unmount', 'revocation'])('ignores a pending join after %s and prevents duplicate resolution', async (reason) => {
+		jmapSession.set({ effectiveCapabilities: { apps: { meet: true }, features: {} } } as never);
+		const pending = Promise.withResolvers<void>();
+		resolveSlug.mockReturnValueOnce(pending.promise);
+		const { unmount, rerender } = render(MessageBodyCall, { message: callMsg() });
+		await fireEvent.click(screen.getByText('Join'));
+		await rerender({ message: callMsg({ body: 'Updated title' }) });
+		expect(screen.getByRole('button', { name: 'Join' })).toBeDisabled();
+		await fireEvent.click(screen.getByText('Join'));
+		expect(resolveSlug).toHaveBeenCalledTimes(1);
+		if (reason === 'unmount') unmount();
+		else jmapSession.set({ effectiveCapabilities: { apps: { meet: false }, features: {} } } as never);
+		await tick();
+		pending.resolve();
+		await tick();
+		expect(goto).not.toHaveBeenCalled();
+	});
+
+	it('reports a navigation failure once without retrying the navigation', async () => {
+		jmapSession.set({ effectiveCapabilities: { apps: { meet: true }, features: {} } } as never);
+		resolveSlug.mockResolvedValueOnce({ meetingId: 9, state: 'live' });
+		vi.mocked(goto).mockRejectedValueOnce(new Error('navigation failed'));
+		render(MessageBodyCall, { message: callMsg() });
+		await fireEvent.click(screen.getByText('Join'));
+		await waitFor(() => expect(toasts.at(-1)?.variant).toBe('danger'));
+		expect(goto).toHaveBeenCalledTimes(1);
+		expect(screen.getByText('Join')).toBeEnabled();
+	});
+
 	it('renders the meeting title and a Join button for a live meeting, which deep-links via /meet?slug=…', async () => {
 		jmapSession.set({ effectiveCapabilities: { apps: { meet: true }, features: {} } } as never);
 		resolveSlug.mockResolvedValue({ meetingId: 9, state: 'live' });

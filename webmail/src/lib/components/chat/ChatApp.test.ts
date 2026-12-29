@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import ChatApp from './ChatApp.svelte';
 import { chatStore } from '$lib/chat/store.svelte';
 import type { BrowseChannel, Conversation } from '$lib/chat/api';
@@ -1398,6 +1399,22 @@ describe('ChatApp', () => {
 	// accepts chatChannelId and MessageRow already renders the receiver-side
 	// call card, but nothing ever posted one. This is the sender.
 	describe('Start call (UX #3 — the chat→meet huddle bridge sender)', () => {
+		it('does not navigate on a late meeting receipt after switching channels', async () => {
+			jmapSession.set({ effectiveCapabilities: { apps: { chat: true, meet: true }, features: {} } } as never);
+			listConversations.mockResolvedValue({ conversations: [conv(), conv({ channelId: 2, name: 'ops' })], attachmentsEnabled: true });
+			const first = Promise.withResolvers<{ slug: string }>();
+			createMeeting.mockReturnValueOnce(first.promise);
+			render(ChatApp);
+			await fireEvent.click(await screen.findByText('eng'));
+			await fireEvent.click(await screen.findByLabelText('Start call'));
+			expect(createMeeting).toHaveBeenCalledTimes(1);
+			await fireEvent.click(screen.getByText('ops'));
+			await waitFor(() => expect(chatStore.activeChannelId).toBe(2));
+			first.resolve({ slug: 'old-meeting' });
+			await tick();
+			expect(goto).not.toHaveBeenCalled();
+		});
+
 		it('shows the Start call button in the conversation header once a channel is open when meet is enabled', async () => {
 			jmapSession.set({ effectiveCapabilities: { apps: { chat: true, meet: true }, features: {} } } as never);
 			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 1, name: 'eng' })], attachmentsEnabled: true });
@@ -1444,6 +1461,25 @@ describe('ChatApp', () => {
 	// subscription fix (the two event names added to the reload trigger +
 	// the channel-scoped refreshFedRoom() call) makes both tests below fail.
 	describe('Pillar C2 Task 7 review (M1) — live federation_removed/roster events', () => {
+		it('keeps the latest organization count when the initial roster arrives after a refresh', async () => {
+			const initial = Promise.withResolvers<unknown>();
+			listConversations.mockResolvedValue({
+				conversations: [conv({ federatedRoomId: 'room@hub.test', isFederatedRoomHub: true })], attachmentsEnabled: true,
+			});
+			getFederationRoomRoster.mockReturnValueOnce(initial.promise).mockResolvedValueOnce({
+				roomId: 'room@hub.test', isHub: true, members: [{ state: 'active' }, { state: 'parked' }],
+			});
+			const { container } = render(ChatApp);
+			await fireEvent.click(await screen.findByText('eng'));
+			await waitFor(() => expect(getFederationRoomRoster).toHaveBeenCalledTimes(1));
+			capturedHandler!({ '@type': 'ChatEvent', event: { event: 'federation_roster', channelId: 1, messageId: null, seq: null } });
+			const badge = () => container.querySelector('.chat-app__external-badge');
+			await waitFor(() => expect(badge()).toHaveTextContent('2'));
+			initial.resolve({ roomId: 'room@hub.test', isHub: true, members: [] });
+			await tick();
+			expect(badge()).toHaveTextContent('2');
+		});
+
 		it('a federation_removed event for the OPEN channel reloads conversations (banner appears) and refetches that channel’s roster', async () => {
 			listConversations
 				.mockResolvedValueOnce({

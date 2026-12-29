@@ -15,6 +15,7 @@
 	// selects even for a canManage caller — chat_channel_update's
 	// post/broadcast params only ever mean something for a real channel.
 	import { onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import * as chatApi from '$lib/chat/api';
 	import type { GuestPreview, RosterMember } from '$lib/chat/api';
 	import { Dialog, Select, Input, Badge, Button, showToast } from '$lib/components/ui';
@@ -22,7 +23,7 @@
 	import { retentionNotice, chatErrorMessage } from '$lib/chat/store.svelte';
 	import InviteGuestButton from '$lib/components/InviteGuestButton.svelte';
 	import { effectiveCaps, isGuestSession } from '$lib/stores/session';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
 	import {
 		inviteGuest as inviteGuestAdmin,
 		reinviteGuest,
@@ -78,12 +79,14 @@
 	let editNotif = $state<'all' | 'mentions' | 'none'>('all');
 	let editPost = $state<'all' | 'admins'>('all');
 	let editBroadcast = $state<'admins' | 'all'>('admins');
-	let saving = $state(false);
+	const scope = $derived(`${$authGeneration}:${channelId}`);
+	const pending = new SvelteSet<string>();
+	const saving = $derived(pending.has(`save:${scope}`));
 	let guestEmail = $state('');
 	let guestPreview = $state<GuestPreview | null>(null);
 	let guestPreviewing = $state(false);
-	let guestAdding = $state(false);
-	let guestInviting = $state(false);
+	const guestAdding = $derived(pending.has(`add:${scope}`));
+	const guestInviting = $derived(pending.has(`invite:${scope}`));
 	let guestDisplayName = $state('');
 	let guestError = $state('');
 	let guestSuccess = $state('');
@@ -112,23 +115,26 @@
 	// (possibly different) channel — never mid-edit, so a background
 	// conversations reload can't clobber an in-progress edit.
 	let lastKey: string | null = null;
-	$effect(() => {
-		const key = `${open}:${channelId}`;
-		if (!open) {
-			lastKey = null;
-			invalidateGuestPreview();
-			return;
-		}
+	let sheetRevision = 0;
+	let initialNotif: typeof notifLevel;
+	let initialPost: typeof postPermission;
+	let initialBroadcast: typeof broadcastPermission;
+	$effect.pre(() => {
+		const key = open ? scope : null;
 		if (lastKey === key) return;
 		lastKey = key;
-		editNotif = notifLevel;
-		editPost = postPermission;
-		editBroadcast = broadcastPermission;
+		sheetRevision++;
 		guestEmail = '';
 		invalidateGuestPreview();
+		if (!open) return;
+		initialNotif = editNotif = notifLevel;
+		initialPost = editPost = postPermission;
+		initialBroadcast = editBroadcast = broadcastPermission;
 	});
 
 	onDestroy(() => {
+		sheetRevision++;
+		rosterRevision++;
 		guestPreviewRequestId += 1;
 	});
 
@@ -138,7 +144,7 @@
 
 	async function previewExactGuest(): Promise<void> {
 		const email = normalizedGuestEmail();
-		if (!email) return;
+		if (!email || guestPreviewing || guestInviting || guestAdding) return;
 		const previewChannelId = channelId;
 		const requestId = ++guestPreviewRequestId;
 		guestPreviewing = true;
@@ -167,37 +173,54 @@
 	async function addPreviewedGuest(): Promise<void> {
 		const preview = guestPreview;
 		if (
+			guestAdding ||
 			preview?.kind !== 'activeGuest' ||
 			guestPreviewBinding?.channelId !== channelId ||
 			guestPreviewBinding.email !== normalizedGuestEmail()
 		) return;
-		guestAdding = true;
+		const owner = sheetRevision;
+		const request = guestPreviewRequestId;
+		const key = `add:${scope}`;
+		pending.add(key);
 		guestError = '';
 		try {
 			await chatApi.addMember(channelId, preview.userId);
-			showToast(t('chat.guestAdd.added'), { variant: 'success' });
+			if (owner !== sheetRevision) return;
 			onSaved();
+			if (request !== guestPreviewRequestId) return;
+			showToast(t('chat.guestAdd.added'), { variant: 'success' });
 			resetGuestPreview();
 			guestEmail = '';
 		} catch (e) {
-			guestError = chatErrorMessage(e);
+			if (request === guestPreviewRequestId) guestError = chatErrorMessage(e);
 		} finally {
-			guestAdding = false;
+			pending.delete(key);
 		}
+	}
+
+	function canInviteGuest(): boolean {
+		return open && canManage && kind === 'channel' && !$isGuestSession && $effectiveCaps.guestAccounts === true
+			&& !guestInviting && !guestInviteNeedsRefresh && guestPreview?.kind === 'inviteRequired'
+			&& guestPreviewBinding?.channelId === channelId && guestPreviewBinding.email === normalizedGuestEmail()
+			&& hasPermission($adminPermissions, 'guests.manage');
 	}
 
 	async function inviteGuestDirect(): Promise<void> {
 		const email = guestEmail.trim();
 		const displayName = guestDisplayName.trim();
-		if (!email || !displayName || !hasPermission($adminPermissions, 'guests.manage')) return;
-		guestInviting = true;
+		if (!email || !displayName || !canInviteGuest() || guestDeliveryWarning) return;
+		const key = `invite:${scope}`;
+		const request = guestPreviewRequestId;
+		pending.add(key);
 		guestError = '';
 		try {
 			await inviteGuestAdmin({ email, displayName });
+			if (request !== guestPreviewRequestId) return;
 			guestDeliveryWarning = null;
 			guestInviteNeedsRefresh = false;
 			guestSuccess = t('chat.guestAdd.invited');
 		} catch (e) {
+			if (request !== guestPreviewRequestId) return;
 			if (e instanceof InviteDeliveryUnconfirmedError) {
 				guestDeliveryWarning = { guestUserId: e.guestUserId, inviteId: e.inviteId };
 				guestSuccess = '';
@@ -208,21 +231,25 @@
 				guestError = t('chat.guestAdd.refreshBeforeRetry');
 			}
 		} finally {
-			guestInviting = false;
+			pending.delete(key);
 		}
 	}
 
 	async function replaceUnconfirmedInvite(): Promise<void> {
 		const warning = guestDeliveryWarning;
-		if (!warning || guestInviting) return;
-		guestInviting = true;
+		if (!warning || !canInviteGuest()) return;
+		const key = `invite:${scope}`;
+		const request = guestPreviewRequestId;
+		pending.add(key);
 		guestError = '';
 		try {
 			await reinviteGuest(warning.guestUserId);
+			if (request !== guestPreviewRequestId) return;
 			guestDeliveryWarning = null;
 			guestInviteNeedsRefresh = false;
 			guestSuccess = t('chat.guestAdd.invited');
 		} catch (e) {
+			if (request !== guestPreviewRequestId) return;
 			if (e instanceof InviteDeliveryUnconfirmedError) {
 				guestDeliveryWarning = { guestUserId: e.guestUserId, inviteId: e.inviteId };
 			} else {
@@ -230,21 +257,34 @@
 				guestError = t('chat.guestAdd.refreshBeforeRetry');
 			}
 		} finally {
-			guestInviting = false;
+			pending.delete(key);
 		}
 	}
 
 	async function save(): Promise<void> {
-		saving = true;
+		if (!open || saving) return;
+		const owner = sheetRevision;
+		const cid = channelId;
+		const changePost = canManage && editPost !== initialPost;
+		const changeBroadcast = canManage && editBroadcast !== initialBroadcast;
+		const key = `save:${scope}`;
+		pending.add(key);
 		try {
-			if (editNotif !== notifLevel) await chatApi.setChannelNotif(channelId, editNotif);
-			if (canManage && kind === 'channel' && (editPost !== postPermission || editBroadcast !== broadcastPermission)) {
-				await chatApi.updateChannel(channelId, { postPermission: editPost, broadcastPermission: editBroadcast });
+			if (editNotif !== initialNotif && editNotif !== notifLevel) await chatApi.setChannelNotif(cid, editNotif);
+			if (owner !== sheetRevision) return;
+			if (canManage && kind === 'channel' && (changePost || changeBroadcast)) {
+				await chatApi.updateChannel(cid, {
+					postPermission: changePost ? editPost : postPermission,
+					broadcastPermission: changeBroadcast ? editBroadcast : broadcastPermission,
+				});
 			}
+			if (owner !== sheetRevision) return;
 			onSaved();
 			onClose();
+		} catch (e) {
+			if (owner === sheetRevision) showToast(chatErrorMessage(e), { variant: 'danger' });
 		} finally {
-			saving = false;
+			pending.delete(key);
 		}
 	}
 
@@ -256,34 +296,30 @@
 	// active-member count to a NON-ZERO (blocked) assumption until the fetch
 	// resolves — never a flash of "enabled" before the truth is known. ─────
 	let fedHubActiveCount = $state<number | null>(null);
-	let binding = $state(false);
-	let archiving = $state(false);
+	const binding = $derived(pending.has(`bind:${scope}`));
+	const archiving = $derived(pending.has(`archive:${scope}`));
 
 	// Pillar C2 Task 7 review (M3): fedKey must be RESET on close, or
 	// reopening the sheet for the SAME channel never re-fetches the hub's
 	// active-member count — the documented "remove last org, reopen settings,
 	// archive still blocked" flow wedges on the stale count until reload.
 	let fedKey: string | null = null;
-	$effect(() => {
-		if (!open) {
-			fedKey = null;
-			return;
-		}
-		const key = `${open}:${channelId}:${federatedRoomId}:${isFederatedRoomHub}`;
+	let rosterRevision = 0;
+	$effect.pre(() => {
+		const key = open ? `${scope}:${federatedRoomId}:${isFederatedRoomHub}` : null;
 		if (fedKey === key) return;
 		fedKey = key;
-		if (!federatedRoomId || !isFederatedRoomHub) {
-			fedHubActiveCount = null;
-			return;
-		}
+		const request = ++rosterRevision;
 		fedHubActiveCount = null; // unknown -> archive stays blocked until this resolves
+		if (!open || !federatedRoomId || !isFederatedRoomHub) return;
 		chatApi
 			.getFederationRoomRoster(channelId)
 			.then((r) => {
+				if (request !== rosterRevision || r.roomId !== federatedRoomId || r.isHub !== true) return;
 				fedHubActiveCount = r.members.filter((m) => m.state === 'active' || m.state === 'parked').length;
 			})
 			.catch(() => {
-				fedHubActiveCount = null;
+				if (request === rosterRevision) fedHubActiveCount = null;
 			});
 	});
 
@@ -299,27 +335,34 @@
 	});
 
 	async function bindFederation(): Promise<void> {
-		binding = true;
+		if (!open || binding || !canManage || kind !== 'channel' || federatedRoomId) return;
+		const owner = sheetRevision;
+		const key = `bind:${scope}`;
+		pending.add(key);
 		try {
 			await chatApi.bindFederationRoom(channelId);
-			onSaved();
+			if (owner === sheetRevision) onSaved();
 		} catch (e) {
-			showToast(chatErrorMessage(e), { variant: 'danger' });
+			if (owner === sheetRevision) showToast(chatErrorMessage(e), { variant: 'danger' });
 		} finally {
-			binding = false;
+			pending.delete(key);
 		}
 	}
 
 	async function archiveChannel(): Promise<void> {
-		archiving = true;
+		if (!open || archiving || !canManage || kind !== 'channel' || !federatedRoomId || archiveDisabledReason) return;
+		const owner = sheetRevision;
+		const key = `archive:${scope}`;
+		pending.add(key);
 		try {
 			await chatApi.updateChannel(channelId, { archived: true });
+			if (owner !== sheetRevision) return;
 			onSaved();
 			onClose();
 		} catch (e) {
-			showToast(chatErrorMessage(e), { variant: 'danger' });
+			if (owner === sheetRevision) showToast(chatErrorMessage(e), { variant: 'danger' });
 		} finally {
-			archiving = false;
+			pending.delete(key);
 		}
 	}
 </script>
@@ -328,6 +371,7 @@
 	<div class="chan-settings">
 		<Select
 			label={t('chat.settings.notifLevel')}
+			disabled={saving}
 			bind:value={editNotif}
 			options={[
 				{ value: 'all', label: t('chat.settings.notifLevel.all') },
@@ -338,6 +382,7 @@
 		{#if canManage && kind === 'channel'}
 			<Select
 				label={t('chat.settings.postPermission')}
+				disabled={saving}
 				bind:value={editPost}
 				options={[
 					{ value: 'all', label: t('chat.settings.postPermission.all') },
@@ -346,6 +391,7 @@
 			/>
 			<Select
 				label={t('chat.settings.broadcastPermission')}
+				disabled={saving}
 				bind:value={editBroadcast}
 				options={[
 					{ value: 'all', label: t('chat.settings.broadcastPermission.all') },
@@ -387,7 +433,7 @@
 					/>
 					<Button
 						variant="secondary"
-						disabled={guestPreviewing || !guestEmail.trim()}
+						disabled={guestPreviewing || guestAdding || guestInviting || !guestEmail.trim()}
 						onclick={() => void previewExactGuest()}
 					>
 						{guestPreviewing ? t('common.loading') : t('chat.guestAdd.preview')}
@@ -415,8 +461,8 @@
 								<p class="chan-settings__note">{t('chat.guestAdd.deliveryUnconfirmedCopy')}</p>
 								<code>{guestDeliveryWarning.inviteId}</code>
 								<div class="chan-settings__guest-actions">
-									<Button variant="secondary" disabled={guestPreviewing} onclick={() => void previewExactGuest()}>{t('chat.guestAdd.refreshStatus')}</Button>
-									<Button variant="secondary" disabled={guestInviting} onclick={() => void replaceUnconfirmedInvite()}>{t('chat.guestAdd.createReplacement')}</Button>
+									<Button variant="secondary" disabled={guestPreviewing || guestInviting} onclick={() => void previewExactGuest()}>{t('chat.guestAdd.refreshStatus')}</Button>
+									<Button variant="secondary" disabled={!canInviteGuest()} onclick={() => void replaceUnconfirmedInvite()}>{t('chat.guestAdd.createReplacement')}</Button>
 								</div>
 							</div>
 						{:else if hasPermission($adminPermissions, 'guests.manage')}
