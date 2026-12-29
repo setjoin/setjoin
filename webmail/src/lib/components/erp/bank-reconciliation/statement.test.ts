@@ -137,6 +137,18 @@ describe('statement parser', () => {
 			.toMatchObject({ ok: false, error: 'structure' });
 	});
 
+	it.each(['<ACCTID> </ACCTID>', ''])('rejects an OFX account with no usable ID %#', id => {
+		const input = xmlOfx.replace('<BANKTRANLIST>', '<BANKACCTFROM>' + id + '</BANKACCTFROM><BANKTRANLIST>');
+		expect(parseStatement('OFX', input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
+	it.each(['DELETE', 'REPLACE'])('does not import an OFX %s correction as another movement', action => {
+		const correction = xmlTransaction.replace('A1', 'A2').replace('</STMTTRN>',
+			'<CORRECTFITID>A1</CORRECTFITID><CORRECTACTION>' + action + '</CORRECTACTION></STMTTRN>');
+		expect(parseStatement('OFX', xmlOfx.replace(xmlTransaction, xmlTransaction + correction)))
+			.toStrictEqual({ ok: false, error: 'structure', row: 2 });
+	});
+
 	it('preserves decoded OFX text with a BOM, CRLF headers and escaped characters', () => {
 		const input = '\uFEFF' + ofx.replace('OFXSGML', 'OFXSGML\nENCODING:USASCII\nCHARSET:1252')
 			.replaceAll('\n', '\r\n').replace('Books', 'Café &amp; Bücher');
@@ -198,7 +210,48 @@ describe('statement parser', () => {
 		});
 	});
 
-	it.each(['', '<Sts/>', '<Sts>PDNG</Sts>', '<Sts><Cd>PDNG</Cd></Sts>'])(
+	it('accepts a single alternative CAMT account identifier', () => {
+		const input = camt.replace('<IBAN>A1</IBAN>', '<Othr><Id>A2</Id></Othr>');
+		expect(parseStatement('CAMT', input)).toMatchObject({ ok: true, accountId: 'A2' });
+	});
+
+	it.each(['23:55:00.123Z', '23:55:00+14:00', '23:55:00-13:59', '23:55:00'])(
+		'preserves the CAMT booking day for time %s', time => {
+			expect(parseStatement('CAMT', camt.replace('23:55:00-05:00', time)))
+				.toMatchObject({ ok: true, lines: [{ date: '2024-02-29' }] });
+		}
+	);
+
+	it.each([
+		'<DtTm>2024-02-29T23:55Z</DtTm>', '<DtTm>2024-02-29T23:55:00+14:01</DtTm>',
+		'<DtTm>2024-02-29T23:55:00-1500</DtTm>', '<Dt>2024-02-29</Dt><DtTm/>',
+		'<Dt/><DtTm>2024-02-29T23:55:00Z</DtTm>'
+	])('rejects an invalid or ambiguous CAMT booking date on the second movement %#', booking => {
+		const second = entry.replace('T1', 'T2').replace(/<DtTm>.*<\/DtTm>/, booking);
+		expect(parseStatement('CAMT', camt.replace(entry, entry + second)))
+			.toStrictEqual({ ok: false, error: 'date', row: 2 });
+	});
+
+	it.each([
+		'', '<Id/>', '<Id><IBAN> </IBAN></Id>', '<Id><Othr><Id/></Othr></Id>',
+		'<Id><IBAN>A1</IBAN><Othr><Id>A2</Id></Othr></Id>'
+	])('rejects an empty or ambiguous CAMT account identifier %#', id => {
+		expect(parseStatement('CAMT', camt.replace('<Id><IBAN>A1</IBAN></Id>', id)))
+			.toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
+	it.each([
+		camt.replace('</Stmt>', '</Stmt>' + entry),
+		camt.replace('</Ntry>', entry + '</Ntry>'),
+		camt.replace(entry, entry + entry.replace('<Ntry>', '<Ntry xmlns="">'))
+	])('rejects the entire CAMT when a movement falls outside the statement or namespace %#', input => {
+		expect(parseStatement('CAMT', input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
+	it.each([
+		'', '<Sts/>', '<Sts>PDNG</Sts>', '<Sts><Cd>PDNG</Cd></Sts>',
+		'<Sts><Cd>BOOK</Cd><Prtry>PDNG</Prtry></Sts>', '<Sts>PDNG<Cd>BOOK</Cd></Sts>'
+	])(
 		'rejects the entire statement when the second entry lacks explicit BOOK status %#', status => {
 			const second = entry.replace('T1', 'T2').replace('<Sts><Cd>BOOK</Cd></Sts>', status);
 			expect(parseStatement('CAMT', camt.replace(entry, entry + second)))
