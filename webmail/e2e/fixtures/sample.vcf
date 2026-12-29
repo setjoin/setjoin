@@ -3,6 +3,7 @@ VERSION:3.0
 UID:test-contact-001@migration
 FN:Alice Test
 N:Test;Alice;;;
+BDAY:20000229
 ORG:Test Corp
 EMAIL;TYPE=WORK:alice@test.local
 TEL;TYPE=WORK:+1-555-0100

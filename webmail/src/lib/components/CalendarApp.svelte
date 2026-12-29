@@ -1207,6 +1207,22 @@
 		}
 	}
 
+	function seriesPatch(event: CalendarEvent, data: Partial<CalendarEvent>, attach: boolean | null) {
+		const { start, end, ...fields } = data;
+		// Removing recurrence keeps the slot shown in the editor. Absolute
+		// reminders and new Meet schedules also depend on the submitted bounds.
+		if (!start || !end || data.recurrenceRule === null || data.valarm?.length || attach ||
+			!!data.isAllDay !== !!event.isAllDay) return data;
+
+		// A metadata edit must not restart the series at the selected slot.
+		// All-day controls show only local dates. A projected 24-hour slot
+		// can end at 01:00 after the spring transition.
+		const unchanged = (input: string, original: string) => event.isAllDay
+			? localDayKey(new SvelteDate(input)) === localDayKey(new SvelteDate(original))
+			: Date.parse(input) === Date.parse(original);
+		return unchanged(start, event.start) && unchanged(end, event.end ?? event.start) ? fields : data;
+	}
+
 	async function applyScope(scope: 'this' | 'following' | 'series') {
 		const pending = actionStore.scopePending;
 		if (!pending || writeBusy || !showScopePrompt) return;
@@ -1217,7 +1233,10 @@
 		showScopePrompt = false;
 		try {
 			// The store uses its own snapshot for drags and never reads the form on delete.
-			await actionStore.dispatch({ type: 'applyScope', scope, eventData: () => edit?.data ?? buildEventData() });
+			await actionStore.dispatch({ type: 'applyScope', scope, eventData: () => {
+				if (!edit) return buildEventData();
+				return scope === 'series' ? seriesPatch(pending.event, edit.data, edit.attach) : edit.data;
+			} });
 			if (!alive) return;
 			if (edit) await finishEventSave(pending.event.id, edit.data, edit.attach);
 			else closeModal();
@@ -1240,14 +1259,26 @@
 	}
 
 	async function handleRsvp(status: string) {
-		if (!editingEvent || actionStore.responding) return;
+		const opened = editingEvent;
+		if (!opened || actionStore.responding) return;
 		error = '';
+		dialogError = '';
 		try {
-			await actionStore.dispatch({ type: 'rsvp', id: editingEvent.id, status });
-			const updated = eventsStore.events.find((e) => e.id === editingEvent!.id);
+			await actionStore.dispatch({ type: 'rsvp', id: opened.id, status });
+			if (!alive || editingEvent !== opened || modalMode !== 'detail') return;
+			// All projected instances share a master ID. Keep the selected instant
+			// even when the refreshed window starts on the other side of DST.
+			const updated = eventsStore.events.find((event) =>
+				event.calendarId === opened.calendarId && event.id === opened.id &&
+				(!opened.recurrenceRule || Date.parse(event.start) === Date.parse(opened.start))
+			);
 			if (updated) editingEvent = updated;
+			else closeModal();
 		} catch (e) {
-			if (alive) await showDialogError(parseError(e).message);
+			if (!alive) return;
+			const message = parseError(e).message;
+			if (editingEvent === opened && modalMode === 'detail') await showDialogError(message);
+			else error = message;
 		}
 	}
 

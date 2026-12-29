@@ -434,6 +434,151 @@ describe('ContactsApp', () => {
 		});
 	});
 
+	describe('vCard import results', () => {
+		const post = vi.fn<typeof fetch>();
+		const card = (id: string, birthday: string) => [
+			'BEGIN:VCARD', 'VERSION:4.0', 'UID:' + id, 'FN:' + id, 'BDAY:' + birthday, 'END:VCARD', ''
+		].join('\r\n');
+		const rejected = card('u-bad', '00000101');
+		const failure = 'contact u-bad: database error';
+
+		beforeEach(async () => {
+			localStorage.setItem('directoryMode', 'false');
+			selectedAddressBookId.set('42');
+			vi.stubGlobal('fetch', post.mockReset());
+			render(ContactsApp);
+			await waitFor(() => expect(loadContacts).toHaveBeenCalled());
+			vi.mocked(loadContacts).mockClear();
+		});
+
+		afterEach(() => {
+			vi.unstubAllGlobals();
+		});
+
+		async function choose(text: string, name = 'birthdays.vcf') {
+			await fireEvent.click(screen.getByRole('button', { name: 'Import CSV' }));
+			const dialog = within(screen.getByRole('dialog', { name: 'Import contacts' }));
+			const input = dialog.getByLabelText(/Choose a CSV or vCard/);
+			const file = new File([text], name, { type: name.endsWith('.csv') ? 'text/csv' : 'text/vcard' });
+			await fireEvent.change(input, { target: { files: [file] } });
+			return { dialog, file };
+		}
+
+		async function send({ dialog, file }: Awaited<ReturnType<typeof choose>>) {
+			const previous = post.mock.calls.length;
+			await fireEvent.click(dialog.getByRole('button', { name: 'Import' }));
+			await waitFor(() => expect(post).toHaveBeenCalledTimes(previous + 1));
+			expect(post).toHaveBeenLastCalledWith('/api/contacts/import/vcf', expect.objectContaining({ method: 'POST' }));
+			const body = post.mock.lastCall?.[1]?.body as FormData;
+			expect(body.get('file')).toBe(file);
+			expect(body.get('addressBookId')).toBe('42');
+			return body;
+		}
+
+		async function submit(text: string) {
+			const selection = await choose(text);
+			await send(selection);
+			return selection.dialog;
+		}
+
+		it('shows rejected cards while refreshing the successful rows and closes after a corrected import', async () => {
+			const valid = card('leap', '20000229') + card('no-year', '--0229');
+			post.mockResolvedValueOnce(new Response(JSON.stringify({ imported: 2, skipped: 0, errors: [failure] })));
+			const dialog = await submit(valid + rejected);
+			expect(await dialog.findByRole('alert')).toHaveTextContent(failure);
+			expect(dialog.getByRole('status')).toHaveTextContent('Imported 2, skipped 0');
+			expect(dialog.queryByRole('button', { name: 'Import' })).toBeNull();
+			expect(loadContacts).toHaveBeenCalledTimes(1);
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(screen.queryByRole('dialog')).toBeNull();
+
+			post.mockResolvedValueOnce(new Response(JSON.stringify({ imported: 1, skipped: 2, errors: null })));
+			await submit(valid + card('u-bad', '19960229'));
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(post).toHaveBeenCalledTimes(2);
+			expect(loadContacts).toHaveBeenCalledTimes(2);
+		});
+
+		it.each(['partial', 'clean'])('refreshes a late %s import without replacing the next file or strategy', async (outcome) => {
+			const first = Promise.withResolvers<Response>();
+			post.mockReturnValueOnce(first.promise);
+			const partial = outcome === 'partial';
+			await submit(card('first', '20000229') + (partial ? rejected : ''));
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			const next = await choose(card('second', '19960229'), 'second.vcf');
+			const strategy = next.dialog.getByLabelText('On duplicate');
+			await fireEvent.change(strategy, { target: { value: 'overwrite' } });
+
+			first.resolve(new Response(JSON.stringify({ imported: 1, skipped: 0, errors: partial ? [failure] : null })));
+			await waitFor(() => expect(loadContacts).toHaveBeenCalledTimes(1));
+			await tick();
+			expect(strategy).toBeVisible();
+			expect(strategy).toHaveValue('overwrite');
+			expect(next.dialog.queryByRole('alert')).toBeNull();
+			expect(next.dialog.getByRole('button', { name: 'Import' })).toBeEnabled();
+
+			post.mockResolvedValueOnce(new Response(JSON.stringify({ imported: 1, skipped: 0, errors: null })));
+			const body = await send(next);
+			expect(body.get('strategy')).toBe('overwrite');
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(post).toHaveBeenCalledTimes(2);
+			expect(loadContacts).toHaveBeenCalledTimes(2);
+		});
+
+		it.each(['import success', 'import rejected', 'import error', 'preview success', 'preview error'])(
+			'keeps a new upload busy after a late %s', async (outcome) => {
+				const old = Promise.withResolvers<unknown>();
+				const reply = new Response();
+				const read = vi.fn(() => old.promise);
+				reply.json = read;
+				post.mockResolvedValueOnce(reply);
+				const preview = outcome.startsWith('preview');
+				if (preview) await choose('Name,Email\nOld,old@example.test\n', 'old.csv');
+				else await submit(outcome === 'import rejected' ? rejected : card('first', '20000229'));
+				await waitFor(() => expect(read).toHaveBeenCalledOnce());
+				await fireEvent.keyDown(document, { key: 'Escape' });
+
+				const pending = Promise.withResolvers<Response>();
+				post.mockReturnValueOnce(pending.promise);
+				const next = await choose(card('second', '19960229'), 'second.vcf');
+				await send(next);
+				if (outcome.endsWith('error')) old.reject(new Error('Previous request failed'));
+				else if (preview) old.resolve({ headers: ['Name', 'Email'], sample: [['Old', 'old@example.test']] });
+				else if (outcome === 'import rejected') old.resolve({ imported: 0, skipped: 0, errors: [failure] });
+				else old.resolve({ imported: 1, skipped: 0, errors: null });
+				await old.promise.catch(() => undefined);
+				await tick();
+				expect(next.dialog.getByRole('button', { name: 'Importing…' })).toBeDisabled();
+				expect(next.dialog.queryByRole('alert')).toBeNull();
+				expect(next.dialog.queryByText('old@example.test')).toBeNull();
+				expect(loadContacts).toHaveBeenCalledTimes(outcome === 'import success' ? 1 : 0);
+
+				pending.resolve(new Response(JSON.stringify({ imported: 1, skipped: 0, errors: null })));
+				await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+				expect(post).toHaveBeenCalledTimes(2);
+			}
+		);
+
+		it('still closes when every card was already present', async () => {
+			post.mockResolvedValueOnce(new Response(JSON.stringify({ imported: 0, skipped: 1, errors: null })));
+			await submit(card('leap', '20000229'));
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(loadContacts).toHaveBeenCalledTimes(1);
+		});
+
+		it.each([
+			{ text: rejected, errors: [failure] },
+			{ text: '', errors: null }
+		])('keeps a zero-record result available for review %#', async ({ text, errors }) => {
+			post.mockResolvedValueOnce(new Response(JSON.stringify({ imported: 0, skipped: 0, errors })));
+			const dialog = await submit(text);
+			expect(await dialog.findByRole('status')).toHaveTextContent('Imported 0, skipped 0');
+			if (errors) expect(dialog.getByRole('alert')).toHaveTextContent(failure);
+			else expect(dialog.queryByRole('alert')).toBeNull();
+			expect(post).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	describe('contact groups + CSV import (A4)', () => {
 		beforeEach(() => {
 			// The groups sidebar + CSV button live in the non-directory ("Contacts") view.

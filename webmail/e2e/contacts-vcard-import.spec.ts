@@ -1,9 +1,10 @@
 import { test, expect } from './fixtures/test';
+import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { loginAs, psql, reloadAfterServiceWorkerControl } from './helpers';
 
 // e2e/fixtures/sample.vcf: two cards — FN 'Alice Test' (EMAIL alice@test.local,
-// ORG Test Corp, TEL) and FN 'Bob Test' (EMAIL bob@test.local).
+// ORG Test Corp, TEL, leap-day birthday) and FN 'Bob Test' (EMAIL bob@test.local).
 const VCF = fileURLToPath(new URL('./fixtures/sample.vcf', import.meta.url));
 
 /**
@@ -39,9 +40,16 @@ test.describe('Contacts vCard import @user-parallel', () => {
     // A .vcf pick flips the wizard to the strategy step (no column map).
     await dialog.locator('#csv-file-input').setInputFiles(VCF);
     await expect(dialog.getByText(/self-describing/)).toBeVisible();
+    const receipt = page.waitForResponse((res) =>
+      res.url().endsWith('/api/contacts/import/vcf') && res.request().method() === 'POST');
     await dialog.getByRole('button', { name: 'Import', exact: true }).click();
+    const response = await receipt;
+    expect(response.status()).toBe(200);
+    const result = await response.json();
+    expect(result.errors).toBeNull();
+    expect(result.imported + result.skipped).toBe(2);
 
-    // onDone closes the modal and refreshes the contact list.
+    // A clean import closes the modal and refreshes the contact list.
     await expect(dialog).not.toBeVisible({ timeout: 15000 });
 
     const aliceCard = page.locator('.contact-card', { hasText: 'Alice Test' });
@@ -57,5 +65,24 @@ test.describe('Contacts vCard import @user-parallel', () => {
     await expect(aliceAfter).toBeVisible({ timeout: 15000 });
     await expect(aliceAfter).toContainText('alice@test.local');
     await expect(page.locator('.contact-card', { hasText: 'Bob Test' })).toContainText('bob@test.local');
+
+    const fileEvent = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export vCard' }).click();
+    const download = await fileEvent;
+    try {
+      expect(await download.failure()).toBeNull();
+      const stream = await download.createReadStream();
+      if (!stream) throw new Error('Missing vCard download');
+      const cards = (await text(stream)).split('END:VCARD\r\n').map((card) => card.split('\r\n'));
+      const birthdays = (uid: string) => {
+        const matches = cards.filter((card) => card.includes('UID:' + uid));
+        expect(matches).toHaveLength(1);
+        return matches[0].filter((line) => /^BDAY[:;]/i.test(line));
+      };
+      expect(birthdays('test-contact-001@migration')).toEqual(['BDAY:20000229']);
+      expect(birthdays('test-contact-002@migration')).toEqual([]);
+    } finally {
+      await download.delete();
+    }
   });
 });

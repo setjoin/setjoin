@@ -151,7 +151,7 @@ pub(super) async fn handle(
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return empty(400, id);
         };
-        match contacts_vcard::parse(text) {
+        match contacts_vcard::parse_resource(text) {
             Ok(vc) if vc.uid == uid => payload(&vc, book),
             Ok(_) => return empty(409, id),
             Err(_) => return empty(400, id),

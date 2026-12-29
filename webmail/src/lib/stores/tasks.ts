@@ -114,7 +114,7 @@ async function nextTaskPage(
 }
 
 async function readTaskBatch(
-	source: 'board' | 'standalone',
+	source: 'board' | 'standalone' | 'order',
 	filter?: Record<string, unknown>,
 	isCurrent?: () => boolean,
 	acceptSession?: LoadTasksOptions['acceptSession']
@@ -126,17 +126,22 @@ async function readTaskBatch(
 	if (!current()) return null;
 	if (acceptSession && !acceptSession(session)) throw new DOMException('Access changed', 'AbortError');
 	const f = { ...filter };
-	// Keep the standalone Calendar request separate from full board refreshes.
-	const first = await taskQuery(f, source === 'board' ? TASK_PAGE_SIZE : 500, { verify: true });
-	if (!current()) return null;
-	const ids = [...first];
-	if (source === 'board' && first.length === TASK_PAGE_SIZE) {
+	// The order lookup needs the total and state from page zero as well.
+	// Keep ordinary board and standalone Calendar requests unchanged.
+	const ids: string[] = [];
+	if (source !== 'order') {
+		const first = await taskQuery(f, source === 'board' ? TASK_PAGE_SIZE : 500, { verify: true });
+		if (!current()) return null;
+		ids.push(...first);
+	}
+	if (source === 'order' || (source === 'board' && ids.length === TASK_PAGE_SIZE)) {
 		const accountId = personalPrimary(session);
 		if (!accountId) throw new Error('Missing personal task account');
 		let previous: { total: number; state?: string } | undefined;
 		do {
 			const page = await nextTaskPage(accountId, f, ids.length, login);
 			if (!current()) return null;
+			if (source === 'order' && (typeof page.state !== 'string' || !page.state)) throw new Error('Missing task state');
 			if (previous && (page.total !== previous.total || page.state !== previous.state)) {
 				throw new Error('Task query changed');
 			}
@@ -157,6 +162,28 @@ async function readTaskBatch(
 		list.push(...rows);
 	}
 	return { session, ids, list };
+}
+
+/** Read all manual sort keys without replacing filtered rows or the My Day snapshot. */
+export async function fetchTaskOrder(isCurrent: () => boolean): Promise<Task[]> {
+	const revision = resetRevision;
+	const login = mailLoginSignal();
+	const current = () => !login.aborted && revision === resetRevision && isCurrent();
+	try {
+		const batch = await readTaskBatch('order', undefined, current);
+		if (!batch || !current()) throw new DOMException('Task view retired', 'AbortError');
+		if (batch.list.length !== batch.ids.length || batch.list.some(row => !Number.isFinite(row.sortOrder))) {
+			throw new Error(t('tasks.read.failed'));
+		}
+		return batch.list;
+	} catch (error) {
+		if (!current()) throw new DOMException('Task view retired', 'AbortError');
+		if (isTaskAccessLoss(error)) {
+			tasksLoadSeq++;
+			tasks.set([]);
+		}
+		throw error;
+	}
 }
 
 export async function loadTasks(

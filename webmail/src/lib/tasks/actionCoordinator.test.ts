@@ -74,6 +74,30 @@ describe('TasksActionCoordinator', () => {
 		expect(coordinator.isTaskBusy(shared, task.id)).toBe(false);
 	});
 
+	it('owns a deferred reorder through lookup and rechecks its lifetime before writing', async () => {
+		const adapter = makeAdapter();
+		const coordinator = new TasksActionCoordinator(adapter);
+		const lookup = deferred<Partial<Task>>();
+		const resolvePatch = vi.fn(() => lookup.promise);
+		let current = true;
+		const start = () => coordinator.update(personal, 'a', resolvePatch, 'reorder', () => current);
+		const first = start();
+		expect(start()).toBe(first);
+		expect(resolvePatch).toHaveBeenCalledOnce();
+		expect(coordinator.isTaskBusy(personal, 'a')).toBe(true);
+		await expect(coordinator.update(personal, 'a', { title: 'Busy' })).rejects.toBeInstanceOf(TasksActionConflictError);
+
+		const other = coordinator.update(personal, 'b', { title: 'Independent' });
+		expect(adapter.update).toHaveBeenCalledWith(personal, 'b', { title: 'Independent' });
+		await other;
+		current = false;
+		lookup.resolve({ sortOrder: 7 });
+		await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+		expect(adapter.update).toHaveBeenCalledOnce();
+		expect(adapter.refresh).toHaveBeenCalledOnce();
+		expect(coordinator.isTaskBusy(personal, 'a')).toBe(false);
+	});
+
 	it('rejects conflicting mutations of one task while allowing different tasks', async () => {
 		const adapter = makeAdapter();
 		const firstPending = deferred<void>();

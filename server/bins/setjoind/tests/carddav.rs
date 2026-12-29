@@ -1037,6 +1037,121 @@ mod basic_tests {
         }).await
     }
 
+    // Compare each REPORT resource with its own GET, independent of response order.
+    fn check_same_name_cards(
+        xml: &str,
+        display_name: &str,
+        expected: [(&str, &str); 2],
+    ) -> Result<Vec<String>, BoxError> {
+        #[derive(serde::Deserialize)]
+        struct Multistatus {
+            response: Vec<Resource>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Resource {
+            href: String,
+            propstat: Propstat,
+        }
+        #[derive(serde::Deserialize)]
+        struct Propstat {
+            status: String,
+            prop: Properties,
+        }
+        #[derive(serde::Deserialize)]
+        struct Properties {
+            displayname: String,
+            getetag: String,
+            #[serde(rename = "address-data")]
+            data: String,
+        }
+        let result: Multistatus = quick_xml::de::from_str(xml)?;
+        assert_eq!(result.response.len(), expected.len());
+        let mut tags = Vec::new();
+        for (href, card) in expected {
+            let item = result
+                .response
+                .iter()
+                .find(|item| item.href == href)
+                .ok_or("missing CardDAV resource")?;
+            assert_eq!(item.propstat.status, "HTTP/1.1 200 OK");
+            assert_eq!(item.propstat.prop.displayname, display_name);
+            assert_eq!(item.propstat.prop.data, card);
+            let tag = &item.propstat.prop.getetag;
+            assert!(tag.len() > 2 && tag.starts_with('"') && tag.ends_with('"'));
+            tags.push(tag.clone());
+        }
+        Ok(tags)
+    }
+
+    async fn check_grouped_v3_put<F>(
+        book: i64,
+        call: impl Fn(&'static str, String, String, Vec<(&'static str, String)>) -> F,
+    ) -> Result<(), BoxError>
+    where
+        F: std::future::Future<Output = Result<(u16, String), BoxError>>,
+    {
+        // The outer markers are bare. RFC 2426 §4 also allows these grouped
+        // interior boundaries, so this is a pair even though both FNs match.
+        let one = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Jane Doe\r\n",
+            "N:Doe;Jane;;;\r\nEMAIL:one@example.test\r\na.END:VCARD\r\n"
+        );
+        let two = concat!(
+            "b.BEGIN:VCARD\r\nVERSION:3.0\r\nUID:two\r\nFN:Jane Doe\r\n",
+            "N:Doe;Jane;;;\r\nEMAIL:two@example.test\r\nEND:VCARD\r\n"
+        );
+        let pair = format!("{one}{two}");
+        let grouped = two.replace("END:VCARD", "b.END:VCARD");
+        let one_href = format!("/carddav/{book}/one.vcf");
+        let two_href = format!("/carddav/{book}/two.vcf");
+        let put = |href: &str, data: &str| call("PUT", href.into(), data.into(), vec![]);
+        let get = |href: &str| call("GET", href.into(), String::new(), vec![]);
+        assert_eq!(put(&two_href, &pair).await?, (400, String::new()));
+        assert_eq!(get(&one_href).await?, (404, String::new()));
+        assert_eq!(get(&two_href).await?, (404, String::new()));
+        assert_eq!(put(&one_href, &grouped).await?, (409, String::new()));
+        assert_eq!(put(&one_href, one).await?.0, 201);
+        assert_eq!(put(&two_href, &grouped).await?.0, 201);
+
+        let report = format!(
+            r#"<c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+                <d:prop><d:displayname/><d:getetag/><c:address-data/></d:prop>
+                <d:href>{one_href}</d:href><d:href>{two_href}</d:href>
+            </c:addressbook-multiget>"#
+        );
+        let snapshot = async || {
+            let (status, left) = get(&one_href).await?;
+            assert_eq!(status, 200);
+            let (status, right) = get(&two_href).await?;
+            assert_eq!(status, 200);
+            for (card, uid) in [(&left, "one"), (&right, "two")] {
+                assert!(card.contains(&format!("UID:{uid}\r\n")));
+                assert_eq!(card.matches("\r\nEMAIL;").count(), 1);
+                assert!(card.contains(&format!(":{uid}@example.test\r\n")));
+            }
+            let (status, xml) = call(
+                "REPORT",
+                format!("/carddav/{book}/"),
+                report.clone(),
+                vec![("depth", "0".into())],
+            )
+            .await?;
+            assert_eq!(status, 207);
+            let cards = [
+                (one_href.as_str(), left.as_str()),
+                (two_href.as_str(), right.as_str()),
+            ];
+            let tags = check_same_name_cards(&xml, "Jane Doe", cards)?;
+            Ok::<_, BoxError>((left, right, tags))
+        };
+        let before = snapshot().await?;
+        for _ in 0..2 {
+            assert_eq!(put(&two_href, &pair).await?, (400, String::new()));
+            assert_eq!(snapshot().await?, before);
+        }
+        Ok(())
+    }
+
     /// End-to-end DB-backed regression tests for #304 (CardDAV & GAL fixes).
     #[tokio::test]
     async fn wave5c_carddav_gal_fixes() -> Result<(), BoxError> {
@@ -1118,6 +1233,65 @@ mod basic_tests {
                 assert!(wire.contains("CATEGORIES:Friends\\,Family,,Lab\\;Team,Slash\\\\,A\\nB,,Fold words\r\n"), "{wire}");
                 assert_eq!(wire.matches("CATEGORIES:").count(), 1);
             }
+            // RFC 6352 §§5.1, 8.7. Two cards with the same FN are separate resources,
+            // even when the last UID matches the PUT URL.
+            assert!(saved.contains("UID:w5c-card-1\r\n"));
+            assert!(saved.contains("EMAIL;TYPE=work:jane@clinic.test\r\n"));
+            let second = format!("/carddav/{book1}/w5c-card-2.vcf");
+            let namesake = concat!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:w5c-card-2\r\n",
+                "FN:Dr. Jane Doe\\, MD\r\nN:Doe;Jane;;;\r\n",
+                "NOTE:München & <Nord>\r\nEMAIL;TYPE=WORK:jane@north.test\r\nEND:VCARD\r\n"
+            );
+            let mismatch = call("PUT", second.clone(), saved.clone(), vec![]).await?;
+            assert_eq!(mismatch, (409, String::new()));
+            let combined = format!("{saved}{namesake}");
+            let rejected = call("PUT", second.clone(), combined.clone(), vec![]).await?;
+            assert_eq!(rejected, (400, String::new()));
+            let absent = call("GET", second.clone(), String::new(), vec![]).await?;
+            assert_eq!(absent, (404, String::new()));
+            let created = call("PUT", second.clone(), namesake.into(), vec![]).await?;
+            assert_eq!(created.0, 201);
+            let (status, other) = call("GET", second.clone(), String::new(), vec![]).await?;
+            assert_eq!(status, 200);
+            assert!(other.contains("UID:w5c-card-2\r\n"));
+            assert!(other.contains("NOTE:München & <Nord>\r\n"));
+            assert!(other.contains("EMAIL;TYPE=work:jane@north.test\r\n"));
+            assert!(!other.contains("jane@clinic.test"));
+
+            let report = format!(
+                r#"<c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+                    <d:prop><d:displayname/><d:getetag/><c:address-data/></d:prop>
+                    <d:href>/{book1}/w5c-card-2.vcf</d:href><d:href>{target}</d:href>
+                </c:addressbook-multiget>"#
+            );
+            let expected = [
+                (target.as_str(), saved.as_str()),
+                (second.as_str(), other.as_str()),
+            ];
+            let read_pair = || {
+                let request = call(
+                    "REPORT",
+                    format!("/carddav/{book1}/"),
+                    report.clone(),
+                    vec![("depth", "0".into())],
+                );
+                async move {
+                    let (status, xml) = request.await?;
+                    assert_eq!(status, 207);
+                    check_same_name_cards(&xml, "Dr. Jane Doe, MD", expected)
+                }
+            };
+            let tags = read_pair().await?;
+            for _ in 0..2 {
+                let rejected = call("PUT", second.clone(), combined.clone(), vec![]).await?;
+                assert_eq!(rejected, (400, String::new()));
+                assert_eq!(read_pair().await?, tags);
+            }
+            assert_eq!(call("GET", second, String::new(), vec![]).await?, (200, other));
+
+            check_grouped_v3_put(book2, &call).await?;
+
             let bad = saved.replace("02115;USA", "02115;USA;extra");
             let (status, _) = call("PUT", target.clone(), bad, vec![]).await?;
             assert_eq!(status, 400);

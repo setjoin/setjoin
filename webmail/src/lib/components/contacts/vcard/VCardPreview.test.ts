@@ -61,6 +61,23 @@ describe('VCardPreview', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Download requested.');
 	});
 
+	it.each(['--0229', '20000229'])('omits a private leap-day birthday %s on copy, download and reopen', async (birthday) => {
+		const source = ['BEGIN:VCARD', 'VERSION:4.0', 'FN:Lee', 'BDAY:' + birthday, 'END:VCARD', ''].join('\r\n');
+		const { onCopy, onDownload, rerender } = show({ vCardText: source });
+		const notice = 'Private, unsupported or repeated fields were left out.';
+		expect(screen.getByText(notice)).toBeVisible();
+		expect(screen.getByRole('region', { name: 'vCard preview' })).not.toHaveTextContent(birthday);
+		await fireEvent.click(button('Copy vCard'));
+		await fireEvent.click(button('Download vCard'));
+		const wire = ['BEGIN:VCARD', 'VERSION:4.0', 'FN:Lee', 'N:;;;;', 'END:VCARD', ''].join('\r\n');
+		expect(onCopy).toHaveBeenCalledExactlyOnceWith(wire);
+		expect(onDownload).toHaveBeenCalledExactlyOnceWith(wire);
+		await rerender({ vCardText: wire });
+		expect(screen.getByRole('heading', { name: 'Lee' })).toBeVisible();
+		expect(screen.queryByText(notice)).toBeNull();
+		expect(screen.getByRole('status').textContent).toBe('');
+	});
+
 	it('removes preview, map and export controls when input becomes invalid', async () => {
 		const { rerender } = show({ mapContext });
 		await fireEvent.click(button('View map'));

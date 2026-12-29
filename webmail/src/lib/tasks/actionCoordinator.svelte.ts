@@ -109,12 +109,19 @@ export class TasksActionCoordinator {
 	update(
 		target: ActionTarget,
 		taskId: string,
-		patch: Partial<Task>,
+		patch: Partial<Task> | (() => Promise<Partial<Task>>),
 		action: Extract<TaskAction, 'update' | 'move' | 'reorder'> = 'update',
 		isCurrent?: () => boolean,
 	): Promise<ActionCompletion<void>> {
 		return this.#run(target, taskId, action, async () => {
-			await this.adapter.update(target, taskId, patch);
+			// A filtered drop needs the full manual order. Hold the same task
+			// through that read and recheck its lifetime before starting the write.
+			let resolved = patch;
+			if (typeof resolved === 'function') {
+				resolved = await resolved();
+				if (isCurrent && !isCurrent()) throw new DOMException('Task view retired', 'AbortError');
+			}
+			await this.adapter.update(target, taskId, resolved);
 			const refreshError = await this.#refreshError(target, isCurrent);
 			return { target: cloneTarget(target), value: undefined, refreshError };
 		});

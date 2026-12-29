@@ -13,6 +13,7 @@ import {
 	deleteEvent,
 	proposeNewTime,
 	readCalendarEvent,
+	rsvpEvent,
 	toggleCalendarVisibility,
 	updateEvent,
 	updateOccurrence,
@@ -2214,6 +2215,221 @@ describe('CalendarApp', () => {
 			await fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
 			return within(await screen.findByRole('dialog', { name: 'Edit recurring event' }));
 		}
+
+		// Monday 09:00 in New York, before and after the 2026 spring transition.
+		// CalendarEventsStore projects both starts under one master ID.
+		const beforeDst = {
+			id: '731', calendarId: 'cal1', title: 'Weekly planning',
+			start: '2026-03-02T14:00:00.000Z', end: '2026-03-02T15:00:00.000Z',
+			timeZone: 'America/New_York', recurrenceRule: 'FREQ=WEEKLY;COUNT=2',
+			organizer: { email: 'host@example.test' },
+			attendees: [{ email: 'guest@example.test', participationStatus: 'needs-action' }]
+		};
+		const afterDst = { ...beforeDst, start: '2026-03-09T13:00:00.000Z', end: '2026-03-09T14:00:00.000Z' };
+
+		async function openLaterOccurrence(rows: CalendarEvent[] = [beforeDst, afterDst]) {
+			selectedDate.set(new Date(2026, 1, 27));
+			viewMode.set('agenda');
+			calendarEvents.events = rows;
+			render(CalendarApp);
+			await waitFor(() => expect(calendarEvents.load).toHaveBeenCalled());
+			const entries = screen.getAllByRole('button', { name: /^Weekly planning/ });
+			expect(entries).toHaveLength(2);
+			await fireEvent.click(entries[1]);
+			return within(await screen.findByRole('dialog', { name: beforeDst.title }));
+		}
+
+		it('keeps the post-DST occurrence through an RSVP retry and a subsequent occurrence edit', async () => {
+			const detail = await openLaterOccurrence();
+			const when = () => detail.getByText('When').parentElement?.textContent;
+			const selected = when();
+			vi.mocked(rsvpEvent).mockRejectedValueOnce(new Error('Reply refused'));
+			await fireEvent.click(detail.getByRole('button', { name: 'Accept' }));
+			expect(await detail.findByRole('alert')).toHaveTextContent('Reply refused');
+
+			vi.mocked(calendarEvents.load).mockImplementationOnce(async () => {
+				calendarEvents.events = [beforeDst, afterDst].map(event => ({
+					...event, attendees: [{ email: 'guest@example.test', participationStatus: 'accepted' }]
+				}));
+			});
+			await fireEvent.click(detail.getByRole('button', { name: 'Accept' }));
+			expect(await detail.findByText('accepted')).toBeVisible();
+			expect(detail.queryByRole('alert')).toBeNull();
+			expect(when()).toBe(selected);
+			expect(rsvpEvent).toHaveBeenCalledTimes(2);
+			expect(rsvpEvent).toHaveBeenLastCalledWith(beforeDst.id, 'accepted');
+
+			await fireEvent.click(detail.getByRole('button', { name: 'Edit' }));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Later session' } });
+			const scope = await saveRecurring();
+			await fireEvent.click(scope.getByRole('button', { name: 'This occurrence' }));
+			expect(updateOccurrence).toHaveBeenCalledWith(beforeDst.id, afterDst.start, 'this', expect.objectContaining({
+				title: 'Later session', start: afterDst.start, end: afterDst.end
+			}));
+			expect(updateEvent).not.toHaveBeenCalled();
+		});
+
+		it.each([false, true])('shows a failed RSVP after Close with another detail open (%s)', async (reopen) => {
+			const detail = await openLaterOccurrence();
+			const pending = Promise.withResolvers<void>();
+			vi.mocked(rsvpEvent).mockImplementationOnce(async () => {
+				await pending.promise;
+				throw new Error('Reply could not be sent');
+			});
+			try {
+				await fireEvent.click(detail.getByRole('button', { name: 'Accept' }));
+				expect(rsvpEvent).toHaveBeenCalledWith(beforeDst.id, 'accepted');
+				await fireEvent.click(detail.getByRole('button', { name: 'Close' }));
+				expect(screen.queryByRole('dialog')).toBeNull();
+				if (reopen) {
+					await fireEvent.click(screen.getAllByRole('button', { name: /^Weekly planning/ })[0]);
+					expect(screen.getByRole('dialog', { name: beforeDst.title })).toBeInTheDocument();
+				}
+				pending.resolve();
+				const warning = await screen.findByText('Reply could not be sent');
+				expect(warning.closest('[role="dialog"]')).toBeNull();
+				if (reopen) {
+					const other = screen.getByRole('dialog', { name: beforeDst.title });
+					expect(within(other).queryByRole('alert')).toBeNull();
+					expect(other).not.toHaveTextContent('Reply could not be sent');
+				} else expect(screen.queryByRole('dialog')).toBeNull();
+			} finally {
+				pending.resolve();
+			}
+		});
+
+		it('closes details if the selected occurrence disappears during RSVP refresh', async () => {
+			const detail = await openLaterOccurrence();
+			vi.mocked(calendarEvents.load).mockImplementationOnce(async () => {
+				calendarEvents.events = [beforeDst];
+			});
+			await fireEvent.click(detail.getByRole('button', { name: 'Decline' }));
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(rsvpEvent).toHaveBeenCalledWith(beforeDst.id, 'declined');
+		});
+
+		it('renames all events from the post-DST occurrence without moving the series start', async () => {
+			const detail = await openLaterOccurrence();
+			await fireEvent.click(detail.getByRole('button', { name: 'Edit' }));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Weekly check-in' } });
+			const scope = await saveRecurring();
+			await fireEvent.click(scope.getByRole('button', { name: 'All events' }));
+			expect(updateEvent).toHaveBeenCalledOnce();
+			const [id, patch] = vi.mocked(updateEvent).mock.calls[0];
+			expect(id).toBe(beforeDst.id);
+			expect(patch.title).toBe('Weekly check-in');
+			expect(patch).not.toHaveProperty('start');
+			expect(patch).not.toHaveProperty('end');
+			expect(updateOccurrence).not.toHaveBeenCalled();
+		});
+
+		// Load the supplied master through the real projection before opening
+		// and after applying the edit. Only the query/get transport is faked.
+		async function marchWindow(master: CalendarEvent) {
+			const { CalendarEventsStore } = await vi.importActual<typeof import('$lib/stores/calendarEvents.svelte')>(
+				'$lib/stores/calendarEvents.svelte'
+			);
+			const client = await import('$lib/jmap/client');
+			const store = new CalendarEventsStore();
+			const account = vi.spyOn(client, 'getAccountId').mockResolvedValue('93');
+			const scope = { accountId: '93', state: '1' };
+			const read = vi.spyOn(client, 'jmapCall')
+				.mockRejectedValue(new Error('Unexpected calendar read'))
+				.mockResolvedValueOnce({ methodResponses: [['CalendarEvent/query', {
+					...scope, position: 0, total: 1, ids: [master.id]
+				}, '0']] })
+				.mockResolvedValueOnce({ methodResponses: [['CalendarEvent/get', { ...scope, list: [master] }, '0']] });
+			try {
+				await store.load(new Date('2026-02-27'), new Date('2026-04-01'));
+				return [...store.events];
+			} finally {
+				store.reset();
+				read.mockRestore();
+				account.mockRestore();
+			}
+		}
+
+		const personalSeries: CalendarEvent = {
+			id: '732', calendarId: beforeDst.calendarId, title: beforeDst.title,
+			timeZone: beforeDst.timeZone, recurrenceRule: beforeDst.recurrenceRule,
+			start: beforeDst.start, end: beforeDst.end
+		};
+
+		async function editProjectedSeries(master: CalendarEvent) {
+			user.set({ email: 'a@b.com', isAdmin: false, hasMailbox: true, userId: 14 });
+			const detail = await openLaterOccurrence(await marchWindow(master));
+			await fireEvent.click(detail.getByRole('button', { name: 'Edit' }));
+			vi.mocked(calendarEvents.load).mockImplementationOnce(async () => {
+				const [, patch] = vi.mocked(updateEvent).mock.calls[0];
+				calendarEvents.events = await marchWindow({ ...master, ...patch });
+			});
+			return within(await screen.findByRole('dialog', { name: 'Edit event' }));
+		}
+
+		it.each(['reminder', 'Meet'])('keeps the chosen date and %s together when removing recurrence after DST', async (kind) => {
+			const editor = await editProjectedSeries(personalSeries);
+			await fireEvent.change(editor.getByLabelText('Repeat'), { target: { value: 'none' } });
+			if (kind === 'reminder') {
+				await fireEvent.change(editor.getByLabelText('Remind me'), { target: { value: '15' } });
+			} else {
+				vi.mocked(createMeeting)
+					.mockRejectedValueOnce(new MeetError({ status: 422, code: '', detail: 'Meeting rejected' }))
+					.mockResolvedValueOnce({ meetingId: 314, slug: 'plan', roomName: 'Planning', chatChannelId: null });
+				await fireEvent.click(editor.getByLabelText('Add setjoin Meet'));
+			}
+			const scope = await saveRecurring();
+			await fireEvent.click(scope.getByRole('button', { name: 'All events' }));
+			if (kind === 'Meet') {
+				expect(await screen.findByRole('alert')).toHaveTextContent('Meeting rejected');
+				await fireEvent.click(screen.getByRole('button', { name: /retry.*meet/i }));
+			}
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(updateEvent).toHaveBeenCalledOnce();
+			expect(calendarEvents.events).toHaveLength(1);
+			const [saved] = calendarEvents.events;
+			expect(saved).toMatchObject({ start: afterDst.start, end: afterDst.end, recurrenceRule: null });
+			if (kind === 'reminder') {
+				expect(saved.valarm).toEqual([{ trigger: '2026-03-09T12:45:00.000Z', action: 'DISPLAY' }]);
+				expect(Date.parse(saved.start) - Date.parse(saved.valarm![0].trigger)).toBe(15 * 60_000);
+				expect(createMeeting).not.toHaveBeenCalled();
+			} else {
+				expect(createMeeting).toHaveBeenCalledTimes(2);
+				for (const [meeting] of vi.mocked(createMeeting).mock.calls) {
+					expect(meeting).toMatchObject({
+						calendarEventId: Number(saved.id), scheduledStart: saved.start, scheduledEnd: saved.end
+					});
+				}
+			}
+		});
+
+		it('retains both all-day dates after a title-only edit across spring DST', async () => {
+			// In New York, the second 24-hour projection ends at 01:00 on March 9.
+			const master = {
+				...personalSeries, isAllDay: true,
+				start: '2026-03-01T05:00:00.000Z', end: '2026-03-02T05:00:00.000Z'
+			};
+			const editor = await editProjectedSeries(master);
+			await fireEvent.input(editor.getByLabelText('Title'), { target: { value: 'All-day planning' } });
+			const scope = await saveRecurring();
+			await fireEvent.click(scope.getByRole('button', { name: 'All events' }));
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(calendarEvents.events.map(({ title, start }) => [title, start])).toEqual([
+				['All-day planning', master.start], ['All-day planning', '2026-03-08T05:00:00.000Z']
+			]);
+			const [, patch] = vi.mocked(updateEvent).mock.calls[0];
+			expect(patch).not.toHaveProperty('start');
+			expect(patch).not.toHaveProperty('end');
+		});
+
+		it('keeps an explicit time change when saving all events', async () => {
+			const editor = await editEvent({ recurrenceRule: 'FREQ=WEEKLY' });
+			await fireEvent.input(editor.getByLabelText('Start time'), { target: { value: '23:45' } });
+			const scope = await saveRecurring();
+			await fireEvent.click(scope.getByRole('button', { name: 'All events' }));
+			expect(updateEvent).toHaveBeenCalledWith(overnight.id, expect.objectContaining({
+				start: new Date(2026, 5, 15, 23, 45).toISOString(), end: overnight.end
+			}));
+		});
 
 		it.each([
 			'RRULE:FREQ=MONTHLY;BYDAY=MO;BYSETPOS=-1;WKST=SU',

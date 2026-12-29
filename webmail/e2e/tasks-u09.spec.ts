@@ -94,4 +94,85 @@ test.describe('Tasks keyboard circuit #988 @admin', () => {
 		await expect(page.getByRole('status').filter({ hasText: '核对周报 — Done' })).toHaveCount(1);
 		expect(writes[1]).toEqual({ status: 'completed' });
 	});
+
+	test('submits a title with Enter, then clears the deadline and keeps the reminder', async ({ page, baseURL }) => {
+		const rows: Record<string, unknown>[] = [];
+		const writes: Record<string, unknown>[] = [];
+		await teamPage(page, baseURL, 'tasks', async (method, path, body) => {
+			if (method !== 'POST' || path !== '/jmap') return null;
+			const methodResponses = jmapCalls(body).map(([name, args, id]) => {
+				const accountId = '71';
+				if (name === 'TaskList/get') return [name, { lists: [] }, id];
+				expect(args.accountId).toBe(accountId);
+				if (name === 'Task/query') {
+					const ids = rows.map(row => row.id);
+					return [name, { accountId, ids, total: ids.length, position: 0, queryState: '1' }, id];
+				}
+				if (name === 'Task/get') {
+					expect(args.ids).toEqual(['13']);
+					return [name, { accountId, list: rows, state: String(writes.length), notFound: [] }, id];
+				}
+				if (name !== 'Task/set') throw new Error('Unexpected method ' + name);
+				writes.push(args);
+				if (args.create) {
+					const created = (args.create as Record<string, Record<string, unknown>>).k1;
+					rows.push({ ...created, id: '13' });
+					return [name, { accountId, created: { k1: { id: '13' } } }, id];
+				}
+				Object.assign(rows[0], (args.update as Record<string, unknown>)['13']);
+				return [name, { accountId, updated: [13] }, id];
+			});
+			return { json: { methodResponses, sessionState: '1' } };
+		});
+
+		const submit = async () => {
+			const ack = page.waitForResponse(response => response.request().method() === 'POST' &&
+				new URL(response.url()).pathname === '/jmap' &&
+				jmapCalls(response.request().postDataJSON()).some(([name]) => name === 'Task/set'));
+			await page.getByRole('dialog').getByLabel('Title', { exact: true }).press('Enter');
+			expect((await ack).status()).toBe(200);
+		};
+		const add = page.getByRole('button', { name: 'New task' });
+		await expect(page.getByText('No tasks. Create your first task.')).toBeVisible();
+		await add.press('Enter');
+		const dialog = page.getByRole('dialog');
+		const title = dialog.getByLabel('Title', { exact: true });
+		await title.fill('   ');
+		await title.press('Enter');
+		await expect(title).toBeFocused();
+		await expect(title).toHaveAccessibleDescription('Title is required');
+		expect(writes).toEqual([]);
+
+		await title.fill('Check schedule');
+		const item = dialog.getByPlaceholder('Add an item');
+		await item.fill('Review agenda');
+		await item.press('Enter');
+		await expect(item).toHaveValue('');
+		await expect(item).toBeFocused();
+		expect(writes).toEqual([]);
+		await dialog.getByLabel('Due date').fill('2031-05-04T17:30');
+		await dialog.getByLabel('Reminder').fill('2031-05-04T16:45');
+		await submit();
+		await expect(add).toBeFocused();
+		await page.getByRole('button', { name: 'List view' }).press('Enter');
+		const edit = page.getByRole('button', { name: 'Edit task — Check schedule' });
+		await edit.press('Enter');
+		const due = dialog.getByLabel('Due date');
+		await expect(due).toHaveValue('2031-05-04T17:30');
+		await due.fill('');
+		await submit();
+		await expect(edit).toBeFocused();
+		expect(writes).toEqual([
+			{ accountId: '71', create: { k1: expect.objectContaining({
+				checklist: [expect.objectContaining({ text: 'Review agenda', done: false })],
+				title: 'Check schedule', dueAt: '2031-05-04T17:30:00.000Z', reminderAt: '2031-05-04T16:45:00.000Z',
+			}) } },
+			{ accountId: '71', update: { '13': expect.objectContaining({
+				dueAt: null, reminderAt: '2031-05-04T16:45:00.000Z',
+			}) } },
+		]);
+		await edit.press('Enter');
+		await expect(due).toHaveValue('');
+		await expect(dialog.getByLabel('Reminder')).toHaveValue('2031-05-04T16:45');
+	});
 });

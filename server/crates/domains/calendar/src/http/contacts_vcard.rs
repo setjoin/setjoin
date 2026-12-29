@@ -175,8 +175,61 @@ fn day(s: &str) -> Option<String> {
 
 /// Go's `parseVCard`; `Err` carries the error text.
 pub fn parse(data: &str) -> Result<VCard, String> {
+    parse_lines(unfold(data))
+}
+
+#[derive(PartialEq, Eq)]
+enum Boundary {
+    Begin,
+    End,
+}
+
+/// RFC 2426 §4 permits an independent optional group on each v3 boundary.
+fn boundary(line: &str) -> Option<Boundary> {
+    let (name, value) = line.split_once(':')?;
+    if !value.eq_ignore_ascii_case("VCARD") {
+        return None;
+    }
+    let name = if let Some((group, name)) = name.split_once('.') {
+        if group.is_empty()
+            || !group
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        name
+    } else {
+        name
+    };
+    if name.eq_ignore_ascii_case("BEGIN") {
+        Some(Boundary::Begin)
+    } else if name.eq_ignore_ascii_case("END") {
+        Some(Boundary::End)
+    } else {
+        None
+    }
+}
+
+/// RFC 6352 §5.1 permits exactly one vCard per address object. Check logical
+/// lines so a folded NOTE containing a component marker stays part of the note.
+pub(super) fn parse_resource(data: &str) -> Result<VCard, String> {
+    let mut lines = unfold(data);
+    lines.retain(|line| !line.is_empty());
+    let mut lines = lines.into_iter();
+    if lines.next().as_deref().and_then(boundary) != Some(Boundary::Begin)
+        || lines.next_back().as_deref().and_then(boundary) != Some(Boundary::End)
+        || lines.as_slice().iter().any(|line| boundary(line).is_some())
+    {
+        return Err("expected one complete vCard".into());
+    }
+    // Only the fields remain. A group named EMAIL or TEL is not a property.
+    parse_lines(lines)
+}
+
+fn parse_lines(lines: impl IntoIterator<Item = String>) -> Result<VCard, String> {
     let mut vc = VCard::default();
-    for line in unfold(data) {
+    for line in lines {
         let line = line.as_str();
         let up = upper(line);
         if up == "BEGIN:VCARD" || up == "END:VCARD" {
@@ -593,6 +646,94 @@ mod tests {
             parse(&format!("UID:u\r\n{folded}\r\n")).unwrap().categories,
             [format!("{prefix}   next"), "\tlast ".to_owned()]
         );
+    }
+
+    #[test]
+    fn carddav_resource_keeps_import_and_single_card_folding_distinct() {
+        let first = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Renée\r\n",
+            "NOTE:literal \r\n END:VCARD\r\nEMAIL:one@example.test\r\nEND:VCARD\r\n"
+        );
+        let second = concat!(
+            "beGin:vCaRd\nversion:4.0\nuid:old\nUID:two\nFN:Renée\n",
+            "EMAIL:two@example.test\nenD:VcaRd\n"
+        );
+        let card = parse_resource(&format!("\r\n{first}\r\n")).unwrap();
+        assert_eq!(card.note, "literal END:VCARD");
+        assert_eq!(parse_resource(second).unwrap().uid, "two");
+
+        let batch = format!("{first}{second}");
+        assert!(parse_resource(&batch).is_err());
+        assert!(parse_resource(&first.repeat(2)).is_err());
+        let blocks = split(&batch);
+        assert_eq!(blocks, [first, second]);
+        for (block, uid) in blocks.iter().zip(["one", "two"]) {
+            let imported = parse(block).unwrap();
+            assert_eq!(imported.uid, uid);
+            assert_eq!(imported.fn_, "Renée");
+            assert_eq!(imported.emails.len(), 1);
+            assert_eq!(imported.emails[0].value, format!("{uid}@example.test"));
+        }
+    }
+
+    #[test]
+    fn carddav_resource_checks_independent_v3_groups_on_all_boundaries() {
+        // RFC 2426 §4 permits a separate optional group on each marker.
+        let one = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Jane Doe\r\n",
+            "N:Doe;Jane;;;\r\nEMAIL:one@example.test\r\na.END:VCARD\r\n"
+        );
+        let two = concat!(
+            "b.BEGIN:VCARD\r\nVERSION:3.0\r\nUID:two\r\nFN:Jane Doe\r\n",
+            "N:Doe;Jane;;;\r\nEMAIL:two@example.test\r\nEND:VCARD\r\n"
+        );
+        assert!(parse_resource(&format!("{one}{two}")).is_err());
+        assert_eq!(parse_resource(one).unwrap().uid, "one");
+        assert_eq!(parse_resource(two).unwrap().uid, "two");
+        let grouped = parse_resource(&two.replace("END:VCARD", "b.END:VCARD")).unwrap();
+        assert_eq!(grouped.emails.len(), 1);
+        assert_eq!(grouped.emails[0].value, "two@example.test");
+
+        let card = parse_resource(concat!(
+            "EMAIL.BEGIN:VCARD\r\nVERSION:3.0\r\nUID:three\r\nFN:Jane Doe\r\n",
+            "N:Doe;Jane;;;\r\nNOTE:see \r\n a.END:VCARD\r\nTEL.END:VCARD\r\n"
+        ))
+        .unwrap();
+        assert_eq!(card.note, "see a.END:VCARD");
+        assert!(card.emails.is_empty());
+        assert!(card.phones.is_empty());
+        let folded = "x-1.bEg\r\n in:VCARD\r\nUID:folded\r\ny-2.eNd:vCaRd\r\n";
+        assert_eq!(parse_resource(folded).unwrap().uid, "folded");
+        for marker in ["a.END:VCARD", "b.BEGIN:VCARD", "x-3.BeG\r\n iN:VCARD"] {
+            let nested = format!("BEGIN:VCARD\r\nUID:u\r\n{marker}\r\nEND:VCARD");
+            assert!(parse_resource(&nested).is_err(), "{marker:?}");
+        }
+        for prefix in [".", "a.b.", "a_b.", "é."] {
+            let start = format!("{prefix}BEGIN:VCARD\nUID:u\nEND:VCARD");
+            let end = format!("BEGIN:VCARD\nUID:u\n{prefix}END:VCARD");
+            assert!(parse_resource(&start).is_err(), "{prefix:?}");
+            assert!(parse_resource(&end).is_err(), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn carddav_resource_rejects_incomplete_nested_and_unframed_data() {
+        assert_eq!(parse("UID:legacy").unwrap().uid, "legacy");
+        for input in [
+            "",
+            "\r\n\r\n",
+            "UID:legacy",
+            "UID:one\nEND:VCARD",
+            "BEGIN:VCARD\nUID:one",
+            "BEGIN:VCARD\nEND:VCARD",
+            "BEGIN:VCARD\nUID:one\nbegin:vcard\nEND:VCARD",
+            "BEGIN:VCARD\nUID:one\nend:vcard\nEND:VCARD",
+            "BEGIN:VCARD\nBEGIN:VCARD\nUID:one\nEND:VCARD\nEND:VCARD",
+            "EMAIL:other@example.test\nBEGIN:VCARD\nUID:one\nEND:VCARD",
+            "BEGIN:VCARD\nUID:one\nEND:VCARD\nEMAIL:other@example.test",
+        ] {
+            assert!(parse_resource(input).is_err(), "{input:?}");
+        }
     }
 
     #[test]

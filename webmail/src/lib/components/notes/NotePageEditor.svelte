@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { SvelteDate } from 'svelte/reactivity';
 	import { Button, Checkbox, Input, Select, Textarea } from '$lib/components/ui';
+	import { quickCategory } from '$lib/notes/categories';
 	import type { NotesStore } from '$lib/notes/store.svelte';
 	import { draftDocument, hasRichText, linksValid, MAX_NOTE_NODES, nodeCount, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
 	import { localeCode, t } from '$lib/i18n';
@@ -20,15 +21,12 @@
 	const categoryInput = $derived.by(() => {
 		const values: string[] = [];
 		if (!quick) return { values };
-		// Match notes_category_normalize_one. Other Unicode spaces are data.
 		// Count the submitted lines before the server deduplicates by case.
 		for (const [line] of categories.matchAll(/[^\n]+/g)) {
-			const value = line.normalize('NFC').replace(/[ \t\r\n\f\v]+/g, ' ').replace(/^ | $/g, '');
+			const { value, error } = quickCategory(line);
 			if (!value) continue;
 			if (values.length >= 20) return { error: t('notes.tooManyCategories') };
-			if (value.includes('\0') || /\p{Cs}/u.test(value)) return { error: t('notes.invalidCategory') };
-			// A code point takes at most two UTF-16 units. Bound the temporary array on large pastes.
-			if (value.length > 2 * 64 || [...value].length > 64) return { error: t('notes.categoryTooLong') };
+			if (error) return { error };
 			values.push(value);
 		}
 		return { values };

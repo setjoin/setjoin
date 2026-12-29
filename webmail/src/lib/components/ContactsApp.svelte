@@ -279,11 +279,6 @@
 		) : $isGAL ? $galResults : $contacts
 	);
 
-	function onCsvDone() {
-		showCsvModal = false;
-		refreshContacts();
-	}
-
 	async function refreshContacts(personalOnly = false) {
 		if (!active()) return;
 		if (searchTimeout) {
@@ -1397,7 +1392,7 @@
 		open={showCsvModal}
 		addressBookId={$selectedAddressBookId || ''}
 		onClose={() => (showCsvModal = false)}
-		onDone={onCsvDone}
+		onDone={() => void refreshContacts()}
 	/>
 
 <style>

@@ -8,6 +8,7 @@
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
+	import { quickCategory } from '$lib/notes/categories';
 	import { NotesStore } from '$lib/notes/store.svelte';
 	import { outline } from '$lib/notes/outline';
 	import { discoveryRevision } from '$lib/stores/session';
@@ -23,6 +24,7 @@
 	let shared = $state(false);
 	let title = $state('');
 	let category = $state('');
+	const categoryFilter = $derived(quickCategory(category));
 	let search = $state('');
 	const locked = $derived(store.blocked || store.dirty);
 
@@ -66,9 +68,12 @@
 	<aside>
 		<h1>{t('app.notes')}</h1>
 		<Button disabled={locked} onclick={() => store.newQuick()}>{t('notes.newQuick')}</Button>
-		<form onsubmit={e => { e.preventDefault(); store.listQuick(category.trim()); }}>
-			<Input label={t('notes.category')} bind:value={category} disabled={locked} maxlength={64}/>
-			<Button type="submit" variant="secondary" disabled={locked}>{t('notes.listQuick')}</Button>
+		<form onsubmit={e => {
+			e.preventDefault();
+			if (!locked && !categoryFilter.error) store.listQuick(categoryFilter.value);
+		}}>
+			<Input label={t('notes.category')} bind:value={category} disabled={locked} error={categoryFilter.error}/>
+			<Button type="submit" variant="secondary" disabled={locked || !!categoryFilter.error}>{t('notes.listQuick')}</Button>
 		</form>
 		{#if store.quick}
 			{#each store.quick.items as item (item.pageId)}
@@ -124,7 +129,7 @@
 					<div style:padding-inline-start={`calc(var(--space-3) * ${page.depth})`}>
 						<Button variant="ghost" disabled={locked}
 							aria-current={store.page?.id === page.id ? 'page' : undefined}
-							onclick={() => store.load(book.id, page.id)}>{page.title}</Button>
+							onclick={() => store.load(book.id, page.id)}>{page.title || t('notes.untitled')}</Button>
 					</div>
 				{/each}
 			{/each}
