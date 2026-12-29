@@ -10,10 +10,12 @@
 -->
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { Card, Button, Dialog, Input, Spinner, Tabs, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
+	import { classifyAdminUnavailable } from '$lib/admin/unavailable';
 	import Icon from '$lib/components/Icon.svelte';
 	import SharingDefaultEditor from './SharingDefaultEditor.svelte';
 	import {
@@ -53,7 +55,8 @@
 
 	// ── Defaults tab ──
 	let defaults = $state<SharingDefaultAdminRow[]>([]);
-	let defaultsLoading = $state(false);
+	let defaultsLoading = $state(true);
+	let defaultsFailure = $state.raw<unknown>(null);
 	let defaultsQuerySeq = 0;
 	let editorOpen = $state(false);
 	let editorLockUser = $state<{ userId: number; email: string } | null>(null);
@@ -87,6 +90,14 @@
 	let auditQuerySeq = 0;
 
 	onMount(() => loadTab(activeTab));
+	onDestroy(() => { deleteTarget = null; });
+
+	$effect(() => {
+		if (canManage) return;
+		editorOpen = false;
+		editorLockUser = null;
+		deleteTarget = null;
+	});
 
 	function changeTab(id: string) {
 		activeTab = id as TabId;
@@ -102,13 +113,16 @@
 	async function loadDefaults() {
 		const requestId = ++defaultsQuerySeq;
 		defaultsLoading = true;
+		defaultsFailure = null;
+		defaults = [];
 		try {
 			const nextDefaults = await adminListSharingDefaults();
-			if (requestId !== defaultsQuerySeq) return;
+			if (requestId !== defaultsQuerySeq) return null;
 			defaults = nextDefaults;
+			return nextDefaults;
 		} catch (e) {
-			if (requestId !== defaultsQuerySeq) return;
-			error = parseError(e).message;
+			if (requestId === defaultsQuerySeq) defaultsFailure = e || new Error(t('common.error'));
+			return null;
 		} finally {
 			if (requestId === defaultsQuerySeq) defaultsLoading = false;
 		}
@@ -126,6 +140,7 @@
 		audienceRef: number;
 		level: SharingDefaultAdminRow['level'];
 	}) {
+		if (!canManage || !editorOpen) return;
 		// Thrown errors render inside the editor dialog (role=alert).
 		await adminCreateSharingDefault(data);
 		editorOpen = false;
@@ -223,9 +238,9 @@
 			}
 			submitted = true;
 			await adminDeleteSharingDefault(row.id);
-			const defSeq = ++defaultsQuerySeq;
-			const refreshedDefaults = await adminListSharingDefaults().catch(() => null);
-			if (refreshedDefaults !== null && defSeq === defaultsQuerySeq) defaults = refreshedDefaults;
+			const refresh = loadDefaults();
+			const defSeq = defaultsQuerySeq;
+			const refreshedDefaults = await refresh;
 			const targetUserId = target.row.ownerScope === 'user' ? target.row.ownerRef : oversight?.userId;
 			let refreshedOversight: SharingUserOversight | null = null;
 			if (targetUserId !== undefined) {
@@ -413,7 +428,7 @@
 			<h1 class="shc-title">{t('admin.sharing.title')}</h1>
 			<p class="shc-subtitle">{t('admin.sharing.subtitle')}</p>
 		</div>
-		{#if canManage && activeTab === 'defaults'}
+		{#if canManage && activeTab === 'defaults' && !defaultsLoading && !defaultsFailure}
 			<Button variant="primary" onclick={() => openCreate()}>
 				<Icon name="Plus" size={16} />
 				{t('admin.sharing.add_default')}
@@ -423,13 +438,20 @@
 
 	<Tabs items={TABS} active={activeTab} onChange={changeTab} />
 
-	{#if error}
+	{#if activeTab === 'user' && error}
 		<p class="shc-error" role="alert">{error}</p>
 	{/if}
 
 	{#if activeTab === 'defaults'}
 		{#if defaultsLoading}
 			<div class="shc-loading"><Spinner /></div>
+		{:else if defaultsFailure && classifyAdminUnavailable(defaultsFailure)}
+			<AdminUnavailableState error={defaultsFailure} onRetry={() => void loadDefaults()} />
+		{:else if defaultsFailure}
+			<div class="shc-error-row">
+				<p class="shc-error" role="alert">{parseError(defaultsFailure).message}</p>
+				<Button variant="secondary" size="sm" onclick={() => void loadDefaults()}>{t('common.retry')}</Button>
+			</div>
 		{:else if defaults.length === 0}
 			<Card>
 				<div class="shc-empty">
@@ -710,12 +732,14 @@
 	{/snippet}
 </Dialog>
 
-<SharingDefaultEditor
-	open={editorOpen}
-	lockUser={editorLockUser}
-	onSubmit={handleSubmit}
-	oncancel={() => (editorOpen = false)}
-/>
+{#if canManage}
+	<SharingDefaultEditor
+		open={editorOpen}
+		lockUser={editorLockUser}
+		onSubmit={handleSubmit}
+		oncancel={() => (editorOpen = false)}
+	/>
+{/if}
 
 <style>
 	.shc-page {

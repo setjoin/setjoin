@@ -58,6 +58,13 @@
 
 	let canManage = $derived(hasPermission($adminPermissions, 'approvals.manage'));
 
+	$effect(() => {
+		if (canManage) return;
+		editorOpen = false;
+		editTarget = null;
+		deleteTarget = null;
+	});
+
 	onMount(() => loadTab(activeTab));
 
 	async function loadTab(tab: TabId, offset = 0) {
@@ -159,6 +166,7 @@
 					if (generation === loadGeneration) policies = rows;
 				} catch (reloadError) {
 					if (generation === loadGeneration) {
+						policies = [];
 						if (classifyAdminUnavailable(reloadError)) unavailable = reloadError;
 						else error = parseError(reloadError).message;
 					}
@@ -185,6 +193,7 @@
 	}
 
 	async function handleSave(data: Omit<ApprovalPolicy, 'id' | 'createdAt' | 'updatedAt' | 'priority'>) {
+		if (!canManage || !editorOpen) return;
 		if (editTarget) {
 			await adminUpdateApprovalPolicy(editTarget.id, data);
 		} else {
@@ -208,7 +217,7 @@
 	}
 
 	async function doDelete() {
-		if (!deleteTarget) return;
+		if (!canManage || !deleteTarget || deleting) return;
 		deleting = true;
 		deleteError = '';
 		try {

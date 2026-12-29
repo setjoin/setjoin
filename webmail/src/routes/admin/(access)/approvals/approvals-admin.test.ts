@@ -37,7 +37,7 @@ const POLICIES = [
 ];
 
 /** Set up session with both approval perms. */
-function setApprovalPerms() {
+function setApprovalPerms(permissions = ['approvals.view', 'approvals.manage']) {
 	jmapSession.set({
 		accounts: { a1: { name: 'admin@test.local', isPrimary: true } },
 		primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
@@ -46,7 +46,7 @@ function setApprovalPerms() {
 			'urn:setjoin:params:jmap:mail': {
 				admin: {
 					consoles: ['access'],
-					permissions: ['approvals.view', 'approvals.manage'],
+					permissions,
 				},
 			},
 		},
@@ -81,6 +81,24 @@ describe('approvals admin page', () => {
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
+	});
+
+	it.each(['Edit — Finance review', 'Delete — Finance review'])('retires %s when management access is withdrawn', async action => {
+		const wire = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(POLICIES));
+		vi.stubGlobal('fetch', wire);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: action }));
+		expect(screen.getByRole('dialog')).toBeVisible();
+
+		setApprovalPerms(['approvals.view']);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.getByText('Finance review')).toBeVisible();
+		expect(screen.queryByRole('button', { name: action })).toBeNull();
+		setApprovalPerms();
+		expect(await screen.findByRole('button', { name: action })).toBeEnabled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(wire).toHaveBeenCalledOnce();
 	});
 
 	it('creates a policy with the selected approver and lets the server assign its priority', async () => {
@@ -516,6 +534,26 @@ describe('approvals admin page', () => {
 		const restored = within(rows()[1]).getByRole('button', { name: 'Move up — Policy A' });
 		await waitFor(() => expect(document.activeElement).toBe(restored));
 		expect(document.activeElement).not.toBe(document.body);
+	});
+
+	it('withholds stale policy actions if both reorder and reconciliation fail', async () => {
+		const wire = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json(POLICIES))
+			.mockResolvedValueOnce(Response.json({ detail: 'Order is out of date' }, { status: 400 }))
+			.mockResolvedValueOnce(Response.json({ detail: 'Read failed' }, { status: 500 }))
+			.mockResolvedValueOnce(Response.json([POLICIES[0]]));
+		vi.stubGlobal('fetch', wire);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Move up — Finance review' }));
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(screen.queryByText('Finance review')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Add policy' })).toBeNull();
+		expect(screen.queryByText('No policies yet')).toBeNull();
+		await fireEvent.click(retry);
+		expect(await screen.findByRole('button', { name: 'Edit — Block all JIT' })).toBeEnabled();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(wire.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST', 'GET', 'GET']);
 	});
 
 	it('ignores a late failure reload after switching policy tabs', async () => {
