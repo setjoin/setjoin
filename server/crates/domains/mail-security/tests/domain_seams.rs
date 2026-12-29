@@ -406,6 +406,30 @@ async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_counts() {
 }
 
 #[tokio::test]
+async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_range_or_source() {
+    for (begin, end, source) in [
+        (-1, 1, "2001:db8::1"),
+        (1_700_000_100, 1_700_000_100, "2001:db8::1"),
+        (1_700_000_101, 1_700_000_100, "2001:db8::1"),
+        (253_402_300_799, 253_402_300_800, "2001:db8::1"),
+        (1_700_000_000, 1_700_003_600, "mx.example.test"),
+    ] {
+        let mut store = dmarc_report_store();
+        let data = store.report_data.get_mut("news.example.com").unwrap();
+        data.rows.push(DmarcRowAggregate {
+            begin_epoch: begin,
+            end_epoch: end,
+            source_ip: source.into(),
+            ..data.rows[0].clone()
+        });
+        let runner = DmarcReportRunner::new(store, "mx.example.test".into());
+        runner.tick().await;
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn dmarc_report_worker_keeps_rows_on_invalid_header_input() {
     let runner = DmarcReportRunner::new(dmarc_report_store(), "mx.example.test\r\n".into());
     runner.tick().await;
@@ -532,6 +556,18 @@ async fn tls_rpt_worker_keeps_sessions_for_invalid_submitter_or_policy_domain() 
         assert!(runner.store().enqueued.lock().unwrap().is_empty());
         assert!(runner.store().deleted.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_keeps_sessions_for_malformed_mailbox() {
+    setjoin_tls::install_default_provider();
+    let mut store = tls_rpt_store("partner.example");
+    store.domains[0].1 = "mailto:ops..tls@partner.example!10m".into();
+    let runner =
+        TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
+    runner.tick().await;
+    assert!(runner.store().enqueued.lock().unwrap().is_empty());
+    assert!(runner.store().deleted.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

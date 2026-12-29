@@ -12,6 +12,7 @@ use std::{future::Future, io::Write, net::IpAddr, pin::Pin, time::Duration};
 pub const NAME: &str = "dmarc-report";
 pub const INITIAL_DELAY: Duration = Duration::from_secs(300);
 pub const INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -493,6 +494,13 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             }
             if row.total == 0 {
                 continue;
+            }
+            if row.begin_epoch < 0
+                || row.begin_epoch >= row.end_epoch
+                || row.end_epoch > MAX_UNIX_SECONDS
+                || row.source_ip.parse::<IpAddr>().is_err()
+            {
+                return None;
             }
             total_all = total_all.checked_add(row.total)?;
             min_begin = min_begin.min(row.begin_epoch);
