@@ -2,7 +2,24 @@ import { describe, expect, it, vi } from 'vitest';
 import { createMemoryOfflineStore } from '$lib/native/testing/backgroundWorkHarness';
 import { createMemoryJobPersistence } from '$lib/offline/jobStore';
 import { SyncCoordinator, SyncFenceAbortedError } from '../core/coordinator';
-import { createOfflineMailSyncAdapter } from './adapters/offlineMail';
+import { createOfflineMailSyncAdapter, executeSecurityOfflineWipe } from './adapters/offlineMail';
+
+it.each([
+	{ deviceId: 7, own: '7e0' },
+	{ deviceId: 7, own: '7.0000000000000001' },
+	{ deviceId: 0, own: '' },
+	{ deviceId: Number.MAX_SAFE_INTEGER + 1, own: '9007199254740993' },
+])('rejects a lossy wipe target match between $deviceId and $own', async ({ deviceId, own }) => {
+	const abortSyncCoordinator = vi.fn();
+	const wipeDb = vi.fn();
+	const logout = vi.fn();
+	expect(await executeSecurityOfflineWipe({
+		event: { deviceId }, readDeviceId: async () => own, abortSyncCoordinator, wipeDb, logout,
+	})).toBe(false);
+	expect(abortSyncCoordinator).not.toHaveBeenCalled();
+	expect(wipeDb).not.toHaveBeenCalled();
+	expect(logout).not.toHaveBeenCalled();
+});
 
 // ARCH-032: a revoked step must not issue new storage calls. A rejected
 // cleanup can neither replace the original cancellation nor undo a checkpoint.
@@ -21,10 +38,11 @@ function mailboxStep(canReleaseLease?: () => boolean) {
 	const release = vi.spyOn(jobs, 'releaseLease');
 	const committed = vi.fn();
 	const failed = vi.fn();
+	const maySync = vi.fn(async () => true);
 	const emailGet = vi.fn(async () => ({ list: [], state: '31' }));
 	const adapter = createOfflineMailSyncAdapter({
 		mailboxScopeId: '42', store, jobs, maxOfflineDays: 30,
-		initIfOpen: async () => true, maySync: () => true, canReleaseLease,
+		initIfOpen: async () => true, maySync, canReleaseLease,
 		onCommitted: committed, onFailure: failed,
 		client: {
 			emailGet, emailQuery: async () => ({ ids: [] }),
@@ -39,12 +57,37 @@ function mailboxStep(canReleaseLease?: () => boolean) {
 			assertCommitAllowed() { if (!isCommitAllowed()) throw expired; }
 		}
 	});
-	return { step, expired, controller, emailGet, revoke, isOpen, release, committed, failed,
+	return { step, expired, controller, emailGet, revoke, isOpen, release, committed, failed, maySync, jobs,
 		job: () => jobs.readJob('sync-mail:42') };
 }
 
 describe('mail page lease cleanup', () => {
 	const checkpoint = { kind: 'deltaCatchup', cursor: 'days:30:delta:state:31' };
+
+	it('does not probe the store after revocation during a policy check', async () => {
+		const f = mailboxStep();
+		f.maySync.mockImplementationOnce(async () => { f.revoke(); return false; });
+		await expect(f.step()).rejects.toBe(f.expired);
+		expect(f.isOpen).not.toHaveBeenCalled();
+		expect(f.emailGet).not.toHaveBeenCalled();
+	});
+
+	it('does not read a checkpoint after cancellation during lease acquisition', async () => {
+		const f = mailboxStep();
+		const read = vi.spyOn(f.jobs, 'readJob');
+		const claim = f.jobs.claimLease.bind(f.jobs);
+		vi.spyOn(f.jobs, 'claimLease').mockImplementationOnce(async (...args) => {
+			const lease = await claim(...args);
+			read.mockClear();
+			f.controller.abort();
+			return lease;
+		});
+		await expect(f.step()).rejects.toBe(f.expired);
+		expect(read).not.toHaveBeenCalled();
+		expect(f.emailGet).not.toHaveBeenCalled();
+		expect(f.release).not.toHaveBeenCalled();
+		expect(f.failed).not.toHaveBeenCalled();
+	});
 
 	it.each(['abort', 'fence'])('preserves the original %s without probing a revoked store', async cause => {
 		const f = mailboxStep();

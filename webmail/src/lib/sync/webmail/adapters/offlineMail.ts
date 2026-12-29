@@ -61,6 +61,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 	async function run(ctx: SyncStepContext, resync = false): Promise<StepOutcome> {
 		ctx.fence.assertCommitAllowed();
 		const mayRead = await options.maySync(ctx.userInitiated === true);
+		ctx.fence.assertCommitAllowed();
 		if (!mayRead && !options.mayMaintain?.() && !await store.isOpen()) return { kind: 'deferred' };
 		ctx.fence.assertCommitAllowed();
 		if (options.initIfOpen) {
@@ -84,6 +85,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 		ctx.fence.assertCommitAllowed();
 		const owner = crypto.randomUUID();
 		const lease = await jobs.claimLease(jobId, owner, Date.now());
+		ctx.fence.assertCommitAllowed();
 		if (!lease) throw new Error('mail page lease held');
 		try {
 			const job = await jobs.readJob(jobId);
@@ -110,6 +112,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 					count++;
 					bytes += cost;
 				}
+				ctx.fence.assertCommitAllowed();
 				const prior = job.checkpoint ?? { version: 1, cursor: null };
 				if ((await page.commit(prior)).kind !== 'committed') throw new Error('retention lease lost');
 				return { kind: 'partial', recordsProcessed: count, bytesProcessed: bytes, cursor: prior.cursor };
@@ -222,8 +225,7 @@ export async function executeSecurityOfflineWipe(options: ExecuteOfflineWipeOpti
 	const { event } = options;
 	if (event.deviceId !== undefined) {
 		const raw = await (options.readDeviceId ?? readOwnDeviceId)();
-		const own = raw !== null ? Number(raw) : Number.NaN;
-		if (!Number.isFinite(own) || own !== event.deviceId) {
+		if (!Number.isSafeInteger(event.deviceId) || event.deviceId <= 0 || raw !== String(event.deviceId)) {
 			// Fail closed: sibling device or unreadable own device_id MUST no-op.
 			return false;
 		}

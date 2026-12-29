@@ -781,6 +781,43 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 
 	});
 
+	it.each([12.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN])('rejects invalid Drive cursors before publishing a page (%s)', async invalid => {
+		const coord = new SyncCoordinator({ random: () => 1 });
+		const setSinceSeq = vi.fn();
+		const replaceListing = vi.fn(() => true);
+		const fetchChanges = vi.fn()
+			.mockResolvedValueOnce({ newState: invalid, changed: [], hasMore: false, bytes: 10 })
+			.mockResolvedValueOnce({ newState: 13, changed: [1], hasMore: false, bytes: 10 });
+		const fetchTree = vi.fn()
+			.mockResolvedValueOnce({ head: invalid, nodes: ['stale'], hasMore: false, bytes: 20 })
+			.mockResolvedValueOnce({ head: 14, nodes: ['fresh'], hasMore: false, bytes: 20 });
+		const adapter = createDriveOnlineSyncAdapter({
+			spaceId: 8, getSinceSeq: () => 12, setSinceSeq, viewKey: () => 'root',
+			fetchChanges, fetchTree, replaceListing, clearSpaceView: vi.fn(), requestRefresh: vi.fn(),
+		});
+		try {
+			coord.register(adapter);
+			coord.handleWakeup({ scopeKind: 'space', scopeId: '8', seq: 14 });
+			await coord.flush();
+			expect(fetchTree).not.toHaveBeenCalled();
+			expect(setSinceSeq).not.toHaveBeenCalled();
+			coord.trigger(adapter.scope, { userInitiated: true });
+			await coord.flush();
+			expect(fetchChanges.mock.calls.map(([, since]) => since)).toEqual([12, 12]);
+			expect(replaceListing).not.toHaveBeenCalled();
+			expect(setSinceSeq).not.toHaveBeenCalled();
+			expect(coord.getState(adapter.consumerId, adapter.scope)?.lastAppliedSeq).toBe(0);
+			coord.trigger(adapter.scope, { userInitiated: true });
+			await coord.flush();
+			expect(fetchTree.mock.calls.map(([offset]) => offset)).toEqual([0, 0]);
+			expect(replaceListing).toHaveBeenCalledExactlyOnceWith(['fresh']);
+			expect(setSinceSeq).toHaveBeenCalledExactlyOnceWith(14);
+			expect(coord.getState(adapter.consumerId, adapter.scope)?.lastAppliedSeq).toBe(14);
+		} finally {
+			coord.dispose();
+		}
+	});
+
 	it('Drive online adapter handles HTTP 409 full resync, subtreeAnchorId reload, and full-space revoke eviction', async () => {
 		let sinceSeq = 12;
 		const cleared = vi.fn();

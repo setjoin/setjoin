@@ -185,6 +185,7 @@ export class SyncCoordinator {
 	#activeRunCount = 0;
 	#wipeFenceDepth = 0;
 	#wipeFencePromise: Promise<void> | null = null;
+	#purgesBeforeWipe: Promise<void>[] | null = null;
 	#resolveWipeFence: (() => void) | null = null;
 	#sessionGeneration = 0;
 	#disposed = false;
@@ -447,13 +448,7 @@ export class SyncCoordinator {
 		const shouldDetach = event.scopeKind !== 'notes' && event.subtreeAnchorId === undefined;
 
 		for (const entry of consumers) {
-			this.#clearTimers(entry);
-			this.#removeFromConcurrencyQueue(entry);
-			entry.dirty = false;
-			entry.pendingMode = null;
-			entry.budgetYieldPending = false;
-			entry.deferredByCritical = false;
-			entry.reconnectPending = false;
+			this.#cancelPending(entry);
 			if (shouldDetach) {
 				entry.detached = true;
 			}
@@ -478,16 +473,12 @@ export class SyncCoordinator {
 		// Serialize purge through the per-scope purge mutex so concurrent revokes
 		// or late-settling steps can never race cache deletion.
 		const previous = this.#purgeMutexByScope.get(scopeKey) ?? Promise.resolve();
+		// A later wipe drains this purge. Only wait for a wipe already in progress.
+		const wipe = this.#wipeFencePromise;
 		const next = previous
 			.catch(() => {})
 			.then(async () => {
-				// Fence scope_revoked cache writes behind any active offline.wipe (#555):
-				// synchronous epoch bump + in-flight aborts already happened above; wait
-				// for db.wipe() to finish before running purgeScopeCache so SQLite writes
-				// can never race an active wipe.
-				while (this.#wipeFenceDepth > 0 && this.#wipeFencePromise) {
-					await this.#wipeFencePromise;
-				}
+				if (wipe) await wipe;
 				if (this.#disposed) return;
 				for (const entry of consumers) {
 					if (!entry.adapter.purgeScopeCache) continue;
@@ -547,6 +538,8 @@ export class SyncCoordinator {
 	async beginWipeFence(reason = 'offline.wipe'): Promise<() => void> {
 		this.#wipeFenceDepth += 1;
 		if (this.#wipeFenceDepth === 1) {
+			// Subsequent revocations wait for release and cannot be part of this drain.
+			this.#purgesBeforeWipe = [...this.#purgeMutexByScope.values()];
 			this.#wipeFencePromise = new Promise<void>((resolve) => {
 				this.#resolveWipeFence = resolve;
 			});
@@ -560,6 +553,7 @@ export class SyncCoordinator {
 				const resolve = this.#resolveWipeFence;
 				this.#resolveWipeFence = null;
 				this.#wipeFencePromise = null;
+				this.#purgesBeforeWipe = null;
 				resolve?.();
 			}
 		};
@@ -592,11 +586,7 @@ export class SyncCoordinator {
 		this.#queuedForConcurrency.clear();
 		const active: Promise<void>[] = [];
 		for (const entry of this.#entries.values()) {
-			this.#clearTimers(entry);
-			entry.dirty = false;
-			entry.pendingMode = null;
-			entry.budgetYieldPending = false;
-			entry.deferredByCritical = false;
+			this.#cancelPending(entry);
 			if (entry.controller) {
 				entry.controller.abort(new SyncFenceAbortedError(reason));
 			}
@@ -607,9 +597,8 @@ export class SyncCoordinator {
 		if (active.length > 0) {
 			await Promise.allSettled(active);
 		}
-		if (this.#purgeMutexByScope.size > 0) {
-			await Promise.allSettled([...this.#purgeMutexByScope.values()]);
-		}
+		const purges = this.#purgesBeforeWipe ?? [...this.#purgeMutexByScope.values()];
+		if (purges.length > 0) await Promise.allSettled(purges);
 	}
 
 	/**
@@ -619,15 +608,13 @@ export class SyncCoordinator {
 	 */
 	resetSession(): void {
 		this.#sessionGeneration += 1;
+		this.#concurrencyWaitQueue.length = 0;
+		this.#queuedForConcurrency.clear();
 		for (const entry of this.#entries.values()) {
-			this.#clearTimers(entry);
-			entry.dirty = false;
-			entry.reconnectPending = false;
+			this.#cancelPending(entry);
 			entry.storageFull = false;
 			entry.storageFullDetail = null;
 			entry.lastAppliedSeq = 0;
-			entry.deferredByCritical = false;
-			entry.preemptedByCritical = false;
 			entry.backoff.reset();
 			if (entry.controller) {
 				entry.controller.abort(new SyncFenceAbortedError('session reset'));
@@ -689,7 +676,7 @@ export class SyncCoordinator {
 		this.#notesInvalidatedListeners.clear();
 		for (const entry of this.#entries.values()) {
 			entry.disposed = true;
-			this.#clearTimers(entry);
+			this.#cancelPending(entry);
 		}
 		this.#entries.clear();
 		this.#entriesByScope.clear();
@@ -699,8 +686,7 @@ export class SyncCoordinator {
 
 	#unregisterEntry(entry: ConsumerEntry): void {
 		entry.disposed = true;
-		this.#clearTimers(entry);
-		this.#removeFromConcurrencyQueue(entry);
+		this.#cancelPending(entry);
 		if (entry.controller) {
 			entry.controller.abort(new SyncFenceAbortedError('adapter unregistered'));
 		}
@@ -739,7 +725,16 @@ export class SyncCoordinator {
 		this.#transport.setAttachedScopes(this.getAttachedScopes());
 	}
 
-	#clearTimers(entry: ConsumerEntry): void {
+	#cancelPending(entry: ConsumerEntry): void {
+		this.#removeFromConcurrencyQueue(entry);
+		entry.dirty = false;
+		entry.pendingTrigger = 'manual';
+		entry.pendingWakeup = undefined;
+		entry.pendingMode = null;
+		entry.budgetYieldPending = false;
+		entry.reconnectPending = false;
+		entry.deferredByCritical = false;
+		entry.preemptedByCritical = false;
 		if (entry.debounceTimer !== null) {
 			clearTimeout(entry.debounceTimer);
 			entry.debounceTimer = null;
@@ -767,7 +762,7 @@ export class SyncCoordinator {
 				entry.deferredByCritical = true;
 				this.#emitState(entry);
 			}
-			if (entry.controller) {
+			if (entry.controller && !entry.controller.signal.aborted) {
 				entry.preemptedByCritical = true;
 				entry.deferredByCritical = true;
 				entry.controller.abort(new Error('preempted by critical activity'));
@@ -870,7 +865,7 @@ export class SyncCoordinator {
 				entry.inFlight = null;
 			}
 			entry.controller = null;
-			this.#emitState(entry);
+			if (!entry.disposed) this.#emitState(entry);
 
 			if (
 				!this.#disposed &&
@@ -973,7 +968,7 @@ export class SyncCoordinator {
 			// wakeups can never race cache eviction.
 			while (this.#purgeMutexByScope.has(entry.scopeKey)) {
 				const pendingPurge = this.#purgeMutexByScope.get(entry.scopeKey);
-				if (pendingPurge) await pendingPurge.catch(() => {});
+				if (pendingPurge) await Promise.race([pendingPurge.catch(() => {}), aborted]);
 				if (!fence.isCommitAllowed()) return;
 			}
 
@@ -1040,12 +1035,10 @@ export class SyncCoordinator {
 						mode = 'delta';
 						continue;
 					case 'complete': {
-						// A replacement snapshot may follow a server restore. Its
-						// confirmed sequence supersedes both the stale cursor and
-						// the wakeup that triggered the rejected delta.
-						if (mode === 'fullResync' && entry.adapter.scope.kind === 'channel'
-							&& outcome.appliedSeq !== undefined) {
-							entry.lastAppliedSeq = outcome.appliedSeq;
+						// Chat confirms its own cursor. Only a replacement snapshot
+						// can lower it, and a stale wakeup cannot advance it.
+						if (entry.adapter.scope.kind === 'channel' && outcome.appliedSeq !== undefined) {
+							if (mode !== 'delta') entry.lastAppliedSeq = outcome.appliedSeq;
 						} else if (wakeup && wakeup.seq > entry.lastAppliedSeq) {
 							entry.lastAppliedSeq = wakeup.seq;
 						}
@@ -1091,6 +1084,7 @@ export class SyncCoordinator {
 					case 'tombstoneFloorExceeded': {
 						if (!reconciledThisCycle && entry.adapter.reconcileScopeMembership) {
 							reconciledThisCycle = true;
+							if (entry.adapter.scope.kind === 'channel') entry.reconnectPending = true;
 							mode = 'reconcile';
 							priorCursor = null;
 							continue;
@@ -1136,7 +1130,8 @@ export class SyncCoordinator {
 				keepPendingTrigger(entry, trigger, wakeup);
 				entry.dirty = true;
 			}
-			if (deadlineExpired) {
+			if (deadlineExpired && this.#sessionGeneration === startSessionGen &&
+				(this.#revocationEpochs.get(entry.scopeKey) ?? 0) === startRevocationEpoch) {
 				entry.pendingMode = mode;
 				this.#scheduleBackoff(entry, trigger, wakeup);
 			}
