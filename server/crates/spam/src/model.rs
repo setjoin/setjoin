@@ -81,15 +81,15 @@ fn feature_index(key: u32, token: &[u8]) -> usize {
 }
 
 fn headers(raw: &[u8]) -> (HashMap<Vec<u8>, Vec<u8>>, &[u8]) {
-    let separator = [(b"\r\n\r\n".as_slice(), 4), (b"\n\n".as_slice(), 2)]
-        .into_iter()
-        .filter_map(|(sep, len)| raw.windows(len).position(|w| w == sep).map(|at| (at, len)))
-        .min_by_key(|x| x.0);
-    let (head, body) = separator.map_or((raw, &[][..]), |(at, len)| (&raw[..at], &raw[at + len..]));
+    let mut body = raw;
     let mut out: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     let mut last = Vec::new();
-    for line in head.split(|b| *b == b'\n') {
-        let line = line.trim_ascii_end_cr();
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        body = &body[line.len()..];
+        if matches!(line, b"\n" | b"\r\n") {
+            break;
+        }
+        let line = line.strip_suffix(b"\n").unwrap_or(line).trim_ascii_end_cr();
         if line.is_empty() {
             continue;
         }
@@ -518,6 +518,21 @@ mod tests {
         let actual = features(raw.as_bytes(), key);
         assert_eq!(actual, features(expected.as_bytes(), key));
         assert!(actual.contains(&feature_index(key, b"url:example.org")));
+    }
+
+    #[test]
+    fn first_empty_line_keeps_header_like_body_text_out_of_scoring_headers() {
+        let body = "Subject: First\r\nDate: today\r\n\r\nhello";
+        let key = feature_key(8);
+        let reference = format!("X: a\r\n\r\n{body}");
+        let expected = features(reference.as_bytes(), key);
+        for prefix in ["\r\n", "\n", "X: a\n\n", "X: a\n\r\n", "X: a\r\n\n"] {
+            let raw = format!("{prefix}{body}");
+            let (retained, remaining) = headers(raw.as_bytes());
+            assert!(retained.is_empty());
+            assert_eq!(remaining, body.as_bytes());
+            assert_eq!(features(raw.as_bytes(), key), expected);
+        }
     }
 
     #[test]
