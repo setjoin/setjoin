@@ -72,7 +72,7 @@
 	}
 </script>
 
-<Dialog {open} {title} onClose={busy ? undefined : onCancel}>
+<Dialog {open} {title} focusableBody={busy} onClose={busy ? undefined : onCancel}>
 	{#snippet children()}
 		<p class="cd-message">{message}</p>
 		<Input

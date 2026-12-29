@@ -249,7 +249,7 @@
 	bind:this={scrollRegion}
 	role="region"
 	tabindex="0"
-	aria-label={scrollLabel ?? t('table.scrollRegion')}
+	aria-label={scrollLabel?.trim() || t('table.scrollRegion')}
 >
 	<table class="sj-table">
 		<thead>

@@ -122,6 +122,22 @@ describe('ConfirmDestructive', () => {
 		expect(initial.onConfirm).toHaveBeenCalledTimes(1);
 	});
 
+	it('keeps the scroll body in the focus cycle while all controls are disabled', async () => {
+		const initial = props();
+		const { rerender } = render(ConfirmDestructive, initial);
+		await rerender({ ...initial, busy: true });
+		const body = screen.getByRole('region', { name: initial.title });
+		expect(body).toHaveAttribute('tabindex', '0');
+		expect(body).toContainElement(screen.getByText(initial.message));
+		body.focus();
+		expect(body).toHaveFocus();
+		expect(await fireEvent.keyDown(body, { key: 'Tab' })).toBe(false);
+		expect(body).toHaveFocus();
+		await rerender({ ...initial, busy: false });
+		expect(body).not.toHaveAttribute('tabindex');
+		expect(screen.getByRole('textbox')).toBeEnabled();
+	});
+
 	it('blocks dialog dismissal and announces a disabled confirmation while busy', async () => {
 		const initial = props();
 		const { rerender } = render(ConfirmDestructive, initial);

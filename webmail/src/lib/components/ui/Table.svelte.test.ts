@@ -95,6 +95,9 @@ describe('Table', () => {
 
 		await rerender({ columns, rows, scrollLabel: 'Risk accounts table' });
 		expect(scrollRegion.getAttribute('aria-label')).toBe('Risk accounts table');
+
+		await rerender({ columns, rows, scrollLabel: '   ' });
+		expect(screen.getByRole('region', { name: 'Data table' })).toBe(scrollRegion);
 	});
 
 	it('supports row selection, indeterminate header state, and swaps utility toolbar for batch toolbar in place', async () => {

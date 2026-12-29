@@ -120,6 +120,7 @@
 
 	function handleTriggerKeydown(e: KeyboardEvent) {
 		if (menuDisabled || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			void openMenu(false);
@@ -132,6 +133,7 @@
 	function handleItemKeydown(e: KeyboardEvent) {
 		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+			if (e.altKey || e.ctrlKey || e.metaKey) return;
 			e.preventDefault();
 			focusEnabledIndex(nextEnabledMenuIndex(items, activeIndex, e.key));
 		} else if (e.key === 'Tab') {
@@ -231,6 +233,7 @@
 					disabled={item.disabled}
 					tabindex={i === activeIndex ? 0 : -1}
 					bind:this={itemEls[i]}
+					onfocus={() => { activeId = item.id; }}
 					onclick={() => handleItemClick(item)}
 					onkeydown={handleItemKeydown}
 				>
