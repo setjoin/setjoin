@@ -1,7 +1,7 @@
 -- ERP Phase 2 (#1992). Run after role replay and shared fixtures.
 BEGIN;
 SET LOCAL timezone = 'UTC';
-SELECT plan(150);
+SELECT plan(157);
 SELECT mk_account('erp34-admin') AS admin_box, mk_account('erp34-book') AS book_box,
        mk_account('erp34-reader') AS reader_box, mk_account('erp34-approver') AS approver_box,
        mk_account('erp34-other') AS outside_box \gset
@@ -201,6 +201,10 @@ SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'
 
 SELECT throws_ok(format($$SELECT erp_payroll_run_prepare(%s,%s,'2026-01-01','2026-01-31',100,-1,5,96)$$,:tenant,:ca),
   '23514',NULL,'negative social contribution rejected despite balanced net');
+SELECT throws_ok(format($$SELECT erp_payroll_run_prepare(%s,%s,'2026-01-01','2026-01-31',100,10,-1,91)$$,:tenant,:ca),
+  '23514',NULL,'negative tax rejected despite balanced net');
+SELECT throws_ok(format($$SELECT erp_payroll_run_prepare(%s,%s,'2026-01-01','2026-01-31',100,90,11,-1)$$,:tenant,:ca),
+  '23514',NULL,'negative net rejected despite balanced gross');
 SELECT throws_ok(format($$SELECT erp_payroll_run_prepare(%s,%s,'2026-01-01','2026-01-31',100,10,5,84)$$,:tenant,:ca),
   '23514',NULL,'inconsistent net rejected');
 SELECT erp_payroll_run_prepare(:tenant,:ca,'2026-01-01','2026-01-31',100,10,5,85) AS run \gset
@@ -232,8 +236,19 @@ SELECT erp_custom_field_define(:tenant,:ca,'party','region','text') AS field \gs
 SELECT throws_ok(format($$SELECT erp_custom_field_define(%s,%s,'party','region','date')$$,:tenant,:ca),
   '23505',NULL,'one field definition per entity and company');
 
+-- Exercise the role gate while the run is still eligible for approval.
+SELECT set_config('app.current_user_id',:book::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_payroll_run_approve(%s,%s,%s)$$,:tenant,:ca,:run),
+  '42501','ERP access denied','a different accountant without approval authority cannot sign payroll');
+
 SELECT set_config('app.current_user_id',:approver::text,true),set_config('app.erp_company_tx','',true);
 SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_payroll_run_prepare(%s,%s,'2026-02-01','2026-02-28',100,10,5,85)$$,:tenant,:ca),
+  '42501','ERP access denied','approval authority alone cannot prepare payroll');
+SELECT ok((SELECT state='prepared' AND prepared_by=:admin AND approved_by IS NULL
+  FROM erp_payroll_runs WHERE tenant_id=:tenant AND company_id=:ca AND run_id=:run),
+  'denied approvals leave the run unsigned');
 SELECT erp_payroll_run_approve(:tenant,:ca,:run);
 SELECT ok((SELECT state='approved' AND prepared_by=:admin AND approved_by=:approver AND net_minor=85
   FROM erp_payroll_runs WHERE run_id=:run),'independent approver signs the prepared run');
@@ -326,9 +341,23 @@ SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='erp.intercompany_e
   AND user_id=:book AND after_state->>'group_id'=:ga::text AND after_state->>'counterparty_company_id'=:cb::text
   AND after_state->>'tenant_id'=:tenant::text AND after_state->>'company_id'=:ca::text),
   1::bigint,'one scoped elimination audit');
-SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='erp.payroll_run.approve' AND target_id=:run
-  AND user_id=:approver AND after_state->>'prepared_by'=:admin::text),
-  1::bigint,'one independent payroll approval audit');
+SELECT ok((SELECT count(*)=1 AND bool_and(target_type='erp_payroll_run' AND ip IS NULL
+    AND before_state IS NULL AND notes IS NULL AND
+    after_state=jsonb_build_object('tenant_id',:tenant,'company_id',:ca,'prepared_by',:admin,
+      'period_start','2026-01-01'::date,'period_end','2026-01-31'::date))
+  FROM admin_audit_log WHERE action='erp.payroll_run.prepare' AND target_id=:run AND user_id=:admin),
+  'one payroll preparation audit contains only scope, period and preparer');
+SELECT ok((SELECT count(*)=1 AND bool_and(target_type='erp_payroll_run' AND ip IS NULL
+    AND before_state IS NULL AND notes IS NULL AND
+    after_state=jsonb_build_object('tenant_id',:tenant,'company_id',:ca,'prepared_by',:admin,'approved_by',:approver))
+  FROM admin_audit_log WHERE action='erp.payroll_run.approve' AND target_id=:run AND user_id=:approver),
+  'one independent payroll approval audit contains only scope and decision actors');
+SELECT ok((SELECT array_agg(payload::jsonb ORDER BY id)=ARRAY[
+    jsonb_build_object('event','payroll_run.prepare','id',:run::bigint),
+    jsonb_build_object('event','payroll_run.approve','id',:run::bigint)]
+  FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+    AND payload::jsonb->>'event' IN ('payroll_run.prepare','payroll_run.approve')),
+  'only accepted payroll actions notify, with just the event and run ID');
 SELECT is((SELECT array_agg(after_state->>'state' ORDER BY id) FROM admin_audit_log
   WHERE action='erp.migration_batch.transition' AND target_id=:batch AND user_id=:admin),
   ARRAY['frozen','cutover','rolled_back'],'audit includes only accepted batch transitions');
