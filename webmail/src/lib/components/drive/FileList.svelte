@@ -44,10 +44,11 @@
 	}
 
 	let renamingId = $state<number | null>(null);
+	let originalName = '';
 	let renameValue = $state('');
 
 	$effect(() => {
-		if (renamingId !== null && (deletedView || !nodes.some(n => n.id === renamingId && allows(n, 'rename')))) {
+		if (renamingId !== null && (deletedView || !nodes.some(n => n.id === renamingId && n.name === originalName && allows(n, 'rename')))) {
 			renamingId = null;
 			renameValue = '';
 		}
@@ -56,6 +57,7 @@
 	function startRename(node: DriveNode) {
 		if (deletedView || !allows(node, 'rename')) return;
 		renamingId = node.id;
+		originalName = node.name;
 		renameValue = node.name;
 	}
 
@@ -64,7 +66,7 @@
 	}
 
 	function commitRename(node: DriveNode) {
-		if (renamingId !== node.id || deletedView || !allows(node, 'rename')) return;
+		if (renamingId !== node.id || node.name !== originalName || deletedView || !allows(node, 'rename')) return;
 		const v = renameValue.trim();
 		renamingId = null;
 		if (v && v !== node.name) onRename(node, v);

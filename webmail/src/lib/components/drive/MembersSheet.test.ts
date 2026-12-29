@@ -230,6 +230,15 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 		expect((screen.getByRole('button', { name: 'Add member' }) as HTMLButtonElement).disabled).toBe(true);
 	});
 
+	it.each([0, 1.5, Number.MAX_SAFE_INTEGER + 1, 7])('rejects an invalid or duplicate roster identity %s before enabling changes', async userId => {
+		listMembers.mockResolvedValue([member(), member({ userId, email: 'me@example.com', displayName: 'Me' })]);
+		render(MembersSheet, { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() });
+		await screen.findByRole('alert');
+		expect(screen.queryByRole('button', { name: 'Remove member' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Leave space' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Add member' })).toBeDisabled();
+	});
+
 	it('revokes a member', async () => {
 		listMembers.mockResolvedValue([member()]);
 		revokeMember.mockResolvedValue(undefined);

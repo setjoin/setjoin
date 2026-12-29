@@ -83,7 +83,7 @@
 	// A host can refresh all props together. Invalidate local edits only when
 	// the corresponding source value changes, not on a connection update.
 	const incomingFolders = $derived(folders);
-	const incomingPause = $derived(paused);
+	const incomingPause = $derived({ paused });
 	const incomingUpload = $derived(uploadKbps);
 	const incomingDownload = $derived(downloadKbps);
 
@@ -91,7 +91,7 @@
 	let rows = $derived(incomingFolders.map(folder => ({
 		...folder, sourceName: folder.name, name: folder.name.split(/[\\/]/).pop() || '—'
 	})));
-	let isPaused = $derived(incomingPause);
+	let isPaused = $derived(incomingPause.paused);
 	let upload = $derived(String(incomingUpload));
 	let download = $derived(String(incomingDownload));
 	let feedback = $state<'busy' | 'failed' | 'saved' | 'cleared' | null>(null);
@@ -118,10 +118,11 @@
 	}
 
 	function togglePause() {
+		const source = incomingPause;
 		const next = !isPaused;
 		void run(async () => {
 			await onPausedChange(next);
-			isPaused = next;
+			if (source === incomingPause) isPaused = next;
 		});
 	}
 

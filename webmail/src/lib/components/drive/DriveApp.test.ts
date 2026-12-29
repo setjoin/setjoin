@@ -249,6 +249,40 @@ describe('DriveApp', () => {
 		expect(screen.queryByText(/Roadmap\.docx/)).toBeNull();
 	});
 
+	it.each(['receipt', 'refresh', 'access loss'])('keeps pending folder navigation across a late restore %s', async stage => {
+		const receipt = Promise.withResolvers<void>();
+		const refresh = Promise.withResolvers<typeof version[]>();
+		const navigation = Promise.withResolvers<unknown[]>();
+		h.restoreVersion.mockReturnValueOnce(receipt.promise.then(() => ({
+			versionId: 22, headVersionId: 22, conflict: false, replayed: false, wormPending: false,
+		})));
+		h.listVersions.mockResolvedValueOnce([version, { ...version, id: 20 }]).mockReturnValueOnce(refresh.promise);
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: /Roadmap.docx/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore as new version' }));
+		if (stage !== 'receipt') {
+			receipt.resolve();
+			await vi.waitFor(() => expect(h.listVersions).toHaveBeenCalledTimes(2));
+		}
+		h.tree.mockClear().mockReturnValueOnce(navigation.promise);
+		await fireEvent.click(screen.getAllByRole('button', { name: /Plans/ })[0]);
+		expect(h.tree).toHaveBeenCalledWith(space.id, { parent: folder.id, deleted: false });
+		if (stage === 'receipt') {
+			receipt.resolve();
+			await vi.waitFor(() => expect(h.listVersions).toHaveBeenCalledTimes(2));
+		}
+		if (stage === 'access loss') {
+			refresh.reject({ status: 404 });
+			await screen.findByText(/Not found/);
+		} else {
+			refresh.resolve([{ ...version, id: 22 }, version]);
+			await screen.findByLabelText('Version 22');
+		}
+		navigation.resolve([{ ...file, id: 99, parentId: folder.id, name: 'InsidePlans.docx' }]);
+		await screen.findByText('InsidePlans.docx');
+		expect(h.tree).toHaveBeenCalledOnce();
+	});
+
 	it('retires an old trash receipt after leaving and returning to the same space', async () => {
 		const write = Promise.withResolvers<void>();
 		h.trashNode.mockReturnValueOnce(write.promise);
