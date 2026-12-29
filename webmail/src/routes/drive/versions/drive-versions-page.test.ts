@@ -221,6 +221,7 @@ describe('/drive/versions', () => {
 	it.each([
 		{ history: versions.slice(0, 1), refs: branches },
 		{ history: versions, refs: [...branches, ...branches] },
+		{ history: versions, refs: [{ ...branches[0], headVersionId: 10 }] },
 		{ history: versions, refs: [{ ...branches[0], headVersionId: 0 }] }
 	])('rejects an absent main head or invalid branch references ($#)', async ({ history, refs }) => {
 		request.mockResolvedValueOnce(Response.json([file]))

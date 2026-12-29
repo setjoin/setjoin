@@ -168,6 +168,21 @@ describe('/drive/conflicts', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
 	});
 
+	it('withdraws an open review when the queue republishes its cleared head in place', async () => {
+		const { queue, onResolve } = mountQueue();
+		await fireEvent.click(button('Review conflict'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		queue.update(value => {
+			if (value) value.current = null;
+			return value;
+		});
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('No sync conflicts to review.');
+		expect(onResolve).not.toHaveBeenCalled();
+	});
+
 	it('keeps revoked files dismissal-only', async () => {
 		const { onResolve } = mountQueue('RevokedWipe');
 		await fireEvent.click(button('Review conflict'));

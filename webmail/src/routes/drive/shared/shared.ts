@@ -54,7 +54,8 @@ export function resolveQuickView(
 		&& ref.spaceId === String(node.spaceId) && ref.nodeKind === node.kind));
 	const observations = Object.groupBy(matches, keyOf);
 	return matches.filter(node => observations[keyOf(node)]?.length === 1
-		&& (view !== 'shares' || node.capabilities?.includes('manage_acl'))).map(node => ({
+		&& Array.isArray(node.capabilities)
+		&& (view !== 'shares' || node.capabilities.includes('manage_acl'))).map(node => ({
 		accountId, nodeId: node.nodeId, spaceId: node.spaceId, parentId: node.parentId,
 		name: node.name, kind: node.kind, deletedAt: node.deletedAt, traverseOnly: node.traverseOnly,
 		headVersionId: node.headVersionId, capabilities: node.capabilities,

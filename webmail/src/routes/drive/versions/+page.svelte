@@ -66,7 +66,8 @@
 		if (versions.data.some(v => !validId(v.id) || (v.parentVersionId !== null && !validId(v.parentVersionId))
 			|| (v.branchId !== null && !validId(v.branchId)))
 			|| Object.keys(versionsById).length !== versions.data.length
-			|| branches.data.some(b => !validId(b.id) || !validId(b.headVersionId) || !validId(b.forkedFromVersionId))
+			|| branches.data.some(b => !validId(b.id) || !validId(b.headVersionId) || !validId(b.forkedFromVersionId)
+				|| !versionsById[b.headVersionId])
 			|| Object.keys(Object.groupBy(branches.data, b => b.id)).length !== branches.data.length) {
 			return 'failed' as const;
 		}

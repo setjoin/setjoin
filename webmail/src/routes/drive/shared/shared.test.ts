@@ -77,6 +77,8 @@ describe('permission-scoped Drive filters', () => {
 		const outgoing = { ...entry, kind: 'share' } as const;
 		const managed: DriveNodeMeta = { ...meta, capabilities: ['read_metadata', 'manage_acl'] };
 		expect(resolveQuickView(scope.accountId, 'shares', [outgoing], [meta])).toEqual([]);
+		const malformed = { ...meta, capabilities: 'read_metadata,no_manage_acl' as unknown as DriveNodeMeta['capabilities'] };
+		expect(resolveQuickView(scope.accountId, 'shares', [outgoing], [malformed])).toEqual([]);
 		expect(resolveQuickView(scope.accountId, 'shares', [outgoing], [managed]))
 			.toMatchObject([{ sharedWithMe: false, sharedByMe: true }]);
 		for (const conflicting of [[managed, meta], [meta, managed]]) {
