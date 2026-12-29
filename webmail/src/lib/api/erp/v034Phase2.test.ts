@@ -177,6 +177,15 @@ describe('V034 migration batch receipts', () => {
 		expect(send).not.toHaveBeenCalled();
 	});
 
+	it.each([202, 206])('does not confirm cutover on HTTP %i even with a null receipt', async status => {
+		const change = { ...scope, batchId: maxId, state: 'cutover' };
+		const response = Response.json(null, { status });
+		send.mockResolvedValueOnce(response);
+		await expect(client.migrationBatchTransition(change, options)).rejects.toBeInstanceOf(V034RequestError);
+		expect(response.bodyUsed).toBe(false);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
 	it('requires an explicit null receipt to confirm cutover', async () => {
 		const change = { ...scope, batchId: maxId, state: 'cutover' };
 		for (const reply of [new Response(null, { status: 204 }), Response.json({ state: 'cutover' })]) {
@@ -204,6 +213,16 @@ describe('V034 migration batch receipts', () => {
 });
 
 describe('V034 preflight', () => {
+	it('does not dispatch a command after cancellation or revocation', async () => {
+		const controller = new AbortController();
+		controller.abort();
+		for (const guard of [{ signal: controller.signal }, { stillCurrent: () => false }]) {
+			await expect(client.migrationBatchCreate(batch, { ...options, ...guard }))
+				.rejects.toMatchObject({ name: 'AbortError' });
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it('rechecks the session gate on every call and sends no implicit command key', async () => {
 		send.mockResolvedValueOnce(Response.json('1'));
 		await client.migrationBatchCreate(batch, { enabled: true });
@@ -336,6 +355,19 @@ describe('V034 response validation and errors', () => {
 		for (const token of ['9223372036854775808', '-9223372036854775809', '01', '1e2']) {
 			send.mockResolvedValueOnce(new Response(token));
 			await expect(client.fixedAssetDepreciate(asset, options)).rejects.toBeInstanceOf(V034RequestError);
+		}
+	});
+
+	it('accepts only JSON whitespace around a depreciation token', async () => {
+		send.mockResolvedValueOnce(new Response(' \t42\r\n')).mockResolvedValueOnce(new Response('\u00a042'));
+		await expect(client.fixedAssetDepreciate(asset, options)).resolves.toBe(42);
+		await expect(client.fixedAssetDepreciate(asset, options)).rejects.toBeInstanceOf(V034RequestError);
+	});
+
+	it.each(['', '1.5', '1e3', 'NaN', ' 10'])('rejects nonintegral consolidation text %j', async value => {
+		for (const field of ['debitMinor', 'creditMinor']) {
+			send.mockResolvedValueOnce(Response.json([total, { ...total, [field]: value }]));
+			await expect(client.groupConsolidationTotals(group, options)).rejects.toBeInstanceOf(V034RequestError);
 		}
 	});
 

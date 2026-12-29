@@ -243,6 +243,15 @@ describe('V032 request boundaries', () => {
 });
 
 describe('V032 command results and failures', () => {
+	it.each([202, 206])('does not confirm a purchase approval on HTTP %i', async status => {
+		const response = Response.json(null, { status });
+		send.mockResolvedValueOnce(response);
+		await expect(trade.purchaseOrderApprove({ ...scope, poId: '5' }, options))
+			.rejects.toMatchObject({ name: 'TradeError', cause: new Error('Unconfirmed ERP command') });
+		expect(response.bodyUsed).toBe(false);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
 	it('discards a successful response before reading it after a mid-flight company switch', async () => {
 		let companyId = scope.companyId;
 		let respond!: (response: Response) => void;

@@ -149,16 +149,23 @@ export function v030CompanyTx(routes: V030Routes, session: V030Session) {
 				headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': tenantId, ...company },
 				body,
 				onError: async res => {
+					requireCurrent();
 					problem = await readProblem(res);
+					requireCurrent();
 					return 'ERP request failed';
 				}
 			});
 		} catch (cause) {
 			if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+			requireCurrent();
 			throw new V030RequestError(problem ?? redactProblemDetails(cause), { cause });
 		}
-		if (!response.ok) throw new V030RequestError(await readProblem(response));
 		requireCurrent();
+		if (!response.ok) {
+			const failure = await readProblem(response);
+			requireCurrent();
+			throw new V030RequestError(failure);
+		}
 		if (response.status === 204) return undefined;
 		// A pending or partial response cannot confirm a reducer result.
 		if (response.status !== 200 && !(reducer === 'erp_company_create' && response.status === 201)) {
@@ -169,6 +176,7 @@ export function v030CompanyTx(routes: V030Routes, session: V030Session) {
 			value = await response.json();
 		} catch (cause) {
 			if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+			requireCurrent();
 			throw new TypeError('Invalid ERP response', { cause });
 		}
 		requireCurrent();

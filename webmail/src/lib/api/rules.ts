@@ -4,6 +4,7 @@
 // caller's own primary mailbox + non-transport, so we never send mailboxId or
 // isTransportRule on writes.
 
+import { SvelteSet } from 'svelte/reactivity';
 import { createEdgeClient, toEdgeProblemError, type components } from '$lib/edge/client';
 import { problemDetail } from '$lib/errors';
 
@@ -35,8 +36,12 @@ function ruleFailure(error: unknown, response: Response): Error {
 	return toEdgeProblemError(error, response, `Rule request failed (${response.status})`);
 }
 
+function validRuleId(id: number): boolean {
+	return Number.isSafeInteger(id) && id > 0;
+}
+
 function isStoredRule(rule: UserRule): boolean {
-	return !!rule && Number.isSafeInteger(rule.id) && rule.id > 0
+	return !!rule && validRuleId(rule.id)
 		&& typeof rule.name === 'string' && typeof rule.enabled === 'boolean'
 		&& Number.isInteger(rule.priority) && ['server', 'client', 'both'].includes(rule.runOn)
 		&& typeof rule.stopProcessing === 'boolean'
@@ -53,7 +58,8 @@ export async function listRules(signal?: AbortSignal): Promise<UserRule[]> {
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw ruleFailure(error, response);
 	}
-	if (!Array.isArray(data) || !data.every(isStoredRule) || new Set(data.map(rule => rule.id)).size !== data.length) {
+	if (response.status !== 200 || !Array.isArray(data) || !data.every(isStoredRule)
+		|| new SvelteSet(data.map(rule => rule.id)).size !== data.length) {
 		throw new Error('Invalid rules list');
 	}
 	return data;
@@ -77,30 +83,36 @@ export async function createRule(input: RuleInput): Promise<number> {
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw ruleFailure(error, response);
 	}
+	if ((response.status !== 200 && response.status !== 201) || !data || !validRuleId(data.id)) {
+		throw new Error('Unconfirmed rule creation');
+	}
 	return data.id;
 }
 
 export async function updateRule(id: number, input: RuleUpdateInput): Promise<void> {
+	if (!validRuleId(id)) throw new TypeError('Invalid rule ID');
 	const { error, response } = await rulesEdgeClient.PUT('/api/settings/rules/{id}', {
 		params: { path: { id } },
 		body: input
 	});
-	if (!response.ok || error !== undefined) {
+	if (!response.ok || error !== undefined || ![200, 204].includes(response.status)) {
 		throw ruleFailure(error, response);
 	}
 }
 
 export async function deleteRule(id: number): Promise<void> {
+	if (!validRuleId(id)) throw new TypeError('Invalid rule ID');
 	const { error, response } = await rulesEdgeClient.DELETE('/api/settings/rules/{id}', {
 		params: { path: { id } }
 	});
-	if (!response.ok || error !== undefined) {
+	if (!response.ok || error !== undefined || ![200, 204].includes(response.status)) {
 		throw ruleFailure(error, response);
 	}
 }
 
 /** Enqueue an async sweep applying this rule to existing mail (202 → action id). */
 export async function applyRuleRetro(id: number, window: RetroWindow, signal?: AbortSignal): Promise<ApplyRetroResult> {
+	if (!validRuleId(id)) throw new TypeError('Invalid rule ID');
 	const { data, error, response } = await rulesEdgeClient.POST('/api/settings/rules/{id}/apply', {
 		params: { path: { id } },
 		body: { window },
@@ -114,6 +126,7 @@ export async function applyRuleRetro(id: number, window: RetroWindow, signal?: A
 
 /** Poll the progress of a retro-apply sweep by its action id. */
 export async function getApplyStatus(actionId: string, signal?: AbortSignal): Promise<ApplyStatus> {
+	if (!actionId || actionId === '.' || actionId === '..') throw new TypeError('Invalid action ID');
 	const { data, error, response } = await rulesEdgeClient.GET(
 		'/api/settings/rules/apply/{actionId}',
 		{

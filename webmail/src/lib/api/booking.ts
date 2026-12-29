@@ -95,10 +95,13 @@ export async function listBookingPages(signal?: AbortSignal): Promise<BookingPag
 		method: 'GET', signal, allowStatuses: [404], onError: problemFromResponse
 	});
 	if (res.status === 404) throw new BookingFeatureOffError();
+	if (res.status !== 200) throw new Error('Booking request failed (unexpected response)');
 	return parseBookingPages(await res.json());
 }
 
 export async function upsertBookingPage(page: Partial<BookingPage> & { slug: string; title: string }): Promise<{ id: string }> {
+	const id = page.id;
+	if (id !== undefined && !pageId(id)) throw new TypeError('Invalid booking page ID');
 	const res = await httpRequest('/api/booking/pages', {
 		method: 'PUT',
 		headers: { 'content-type': 'application/json' },
@@ -107,15 +110,17 @@ export async function upsertBookingPage(page: Partial<BookingPage> & { slug: str
 	});
 	const data: unknown = await res.json();
 	if (res.status !== 200 || !data || typeof data !== 'object' || !('id' in data) ||
-		!pageId(data.id) || (page.id !== undefined && data.id !== page.id)) {
+		!pageId(data.id) || (id !== undefined && data.id !== id)) {
 		throw new Error('Unconfirmed booking page save');
 	}
 	return { id: data.id };
 }
 
 export async function deleteBookingPage(id: string): Promise<void> {
-	await httpRequest(`/api/booking/pages?id=${encodeURIComponent(id)}`, {
+	if (!pageId(id)) throw new TypeError('Invalid booking page ID');
+	const res = await httpRequest(`/api/booking/pages?id=${encodeURIComponent(id)}`, {
 		method: 'DELETE',
 		onError: problemFromResponse
 	});
+	if (res.status !== 200 && res.status !== 204) throw new Error('Unconfirmed booking page deletion');
 }

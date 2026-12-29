@@ -192,6 +192,20 @@ describe('V033 request validation', () => {
 });
 
 describe('V033 responses and failures', () => {
+	it('does not dispatch an approval for an expired session', async () => {
+		await expect(api.expenseClaimApprove(approval, { ...enabled, stillCurrent: () => false }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('rejects a partial response even when the approval body is null', async () => {
+		const response = Response.json(null, { status: 206 });
+		send.mockResolvedValueOnce(response);
+		await expect(api.expenseClaimApprove(approval, enabled)).rejects.toThrow('Unconfirmed ERP command');
+		expect(response.bodyUsed).toBe(false);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
 	it.each([1, '', '0', '01', '9223372036854775808', null, { id: '3' }])(
 		'rejects invalid generated ID %j', async result => {
 			send.mockResolvedValueOnce(Response.json(result));
@@ -283,6 +297,18 @@ describe('V033 responses and failures', () => {
 		respond(response);
 		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
 		expect(response.bodyUsed).toBe(false);
+	});
+
+	it('discards a failed body read after a company switch', async () => {
+		let current = true;
+		const response = Response.json('1');
+		vi.spyOn(response, 'json').mockImplementationOnce(async () => {
+			current = false;
+			throw new TypeError('Body read failed');
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(api.cnEinvoiceIssue(invoice, { ...enabled, stillCurrent: () => current }))
+			.rejects.toMatchObject({ name: 'AbortError' });
 	});
 
 	it('discards a result if the session changed while reading the response', async () => {

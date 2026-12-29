@@ -33,8 +33,8 @@ function minor(value: unknown): number | bigint {
 // Depreciation is the sole bare i64 response. Read its token before JSON parsing
 // can round it. The minor decoder checks the signed range in both directions.
 function depreciation(token: string): number | bigint {
-	const decimal = token.trim();
-	if (!/^-?(0|[1-9][0-9]{0,18})$/.test(decimal)) throw new TypeError('Invalid depreciation');
+	const decimal = /^[ \t\r\n]*(-?(?:0|[1-9][0-9]{0,18}))[ \t\r\n]*$/.exec(token)?.[1];
+	if (!decimal) throw new TypeError('Invalid depreciation');
 	const amount = Number(decimal);
 	return Number.isSafeInteger(amount) ? amount : BigInt(decimal);
 }
@@ -57,6 +57,12 @@ export interface ConsolidationTotal {
 	creditMinor: string;
 }
 
+// SUM(bigint) is integral but can exceed the signed 64-bit range.
+function sum(value: unknown): string {
+	if (typeof value !== 'string' || !/^-?\d+$/.test(value)) throw new TypeError('Invalid consolidation sum');
+	return value;
+}
+
 function totals(value: unknown): ConsolidationTotal[] {
 	if (!Array.isArray(value)) throw new TypeError('Expected consolidation totals');
 	return value.map((row: unknown) => {
@@ -64,11 +70,10 @@ function totals(value: unknown): ConsolidationTotal[] {
 			!('currencyCode' in row) || !('debitMinor' in row) || !('creditMinor' in row)) {
 			throw new TypeError('Invalid consolidation total');
 		}
-		// SUM(bigint) can exceed even the signed 64-bit range.
 		return {
 			currencyCode: text(row.currencyCode),
-			debitMinor: text(row.debitMinor),
-			creditMinor: text(row.creditMinor)
+			debitMinor: sum(row.debitMinor),
+			creditMinor: sum(row.creditMinor)
 		};
 	});
 }
@@ -174,10 +179,11 @@ export function createV034Phase2Client(routes: V034Routes) {
 			}
 			const { signal, stillCurrent } = options;
 			const requireCurrent = () => {
-				if (signal?.aborted || (stillCurrent && !stillCurrent())) {
+				if (signal?.aborted || (stillCurrent !== undefined && stillCurrent() !== true)) {
 					throw new DOMException('Operation expired', 'AbortError');
 				}
 			};
+			requireCurrent();
 			try {
 				const response = await httpRequest(path, {
 					method: 'POST',
@@ -189,6 +195,7 @@ export function createV034Phase2Client(routes: V034Routes) {
 					onError: problemFromResponse
 				});
 				requireCurrent();
+				if (response.status !== 200 && response.status !== 201) throw new Error('Unconfirmed ERP command');
 				if (reducer === 'erp_fixed_asset_depreciate') {
 					const token = await response.text();
 					requireCurrent();

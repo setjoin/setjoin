@@ -167,6 +167,7 @@ export function createV032TradeClient(routes: V032TradeRoutes) {
 				});
 				requireCurrent();
 				if (response.status === 204) return decode(null);
+				if (response.status !== 200 && response.status !== 201) throw new Error('Unconfirmed ERP command');
 				const result: unknown = await response.json();
 				requireCurrent();
 				return decode(result);

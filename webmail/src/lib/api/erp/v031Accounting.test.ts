@@ -1,5 +1,5 @@
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
-import { problemFromResponse, typedFetch } from '$lib/http';
+import { httpRequest, problemFromResponse } from '$lib/http';
 import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	AccountingError,
@@ -11,10 +11,10 @@ import {
 
 vi.mock('$lib/http', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/http')>();
-	return { ...actual, typedFetch: vi.fn() };
+	return { ...actual, httpRequest: vi.fn() };
 });
 
-const send = vi.mocked(typedFetch);
+const send = vi.mocked(httpRequest);
 const routes = {
 	erp_account_create: '/api/fixtures/accounts',
 	erp_journal_create: '/api/fixtures/journals',
@@ -71,33 +71,33 @@ describe('V031 reducer requests and scalar results', () => {
 
 	it('creates an account with small decimal IDs and returns the bare generated ID', async () => {
 		const input = { ...account, tenantId: '1', companyId: '2', name: 'Cash "A"\nreserve' };
-		send.mockResolvedValueOnce(maxId);
+		send.mockResolvedValueOnce(Response.json(maxId, { status: 201 }));
 		await expect(client.accountCreate(input, enabled)).resolves.toBe(maxId);
 		expectCommand(routes.erp_account_create, input);
 	});
 
 	it('creates a journal without merging adjacent company and tenant IDs', async () => {
-		send.mockResolvedValueOnce('3');
+		send.mockResolvedValueOnce(Response.json('3'));
 		await expect(client.journalCreate(journal, enabled)).resolves.toBe('3');
 		expectCommand(routes.erp_journal_create, journal);
 	});
 
 	it.each([null, '001-A'])('includes the required party taxId %j and both flags', async taxId => {
 		const input = { ...party, taxId };
-		send.mockResolvedValueOnce('7');
+		send.mockResolvedValueOnce(Response.json('7'));
 		await expect(client.partyCreate(input, enabled)).resolves.toBe('7');
 		expectCommand(routes.erp_party_create, input);
 	});
 
 	it.each(['000001', 'AR-000003'])('preserves sequence text %s', async receipt => {
-		send.mockResolvedValueOnce(receipt);
+		send.mockResolvedValueOnce(Response.json(receipt));
 		await expect(client.sequenceNext(sequence, enabled)).resolves.toBe(receipt);
 		expectCommand(routes.erp_sequence_next, sequence);
 	});
 
 	it.each([transition, { ...transition, state: 'open', reason: 'Correct opening balance' }])(
 		'returns JSON null for a transition to $state', async input => {
-			send.mockResolvedValueOnce(null);
+			send.mockResolvedValueOnce(Response.json(null));
 			await expect(client.fiscalPeriodTransition(input, enabled)).resolves.toBeNull();
 			expectCommand(routes.erp_fiscal_period_transition, input);
 		}
@@ -108,7 +108,7 @@ describe('V031 reducer requests and scalar results', () => {
 			...post,
 			lines: [{ ...post.lines[0], party_id: null, credit_minor: null }, post.lines[1]]
 		};
-		send.mockResolvedValueOnce(maxId);
+		send.mockResolvedValueOnce(Response.json(maxId));
 		await expect(client.journalEntryPost(input, enabled)).resolves.toBe(maxId);
 		expectCommand(routes.erp_journal_entry_post, post);
 		expect(input.lines[0].party_id).toBeNull();
@@ -122,7 +122,7 @@ describe('V031 reducer requests and scalar results', () => {
 				{ account_id: '6', credit_minor: -9223372036854775808n }
 			]
 		};
-		send.mockResolvedValueOnce('9');
+		send.mockResolvedValueOnce(Response.json('9'));
 		await client.journalEntryPost(input, enabled);
 		const body = send.mock.calls[0][1]?.body;
 		expect(body).toContain('"debit_minor":9223372036854775807,"credit_minor":0');
@@ -130,7 +130,7 @@ describe('V031 reducer requests and scalar results', () => {
 	});
 
 	it('reverses by entry, target period and date without copying the original lines', async () => {
-		send.mockResolvedValueOnce('10');
+		send.mockResolvedValueOnce(Response.json('10'));
 		await expect(client.journalEntryReverse(reverse, enabled)).resolves.toBe('10');
 		expectCommand(routes.erp_journal_entry_reverse, reverse);
 	});
@@ -157,7 +157,7 @@ describe('V031 admission and wire validation', () => {
 		const signal = new AbortController().signal;
 		const stillCurrent = () => true;
 		const options = { ...enabled, signal, stillCurrent, idempotencyKey: 'Post:Ab!~' };
-		send.mockResolvedValueOnce('10');
+		send.mockResolvedValueOnce(Response.json('10'));
 		await client.journalEntryPost(post, options);
 		const init = send.mock.calls[0][1];
 		expect(init?.signal).toBe(signal);
@@ -171,15 +171,35 @@ describe('V031 admission and wire validation', () => {
 		{ change: 'a company switch', nextCompany: '2' }
 	])('discards a successful posting after $change while in flight', async ({ nextCompany }) => {
 		let companyId: string | null = scope.companyId;
-		let finish!: (receipt: string) => void;
-		send.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+		const reply = Promise.withResolvers<Response>();
+		send.mockReturnValueOnce(reply.promise);
 		const pending = client.journalEntryPost(post, {
 			...enabled, stillCurrent: () => companyId === post.companyId
 		});
 		expect(send).toHaveBeenCalledOnce();
 		companyId = nextCompany;
-		finish(maxId);
+		const response = Response.json(maxId);
+		reply.resolve(response);
 		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(false);
+	});
+
+	it('does not send a posting after revocation', async () => {
+		await expect(client.journalEntryPost(post, { ...enabled, stillCurrent: () => false }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('discards a posting receipt when cancelled during the body read', async () => {
+		const controller = new AbortController();
+		const response = Response.json(maxId);
+		vi.spyOn(response, 'json').mockImplementationOnce(async () => {
+			controller.abort();
+			return maxId;
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(client.journalEntryPost(post, { ...enabled, signal: controller.signal }))
+			.rejects.toMatchObject({ name: 'AbortError' });
 	});
 
 	it('refuses invalid keys and routes before dispatch', async () => {
@@ -227,12 +247,31 @@ describe('V031 admission and wire validation', () => {
 });
 
 describe('V031 failure handling', () => {
+	it.each([202, 206])('rejects a posting ID on HTTP %i without replay', async status => {
+		const response = Response.json(maxId, { status });
+		send.mockResolvedValueOnce(response);
+		await expect(client.journalEntryPost(post, enabled)).rejects.toBeInstanceOf(AccountingError);
+		expect(response.bodyUsed).toBe(false);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
+	it('discards transport errors from a previous company', async () => {
+		let current = true;
+		send.mockImplementationOnce(async () => {
+			current = false;
+			throw new TypeError('Connection lost');
+		});
+		await expect(client.journalEntryPost(post, { ...enabled, stillCurrent: () => current }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+		expect(send).toHaveBeenCalledOnce();
+	});
+
 	it('rejects wrapped, numeric or invalid IDs and incorrect scalar types', async () => {
 		for (const receipt of [{ id: '1' }, 1, '0', '01', '9223372036854775808', null]) {
-			send.mockResolvedValueOnce(receipt);
+			send.mockResolvedValueOnce(Response.json(receipt));
 			await expect(client.accountCreate(account, enabled)).rejects.toThrow(TypeError);
 		}
-		send.mockResolvedValueOnce(1).mockResolvedValueOnce(undefined);
+		send.mockResolvedValueOnce(Response.json(1)).mockResolvedValueOnce(new Response(null, { status: 204 }));
 		await expect(client.sequenceNext(sequence, enabled)).rejects.toThrow(TypeError);
 		await expect(client.fiscalPeriodTransition(transition, enabled)).rejects.toThrow(TypeError);
 	});

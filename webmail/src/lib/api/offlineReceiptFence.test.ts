@@ -66,6 +66,32 @@ describe('offline preference writes', () => {
 		expect(request).toHaveBeenLastCalledWith(path, expect.objectContaining({ method: 'PUT' }));
 	});
 
+	it('does not read preferences for an expired account', async () => {
+		await expect(saveOfflineWindow('90d', () => false)).rejects.toMatchObject({ name: 'AbortError' });
+		expect(request).not.toHaveBeenCalled();
+	});
+
+	it('does not confirm or replay a pending preference write', async () => {
+		request.mockResolvedValueOnce(Response.json({ smartMute: true }))
+			.mockResolvedValueOnce(Response.json({}, { status: 202 }));
+		await expect(saveOfflineWindow('90d', () => true)).rejects.toThrow('Failed to save offline window');
+		expect(request).toHaveBeenCalledTimes(2);
+		expect(request).toHaveBeenLastCalledWith(path, expect.objectContaining({ method: 'PUT' }));
+	});
+
+	it.each([204, 503])('discards a late HTTP %i PUT result after an account switch', async status => {
+		let current = true;
+		request.mockResolvedValueOnce(Response.json({ smartMute: true }))
+			.mockImplementationOnce(async () => {
+				current = false;
+				return new Response(null, { status });
+			});
+		await expect(saveOfflineWindow('90d', () => current)).rejects.toMatchObject({
+			name: 'AbortError', message: 'Offline preference request expired'
+		});
+		expect(request).toHaveBeenCalledTimes(2);
+	});
+
 	it('rechecks the account after the GET before merging preferences into a PUT', async () => {
 		let generation = 1;
 		const current = () => generation === 1;
