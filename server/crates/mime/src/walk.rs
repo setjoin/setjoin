@@ -125,15 +125,18 @@ fn split_multipart<'a>(
             continue;
         }
         let (kind, conv) = classify(&body[i + delim.len()..]);
+        if matches!(kind, Delim::Open | Delim::Close) {
+            if eol.is_empty() {
+                eol = conv;
+            }
+            if (!conv.is_empty() && conv != eol)
+                || (i != 0 && body[..i].ends_with(b"\r\n") != (eol == "\r\n"))
+            {
+                return Err(WalkError);
+            }
+        }
         match kind {
             Delim::Open => {
-                if !conv.is_empty() {
-                    if eol.is_empty() {
-                        eol = conv;
-                    } else if conv != eol {
-                        return Err(WalkError);
-                    }
-                }
                 // Charge the opening before retaining a segment. Nested
                 // containers draw from the same budget as their siblings.
                 *parts_left = parts_left.checked_sub(1).ok_or(WalkError)?;
@@ -145,16 +148,6 @@ fn split_multipart<'a>(
                 start = Some(search);
             }
             Delim::Close => {
-                if !conv.is_empty() {
-                    if eol.is_empty() {
-                        if conv == "\n" {
-                            search = i + delim.len();
-                            continue;
-                        }
-                    } else if conv != eol {
-                        return Err(WalkError);
-                    }
-                }
                 let begin = start.ok_or(WalkError)?;
                 segs.push(&body[begin..i]);
                 return Ok(segs);
@@ -171,7 +164,12 @@ fn split_multipart<'a>(
     Err(WalkError)
 }
 
-fn boundary_strict(content_type: &[u8]) -> Res<Vec<u8>> {
+struct Multipart {
+    boundary: Vec<u8>,
+    default_type: &'static [u8],
+}
+
+fn boundary_strict(content_type: &[u8]) -> Res<Multipart> {
     if content_type.len() > crate::header_folding_abuse_guard::MAX_FIELD_BYTES {
         return Err(WalkError);
     }
@@ -181,20 +179,31 @@ fn boundary_strict(content_type: &[u8]) -> Res<Vec<u8>> {
     }
     let boundary = params.remove(b"boundary".as_slice()).ok_or(WalkError)?;
     validate_boundary(&boundary).map_err(|_| WalkError)?;
-    Ok(boundary)
+    // RFC 2046 §5.1.5 changes the default only for direct digest children.
+    let default_type = if media == b"multipart/digest" {
+        b"message/rfc822".as_slice()
+    } else {
+        b"text/plain"
+    };
+    Ok(Multipart {
+        boundary,
+        default_type,
+    })
 }
 
 /// Walk a multipart body, calling the visitor for each leaf part.
 /// Callbacks can run before a later framing error. Commit the result only on success.
 pub fn walk_parts(content_type: &[u8], body: &[u8], leaf: &mut dyn FnMut(&[u8], &[u8])) -> Res<()> {
-    walk_with_id(None, content_type, body, leaf)
+    walk_with_id(None, content_type, body, &mut |headers, bytes, _| {
+        leaf(headers, bytes)
+    })
 }
 
 pub(super) fn walk_with_id(
     root_id: Option<&[u8]>,
     content_type: &[u8],
     body: &[u8],
-    leaf: &mut dyn FnMut(&[u8], &[u8]),
+    leaf: &mut dyn FnMut(&[u8], &[u8], &[u8]),
 ) -> Res<()> {
     if body.len() > MimeLimits::MAX.max_wire_bytes {
         return Err(WalkError);
@@ -216,44 +225,51 @@ pub fn rewrite_parts(
     body: &[u8],
     leaf: &mut impl FnMut(&[u8], &[u8]) -> Option<Vec<u8>>,
 ) -> Res<Vec<u8>> {
-    rewrite_with_id(None, content_type, body, leaf)
+    rewrite_with_id(None, content_type, body, &mut |headers, bytes, _| {
+        leaf(headers, bytes)
+    })
 }
 
 pub(super) fn rewrite_with_id(
     root_id: Option<&[u8]>,
     content_type: &[u8],
     body: &[u8],
-    leaf: &mut impl FnMut(&[u8], &[u8]) -> Option<Vec<u8>>,
+    leaf: &mut impl FnMut(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>,
 ) -> Res<Vec<u8>> {
     let mut replacements = Vec::new();
     let mut replacement_bytes = Some(0usize);
-    walk_with_id(root_id, content_type, body, &mut |headers, bytes| {
-        let Some(total) = replacement_bytes else {
-            return;
-        };
-        if let Some(replacement) = leaf(headers, bytes) {
-            let start = bytes.as_ptr() as usize - body.as_ptr() as usize;
-            // An empty leaf can share its header separator's newline with
-            // the next delimiter. Inserting content needs a separate newline.
-            let framing = if bytes.is_empty()
-                && !replacement.is_empty()
-                && body[start..].starts_with(b"--")
-            {
-                let prefix = &body[..start];
-                &prefix[strip_eol(prefix).len()..]
-            } else {
-                &[]
-            };
-            replacement_bytes = total
-                .checked_add(replacement.len())
-                .and_then(|n| n.checked_add(framing.len()))
-                .filter(|&n| n <= MimeLimits::MAX.max_wire_bytes);
-            if replacement_bytes.is_none() {
+    walk_with_id(
+        root_id,
+        content_type,
+        body,
+        &mut |headers, bytes, content| {
+            let Some(total) = replacement_bytes else {
                 return;
+            };
+            if let Some(replacement) = leaf(headers, bytes, content) {
+                let start = bytes.as_ptr() as usize - body.as_ptr() as usize;
+                // An empty leaf can share its header separator's newline with
+                // the next delimiter. Inserting content needs a separate newline.
+                let framing = if bytes.is_empty()
+                    && !replacement.is_empty()
+                    && body[start..].starts_with(b"--")
+                {
+                    let prefix = &body[..start];
+                    &prefix[strip_eol(prefix).len()..]
+                } else {
+                    &[]
+                };
+                replacement_bytes = total
+                    .checked_add(replacement.len())
+                    .and_then(|n| n.checked_add(framing.len()))
+                    .filter(|&n| n <= MimeLimits::MAX.max_wire_bytes);
+                if replacement_bytes.is_none() {
+                    return;
+                }
+                replacements.push((start, start + bytes.len(), replacement, framing));
             }
-            replacements.push((start, start + bytes.len(), replacement, framing));
-        }
-    })?;
+        },
+    )?;
     let retained = replacements
         .iter()
         .try_fold(body.len(), |len, (start, end, _, _)| {
@@ -266,31 +282,51 @@ pub(super) fn rewrite_with_id(
         .ok_or(WalkError)?;
     let mut output = Vec::new();
     output.try_reserve_exact(size).map_err(|_| WalkError)?;
+    let mut check = Vec::new();
     let mut previous = 0;
     for (start, end, replacement, framing) in replacements {
         if start < previous || end > body.len() {
             return Err(WalkError);
         }
         output.extend_from_slice(&body[previous..start]);
+        if replacement.ends_with(b"\r")
+            || replacement
+                .split(|&b| b == b'\n')
+                .any(|line| line.starts_with(b"--"))
+        {
+            check.push((output.len(), replacement.len()));
+        }
         output.extend(replacement);
         output.extend_from_slice(framing);
         previous = end;
     }
     output.extend_from_slice(&body[previous..]);
+    // A replacement can introduce a valid opening or close at any ancestor.
+    // Each affected range must still be one complete leaf on the wire.
+    if !check.is_empty() {
+        let mut expected = check.into_iter().peekable();
+        walk_parts(content_type, &output, &mut |_, bytes| {
+            let start = bytes.as_ptr() as usize - output.as_ptr() as usize;
+            let _ = expected.next_if_eq(&(start, bytes.len()));
+        })?;
+        if expected.next().is_some() {
+            return Err(WalkError);
+        }
+    }
     Ok(output)
 }
 
 fn walk(
-    boundary: &[u8],
+    multipart: &Multipart,
     body: &[u8],
-    leaf: &mut dyn FnMut(&[u8], &[u8]),
+    leaf: &mut dyn FnMut(&[u8], &[u8], &[u8]),
     depth: usize,
     state: &mut Walk,
 ) -> Res<()> {
     if depth >= MAX_NESTING {
         return Err(WalkError);
     }
-    for seg in split_multipart(body, boundary, &mut state.parts_left)? {
+    for seg in split_multipart(body, &multipart.boundary, &mut state.parts_left)? {
         let (end, sep) = header_split(seg).ok_or(WalkError)?;
         let (headers, part_body) = (&seg[..end], &seg[end + sep..]);
         let fields = checked_fields(headers).map_err(|_| WalkError)?;
@@ -301,7 +337,12 @@ fn walk(
             walk(&inner, part_body, leaf, depth + 1, state)?;
             continue;
         }
-        leaf(headers, strip_eol(part_body));
+        let effective = if content.is_empty() {
+            multipart.default_type
+        } else {
+            content
+        };
+        leaf(headers, strip_eol(part_body), effective);
     }
     Ok(())
 }

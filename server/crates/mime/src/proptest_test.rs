@@ -384,6 +384,56 @@ mod fuzz_regressions {
 
     const MIXED: &[u8] = b"multipart/mixed; boundary=b";
 
+    #[test]
+    fn folded_parameters_preserve_literal_boundary_and_filename_whitespace() {
+        use crate::nested_multipart_depth_guard::{inspect, Policy};
+
+        let header = "cOnTeNt-TyPe: multipart/mixed;\r\n boundary=\"a\r\n  b\"\r\n\r\n";
+        let body = "--a  b\r\nContent-Type: text/plain\r\n\r\ntext\r\n--a  b--";
+        let wire = format!("{header}{body}");
+        assert_eq!(extract_body_text(wire.as_bytes()), b"text");
+        assert!(inspect(wire.as_bytes(), Policy::MAX).is_ok());
+        assert_eq!(
+            rewrite_text_parts(wire.as_bytes(), &mut |_, _| Ok(None)),
+            Ok(wire.as_bytes().to_vec())
+        );
+        let wrong = format!("{header}{}", body.replace("a  b", "a b"));
+        assert!(extract_body_text(wrong.as_bytes()).is_empty());
+        assert!(inspect(wrong.as_bytes(), Policy::MAX).is_err());
+        assert_eq!(
+            rewrite_text_parts(wrong.as_bytes(), &mut |_, _| Ok(None)),
+            Err(RewriteError::Multipart)
+        );
+        let disposition = b"Content-Disposition: attachment\r\n ; filename=\"a\r\n  b.txt\"";
+        assert_eq!(
+            header_value(disposition, "Content-Disposition"),
+            b"attachment ; filename=\"a  b.txt\""
+        );
+    }
+
+    #[test]
+    fn missing_part_type_defaults_follow_the_immediate_parent() {
+        let wire = concat!(
+            "Content-Type: multipart/Digest; boundary=d\r\n\r\n",
+            "--d\r\n\r\nSubject: embedded\r\n\r\noriginal\r\n",
+            "--d\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n",
+            "--m\r\n\r\nplain\r\n--m--\r\n",
+            "--d\r\nContent-Type: text/plain\r\n\r\nexplicit\r\n--d--"
+        );
+        assert_eq!(extract_body_text(wire.as_bytes()), b"plain");
+        let mut visits = Vec::new();
+        let result = rewrite_text_parts(wire.as_bytes(), &mut |_, bytes| {
+            visits.push(bytes.to_vec());
+            Ok(Some(b"edited".to_vec()))
+        });
+        assert_eq!(visits, [b"plain".as_slice(), b"explicit"]);
+        let expected = wire.replace("\r\nplain\r\n", "\r\nedited\r\n");
+        assert_eq!(
+            result,
+            Ok(expected.replace("explicit", "edited").into_bytes())
+        );
+    }
+
     fn assert_rejected_part(body: &[u8]) {
         let mut visits = 0;
         assert_eq!(
@@ -459,6 +509,9 @@ mod fuzz_regressions {
     #[test]
     fn ambiguous_mime_declarations_fail_at_root_and_in_nested_parts() {
         for declaration in [
+            "Content-Type: \t",
+            "Content-Transfer-Encoding: \t",
+            "Content-Transfer-Encoding : base64",
             "Content-Type: text/plain\r\ncontent-type: multipart/mixed; boundary=c",
             "Content-Transfer-Encoding: 7bit\r\ncontent-transfer-encoding: base64",
             "Content-Type: multipart/mixed; boundary=c\r\nContent-Transfer-Encoding: base64",
@@ -480,11 +533,13 @@ mod fuzz_regressions {
 
     #[test]
     fn mixed_line_endings_cannot_hide_a_sibling() {
-        // In an LF message, a CRLF before an LF delimiter still triggers sibling Content-ID rejection,
-        // and a CRLF delimiter line itself is rejected on mismatched EOL.
+        // Neither side of an LF delimiter can switch to CRLF.
         let lf_part = "--b\nContent-ID: <a@example.test>\n\ntext";
         let lf_wire = format!("{lf_part}\r\n{lf_part}\n--b--");
         assert_rejected_part(lf_wire.as_bytes());
+        assert_rejected_part(b"--b\n\ntext\r\n--b--");
+        assert_rejected_part(b"preamble\n--b\r\n\r\ntext\r\n--b--");
+        assert_rejected_part(b"--b--\n--b\n\ntext\n--b--");
         assert_rejected_part(b"--b\nContent-Type: text/plain\n\ntext\n--b\r\nContent-Type: text/plain\r\n\r\ntext\r\n--b--");
         // In a CRLF message, a bare-LF delimiter line stays literal payload text
         // (matches corpus vector mp-lf-boundary-in-crlf-body).
@@ -492,11 +547,34 @@ mod fuzz_regressions {
         let mut leaves = 0;
         let ok = rewrite_parts(MIXED, crlf_wire.as_bytes(), &mut |_, bytes| {
             leaves += 1;
-            assert_eq!(bytes, b"safe\n--b--\r\nstill part\r\n");
+            assert_eq!(bytes, b"safe\n--b--\r\nstill part");
             None
         });
-        assert!(ok.is_ok());
+        assert_eq!(ok, Ok(crlf_wire.as_bytes().to_vec()));
         assert_eq!(leaves, 1);
+    }
+
+    #[test]
+    fn replacements_cannot_split_a_leaf_or_close_an_ancestor() {
+        let wire = b"--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n\
+                     --c\r\n\r\ntext\r\n--c--\r\n--b--";
+        for replacement in [
+            "first\r\n--c\r\n\r\nsecond",
+            "first\r\n--c--",
+            "first\r\n--b--\t",
+        ] {
+            assert_eq!(
+                rewrite_parts(MIXED, wire, &mut |_, _| Some(
+                    replacement.as_bytes().to_vec()
+                )),
+                Err(WalkError)
+            );
+        }
+        let safe = b"inline --b--\r\n--case";
+        let result = rewrite_parts(MIXED, wire, &mut |_, _| Some(safe.to_vec())).unwrap();
+        let mut parts = Vec::new();
+        walk_parts(MIXED, &result, &mut |_, part| parts.push(part.to_vec())).unwrap();
+        assert_eq!(parts, [safe]);
     }
 
     #[test]

@@ -270,8 +270,7 @@ impl Guard {
                     return Err(Error::InvalidHeaders);
                 }
                 if let Some(ref mut value) = current {
-                    append_field(value, b" ")?;
-                    append_field(value, text.trim_ascii())?;
+                    append_field(value, text)?;
                 }
             } else {
                 if self.report.headers >= self.policy.max_headers {

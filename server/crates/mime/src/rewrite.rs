@@ -80,13 +80,11 @@ pub fn rewrite_text_parts(
         };
     let output = if kind.starts_with(b"multipart/") {
         let mut error = None;
-        let data = rewrite_with_id(id, content, body, &mut |headers, bytes| {
+        let data = rewrite_with_id(id, content, body, &mut |headers, bytes, content| {
             if error.is_some() {
                 return None;
             }
-            match media(&header_value(headers, "Content-Type"))
-                .and_then(|kind| leaf(headers, bytes, &kind))
-            {
+            match media(content).and_then(|kind| leaf(headers, bytes, &kind)) {
                 Ok(output) => output,
                 Err(e) => {
                     error = Some(e);

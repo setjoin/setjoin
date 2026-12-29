@@ -114,13 +114,27 @@ pub fn unfold_headers(headers: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let mut unfolded = Vec::with_capacity(headers.len());
+    let mut parameter_field = false;
+    let mut in_parameters = false;
     for line in header_lines(headers) {
         if line.is_empty() {
             break;
         } else if matches!(line.first(), Some(b' ' | b'\t')) {
-            unfolded.push(b' ');
-            unfolded.extend_from_slice(line.trim_ascii());
+            in_parameters |= parameter_field && line.contains(&b';');
+            if in_parameters {
+                // RFC 5322 §2.2.3 removes only the line break. Whitespace
+                // inside a quoted parameter can be part of the boundary.
+                unfolded.extend_from_slice(line);
+            } else {
+                unfolded.push(b' ');
+                unfolded.extend_from_slice(line.trim_ascii());
+            }
         } else {
+            parameter_field = line.split(|&b| b == b':').next().is_some_and(|name| {
+                name.eq_ignore_ascii_case(b"Content-Type")
+                    || name.eq_ignore_ascii_case(b"Content-Disposition")
+            });
+            in_parameters = parameter_field && line.contains(&b';');
             if !unfolded.is_empty() {
                 unfolded.push(b'\n');
             }
@@ -159,16 +173,20 @@ fn content_id(fields: &[u8]) -> Result<Option<&[u8]>, WordError> {
 // A second declaration must not change whether we descend into a container.
 fn entity_content_type(fields: &[u8]) -> Result<&[u8], WordError> {
     let mut types = field_values(fields, "Content-Type");
-    let content = types.next().unwrap_or_default();
+    let content = types.next();
     let mut encodings = field_values(fields, "Content-Transfer-Encoding");
     let encoding = encodings.next();
-    if types.next().is_some() || encodings.next().is_some() {
+    if types.next().is_some()
+        || encodings.next().is_some()
+        || content.is_some_and(<[u8]>::is_empty)
+        || encoding.is_some_and(<[u8]>::is_empty)
+    {
         return Err(WordError::Invalid);
     }
+    let content = content.unwrap_or_default();
     if is_multipart(content)
-        && encoding.is_some_and(|value| {
-            value.is_empty() || TransferEncoding::parse(value) != Ok(TransferEncoding::Identity)
-        })
+        && encoding
+            .is_some_and(|value| TransferEncoding::parse(value) != Ok(TransferEncoding::Identity))
     {
         return Err(WordError::Invalid);
     }
@@ -379,7 +397,9 @@ fn body(msg: &[u8], wanted: &[u8]) -> Vec<u8> {
     };
     let headers = &msg[..end];
     let body = &msg[end + sep..];
-    let fields = unfold_headers(headers);
+    let Ok(fields) = checked_fields(headers) else {
+        return Vec::new();
+    };
     let Ok(id) = content_id(&fields) else {
         return Vec::new();
     };
@@ -394,18 +414,13 @@ fn body(msg: &[u8], wanted: &[u8]) -> Vec<u8> {
         }
         return body_part(headers, body, content);
     }
-    // Enforce physical-line validation on multipart outer headers before walk.
-    if checked_fields(headers).is_err() {
-        return Vec::new();
-    }
     let mut found = Vec::new();
-    let walked = walk::walk_with_id(id, content, body, &mut |headers, part| {
+    let walked = walk::walk_with_id(id, content, body, &mut |headers, part, content| {
         if !found.is_empty() {
             return;
         }
-        let content = header_value(headers, "Content-Type");
-        if parse_media_type(&content).is_ok_and(|(kind, _)| kind == wanted) {
-            found = body_part(headers, part, &content);
+        if parse_media_type(content).is_ok_and(|(kind, _)| kind == wanted) {
+            found = body_part(headers, part, content);
         }
     });
     if walked.is_err() {
