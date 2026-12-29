@@ -170,6 +170,51 @@ describe('J03 rolling audit adjudication', () => {
 		expect(shifted.rows[0].issues).toEqual(['stale-review']);
 	});
 
+	it('holds a public change repeated as both version and service-change', () => {
+		function audit(rows: readonly RollingCandidate[]) {
+			const result = adjudicateRollingAudit(rows, period);
+			expect(result).toMatchObject({
+				scopeFrozen: true, newRequirements: 0, enabled: false, comparison: 'not-run'
+			});
+			return result;
+		}
+
+		function expectTwoProposals(result: ReturnType<typeof audit>) {
+			expect(result.counts).toEqual({ pending: 66, propose: 2, observe: 0, exclude: 0, duplicate: 0 });
+			expect(result.rows.filter((row) => row.verdict === 'propose').map((row) => row.slot)).toEqual([1, 68]);
+		}
+
+		const first = reviewed(candidate(1), 'propose');
+		const last = candidate(68, { kind: 'service-change' });
+		const roster = [
+			first, ...Array.from({ length: 66 }, (_, i) => candidate(i + 2)), reviewed(last, 'propose')
+		];
+		const inputSnapshot = structuredClone(roster);
+		const baseline = audit(roster);
+		const outputSnapshot = structuredClone(baseline);
+		expectTwoProposals(baseline);
+
+		// Review each replacement in isolation so a stale receipt cannot explain a hold.
+		const repeat = { ...last, changeId: first.changeId, sourceRef: first.sourceRef };
+		const replaceLast = (row: RollingCandidate) => [...roster.slice(0, -1), reviewed(row, 'propose')];
+		const mixed = replaceLast(repeat);
+		const sameKind = replaceLast({ ...repeat, kind: 'version' });
+		for (const rows of [mixed, [...mixed].reverse(), sameKind]) {
+			const result = audit(rows);
+			for (const slot of [1, 68]) {
+				expect(result.rows[slot - 1]).toMatchObject({
+					slot, issues: ['unresolved-duplicate'], verdict: 'pending', target: null, allowed: []
+				});
+			}
+			expect(result.counts).toEqual({ pending: 68, propose: 0, observe: 0, exclude: 0, duplicate: 0 });
+		}
+
+		expectTwoProposals(audit(replaceLast({ ...repeat, toVersion: '1.2' })));
+		expect(roster).toStrictEqual(inputSnapshot);
+		expect(baseline).toStrictEqual(outputSnapshot);
+		expect(audit(roster)).toStrictEqual(outputSnapshot);
+	});
+
 	it('counts a checked duplicate once and refuses ambiguous, circular or unrelated links', () => {
 		const first = reviewed(candidate(1), 'propose');
 		const repeat = candidate(2, { product: ' MAIL ', changeId: 'change-1', round: 5 });
