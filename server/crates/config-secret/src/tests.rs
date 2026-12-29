@@ -208,6 +208,36 @@ fn keyring_from_lookup_validates_startup_configuration() {
 }
 
 #[test]
+fn non_unicode_settings_never_select_defaults_or_expose_input() {
+    for invalid in [
+        "CRYPTO_ALGORITHM_PROFILE",
+        "IDENTITY_CONFIG_SECRET_KEY_VERSION",
+        "IDENTITY_CONFIG_SECRET_KEY",
+        "DB_ENCRYPTION_KEY",
+        "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
+    ] {
+        let error = load_keyring("dep", |name| match name {
+            _ if name == invalid => Err(VarError::NotUnicode("input-marker".into())),
+            "DB_ENCRYPTION_KEY" => Ok(KEY.to_owned()),
+            _ => Err(VarError::NotPresent),
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ConfigSecretError::Keyring(format!("{invalid} must be valid Unicode"))
+        );
+    }
+    // A valid dedicated key does not consult the fallback.
+    let keys = load_keyring("dep", |name| match name {
+        "IDENTITY_CONFIG_SECRET_KEY" => Ok(KEY.to_owned()),
+        "DB_ENCRYPTION_KEY" => Err(VarError::NotUnicode("unused".into())),
+        _ => Err(VarError::NotPresent),
+    })
+    .unwrap();
+    ConfigSecretCodec::new(keys).unwrap();
+}
+
+#[test]
 fn duplicate_retiring_version_spellings_are_refused() {
     assert!(
         parse_retiring_keys(r#"{"1":"aaaaaaaaaaaaaaaaaaaa","01":"bbbbbbbbbbbbbbbbbbbb"}"#).is_err()
@@ -228,6 +258,34 @@ fn public_column_wrappers_round_trip_and_reject_wrong_master() {
             sealed,
             crate::seal_column(b"hook-secret", b"master-a", profile).unwrap()
         );
+    }
+}
+
+#[test]
+fn gcm_payload_limit_excludes_the_tag_and_cannot_wrap() {
+    let maximum = 68_719_476_704u64;
+    for length in [0, maximum - 1, maximum] {
+        assert_eq!(envelope::check_gcm_size(length), Ok(()));
+    }
+    for length in [maximum + 1, u64::MAX] {
+        assert_eq!(
+            envelope::check_gcm_size(length),
+            Err(EnvelopeError("envelope: GCM payload too large".into()))
+        );
+    }
+}
+
+#[test]
+fn column_wrappers_reject_missing_master_before_encryption_or_authentication() {
+    let missing = EnvelopeError("cryptokey: missing master key".into());
+    for profile in [
+        CryptoProfile::Standard,
+        CryptoProfile::Hybrid,
+        CryptoProfile::Smx,
+    ] {
+        assert_eq!(seal_column(b"x", b"", profile), Err(missing.clone()));
+        let frame = seal_column(b"x", KEY.as_bytes(), profile).unwrap();
+        assert_eq!(open_column(&frame, b""), Err(missing.clone()));
     }
 }
 
@@ -449,6 +507,27 @@ fn codec_checks_key_sizes_version_and_deployment_boundaries() {
     assert!(ConfigSecretCodec::new(k).is_err());
 }
 #[test]
+fn authenticated_plaintext_requires_unique_json_fields() {
+    let codec = ConfigSecretCodec::new(ring()).unwrap();
+    let key = "tls_key";
+    for plain in [
+        r#"{"value":1,"value":2}"#,
+        r#"[{"value":1,"\u0076alue":2}]"#,
+    ] {
+        let stored = codec.encrypt(key, plain.as_bytes()).unwrap();
+        assert_eq!(
+            codec.decrypt(key, &stored),
+            Err(ConfigSecretError::InvalidPlaintext {
+                config_key: key.into(),
+            })
+        );
+    }
+    let plain = br#"[{"value":1},{"value":2}]"#;
+    let stored = codec.encrypt(key, plain).unwrap();
+    assert_eq!(codec.decrypt(key, &stored).unwrap(), plain);
+}
+
+#[test]
 fn stored_value_shape_and_version_are_checked_before_use() {
     let c = ConfigSecretCodec::new(ring()).unwrap();
     let key = "assist.api_key";
@@ -571,6 +650,17 @@ fn check_decrypt_header_error(change: impl Fn(&mut [u8]), expected: &str) {
         }
         check_original();
     }
+}
+
+#[test]
+fn decrypt_rejects_aes_128_header_before_authentication() {
+    check_decrypt_header_error(
+        |header| {
+            header[4] = 0;
+            header[5..9].copy_from_slice(&16u32.to_be_bytes());
+        },
+        "envelope: cipher init failed: crypto/aes: invalid key size 16",
+    );
 }
 
 #[test]

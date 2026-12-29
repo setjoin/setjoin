@@ -25,6 +25,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as RAW_URL, Engine};
 use serde_json::Value;
 use setjoin_contracts::json::{parse_json, Object};
 use std::collections::BTreeMap;
+use std::env::VarError;
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -207,13 +208,25 @@ pub fn keyring_from_lookup(
     deployment_id: &str,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<ConfigSecretKeyring, ConfigSecretError> {
-    let profile = match get("CRYPTO_ALGORITHM_PROFILE").as_deref() {
+    load_keyring(deployment_id, |name| get(name).ok_or(VarError::NotPresent))
+}
+
+fn load_keyring(
+    deployment_id: &str,
+    lookup: impl Fn(&str) -> Result<String, VarError>,
+) -> Result<ConfigSecretKeyring, ConfigSecretError> {
+    let get = |name: &str| match lookup(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => keyring_err(format!("{name} must be valid Unicode")),
+    };
+    let profile = match get("CRYPTO_ALGORITHM_PROFILE")?.as_deref() {
         None | Some("") | Some("standard") => CryptoProfile::Standard,
         Some("smx") => CryptoProfile::Smx,
         Some("hybrid") => CryptoProfile::Hybrid,
         Some(_) => return keyring_err("CRYPTO_ALGORITHM_PROFILE must be standard, smx, or hybrid"),
     };
-    let version = match get("IDENTITY_CONFIG_SECRET_KEY_VERSION") {
+    let version = match get("IDENTITY_CONFIG_SECRET_KEY_VERSION")? {
         None => Some(1),
         Some(raw) => {
             let digits = raw.strip_prefix('+').unwrap_or(&raw);
@@ -226,12 +239,12 @@ pub fn keyring_from_lookup(
     let Some(version) = version.filter(|v| *v != 0) else {
         return keyring_err("identity connector secret key version must be positive");
     };
-    let mut active = get("IDENTITY_CONFIG_SECRET_KEY").unwrap_or_default();
+    let mut active = get("IDENTITY_CONFIG_SECRET_KEY")?.unwrap_or_default();
     if active.is_empty() {
-        active = get("DB_ENCRYPTION_KEY").unwrap_or_default();
+        active = get("DB_ENCRYPTION_KEY")?.unwrap_or_default();
     }
     let retiring =
-        parse_retiring_keys(&get("IDENTITY_CONFIG_SECRET_RETIRING_KEYS").unwrap_or_default())
+        parse_retiring_keys(&get("IDENTITY_CONFIG_SECRET_RETIRING_KEYS")?.unwrap_or_default())
             .map_err(|e| {
                 ConfigSecretError::Keyring(format!(
                     "parse identity connector retiring keyring: {e}"
@@ -248,7 +261,7 @@ pub fn keyring_from_lookup(
 
 /// [`keyring_from_lookup`] over the process environment.
 pub fn keyring_from_env(deployment_id: &str) -> Result<ConfigSecretKeyring, ConfigSecretError> {
-    keyring_from_lookup(deployment_id, |name| std::env::var(name).ok())
+    load_keyring(deployment_id, |name| std::env::var(name))
 }
 
 /// Seal an EK01 column value without associated data. The caller stores its key version.
@@ -421,7 +434,7 @@ impl ConfigSecretCodec {
                 config_key: owned(),
                 cause,
             })?;
-        if serde_json::from_slice::<Value>(&plaintext).is_err() {
+        if parse_json::<Value>(&plaintext).is_err() {
             return Err(ConfigSecretError::InvalidPlaintext {
                 config_key: owned(),
             });
