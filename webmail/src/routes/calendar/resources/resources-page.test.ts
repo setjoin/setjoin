@@ -42,6 +42,13 @@ function reply(list: unknown[], accountId = '42'): JmapResponse {
 	return { methodResponses: [['CalendarEvent/resourceList', { accountId, list }, '0']] };
 }
 
+function withInheritedEntry(values: readonly unknown[], index: number): unknown[] {
+	const sparse = values.slice();
+	Reflect.deleteProperty(sparse, index);
+	Object.setPrototypeOf(sparse, values);
+	return sparse;
+}
+
 beforeEach(() => {
 	mocks.user.set({ userId: 1, accountType: 'member' });
 	mocks.authenticated.set(true);
@@ -142,6 +149,13 @@ describe('/calendar/resources', () => {
 		const region = await screen.findByRole('region', { name: 'غرفة A' });
 		expect(region).toHaveAttribute('aria-label', 'غرفة A');
 		expect(within(region).getByRole('heading').textContent).toBe('غرفة A');
+	});
+
+	it('preserves paired surrogates in a resource name', async () => {
+		const name = 'Room \u{20000}';
+		mocks.jmapCall.mockResolvedValueOnce(reply([{ ...room, name }]));
+		render(ResourcesPage);
+		expect(await screen.findByRole('region', { name })).toBeVisible();
 	});
 
 	it('waits for discovery and removes the directory immediately on revocation', async () => {
@@ -301,6 +315,10 @@ describe('/calendar/resources', () => {
 	it.each([
 		reply([room], '99'), reply([room, room]), reply([room, null]),
 		reply(Object.assign([room], { length: 2 })),
+		reply(withInheritedEntry([device, room], 1)),
+		reply([device, { ...room, name: 'Room \ud800' }]),
+		reply([device, { ...room, name: '\udc00' }]),
+		reply([device, { ...room, name: '\ud840\u202e\udc00' }]),
 		reply([{ ...room, name: ' \u2066 \u2069 ' }]),
 		reply([device, { ...room, name: '\u200b \u200d' }]),
 		reply([device, { ...room, name: '\ufff9\ufffa\ufffb' }]),
@@ -318,6 +336,10 @@ describe('/calendar/resources', () => {
 
 	it.each([
 		['array-like object', { 0: reply([room]).methodResponses[0], length: 1 }],
+		['inherited invocation', withInheritedEntry(reply([room]).methodResponses, 0)],
+		['inherited method', [withInheritedEntry(reply([room]).methodResponses[0], 0)]],
+		['inherited result', [withInheritedEntry(reply([room]).methodResponses[0], 1)]],
+		['inherited call ID', [withInheritedEntry(reply([room]).methodResponses[0], 2)]],
 		['inherited account ID', [['CalendarEvent/resourceList', Object.assign(Object.create({ accountId: '42' }), { list: [room] }), '0']]],
 		['inherited list', [['CalendarEvent/resourceList', Object.assign(Object.create({ list: [room] }), { accountId: '42' }), '0']]],
 		['array result', [['CalendarEvent/resourceList', Object.assign([], { accountId: '42', list: [room] }), '0']]],
