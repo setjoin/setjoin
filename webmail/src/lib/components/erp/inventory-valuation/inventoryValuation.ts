@@ -87,7 +87,8 @@ export function checkPostingBalance(entries: readonly JournalEntry[]) {
 				if (account === 'inventory') inventoryMinor -= amountMinor;
 			}
 		}
-		if (!hasDebit || !hasCredit || debits !== credits || inventoryMinor < 0n) balanced = false;
+		if (!hasDebit || !hasCredit) return invalid;
+		if (debits !== credits || inventoryMinor < 0n) balanced = false;
 		debitMinor += debits;
 		creditMinor += credits;
 	}
