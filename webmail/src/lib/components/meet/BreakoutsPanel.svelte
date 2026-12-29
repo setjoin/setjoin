@@ -25,6 +25,7 @@
 	// identities other than the caller can be converted to user IDs. That
 	// closes design D3's promise: the only reachable server answer for an
 	// offered row is success or a genuine 422.
+	import { onDestroy } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type Breakout } from '$lib/meet/api';
@@ -79,12 +80,19 @@
 	});
 	let prevKey = '';
 	let roomGeneration = 0;
+	let opening = $state(false);
+	let closing = $state(false);
+	const assigning = new SvelteSet<string>();
 	$effect.pre(() => {
 		const key = JSON.stringify([meetingId, rows.map((room) => room.breakoutId).sort()]);
 		if (key === prevKey) return;
 		prevKey = key;
 		roomGeneration++;
+		opening = false;
+		closing = false;
+		assigning.clear();
 	});
+	onDestroy(() => { roomGeneration++; });
 
 	let localAssignments = $state<Record<string, number | null>>({});
 	$effect(() => {
@@ -97,7 +105,6 @@
 		return Number.isSafeInteger(id) ? id : null;
 	}
 
-	const assigning = new SvelteSet<string>();
 	let assignable = $derived(participants.filter((p) => p.identity !== selfIdentity && memberId(p.identity) !== null));
 
 	function roomLabel(b: Breakout): string {
@@ -115,8 +122,6 @@
 	// reducer already accepts `p_titles` for exactly that.
 	let countStr = $state('2');
 	let autoAssign = $state(false);
-	let opening = $state(false);
-	let closing = $state(false);
 
 	async function open(): Promise<void> {
 		const generation = roomGeneration;
@@ -125,9 +130,9 @@
 			const res = await meetApi.openBreakouts(meetingId, Number(countStr), undefined, autoAssign);
 			if (generation === roomGeneration) rows = res.breakouts;
 		} catch {
-			showToast(t('meet.breakouts.openFailed'));
+			if (generation === roomGeneration) showToast(t('meet.breakouts.openFailed'));
 		} finally {
-			opening = false;
+			if (generation === roomGeneration) opening = false;
 		}
 	}
 
@@ -140,9 +145,9 @@
 			rows = [];
 			localAssignments = {};
 		} catch {
-			showToast(t('meet.breakouts.closeFailed'));
+			if (generation === roomGeneration) showToast(t('meet.breakouts.closeFailed'));
 		} finally {
-			closing = false;
+			if (generation === roomGeneration) closing = false;
 		}
 	}
 
@@ -160,6 +165,7 @@
 		const targetUserId = memberId(identity);
 		if (targetUserId === null || identity === selfIdentity || assigning.has(identity)) return;
 		if (breakoutId !== null && !rows.some((room) => room.breakoutId === breakoutId)) return;
+		const generation = roomGeneration;
 		const source = assignments;
 		const previous = localAssignments[identity] ?? null;
 		assigning.add(identity);
@@ -167,6 +173,7 @@
 		try {
 			await meetApi.assignBreakout(meetingId, targetUserId, breakoutId);
 		} catch (err) {
+			if (generation !== roomGeneration) return;
 			const status = err instanceof MeetError ? err.status : 0;
 			if (status >= 500) {
 				showToast(t('meet.breakouts.assignFailed'));
@@ -178,7 +185,7 @@
 				showToast(t('meet.breakouts.assignRejected'));
 			}
 		} finally {
-			assigning.delete(identity);
+			if (generation === roomGeneration) assigning.delete(identity);
 		}
 	}
 

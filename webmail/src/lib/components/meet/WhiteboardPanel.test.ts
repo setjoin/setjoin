@@ -143,6 +143,33 @@ describe('WhiteboardPanel — export to chat (A2 rail)', () => {
 		expect(chatStore.send).not.toHaveBeenCalled();
 	});
 
+	it('allows a regranted export while the retired upload is pending and keeps the new upload locked', async () => {
+		chatStore.activeChannelId = 42;
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		chatStore.addAttachments = vi.fn().mockReturnValueOnce([old.promise]).mockReturnValue([current.promise]);
+		const { rerender } = render(WhiteboardPanel, {
+			room: fakeRoom(), theme: 'light', chatChannelId: 42, onClose: vi.fn(),
+		});
+		await waitFor(() => expect(mountWhiteboardMock).toHaveBeenCalledOnce());
+		const opts = mountWhiteboardMock.mock.calls[0][1] as MountWhiteboardOptions;
+		const blob = new Blob(['png'], { type: 'image/png' });
+		opts.onExport?.(blob);
+		expect(chatStore.addAttachments).toHaveBeenCalledOnce();
+		await rerender({ chatChannelId: null });
+		await rerender({ chatChannelId: 42 });
+		opts.onExport?.(blob);
+		expect(chatStore.addAttachments).toHaveBeenCalledTimes(2);
+		old.resolve();
+		await old.promise;
+		await Promise.resolve();
+		expect(chatStore.send).not.toHaveBeenCalled();
+		opts.onExport?.(blob);
+		expect(chatStore.addAttachments).toHaveBeenCalledTimes(2);
+		current.resolve();
+		await waitFor(() => expect(chatStore.send).toHaveBeenCalledExactlyOnceWith('', null));
+	});
+
 	it.each(['rejected', 'missing'])('does not send after a %s upload and allows retry', async (failure) => {
 		chatStore.activeChannelId = 42;
 		chatStore.addAttachments = vi.fn()

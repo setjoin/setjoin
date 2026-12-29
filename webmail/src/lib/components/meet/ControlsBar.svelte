@@ -443,7 +443,7 @@
 					label={captionsOn ? t('meet.captions.off') : t('meet.captions.on')}
 					active={captionsOn}
 					aria-pressed={captionsOn}
-					disabled={captionsStartBusy}
+					disabled={!captionsOn && captionsStartBusy}
 					onclick={() => void toggleCaptions()}
 				>
 					<Icon name={captionsOn ? 'CaptionsOff' : 'Captions'} size={18} />

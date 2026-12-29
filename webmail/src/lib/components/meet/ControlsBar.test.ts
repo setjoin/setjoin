@@ -442,6 +442,25 @@ describe('ControlsBar — captions (Meet B3 Task 15)', () => {
 		expect(onStopCaptions).toHaveBeenCalled();
 	});
 
+	it('allows Stop when live captions turn on before Start resolves', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onStartCaptions = vi.fn(() => pending.promise);
+		const onStopCaptions = vi.fn();
+		const { rerender } = render(ControlsBar, {
+			...baseProps, selfRole: 'host', captionsEnabled: true, captionsConfigured: true,
+			captionsOn: false, onStartCaptions, onStopCaptions,
+		});
+		await fireEvent.click(screen.getByLabelText('Turn on live captions'));
+		expect(onStartCaptions).toHaveBeenCalledOnce();
+		await rerender({ captionsOn: true });
+		const stop = screen.getByLabelText('Turn off live captions');
+		expect(stop).toBeEnabled();
+		await fireEvent.click(stop);
+		expect(onStopCaptions).toHaveBeenCalledOnce();
+		pending.resolve();
+		await pending.promise;
+	});
+
 	it('disables the button while the start call is in flight — never a second START from a double-click', async () => {
 		let resolveStart: () => void = () => {};
 		const onStartCaptions = vi.fn(() => new Promise<void>((resolve) => (resolveStart = resolve)));
