@@ -53,6 +53,14 @@ pub struct Live<'a> {
     pub policy: Option<Policy<'a>>,
 }
 
+impl<'a> Live<'a> {
+    fn validated_policy(self) -> Result<Policy<'a>, Denial> {
+        let policy = self.policy.ok_or(Denial::InvalidPolicy)?;
+        policy.validate(self.binding.tenant_id)?;
+        Ok(policy)
+    }
+}
+
 /// Resolve the external tenant from the verified address independently of
 /// request claims. Compute SHA-256 server-side over the issued or presented
 /// credential. Never accept a client-supplied digest in lieu of a token.
@@ -362,13 +370,13 @@ impl GuestCrossTenantInviteGuard {
         Err(reason)
     }
 
-    fn check<'a>(
+    fn check(
         &mut self,
         ledger: &TenantInvites,
-        live: Live<'a>,
+        live: Live<'_>,
         partner: i64,
         now: i64,
-    ) -> Result<Policy<'a>, Denial> {
+    ) -> Result<(), Denial> {
         self.observe(live.binding, live.state)?;
         if ledger.tenant_id != self.binding.tenant_id
             || partner <= 0
@@ -379,9 +387,7 @@ impl GuestCrossTenantInviteGuard {
         if !(0..=MAX_UTC_SECS).contains(&now) || now < ledger.last_now {
             return Err(Denial::InvalidTime);
         }
-        let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
-        policy.validate(self.binding.tenant_id)?;
-        Ok(policy)
+        Ok(())
     }
 
     /// Issue once with a fresh, never reused server credential. Returns the
@@ -420,7 +426,8 @@ impl GuestCrossTenantInviteGuard {
         now: i64,
         authorize: impl FnOnce(Binding) -> Result<(), Denial>,
     ) -> Result<i64, Denial> {
-        let policy = self.check(ledger, live, request.invitee.tenant_id, now)?;
+        self.check(ledger, live, request.invitee.tenant_id, now)?;
+        let policy = live.validated_policy()?;
         let ttl_secs = request.ttl_secs;
         if !(1..=policy.max_ttl_secs).contains(&ttl_secs) {
             return Err(Denial::InvalidTtl);
@@ -476,9 +483,13 @@ impl GuestCrossTenantInviteGuard {
         invitee: Invitee<'_>,
         now: i64,
     ) -> Result<(), Denial> {
-        let policy = self.check(ledger, live, invitee.tenant_id, now)?;
-        let (recipient, domain) = invitee.pin()?;
-        let permitted = policy.check_domain(domain);
+        self.check(ledger, live, invitee.tenant_id, now)?;
+        let policy = live.validated_policy();
+        let (recipient, domain) = match invitee.pin() {
+            Ok(pin) => pin,
+            Err(reason) => return policy.and(Err(reason)),
+        };
+        let permitted = policy.and_then(|p| p.check_domain(domain));
         let mut matched = None;
         for entry in &mut ledger.entries {
             let matches = (entry.recipient.token == recipient.token)
@@ -494,7 +505,8 @@ impl GuestCrossTenantInviteGuard {
             permitted?;
             return Err(Forbidden);
         };
-        let expired = now >= entry.expires_at || entry.ttl_secs > policy.max_ttl_secs;
+        let expired =
+            now >= entry.expires_at || policy.is_ok_and(|p| entry.ttl_secs > p.max_ttl_secs);
         entry.spent = expired || permitted.is_ok();
         permitted?;
         ledger.advance(now);
@@ -1140,6 +1152,36 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    #[test]
+    fn missing_policy_at_expiry_retires_only_the_matching_pin_without_moving_time() {
+        let current = live(1, 2);
+        let mut g = guard(current);
+        let mut ledger = ledger();
+        for key in [1, 2] {
+            assert_eq!(
+                g.issue_with(&mut ledger, current, request(key), 0, allowed),
+                Ok(60)
+            );
+        }
+        let unavailable = Live {
+            policy: None,
+            ..current
+        };
+        assert_eq!(
+            g.redeem(&mut ledger, unavailable, REQUEST.invitee, 60),
+            Err(Denial::InvalidPolicy)
+        );
+        assert_eq!(ledger.last_now, 0);
+        assert_eq!(
+            g.redeem(&mut ledger, current, REQUEST.invitee, 59),
+            Err(Forbidden)
+        );
+        assert_eq!(
+            g.redeem(&mut ledger, current, request(2).invitee, 59),
+            Ok(())
+        );
     }
 
     #[test]
