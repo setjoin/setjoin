@@ -97,9 +97,14 @@ describe('migration settings workflows', () => {
 		});
 		await mount();
 		await fireEvent.click(screen.getByRole('button', { name: 'Exchange EWS' }));
-		await fireEvent.input(await screen.findByLabelText('Server URL'), { target: { value: 'https://ews.test/EWS' } });
+		const endpoint = await screen.findByLabelText('Server URL');
 		await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'ACME\\alice' } });
 		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'secret' } });
+		for (const value of ['bad url', 'https://', 'ftp://ews.test/EWS']) {
+			await fireEvent.input(endpoint, { target: { value } });
+			expect(screen.getByRole('button', { name: 'Next: Upload data' })).toBeDisabled();
+		}
+		await fireEvent.input(endpoint, { target: { value: 'https://ews.test/EWS' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Next: Upload data' }));
 		expect(screen.queryByLabelText('Calendar file (.ics)')).toBeNull();
 		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));

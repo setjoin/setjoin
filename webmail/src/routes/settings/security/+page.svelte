@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
+	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { formatDate, locale, localeCode, t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
@@ -391,18 +392,20 @@
 	let pendingDeleteContact = $state<ContactCert | null>(null);
 
 	function isExpiredContact(c: ContactCert): boolean {
-		return new Date(c.notAfter) < new Date();
+		return new SvelteDate(c.notAfter) < new SvelteDate();
 	}
 
 	function isExpiringSoonContact(c: ContactCert): boolean {
-		const d = new Date(c.notAfter);
-		const now = new Date();
+		const d = new SvelteDate(c.notAfter);
+		const now = new SvelteDate();
 		return d > now && d.getTime() - now.getTime() < 30 * 86400 * 1000;
 	}
 
 	function loadContactCerts() {
 		return readSection('contacts', signal => contactCertsRes.load({ signal }), data => {
-			if (!Array.isArray(data.certs)) return false;
+			if (!Array.isArray(data.certs) ||
+				!data.certs.every(cert => Number.isSafeInteger(cert?.id) && cert.id > 0) ||
+				new SvelteSet(data.certs.map(cert => cert.id)).size !== data.certs.length) return false;
 			contactCerts = data.certs;
 			return true;
 		});
@@ -459,7 +462,7 @@
 	}
 
 	function isExpired(expiresAt: string): boolean {
-		return new Date(expiresAt) < new Date();
+		return new SvelteDate(expiresAt) < new SvelteDate();
 	}
 
 	// ── Task 12 async actions ──
@@ -472,7 +475,7 @@
 		if (failedOnly) params.set('outcome', 'failed');
 		return readSection('history', signal =>
 			signinsRes.load({ url: '/api/user/login-history?' + params, signal }), data => {
-			if (!validHistory(data)) return false;
+			if (!validHistory(data) || (data.items.length === 0 && data.total > offset)) return false;
 			const mapped = data.items.map(e => ({
 				id: e.id,
 				success: e.success,
@@ -602,7 +605,9 @@
 
 	function loadSmimeCerts() {
 		return readSection('smime', signal => smimeRes.load({ signal }), data => {
-			if (!Array.isArray(data.certs)) return false;
+			if (!Array.isArray(data.certs) ||
+				!data.certs.every(cert => typeof cert?.id === 'string' && cert.id.trim()) ||
+				new SvelteSet(data.certs.map(cert => cert.id)).size !== data.certs.length) return false;
 			smimeCerts = data.certs;
 			return true;
 		});
@@ -738,7 +743,7 @@
 	}
 
 	async function handleRegenerateRecovery() {
-		if (!admitted || recoveryBusy || reauthOpen || !reauthMethods.length) return;
+		if (!admitted || recoveryBusy || reauthOpen || totpRemoveOpen || !reauthMethods.length) return;
 		const gen = mfaGeneration;
 		recoveryBusy = true;
 		recoveryError = '';
@@ -772,7 +777,7 @@
 	}
 
 	function handleRemoveTOTP() {
-		if (!admitted || totpEnabled !== true || totpLoading || totpRemoveOpen) return;
+		if (!admitted || totpEnabled !== true || totpLoading || totpRemoveOpen || recoveryBusy || reauthOpen) return;
 		clearRemoval();
 		totpRemoveOpen = true;
 	}
@@ -791,6 +796,8 @@
 			await removeTOTP(stepUp.stepUpToken);
 			if (gen !== mfaGeneration) return;
 			totpEnabled = false;
+			recoveryCodes = [];
+			recoveryError = '';
 			clearRemoval();
 			showToast(t('settings.authenticator.disabled'));
 		} catch {
@@ -1188,7 +1195,7 @@
 						<Button variant="secondary" size="sm" onclick={handleSetupTOTP}
 							disabled={totpLoading || reauthOpen || totpRemoveOpen}>{t('security.authenticator.replace')}</Button>
 						<Button variant="secondary" size="sm" onclick={handleRemoveTOTP}
-							disabled={totpLoading || reauthOpen || totpRemoveOpen}>{t('security.authenticator.remove')}</Button>
+							disabled={totpLoading || reauthOpen || totpRemoveOpen || recoveryBusy}>{t('security.authenticator.remove')}</Button>
 						</div>
 						{#if totpRemoveOpen}
 							<div class="sj-totp-remove-form" data-testid="totp-remove-form">
@@ -1248,7 +1255,7 @@
 							size="sm"
 							data-testid="recovery-regenerate"
 							onclick={handleRegenerateRecovery}
-						disabled={recoveryBusy || reauthOpen || !reauthMethods.length}
+							disabled={recoveryBusy || reauthOpen || totpRemoveOpen || !reauthMethods.length}
 						>
 							{recoveryBusy ? t('security.recovery.regenerating') : t('security.recovery.regenerate')}
 						</Button>

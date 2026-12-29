@@ -63,6 +63,7 @@
 		}
 	} satisfies Record<Locale, typeof en>;
 	const text = $derived(copy[$locale]);
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const allowed = $derived($authenticated && !$authInitializing && !$impersonating && $sessionResolved
 		&& $user?.accountType === 'member' && !$isGuestSession
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
@@ -140,9 +141,9 @@
 
 <div class="mobile-devices" lang={$locale}>
 	<h1>{text.title}</h1>
-	<p role="status" aria-atomic="true">{#if !$sessionResolved}{t('common.loading')}{/if}</p>
-	<p role="alert" aria-atomic="true">{#if $sessionResolved && !active}{text.denied}{/if}</p>
-	{#if !$sessionResolved}
+	<p role="status" aria-atomic="true">{#if checking}{t('common.loading')}{/if}</p>
+	<p role="alert" aria-atomic="true">{#if !checking && !active}{text.denied}{/if}</p>
+	{#if checking}
 		<div aria-hidden="true">
 			<ListSkeleton rows={3} label={t('common.loading')} />
 		</div>

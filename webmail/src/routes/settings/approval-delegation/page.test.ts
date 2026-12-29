@@ -451,6 +451,7 @@ describe('/settings/approval-delegation', () => {
 	it.each([
 		{ label: 'empty object', data: {} },
 		{ label: 'wrongly typed fields', data: { enabled: true, delegate_user_id: '42' } },
+		{ label: 'out-of-range delegate ID', data: { ...delegationWithAlice(), delegate_user_id: Number.MAX_SAFE_INTEGER + 1 } },
 	])('blocks the form after a malformed $label load response and recovers through retry', async ({ data }) => {
 		let gets = 0;
 		const puts: unknown[] = [];
@@ -558,7 +559,7 @@ describe('/settings/approval-delegation', () => {
 		expect(searchMock).toHaveBeenCalledTimes(2);
 	});
 
-	it.each(['0', '-1', 'abc', '1.5', '01'])(
+	it.each(['0', '-1', 'abc', '1.5', '01', '9007199254740993'])(
 		'treats directory member id %s as a malformed search response',
 		async (id) => {
 			searchMock

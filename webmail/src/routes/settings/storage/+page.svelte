@@ -73,12 +73,12 @@
 		loadError = '';
 		try {
 			const result = await Promise.all([
-				getOfflineSizeEstimate(),
-				editor.load(),
+				offlineAvailable ? getOfflineSizeEstimate() : undefined,
+				offlineAvailable ? editor.load() : undefined,
 				getMailboxQuota()
 			]);
 			if (editor !== pref) return;
-			estimate = result[0];
+			if (result[0]) estimate = result[0];
 			const quota = result[2];
 			cloudUsed = quota.usedBytes;
 			cloudQuota = quota.quotaBytes;
@@ -108,6 +108,17 @@
 		return () => { active = false; };
 	});
 
+	// A confirmation and its bridge results belong to one login and permission interval.
+	let actionRevision = 0;
+	$effect(() => {
+		void pref;
+		void inert;
+		confirmClear = false;
+		clearing = syncing = false;
+		actionError = '';
+		return () => { actionRevision++; };
+	});
+
 	function onSlide(index: number) {
 		if (inert || syncing) return;
 		void pref.choose(OFFLINE_WINDOWS[index]);
@@ -118,14 +129,20 @@
 	}
 
 	async function onConfirmClear() {
+		if (!confirmClear || inert || loading || clearing || syncing || !cacheUsed) return;
+		const revision = actionRevision;
 		clearing = true;
 		actionError = '';
 		try {
 			await clearOfflineCache();
-			cacheUsed = await getCacheSizeBytes(); // → 0 B; returns card to FIRST-RUN
+			if (revision !== actionRevision) return;
+			const size = await getCacheSizeBytes();
+			if (revision !== actionRevision) return;
+			cacheUsed = size;
 			showToast(t('settings.storage.cache_cleared'));
 			confirmClear = false;
 		} catch (e) {
+			if (revision !== actionRevision) return;
 			actionError = parseError(e).message; // dialog stays open, Confirm re-enabled
 			logger.error('settings/storage: clear cache failed', e);
 		}
@@ -133,13 +150,19 @@
 	}
 
 	async function onSyncNow() {
+		if (inert || loading || syncing || clearing || pref.pending) return;
+		const revision = actionRevision;
 		syncing = true;
 		actionError = '';
 		try {
 			await syncNow();
-			cacheUsed = await getCacheSizeBytes();
+			if (revision !== actionRevision) return;
+			const size = await getCacheSizeBytes();
+			if (revision !== actionRevision) return;
+			cacheUsed = size;
 			showToast(t('settings.storage.sync_done'));
 		} catch (e) {
+			if (revision !== actionRevision) return;
 			actionError = parseError(e).message;
 			logger.error('settings/storage: sync now failed', e);
 		}

@@ -397,6 +397,29 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(listQuickSteps).toHaveBeenCalledTimes(3);
 	});
 
+	it('keeps a stale row read-only until retry returns the confirmed edit', async () => {
+		const retry = Promise.withResolvers<QuickStep[]>();
+		listQuickSteps.mockResolvedValueOnce([{ ...STEPS[0] }])
+			.mockRejectedValueOnce(new Error('offline'))
+			.mockReturnValueOnce(retry.promise);
+		render(QuickStepsPage);
+		const edit = await screen.findByRole('button', { name: t('quickSteps.edit') });
+		await fireEvent.click(edit);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'File invoice' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(t('quickSteps.refresh_failed'));
+		expect(edit).toBeDisabled();
+		await fireEvent.click(within(alert).getByRole('button', { name: t('quickSteps.retry') }));
+		expect(edit).toBeDisabled();
+		expect(screen.getByTestId('qs-delete-1')).toBeDisabled();
+		retry.resolve([{ ...STEPS[0], name: 'File invoice' }]);
+		await screen.findByText('File invoice');
+		await fireEvent.click(screen.getByRole('button', { name: t('quickSteps.edit') }));
+		expect(screen.getByLabelText('Name')).toHaveValue('File invoice');
+		expect(saveQuickStep).toHaveBeenCalledTimes(1);
+	});
+
 	it('keeps the list visible when deletion reconciliation fails and removes the row after retry', async () => {
 		listQuickSteps
 			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
@@ -410,6 +433,7 @@ describe('Quick Steps settings page (A2)', () => {
 		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
 		const alert = await screen.findByRole('alert');
 		expect(alert).toHaveTextContent(t('quickSteps.reconcile_failed'));
+		expect(screen.getByTestId('qs-delete-2')).toBeDisabled();
 		expect(alert).toHaveTextContent(t('quickSteps.deleted', { name: 'To team' }));
 		expect(alert).toHaveTextContent('To team');
 		expect(within(alert).getByRole('button', { name: /retry|try again|reload|refresh/i })).toBeInTheDocument();

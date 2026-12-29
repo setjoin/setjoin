@@ -417,20 +417,17 @@
 	}
 
 	async function handleReauthProof(proof: { method: ReauthProofMethod; token: string }) {
-		const gen = mfaGeneration;
+		if (!reauthOpen || !reauthOperation) return;
 		heldReauthToken = proof.token;
 		const operation = reauthOperation;
 		reauthOpen = false;
 		reauthOperation = null;
-		if (gen !== mfaGeneration) return;
 		// Retry the gated action with the fresh proof through the same
 		// handlers, so a stale-proof loop reopens the handoff honestly (§4.3).
 		if (operation === 'webauthn.register') {
 			await beginPasskeyEnrollment();
 		} else if (operation === 'totp.enroll' || operation === 'totp.replace') {
 			await runSetupWithProof();
-		} else {
-			await runConfirmWithProof();
 		}
 	}
 
@@ -491,8 +488,9 @@
 		} catch (e) {
 			if (gen !== mfaGeneration) return;
 			if (e instanceof ReauthRequiredError) {
-				// The proof is missing, stale, or was consumed: reopen the
-				// handoff for a fresh one — the typed code is kept and retried.
+				// A fresh grant starts a new enrollment. Discard the old binding and code.
+				totpSetup = { secret: '', provisioningUri: '' };
+				totpConfirmCode = '';
 				heldReauthToken = '';
 				reauthOperation = 'totp.enroll';
 				reauthOpen = true;

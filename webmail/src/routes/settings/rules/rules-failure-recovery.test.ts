@@ -71,6 +71,21 @@ describe('rule editor failure recovery', () => {
 		clearToasts();
 	});
 
+	it('rejects invalid priorities and preserves the full numeric value on save', async () => {
+		const save = await editRule();
+		const priority = screen.getByRole('spinbutton');
+		for (const value of ['', '1.5', '9007199254740993']) {
+			await fireEvent.input(priority, { target: { value } });
+			expect(save).toBeDisabled();
+			await fireEvent.click(save);
+			expect(api.updateRule).not.toHaveBeenCalled();
+		}
+		await fireEvent.input(priority, { target: { value: '1e2' } });
+		expect(save).toBeEnabled();
+		await fireEvent.click(save);
+		expect(api.updateRule).toHaveBeenCalledExactlyOnceWith(7, { ...edited, priority: 100 });
+	});
+
 	it('submits rapid clicks once and keeps edits locked against resubmission after an ambiguous failure', async () => {
 		const write = Promise.withResolvers<void>();
 		api.updateRule.mockReturnValue(write.promise);
