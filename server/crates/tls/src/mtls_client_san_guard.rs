@@ -146,14 +146,15 @@ impl San<'_> {
             Self::Uri(uri) => {
                 uri.len() <= MAX_URI_BYTES
                     && uri_parts(uri).is_some_and(|(scheme, domain, path)| {
-                        (scheme.eq_ignore_ascii_case("spiffe")
-                            || scheme.eq_ignore_ascii_case("https"))
+                        let https = scheme.eq_ignore_ascii_case("https");
+                        (https || scheme.eq_ignore_ascii_case("spiffe"))
                             && valid_dns(domain, checks)
                             && path.split('/').all(|part| {
                                 !matches!(part, "" | "." | "..")
                                     && part.bytes().all(|b| {
                                         b.is_ascii_alphanumeric()
-                                            || matches!(b, b'-' | b'.' | b'_' | b'~')
+                                            || matches!(b, b'-' | b'.' | b'_')
+                                            || (https && b == b'~')
                                     })
                             })
                     })
@@ -610,6 +611,16 @@ mod tests {
             guard().authorize(7, Some(&cert), 10),
             Err(Denial::SanDenied)
         );
+    }
+
+    #[test]
+    fn tilde_is_valid_in_https_paths_but_not_spiffe_ids() {
+        reject_san(San::Uri("spiffe://id.example/team/~worker"));
+        reject_san(San::Uri("SPIFFE://id.example/team/~worker"));
+        let sans = &[San::Uri("https://id.example/team/~worker")];
+        let mut guard = Guard::new(policy(sans), TestChecks).unwrap();
+        let cert = VerifiedLeaf { sans, ..leaf() };
+        assert_eq!(guard.authorize(7, Some(&cert), 10), Ok(()));
     }
 
     #[test]

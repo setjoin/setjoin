@@ -44,7 +44,7 @@ pub const SDK_VERSION: &str = "2.18.1";
 pub const PROTOCOL: u32 = 17;
 /// `ConnectTimeout` of the Go SDK's default join options.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const VALIDATE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_VALIDATE_BODY_BYTES: usize = 8 << 10;
 
 #[derive(Debug)]
 pub struct LkError(pub String);
@@ -270,8 +270,9 @@ impl Room {
         // A half-built room (sockets, peer connections, the read loop) is torn down on every
         // failure path, including the timeout that drops the join future.
         let started: Arc<Mutex<Option<Arc<Inner>>>> = Arc::new(Mutex::new(None));
-        let outcome = tokio::time::timeout(
-            CONNECT_TIMEOUT,
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let outcome = tokio::time::timeout_at(
+            deadline,
             Self::join(room_url, token, events, options, started.clone()),
         )
         .await;
@@ -284,14 +285,13 @@ impl Room {
         if let Some(inner) = half_built {
             inner.shutdown().await;
         }
-        Err(Self::diagnose(room_url, token, failure).await)
-    }
-
-    /// After a failed join Go GETs `/rtc/validate` to say why.
-    async fn diagnose(room_url: &str, token: &str, cause: LkError) -> LkError {
-        match tokio::time::timeout(VALIDATE_TIMEOUT, validate(room_url, token)).await {
-            Ok(Err(verr)) => verr,
-            _ => cause,
+        // A diagnostic must not hold a stopping room's slot for another join timeout.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(failure);
+        }
+        match tokio::time::timeout_at(deadline, validate(room_url, token)).await {
+            Ok(Err(reason)) => Err(reason),
+            _ => Err(failure),
         }
     }
 
@@ -645,11 +645,16 @@ async fn run_loop(
                 if matches!(message, Message::Close(_)) {
                     break;
                 }
-                let Some(Ok(response)) = decode_signal(message) else { continue };
-                if handle_signal(&inner, &participants, &mut pending, response).await && !server_left {
-                    // The server ended the room. Go keeps the signal socket open so its
-                    // own `Disconnect` can still send the client `Leave`; the owner's
-                    // `disconnect()` closes it.
+                let terminal = match decode_signal(message) {
+                    None => continue,
+                    // A corrupt signal may have contained a participant revocation.
+                    Some(Err(_)) => true,
+                    Some(Ok(response)) => {
+                        handle_signal(&inner, &participants, &mut pending, response).await
+                    }
+                };
+                if terminal && !server_left {
+                    // Keep the signal socket open for the owner's client Leave.
                     server_left = true;
                     inner.events.on_disconnected();
                     let _ = inner.publisher.close().await;
@@ -867,7 +872,7 @@ impl RtpReader for TrackReader {
 
 /// Go's `RTCEngine.validate`: GET `/rtc/validate` with the token to explain a failed join.
 async fn validate(room_url: &str, token: &str) -> Result<(), LkError> {
-    use http_body_util::{BodyExt, Empty};
+    use http_body_util::{BodyExt, Empty, Limited};
     let url = format!("{}/rtc/validate?{}", to_http_url(room_url), connect_query());
     let uri: hyper::Uri = url.parse().map_err(err)?;
     let tls = uri.scheme_str() == Some("https");
@@ -902,12 +907,11 @@ async fn validate(room_url: &str, token: &str) -> Result<(), LkError> {
     if status == hyper::StatusCode::OK {
         return Ok(());
     }
-    let body = response
-        .into_body()
+    let body = Limited::new(response.into_body(), MAX_VALIDATE_BODY_BYTES)
         .collect()
         .await
-        .map(|b| b.to_bytes())
-        .unwrap_or_default();
+        .map_err(|_| LkError("invalid LiveKit validation body".into()))?
+        .to_bytes();
     let mut text = match status.as_u16() {
         401 => "unauthorized: ".to_owned(),
         404 => "not found".to_owned(),

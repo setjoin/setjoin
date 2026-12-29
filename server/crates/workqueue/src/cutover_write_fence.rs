@@ -315,6 +315,9 @@ impl State {
                     && c.expires_utc > 0
                     && c.batch == self.batch(Some(c.batch.through))? =>
             {
+                if c.batch.through < progress.head {
+                    deadline(self.updated_utc, p.lease_secs)?;
+                }
                 Ok(())
             }
             _ => Err(Error::InvalidCheckpoint),

@@ -297,13 +297,17 @@ impl Url<'_> {
     }
 }
 
+fn segment_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%".contains(&b)
+}
+
 /// Only the last mailbox segment can contain escapes, for @ and +.
 pub fn is_v2_path(path: &str) -> bool {
     path.eq_ignore_ascii_case(JSON)
         || path.rsplit_once('/').is_some_and(|(base, raw)| {
             base.eq_ignore_ascii_case("/autodiscover/autodiscover.json/v1.0")
                 && !matches!(raw, "" | "." | "..")
-                && !raw.contains('\\')
+                && raw.bytes().all(segment_byte)
                 && raw.split('%').skip(1).all(|part| {
                     part.starts_with("40") || part.starts_with("2B") || part.starts_with("2b")
                 })
@@ -324,7 +328,12 @@ pub fn parse_v2_request(path: &str, query: &str, email: &str) -> Result<Protocol
 /// address is untrusted until matched to a verified mailbox or live alias.
 pub fn parse_v2_target(path: &str, query: &str) -> Result<(String, Protocol), Error> {
     // Include the '?' separating path and query in the request target.
-    if path.len().saturating_add(query.len()) >= MAX_URL_BYTES || !is_v2_path(path) {
+    if path.len().saturating_add(query.len()) >= MAX_URL_BYTES
+        || !is_v2_path(path)
+        || !query
+            .bytes()
+            .all(|b| segment_byte(b) || matches!(b, b'/' | b'?'))
+    {
         return Err(InvalidUrl);
     }
     let mut address = None;
@@ -885,6 +894,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v2_checks_uri_syntax_before_decoding_mailbox_punctuation() {
+        for ch in ['#', '^', '`', '{', '|', '}'] {
+            let email = format!("Sam{ch}tag@example.org");
+            let path = format!("{JSON}/v1.0/{email}");
+            let query = format!("Email={email}&Protocol=EWS");
+            assert_eq!(parse_v2_target(&path, "Protocol=EWS"), Err(InvalidUrl));
+            assert_eq!(parse_v2_target(JSON, &query), Err(InvalidUrl));
+
+            let encoded = query.replace(ch, &format!("%{:02X}", u32::from(ch)));
+            assert_eq!(parse_v2_target(JSON, &encoded), Ok((email, Protocol::Ews)));
+        }
+        let path = format!("{JSON}/v1.0/Sam?tag@example.org");
+        assert_eq!(parse_v2_target(&path, "Protocol=EWS"), Err(InvalidUrl));
+        assert_eq!(
+            parse_v2_target(JSON, "Email=Sam?tag@example.org&Protocol=EWS"),
+            Ok(("Sam?tag@example.org".into(), Protocol::Ews))
+        );
     }
 
     #[test]

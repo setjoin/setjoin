@@ -511,6 +511,9 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     if body.username.is_empty() {
                         return problem(400, "username is required");
                     }
+                    if let Err(detail) = validate_ews_auth(&body.auth_mode, &[]) {
+                        return problem(400, detail);
+                    }
                     let (hosts, cidrs) = (flat(body.private_hosts), flat(body.private_cidrs));
                     let cfg = db::Ews {
                         url: body.url,
@@ -945,6 +948,16 @@ fn normalize_imap_tls_mode(
     }
 }
 
+fn validate_ews_auth(mode: &str, targets: &[Object<StartTarget>]) -> Result<(), &'static str> {
+    match mode {
+        "per_user" if targets.iter().any(|Object(t)| t.password.is_empty()) => {
+            Err("per_user EWS migration requires a password for every target")
+        }
+        "" | "per_user" | "impersonation" => Ok(()),
+        _ => Err("unsupported EWS authentication mode"),
+    }
+}
+
 /// Preserve the first 256 IDs while distinguishing every target in a larger batch.
 fn target_operation(mut operation: [u8; 16], index: usize) -> [u8; 16] {
     for (byte, part) in operation.iter_mut().rev().zip(index.to_le_bytes()) {
@@ -983,6 +996,9 @@ async fn start(
             }
             if let Err(e) = private_policy::validate_ews_url(&body.ews_url, &[]) {
                 return problem(400, e);
+            }
+            if let Err(detail) = validate_ews_auth(&body.auth_mode, &body.targets) {
+                return problem(400, detail);
             }
             String::new()
         }
@@ -1035,7 +1051,7 @@ async fn start(
                     body.ews_password.clone(),
                     String::new(),
                 );
-                if body.auth_mode == "per_user" && !target.password.is_empty() {
+                if body.auth_mode == "per_user" {
                     username = target.source_email.clone();
                     password = target.password.clone();
                 } else {
@@ -1234,6 +1250,25 @@ async fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ews_per_user_batch_cannot_fall_back_to_impersonation() {
+        let targets = [
+            Object(StartTarget {
+                password: "fixture".into(),
+                ..Default::default()
+            }),
+            Object(StartTarget::default()),
+        ];
+        assert!(validate_ews_auth("per_user", &targets[..1]).is_ok());
+        assert!(validate_ews_auth("per_user", &targets).is_err());
+        assert!(validate_ews_auth("impersonation", &targets).is_ok());
+        assert!(validate_ews_auth("", &targets).is_ok());
+        for invalid in ["unknown", "PER_USER", "per_user "] {
+            assert!(validate_ews_auth(invalid, &targets).is_err());
+            assert!(validate_ews_auth(invalid, &[]).is_err());
+        }
+    }
 
     #[test]
     fn target_operations_do_not_repeat_after_256_jobs() {

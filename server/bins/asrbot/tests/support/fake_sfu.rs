@@ -100,6 +100,7 @@ pub struct SfuOptions {
     pub silence_frames: usize,
     /// Send a plain `Leave` (disconnect) after the audio, if set.
     pub leave_after_audio: bool,
+    pub leave_override: Option<Message>,
     /// Send the speaker's track before announcing the participant (late participant info).
     pub late_participant_info: bool,
 }
@@ -111,6 +112,7 @@ impl Default for SfuOptions {
             speech_frames: 40,
             silence_frames: 60,
             leave_after_audio: false,
+            leave_override: None,
             late_participant_info: false,
         }
     }
@@ -324,7 +326,8 @@ async fn serve_connection(
     loop {
         tokio::select! {
             Some(()) = leave_rx.recv() => {
-                let _ = sink.send(leave_message()).await;
+                let message = options.leave_override.clone().unwrap_or_else(leave_message);
+                let _ = sink.send(message).await;
             }
             message = stream.next() => {
                 let Some(Ok(message)) = message else { break };

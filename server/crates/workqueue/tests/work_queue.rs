@@ -287,6 +287,58 @@ async fn undecodable_payload_is_dead_lettered_without_losing_healthy_claims() {
 }
 
 #[tokio::test]
+async fn reclaimed_dead_letter_preserves_undecodable_jsonb_for_inspection() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("workqueue-reclaimed-payload") else {
+        return;
+    };
+    let owner = db.connect().await.expect("owner connect");
+    clean_tables(&owner).await;
+    let queue = WorkQueue::new(WorkerPool::from_dsn(db.worker_dsn(), 2).expect("worker pool"));
+    let kind = "job.reclaimed_payload";
+    let nested = (0..130).fold(json!(0), |v, _| serde_json::Value::Array(vec![v]));
+    let request = WorkRequest::new(kind, json!({"nested": nested})).with_max_attempts(1);
+    let receipt = queue.enqueue(&request).await.expect("enqueue");
+
+    // A worker can crash after a reducer claim without decoding the JSONB.
+    let row = owner
+        .query_one(
+            "SELECT id, payload::text FROM public.work_queue_claim(\
+             'crashed', ARRAY[$1]::text[], 1, 60, NULL::integer)",
+            &[&kind],
+        )
+        .await
+        .expect("claim without decoding");
+    assert_eq!(row.get::<_, i64>(0), receipt.id);
+    let raw: String = row.get(1);
+    owner
+        .execute(
+            "UPDATE public.work_items SET lease_expires_at = clock_timestamp() \
+             WHERE id = $1 AND locked_by = 'crashed'",
+            &[&receipt.id],
+        )
+        .await
+        .expect("expire final lease");
+    let counts = queue.reclaim_expired(1).await.expect("reclaim");
+    assert_eq!((counts.reclaimed, counts.dead_lettered), (0, 1));
+    let conn = OperatorConnection::connect(&db.dsn)
+        .await
+        .expect("operator");
+    let letters = operator::dlq_list(&conn, Some(kind), false, 1, 0)
+        .await
+        .expect("list reclaimed item");
+    assert_eq!(letters.len(), 1);
+    assert_eq!(letters[0].work_item_id, receipt.id);
+    assert_ne!(letters[0].last_error, "undecodable work payload");
+    assert_eq!(letters[0].payload.as_str(), Some(raw.as_str()));
+    let inspected = operator::dlq_inspect(&conn, letters[0].id)
+        .await
+        .expect("inspect");
+    assert_eq!(inspected.as_ref(), Some(&letters[0]));
+    clean_tables(&owner).await;
+}
+
+#[tokio::test]
 async fn fencing_backoff_utf8_truncation_and_poison_pill_dlq() {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("workqueue-fencing-dlq") else {
