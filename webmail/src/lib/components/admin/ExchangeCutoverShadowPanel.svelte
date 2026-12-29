@@ -142,20 +142,24 @@
 	const signed = $derived(customer.trim() !== '' && release.trim() !== '' && !duplicate);
 
 	type Result = 'pending' | 'failed' | 'refresh' | 'sent';
-	const operations = new SvelteMap<string, { result: Result; stale: WeakSet<object> }>();
+	const operations = new SvelteMap<string, { result: Result; fresh: WeakSet<object> }>();
+	const observed = new WeakSet<object>();
 	const checkpoint = $derived(validRun ? JSON.stringify([runId, authorityEpoch]) : undefined);
 	const operation = $derived(checkpoint ? operations.get(checkpoint) : undefined);
 	const identity = $derived(documentIdentity(snapshot));
 
-	// A poll observed before settlement cannot verify the write, even after a run switch.
+	// Only a snapshot first observed after settlement can verify this write.
 	$effect.pre(() => {
-		if (operation?.result === 'pending' && identity) operation.stale.add(identity);
+		if (!identity || observed.has(identity)) return;
+		observed.add(identity);
+		if (operation && operation.result !== 'pending') operation.fresh.add(identity);
 	});
 
 	const result = $derived.by(() => {
 		if (!operation || phase !== 'Shadow') return undefined;
 		// Polling the same checkpoint must not allow a second request during or after a transfer.
-		if (operation.result === 'pending' || operation.result === 'sent' || !identity || operation.stale.has(identity)) {
+		if (operation.result === 'pending' || operation.result === 'sent' || !identity ||
+			(observed.has(identity) && !operation.fresh.has(identity))) {
 			return operation.result;
 		}
 		return undefined;
@@ -183,9 +187,9 @@
 	async function request(change: () => Promise<void>, success: 'sent' | 'refresh') {
 		const key = checkpoint;
 		if (!key || result) return;
-		const stale = operation?.stale ?? new WeakSet<object>();
-		if (identity) stale.add(identity);
-		operations.set(key, { stale, result: 'pending' });
+		const fresh = new WeakSet<object>();
+		if (identity) observed.add(identity);
+		operations.set(key, { fresh, result: 'pending' });
 		let outcome: Result;
 		try {
 			await change();
@@ -193,8 +197,8 @@
 		} catch {
 			outcome = 'failed';
 		}
-		if (checkpoint === key && identity) stale.add(identity);
-		operations.set(key, { stale, result: outcome });
+		if (checkpoint === key && identity) observed.add(identity);
+		operations.set(key, { fresh, result: outcome });
 	}
 
 	function changeFence(protocol: Protocol, fenced: boolean) {

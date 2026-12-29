@@ -260,6 +260,35 @@ describe('Irreversible MX cutover', () => {
 		expect(button('Start wave 2')).toBeEnabled();
 	});
 
+	it('does not restart a migrating wave from a delayed post-cutover revision', async () => {
+		const { onMxCutover, onStartBatch, rerender } = setup();
+		let resolve!: () => void;
+		onMxCutover.mockReturnValueOnce(new Promise<void>(done => { resolve = done; }));
+		await fireEvent.click(review());
+		await typeDomain();
+		await fireEvent.click(button('Confirm MX cutover'));
+		const switched = { ...plan, mxTarget: 'setjoin' as const };
+		const migrating = [pilot, { ...staff, phase: 'migrating' as const }];
+		await rerender({ plan: { ...switched, revision: 9 }, batches: migrating });
+		await rerender({ plan: { ...plan, domain: 'other.example.org' }, batches });
+		resolve();
+		await tick();
+		expect(review()).toBeEnabled();
+
+		await rerender({ plan: { ...switched, revision: 8 } });
+		expect(button('Start wave 2')).toBeDisabled();
+		await rerender({ plan: { ...switched, revision: 10 } });
+		expect(button('Start wave 2')).toBeEnabled();
+		await rerender({ plan: { ...switched, revision: 11 }, batches: migrating });
+		await rerender({ plan: { ...switched, revision: 10 }, batches });
+		const start = button('Start wave 2');
+		expect(start).toBeDisabled();
+		await fireEvent.click(start);
+		expect(onStartBatch).not.toHaveBeenCalled();
+		await rerender({ plan: { ...switched, revision: 12 } });
+		expect(button('Start wave 2')).toBeEnabled();
+	});
+
 	it('restores the opener on Escape and cancel and forgets the typed domain', async () => {
 		const { onMxCutover } = setup();
 		await fireEvent.click(review());
