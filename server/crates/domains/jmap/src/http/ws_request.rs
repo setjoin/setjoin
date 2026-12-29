@@ -431,6 +431,9 @@ fn pointer(doc: &Value, path: &str) -> Result<Value, String> {
             setjoin_http_wire::json_string(path)
         ));
     }
+    if path.split('~').skip(1).any(|s| !s.starts_with(['0', '1'])) {
+        return Err("invalid JSON Pointer escape".into());
+    }
     tokens(doc, &path[1..].split('/').collect::<Vec<_>>())
 }
 fn tokens(doc: &Value, path: &[&str]) -> Result<Value, String> {
@@ -457,10 +460,10 @@ fn tokens(doc: &Value, path: &[&str]) -> Result<Value, String> {
             .get(&key)
             .ok_or_else(|| format!("pointer token {quoted} not found in object"))?,
         Value::Array(array) => key
-            .parse::<i64>()
+            .parse::<usize>()
             .ok()
-            .filter(|i| *i >= 0)
-            .and_then(|i| array.get(i as usize))
+            .filter(|_| key == "0" || !key.starts_with(['0', '+']))
+            .and_then(|i| array.get(i))
             .ok_or_else(|| {
                 format!(
                     "pointer token {quoted} is not a valid index into array of length {}",
@@ -677,6 +680,25 @@ mod family_tests {
             detail,
             r#"#ids: response name "Core/echo" does not match referenced name "Email/query""#
         );
+    }
+
+    #[test]
+    fn result_references_require_valid_pointer_escapes_and_array_indices() {
+        let prior: Vec<Call> = serde_json::from_str(
+            r#"[["Core/echo",{"ids":["42"],"00":"key","a/b~c":1,"~2":2,"~":3,"empty":[]},"a"]]"#,
+        )
+        .unwrap();
+        let resolve = |path: &str| {
+            let args = serde_json::json!({"#id":{"resultOf":"a","name":"Core/echo","path":path}});
+            references(&args.to_string(), &prior)
+        };
+        for path in ["/ids/00", "/ids/+0", "/ids/-0", "/~2", "/~", "/empty/*/~2"] {
+            let (kind, _) = resolve(path).unwrap_err();
+            assert_eq!(kind, "invalidResultReference", "{path}");
+        }
+        assert_eq!(resolve("/ids/0").unwrap(), r#"{"id":"42"}"#);
+        assert_eq!(resolve("/00").unwrap(), r#"{"id":"key"}"#);
+        assert_eq!(resolve("/a~1b~0c").unwrap(), r#"{"id":1}"#);
     }
 
     #[test]
