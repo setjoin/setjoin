@@ -60,8 +60,10 @@ impl Action<'_> {
             Self::MoveToRole(v) => ("move to folder role", v),
             Self::Categorize(v) => ("categorize", v),
             Self::ForwardTo(v) => {
-                text(v, 320)?;
+                // RFC 5321 §4.5.3.1: the 256-octet path includes both angle brackets.
+                text(v, 254)?;
                 let (user, domain) = v.split_once('@').ok_or(Error::Invalid)?;
+                text(user, 64)?;
                 if !valid_forward_parts(user, domain)
                     || domain.contains('@')
                     || v.contains([',', ';'])
@@ -74,7 +76,10 @@ impl Action<'_> {
             Self::Flag => return Ok("flag"),
             Self::MarkRead => return Ok("mark read"),
         };
-        label(target)?;
+        text(target, 320)?;
+        if target.trim().is_empty() || target.chars().any(char::is_control) {
+            return Err(Error::Invalid);
+        }
         Ok(name)
     }
 }

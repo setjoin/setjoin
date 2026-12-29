@@ -419,6 +419,9 @@ async fn publish_staged(
                 serde_json::from_str(&raw).map_err(|_| PublicationError::Unavailable)?;
             if jobs.promote_work_item_id.is_some_and(|id| id <= 0)
                 || jobs.verify_work_item_id.is_some_and(|id| id <= 0)
+                || jobs
+                    .promote_work_item_id
+                    .is_some_and(|id| jobs.verify_work_item_id == Some(id))
             {
                 return Err(PublicationError::Unavailable);
             }

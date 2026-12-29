@@ -269,7 +269,10 @@ fn icon_and_action_names_are_bounded_and_target_specific() -> Result<(), Error> 
     assert_eq!(STEP.remove_label(SCOPE, usize::MAX), Err(Error::Invalid));
     for invalid in [
         Action::MoveToFolder(" "),
+        Action::MoveToFolder("Finance\r\n"),
+        Action::MoveToRole("\tinbox"),
         Action::Categorize(""),
+        Action::Categorize("\nInvoices"),
         Action::ForwardTo("a@@b"),
     ] {
         let actions = [invalid];
@@ -289,7 +292,50 @@ fn icon_and_action_names_are_bounded_and_target_specific() -> Result<(), Error> 
             e.navigate(SCOPE, Destination::Back, Decision::Ask),
             Err(Error::Dirty)
         );
+        let load = e.load(SCOPE)?;
+        assert_eq!(e.loaded(load, Some(&[step])), Err(Error::Invalid));
+        assert_eq!(e.rows(), &[STEP]);
         assert_eq!(e.draft(), Some(step));
+    }
+    Ok(())
+}
+
+#[test]
+fn forwarding_enforces_smtp_octet_limits_on_save_and_reload() -> Result<(), Error> {
+    let local = "é".repeat(32);
+    let label = "b".repeat(63);
+    let domain = format!("{}.{label}.{label}.test", "a".repeat(56));
+    let limit = format!("{local}@{domain}");
+    assert_eq!(limit.len(), 254);
+    for (address, valid) in [
+        (format!("{local}a@example.test"), false),
+        (format!("{local}@a{domain}"), false),
+        (limit, true),
+    ] {
+        let actions = [Action::ForwardTo(&address)];
+        let draft = Row {
+            item: Item::Step {
+                position: 1,
+                icon: "Forward",
+                actions: &actions,
+            },
+            ..STEP
+        };
+        let mut e = loaded(STEP)?;
+        e.edit(AUTH, draft)?;
+        if valid {
+            let save = e.save(AUTH)?;
+            e.finish(AUTH, save, true)?;
+            let load = e.load(SCOPE)?;
+            e.loaded(load, Some(&[draft]))?;
+            assert_eq!(e.rows(), &[draft]);
+        } else {
+            assert_eq!(e.save(AUTH), Err(Error::Limit));
+            let load = e.load(SCOPE)?;
+            assert_eq!(e.loaded(load, Some(&[draft])), Err(Error::Limit));
+            assert_eq!(e.rows(), &[STEP]);
+            assert_eq!(e.draft(), Some(draft));
+        }
     }
     Ok(())
 }

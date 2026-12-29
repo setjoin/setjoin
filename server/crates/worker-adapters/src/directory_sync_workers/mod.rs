@@ -64,6 +64,23 @@ mod tests {
     use super::sync_interval;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn ready_shutdown_prevents_initial_directory_reload() {
+        use futures_util::FutureExt;
+        use std::sync::atomic::Ordering;
+
+        let pool =
+            setjoin_pg::WorkerPool::from_dsn("postgres://localhost/mailserver_test", 1).unwrap();
+        let ad = super::AdRuntime::from_env(pool.clone());
+        let ldap = super::LdapRuntime::with_codec(pool, None);
+        ad.wake.notify_one();
+        ldap.wake.notify_one();
+        assert_eq!(ad.run_until(async {}).now_or_never(), Some(()));
+        assert_eq!(ldap.run_until(async {}).now_or_never(), Some(()));
+        assert_eq!(ad.cycles.load(Ordering::SeqCst), 0);
+        assert_eq!(ldap.cycles.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn sync_interval_rejects_overflow_instead_of_wrapping_to_zero() {
         assert_eq!(sync_interval(0), Ok(Duration::from_secs(60)));

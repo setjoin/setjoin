@@ -513,6 +513,8 @@ pub const DAV_EVENTS: SqlContract = SqlContract {
                            cal.id, cal.range_start, cal.range_end) o \
                        JOIN calendar_events e ON e.calendar_id = cal.id AND e.id = o.event_id \
                  ) \
+                 WHEN ce.component_type = 'VEVENT' AND NOT ce.all_day AND ce.end_at = ce.start_at \
+                 THEN ce.start_at >= c.range_start AND ce.start_at < c.range_end \
                  ELSE ce.end_at > c.range_start AND ce.start_at < c.range_end \
                  END \
           ) AS resource ORDER BY resource.start_at LIMIT $5",
@@ -1325,6 +1327,35 @@ mod tests {
     #[test]
     fn dav_events_is_admitted_by_the_user_read_pipeline() {
         assert_eq!(setjoin_pg::statement::admit_select(DAV_EVENTS.sql), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn dav_range_is_half_open_for_zero_duration_events() -> Result<(), Error> {
+        let Some(mut client) = client("dav_point").await? else {
+            return Ok(());
+        };
+        let (tx, user, mailbox, calendar) = fixture(&mut client).await?;
+        tx.execute(
+            "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at) \
+             SELECT id, 'point', 'Point', '2026-12-07 09:00Z', '2026-12-07 09:00Z' \
+             FROM calendars WHERE id = $1 AND mailbox_id = $2",
+            &[&calendar, &mailbox],
+        )
+        .await?;
+        let query = tx.prepare_typed(DAV_EVENTS.sql, DAV_EVENTS.params).await?;
+        for (actor, start, end, expected) in [
+            (user, "2026-12-07T09:00Z", "2026-12-07T10:00Z", 1),
+            (user, "2026-12-07T08:00Z", "2026-12-07T10:00Z", 1),
+            (user, "2026-12-07T08:00Z", "2026-12-07T09:00Z", 0),
+            (user, "2026-12-07T09:01Z", "2026-12-07T10:00Z", 0),
+            (user + 1, "2026-12-07T09:00Z", "2026-12-07T10:00Z", 0),
+        ] {
+            let rows = tx
+                .query(&query, &[&calendar, &actor, &start, &end, &None::<i64>])
+                .await?;
+            assert_eq!(rows.len(), expected, "{actor} {start}..{end}");
+        }
+        tx.rollback().await
     }
 
     #[tokio::test]

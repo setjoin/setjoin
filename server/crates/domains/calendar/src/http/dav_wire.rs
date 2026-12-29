@@ -63,7 +63,10 @@ pub(super) fn sync_response(
         .new_token
         .parse::<i64>()
         .map_err(|_| crate::invalid())?;
-    if seq < 0 {
+    if seq < 0
+        || changes.changed.iter().any(|row| row.uid.is_empty())
+        || changes.removed.iter().any(String::is_empty)
+    {
         return Err(crate::invalid());
     }
     let mut responses = Vec::with_capacity(changes.changed.len() + changes.removed.len());
@@ -158,6 +161,22 @@ impl Mount {
 mod tests {
     use super::*;
     use crate::http::caldav::xml;
+
+    #[test]
+    fn sync_withholds_the_delta_for_an_empty_resource_uid() {
+        for (uid, removed) in [("", "old"), ("two", "")] {
+            let raw = serde_json::json!({
+                "resync": false, "newToken": "9", "removed": [removed],
+                "changed": [{"uid": "one", "etag": "v1"}, {"uid": uid, "etag": "v2"}]
+            });
+            assert!(sync_response(
+                &raw.to_string(),
+                |uid| format!("/1/{uid}.ics"),
+                xml::multistatus,
+            )
+            .is_err());
+        }
+    }
 
     #[test]
     fn sync_withholds_the_entire_delta_for_an_unusable_etag() {

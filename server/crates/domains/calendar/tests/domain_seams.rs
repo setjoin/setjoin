@@ -162,6 +162,8 @@ impl BookingMailObjectStore for TransientUpload {
     ) -> BoxFuture<'a, Result<(), String>> {
         let mut stored = self.0.lock().unwrap();
         let mime = std::str::from_utf8(bytes).unwrap();
+        assert!(mime.contains("\r\nTo:  <guest@example.com>\r\n"));
+        assert!(!mime.contains("josé@example.com"));
         assert!(mime.contains("Subject: Invitation: 会議\r\n"));
         assert!(mime.contains("DTSTART:20261213T073000Z\r\n"));
         if let Some(first) = stored.as_ref() {

@@ -1151,17 +1151,6 @@ fn parse_chat_ref(reference: &str) -> Option<(i64, i64)> {
     Some((positive_id(channel)?, positive_id(message)?))
 }
 
-fn single_address(value: &str) -> bool {
-    if value.contains(['\r', '\n']) {
-        return false;
-    }
-    match mailparse::addrparse(value) {
-        Ok(list) if list.len() == 1 => matches!(&list[0], mailparse::MailAddr::Single(info)
-            if info.addr == value && info.display_name.is_none()),
-        _ => false,
-    }
-}
-
 fn message_nanos() -> Option<u64> {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = std::time::SystemTime::now()
@@ -1198,7 +1187,7 @@ fn build_system_mime(
             .replace('\r', "\n")
             .replace('\n', " ")
     };
-    if !single_address(from_addr) || !single_address(to_addr) {
+    if !guest_mail::single_address(from_addr) || !guest_mail::single_address(to_addr) {
         return Err("invalid address".into());
     }
     if !matches!(prefix, "invite/" | "digest/") {
@@ -1206,16 +1195,7 @@ fn build_system_mime(
     }
     let from_name = normalize(from_name);
     let subject = normalize(subject);
-    let from = if from_name.is_empty() {
-        format!("<{from_addr}>")
-    } else if from_name.is_ascii() {
-        format!(
-            "\"{}\" <{from_addr}>",
-            from_name.replace('\\', "\\\\").replace('"', "\\\"")
-        )
-    } else {
-        format!("{} <{from_addr}>", guest_mail::qencode(&from_name))
-    };
+    let from = guest_mail::sender(&from_name, from_addr);
     let domain = from_addr
         .split_once('@')
         .map(|(_, d)| d)

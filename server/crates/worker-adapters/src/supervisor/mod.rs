@@ -355,7 +355,12 @@ impl WorkerSupervisor {
                 .is_ok();
             if !grace_done {
                 self.tasks.abort_all();
-                let _ = timeout_at(reap_end, self.join_tasks(&mut first_error)).await;
+                if timeout_at(reap_end, self.join_tasks(&mut first_error))
+                    .await
+                    .is_err()
+                {
+                    first_error.get_or_insert_with(|| "worker task reap timed out".into());
+                }
                 false
             } else {
                 true
@@ -412,6 +417,38 @@ impl WorkerSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_reports_a_worker_still_running_after_abort() {
+        let pool = WorkerPool::from_dsn("postgres://localhost/mailserver_test", 1).unwrap();
+        let mut supervisor = WorkerSupervisor {
+            ctx: TaskCtx {
+                cancel: CancellationToken::new(),
+                abort_inflight: CancellationToken::new(),
+                work_queue: WorkQueue::new(pool.clone()),
+                schedule_store: ScheduleStore::new(pool.clone()),
+                pool,
+                owner_pool: None,
+                listen_hub: None,
+                node_id: "test".into(),
+                safe_leases: SafeLeaseRegistry::default(),
+            },
+            verified_role: String::new(),
+            tasks: JoinSet::new(),
+            drain_timeout: Duration::ZERO,
+        };
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        supervisor.tasks.spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = wait.blocking_recv();
+            ("blocked", Ok(()))
+        });
+        running.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), supervisor.shutdown()).await;
+        let _ = finish.send(());
+        assert_eq!(result.unwrap(), Err("worker task reap timed out".into()));
+    }
 
     #[test]
     fn forced_reap_never_extends_a_short_or_elapsed_deadline() {

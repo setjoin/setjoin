@@ -392,7 +392,7 @@ fn finish_search(mut ops: Vec<LdapOp>, limit: usize) -> Vec<LdapOp> {
 fn search_query(
     view: &View,
     target: &DirectoryDn,
-    filter: &LdapFilter,
+    request: &LdapSearchRequest,
 ) -> Result<(String, Vec<String>), ()> {
     let (mut query, name) = match view.kind {
         "people" => (
@@ -444,10 +444,16 @@ fn search_query(
             query += &format!(" AND LOWER({name})=LOWER($1)");
         }
     } else if !target.departments.is_empty() {
-        query += " AND (d.path=$2 OR starts_with(d.path, $2 || '/'))";
+        query += if request.scope == LdapSearchScope::OneLevel {
+            " AND d.path=$2"
+        } else {
+            " AND (d.path=$2 OR starts_with(d.path, $2 || '/'))"
+        };
         values.push(target.departments.join("/").to_lowercase());
+    } else if people && request.scope == LdapSearchScope::OneLevel {
+        query += " AND COALESCE(v.dept_name,'')=''";
     }
-    let condition = super::filter::sql(filter, view.kind, start, &mut values);
+    let condition = super::filter::sql(&request.filter, view.kind, start, &mut values);
     query += &format!(
         " AND ({condition}) ORDER BY {name} LIMIT ${}",
         start + values.len() + 1
@@ -514,7 +520,7 @@ impl Server {
             } else {
                 (limit + 1 - ops.len()) as i64
             };
-            let (query, values) = search_query(view, &target, &request.filter)?;
+            let (query, values) = search_query(view, &target, request)?;
             let rows = self
                 .search_rows(principal, view.kind, &query, &values, fetch)
                 .await?;
@@ -695,7 +701,8 @@ impl Server {
         };
         let mailbox = read_cap.mailbox().get();
         let department = departments.last();
-        let query = "SELECT LOWER(v.display_name),LOWER(v.email),COALESCE(LOWER(v.last_name),''),\
+        let query = "SELECT LOWER(v.display_name),LOWER(SPLIT_PART(v.email,'@',1)),\
+                     COALESCE(LOWER(v.last_name),''),\
                      COALESCE(LOWER(v.first_name),''),COALESCE(LOWER(v.phone),''),\
                      COALESCE(LOWER(v.job_title),''),EXISTS(\
                      SELECT 1 FROM jsonb_array_elements(v.addresses) asserted \
@@ -732,7 +739,8 @@ impl Server {
             matched
         } else {
             let index = match name.as_str() {
-                "cn" | "displayname" => 0,
+                "cn" => 1,
+                "displayname" => 0,
                 "sn" => 2,
                 "givenname" => 3,
                 "telephonenumber" => 4,
@@ -896,8 +904,9 @@ mod tests {
             assert_eq!(matches_static(&assertion, attrs), None);
             let negated = Not(Box::new(assertion));
             assert_eq!(matches_static(&negated, attrs), None);
+            let r = request(Subtree, negated.clone());
             for view in VIEWS {
-                let (query, values) = search_query(view, &target, &negated).unwrap();
+                let (query, values) = search_query(view, &target, &r).unwrap();
                 assert!(
                     query.contains(" AND (NOT (NULL::boolean)) ORDER BY "),
                     "{query}"
@@ -941,8 +950,8 @@ mod tests {
         for (filter, expected, sql) in [(And(vec![]), true, "TRUE"), (Or(vec![]), false, "FALSE")] {
             let negated = Not(Box::new(filter));
             assert_eq!(matches_static(&negated, &[]), Some(!expected));
-            let (query, values) =
-                search_query(&VIEWS[0], &DirectoryDn::default(), &negated).unwrap();
+            let r = request(Subtree, negated);
+            let (query, values) = search_query(&VIEWS[0], &DirectoryDn::default(), &r).unwrap();
             assert!(query.contains(&format!(" AND (NOT ({sql})) ORDER BY ")));
             assert!(values.is_empty());
         }
@@ -971,7 +980,7 @@ mod tests {
                 if e.dn == "ou=Groups,dc=example,dc=test" && e.attributes.is_empty()
         ));
         for view in views {
-            let (query, _) = search_query(view, &target, &r.filter).unwrap();
+            let (query, _) = search_query(view, &target, &r).unwrap();
             assert_eq!(
                 query.contains(" OR (TRUE)"),
                 matches!(view.kind, "people" | "contacts")
@@ -1073,6 +1082,21 @@ mod tests {
     }
 
     #[test]
+    fn one_level_department_excludes_descendant_paths_before_limit() {
+        let mut r = request(OneLevel, Equality("cn".into(), "alice".into()));
+        r.base = format!(r"ou=R\2CD,ou=People,{}", base(DOMAIN));
+        let target = DirectoryDn::parse(&r.base, DOMAIN).unwrap();
+        for scope in [OneLevel, Subtree] {
+            r.scope = scope;
+            let (query, values) = search_query(&VIEWS[0], &target, &r).unwrap();
+            assert_eq!(values, ["r,d", "alice"]);
+            assert!(query.contains("d.path=$2"));
+            assert_eq!(query.contains("starts_with(d.path,"), r.scope == Subtree);
+            assert!(query.ends_with("LIMIT $4"));
+        }
+    }
+
+    #[test]
     fn base_predicate_follows_exact_cn_and_precedes_limit_in_every_view() {
         let mut r = request(
             Base,
@@ -1088,7 +1112,7 @@ mod tests {
             let views = search_views(&target, &r, DOMAIN, &mut ops);
             assert_eq!(views.len(), 1);
             assert!(ops.is_empty());
-            let (query, values) = search_query(&views[0], &target, &r.filter).unwrap();
+            let (query, values) = search_query(&views[0], &target, &r).unwrap();
             assert_eq!(values, ["A%_,B", "Absent"]);
             assert!(!query.contains("Absent"));
             if view.kind == "people" {

@@ -279,7 +279,8 @@ struct CounterPayload {
 }
 
 fn build_invite_mime(payload: &str) -> Result<Option<Imip>, &'static str> {
-    let p: InvitePayload = serde_json::from_str(payload).map_err(|_| "invalid invite payload")?;
+    let mut p: InvitePayload =
+        serde_json::from_str(payload).map_err(|_| "invalid invite payload")?;
     if !p.kind.is_empty() || p.attendees.is_empty() {
         return Ok(None);
     }
@@ -317,6 +318,11 @@ fn build_invite_mime(payload: &str) -> Result<Option<Imip>, &'static str> {
     if recipients.is_empty() {
         return Ok(None);
     }
+    if !addr_spec(&p.organizer_email) {
+        return Err("invalid organizer");
+    }
+    // Keep rejected addresses in the envelope for deliver's rejection accounting.
+    p.attendees.retain(|att| addr_spec(&att.email));
 
     let mime = render_imip_mime(RenderParams {
         method,
@@ -1486,6 +1492,23 @@ mod tests {
             assert!(mail.mime.contains("DTSTART:20260309T130000Z"));
             assert!(!mail.mime.contains("No/SuchZone"));
             assert!(!mail.mime.contains("VTIMEZONE"));
+        }
+    }
+
+    #[test]
+    fn shared_invites_require_a_valid_organizer_even_with_a_valid_writer() {
+        for method in ["REQUEST", "CANCEL"] {
+            for organizer in ["", "missing-domain", "two@@example.test"] {
+                let event = serde_json::json!({
+                    "uid":"shared", "method":method, "sentBy":"writer@example.test",
+                    "start":"2026-12-02T10:00:00Z", "end":"2026-12-02T11:00:00Z",
+                    "organizerEmail":organizer, "attendees":[{"email":"guest@example.test"}]
+                });
+                assert!(matches!(
+                    build_invite_mime(&event.to_string()),
+                    Err("invalid organizer")
+                ));
+            }
         }
     }
 

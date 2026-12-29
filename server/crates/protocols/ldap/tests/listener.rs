@@ -258,6 +258,17 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
             let replies = directory_contract::replies(name, i, msg, extra);
             client::exchange(&mut socket, name, step, replies).await;
         }
+        if name == "people-cn-filter" {
+            owner
+                .batch_execute(
+                    "UPDATE users SET display_name='Robert Builder' WHERE id=9342012;
+                     UPDATE mailboxes SET display_name='Robert Builder'
+                     WHERE id=9342022 AND user_id=9342012",
+                )
+                .await
+                .unwrap();
+            directory_contract::people_cn_after_rename(&mut socket).await;
+        }
         if name == "people-boolean-filter" {
             directory_contract::domain_filters(&mut socket).await;
         }
