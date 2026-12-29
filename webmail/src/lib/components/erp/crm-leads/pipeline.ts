@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 // Local preview only. CompanyTx and Calendar permissions remain server-owned.
 export interface CompanyScope {
 	readonly tenantId: string;
@@ -75,9 +77,11 @@ function validUtc(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value)) {
 		return false;
 	}
+	// HTML <time> requires a positive year even though ECMAScript accepts year zero.
+	if (value.startsWith('0000-')) return false;
 	const ms = Date.parse(value);
 	const canonical = value.includes('.') ? value : value.slice(0, -1) + '.000Z';
-	return Number.isFinite(ms) && new Date(ms).toISOString() === canonical;
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString() === canonical;
 }
 
 function previewBinding(

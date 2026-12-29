@@ -129,11 +129,22 @@ describe('CRM preview isolation', () => {
 		}
 	});
 
+	it('preserves the first valid HTML calendar year', () => {
+		const startsAt = '0001-01-01T00:00:00Z';
+		expect(validatePipeline({ ...input, followUp: { ...followUp, startsAt } })).toEqual({
+			state: 'ready', title: record.title, stage: 'new', kind: 'lead',
+			followUp: { state: 'linked', title: followUp.title, startsAt }
+		});
+	});
+
 	it.each([
+		'0000-01-01T00:00:00Z', '0000-12-31T23:59:59.999Z',
 		'2031-02-29T00:15:00Z', '2032-02-29T24:00:00Z', '2032-02-29T10:60:00Z',
 		'2032-02-29T00:15:00', '2032-02-29', 'invalid'
 	])('rejects ambiguous or invalid Calendar times (%s)', startsAt => {
-		expect(validatePipeline({ ...input, followUp: { ...followUp, startsAt } }))
-			.toMatchObject({ state: 'ready', followUp: { state: 'unavailable' } });
+		expect(validatePipeline({ ...input, followUp: { ...followUp, startsAt } })).toEqual({
+			state: 'ready', title: record.title, stage: 'new', kind: 'lead',
+			followUp: { state: 'unavailable' }
+		});
 	});
 });
