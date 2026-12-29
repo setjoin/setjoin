@@ -205,7 +205,10 @@
 			notice = { message: `${actions[action].label} requested for ${request.name}.`, target: request };
 			review = null;
 		} catch {
-			if (review === request) failed = true;
+			if (review === request) {
+				acknowledged = false;
+				failed = true;
+			}
 		} finally {
 			pending.delete(request);
 		}
