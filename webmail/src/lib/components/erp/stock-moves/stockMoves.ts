@@ -45,6 +45,11 @@ export type MoveError =
 
 type Validation = { status: 'ready'; move: Move } | { status: 'replayed' | MoveError };
 
+// Reject blank identifiers without stripping joiners from meaningful text.
+export function hasIdentifierContent(value: string): boolean {
+	return /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(value);
+}
+
 export function availableStock(ledger: StockLedger, sku: string, location: string): number {
 	return ledger.balances.find((row) => row.sku === sku && row.location === location)?.available ?? 0;
 }
@@ -55,8 +60,8 @@ export function validateStockMove(ledger: StockLedger, draft: StockMoveDraft): V
 	const source = draft.source.trim();
 	const destination = draft.destination.trim();
 	const kind = moveKinds.find((value) => value === draft.kind);
-	if (!reference) return { status: 'missingReference' };
-	if (!sku) return { status: 'missingSku' };
+	if (!hasIdentifierContent(reference)) return { status: 'missingReference' };
+	if (!hasIdentifierContent(sku)) return { status: 'missingSku' };
 	if (!kind) return { status: 'invalidKind' };
 
 	const units = draft.quantity.trim();
@@ -65,9 +70,8 @@ export function validateStockMove(ledger: StockLedger, draft: StockMoveDraft): V
 		return { status: 'invalidQuantity' };
 	}
 	if (
-		(kind === 'receipt' && (source || !destination)) ||
-		(kind === 'delivery' && (!source || destination)) ||
-		(kind === 'transfer' && (!source || !destination))
+		(kind === 'receipt' ? source !== '' : !hasIdentifierContent(source)) ||
+		(kind === 'delivery' ? destination !== '' : !hasIdentifierContent(destination))
 	) {
 		return { status: 'invalidLocations' };
 	}

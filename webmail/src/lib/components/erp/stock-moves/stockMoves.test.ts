@@ -28,11 +28,15 @@ describe('validateStockMove', () => {
 
 	it.each([
 		{ draft: { ...receipt, reference: '  ' }, error: 'missingReference' },
+		{ draft: { ...receipt, reference: ' \u200b ' }, error: 'missingReference' },
 		{ draft: { ...receipt, sku: ' ' }, error: 'missingSku' },
+		{ draft: { ...receipt, sku: '\u2060\u0007' }, error: 'missingSku' },
 		{ draft: { ...receipt, kind: 'adjustment' }, error: 'invalidKind' },
 		{ draft: { ...receipt, source: 'B' }, error: 'invalidLocations' },
 		{ draft: { ...receipt, destination: ' ' }, error: 'invalidLocations' },
+		{ draft: { ...receipt, destination: '\u200b' }, error: 'invalidLocations' },
 		{ draft: { ...delivery, source: '' }, error: 'invalidLocations' },
+		{ draft: { ...delivery, source: '\u200d' }, error: 'invalidLocations' },
 		{ draft: { ...delivery, destination: 'B' }, error: 'invalidLocations' },
 		{ draft: { ...transfer, source: '' }, error: 'invalidLocations' },
 		{ draft: { ...transfer, destination: '' }, error: 'invalidLocations' },
@@ -44,6 +48,14 @@ describe('validateStockMove', () => {
 });
 
 describe('postStockMove', () => {
+	it('preserves joiners within a nonblank reference on posting and replay', () => {
+		const draft = { ...receipt, reference: 'R\u200d1' };
+		const posted = postStockMove(empty, draft, 1);
+		expect(posted.status).toBe('posted');
+		expect(posted.ledger.moves[0].reference).toBe(draft.reference);
+		expect(postStockMove(posted.ledger, draft, 2).status).toBe('replayed');
+	});
+
 	it('credits receipts, conserves a transfer and permits delivery down to zero', () => {
 		const received = postStockMove(empty, receipt, 1).ledger;
 		const moved = postStockMove(received, transfer, 2).ledger;
