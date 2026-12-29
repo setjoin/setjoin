@@ -141,8 +141,14 @@ impl RoomRunner for Sessions {
         // Not cancellable, as in Go: a stop that lands during the join leaves the identity
         // admitted until the connect finishes (bounded by `CONNECT_TIMEOUT`), then the room
         // is left at once. The registry's drain contract depends on it.
-        let connected =
-            Room::connect(&self.livekit_url, &token, events, self.options.clone()).await;
+        let connected = Room::connect(
+            &self.livekit_url,
+            &room,
+            &token,
+            events,
+            self.options.clone(),
+        )
+        .await;
         let lk_room = match connected {
             Ok(room) => Arc::new(room),
             Err(err) => {
