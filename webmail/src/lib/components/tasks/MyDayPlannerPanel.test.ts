@@ -153,6 +153,22 @@ describe('My Day planner', () => {
 		expect(screen.queryByRole('checkbox')).toBeNull();
 	});
 
+	it('requires matching unplanned sources and details before reporting a read-only preview', async () => {
+		const planner = createMyDayPlanner(accountId, zone, atMs, [tasks[0]]);
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks: [], atMs, readOnly: true });
+		for (const details of [[], [tasks[1], tasks[6]], [tasks[0], tasks[1]]]) {
+			await rerender({ tasks: details });
+			expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+			expect(screen.queryByText('No more open tasks.')).toBeNull();
+			expect(screen.queryByRole('tablist')).toBeNull();
+		}
+
+		await rerender({ tasks: [tasks[0], tasks[6]] });
+		expect(button('Add to My Day — Review brief')).toBeDisabled();
+		await rerender({ planner: createMyDayPlanner(accountId, zone, atMs, []), tasks: [] });
+		expect(screen.getByText('No more open tasks.')).toBeVisible();
+	});
+
 	it('keeps floating dates on the account calendar and ignores unusable due times', async () => {
 		const dated = [
 			{ ...tasks[0], dueAt: '2026-04-10' },
@@ -274,9 +290,13 @@ describe('My Day planner', () => {
 
 	it('discards local state and live text on replacement with overlapping account IDs', async () => {
 		const { rerender, container } = render(MyDayPlannerPanel, { planner: plan(atMs), tasks, atMs });
+		await fireEvent.click(tab('Overdue'));
+		await rerender({ planner: plan(atMs) });
+		expect(tab('Overdue')).toHaveAttribute('aria-selected', 'true');
 		await fireEvent.click(button('Add to My Day — Review brief'));
 		await rerender({ planner: createMyDayPlanner('other', zone, atMs, tasks) });
 		expect(container.innerHTML).not.toContain('Review brief');
+		expect(tab('Suggested')).toHaveAttribute('aria-selected', 'true');
 		expect(button('Add to My Day — Foreign title')).toBeEnabled();
 		expect(screen.queryByRole('checkbox')).toBeNull();
 	});

@@ -58,8 +58,10 @@
 		if (myDayDue(current.day, planner.timeZone)?.day !== current.day) return null;
 		// Start fresh removes the displayed members. Never roll over a partially joined plan.
 		const unmatched = new SvelteSet<string>();
+		if (readOnly && details.size !== current.sourceTasks.length) return null;
 		for (const { id, status } of current.sourceTasks) {
 			if (!id.trim() || unmatched.has(id)) return null;
+			if (readOnly && !details.has(id)) return null;
 			if (!['needs-action', 'in-progress', 'completed', 'cancelled'].includes(status)) return null;
 			unmatched.add(id);
 		}
@@ -89,9 +91,12 @@
 		return filter === 'Suggested' ? row.reasons.length > 0 : row.reasons.includes(filter);
 	}) ?? []);
 
+	let prevKey: string | null = null;
 	$effect(() => {
 		if (revoked || editState?.base !== planner) editState = undefined;
-		if (!view) {
+		const key = view ? accountId : null;
+		if (key !== prevKey) {
+			prevKey = key;
 			selected = 0;
 			notice = undefined;
 		} else if (focusAfterEdit === 'plan') {
