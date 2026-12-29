@@ -1569,12 +1569,12 @@ impl AuthServer {
                 }
             }
             let Ok(refresh_jti) = login::random_jti() else {
-                return Self::failure(401, "invalid or revoked refresh token", &path);
+                return Self::failure(500, "token issue failed", &path);
             };
             claims["jti"] = json!(refresh_jti);
-            let refresh = match self.sign(&claims) {
+            let refresh = match self.sign_rotated_token(&claims, &path) {
                 Ok(t) => t,
-                Err(_) => return Self::failure(401, "invalid or revoked refresh token", &path),
+                Err(reply) => return reply,
             };
             let new_hash = Sha256::digest(refresh.as_bytes()).to_vec();
             claims["jti"] = json!(Self::access_jti(&new_hash));
@@ -1589,9 +1589,9 @@ impl AuthServer {
             if let Some(Some(risk)) = &risk {
                 claims["risk"] = risk.clone();
             }
-            let access = match self.sign(&claims) {
+            let access = match self.sign_rotated_token(&claims, &path) {
                 Ok(t) => t,
-                Err(_) => return Self::failure(401, "invalid or revoked refresh token", &path),
+                Err(reply) => return reply,
             };
             match session
                 .refresh(
@@ -1616,6 +1616,10 @@ impl AuthServer {
             }
         }
         Self::failure(401, "invalid or revoked refresh token", &path)
+    }
+    fn sign_rotated_token(&self, claims: &Value, path: &str) -> Result<String, Response<Body>> {
+        self.sign(claims)
+            .map_err(|_| Self::failure(500, "token issue failed", path))
     }
     fn refresh_auth_time(claims: &serde_json::Map<String, Value>) -> Option<i64> {
         // Pin the original iat fallback before rotation advances iat for both tokens.
@@ -2483,6 +2487,27 @@ mod unit_tests {
         assert_eq!(time(json!({"iat": 200, "auth_time": 0})), None);
         assert_eq!(time(json!({"iat": 200, "auth_time": "invalid"})), None);
         assert_eq!(time(json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn refresh_signing_failure_is_a_server_error() -> Result<(), Error> {
+        let server = test_server(Config::for_secret(String::new()));
+        for kind in ["refresh", "access"] {
+            let mut claims = sample_claims();
+            claims["typ"] = json!(kind);
+            let reply = server
+                .sign_rotated_token(&claims, "/auth/refresh")
+                .unwrap_err();
+            assert_eq!(reply.status(), 500);
+            assert!(!reply.headers().contains_key("set-cookie"));
+            let raw = reply.into_body().collect().await?.to_bytes();
+            let problem: Value = serde_json::from_slice(&raw)?;
+            assert_eq!(
+                problem,
+                setjoin_conformance::check::problem(500, "/auth/refresh", "token issue failed")
+            );
+        }
+        Ok(())
     }
 
     #[test]
