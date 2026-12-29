@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 // ARCH-049, ERP-10. Session scope comes from the authenticated shell, independently
 // of the identity and company under which each record was loaded.
 export type RefundSession = Readonly<{
@@ -6,7 +8,12 @@ export type RefundSession = Readonly<{
 	identityId: string;
 }>;
 
-export type Snapshot<T> = (T & { readonly revoked?: false }) | { readonly revoked: true } | null;
+type LiveSnapshot<T> = T & { readonly revoked?: false };
+export type Snapshot<T> = LiveSnapshot<T> | { readonly revoked: true } | null;
+
+export function isLiveSnapshot<T>(snapshot: Snapshot<T>): snapshot is LiveSnapshot<T> {
+	return !!snapshot && (snapshot.revoked === undefined || snapshot.revoked === false);
+}
 
 // The initial jurisdiction packs use currencies with two decimal places.
 type DocumentRef = Readonly<{
@@ -36,9 +43,9 @@ function validId(id: string): boolean {
 }
 
 function validDay(day: string): boolean {
-	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0000-')) return false;
 	const time = Date.parse(day);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 10) === day;
 }
 
 function inSession(record: DocumentRef, session: RefundSession): boolean {
@@ -68,10 +75,11 @@ export function validateRefund(
 	input: string,
 	previewedMinor = 0n
 ) {
-	if (!session || session.revoked || !invoice || invoice.revoked || !note || note.revoked
+	if (!isLiveSnapshot(session) || !isLiveSnapshot(invoice) || !isLiveSnapshot(note)
 		|| !validId(session.tenantId) || !validId(session.activeCompanyId) || !validId(session.identityId)
 		|| !inSession(invoice, session) || !inSession(note, session)
-		|| note.originalInvoiceId !== invoice.id || note.receiptStatus === 'revoked'
+		|| note.originalInvoiceId !== invoice.id
+		|| !['none', 'pending', 'ready', 'failed'].includes(note.receiptStatus)
 		|| !validDay(invoice.issuedOn) || !['CNY', 'EUR', 'USD'].includes(invoice.currency)
 		|| invoice.currency !== note.currency
 		|| !validBalance(invoice.totalMinor, invoice.appliedMinor)

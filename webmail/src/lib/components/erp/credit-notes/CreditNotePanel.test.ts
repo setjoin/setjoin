@@ -103,13 +103,15 @@ describe('CreditNotePanel', () => {
 		expectFreshDraft();
 	});
 
-	it('shows only an opaque tombstone on revocation and never restores an old draft', async () => {
+	it('conceals revoked or malformed snapshots and never restores an old draft', async () => {
 		const view = render(CreditNotePanel, { ...props });
 		for (const change of [
 			{ session: { revoked: true } },
 			{ invoice: { revoked: true } },
 			{ creditNote: { ...creditNote, revoked: true } },
-			{ creditNote: { ...creditNote, receiptStatus: 'revoked' } }
+			{ creditNote: { ...creditNote, receiptStatus: 'revoked' } },
+			{ session: { ...session, revoked: null as unknown as false } },
+			{ creditNote: { ...creditNote, receiptStatus: 'unknown' as CreditNote['receiptStatus'] } }
 		] as const) {
 			await startDraft();
 			await view.rerender({ ...props, ...change });

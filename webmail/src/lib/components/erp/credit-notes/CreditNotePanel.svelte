@@ -5,7 +5,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
-		validateRefund, type CreditNote, type OriginalInvoice, type RefundSession, type Snapshot
+		isLiveSnapshot, validateRefund, type CreditNote, type OriginalInvoice, type RefundSession, type Snapshot
 	} from './reconciliation';
 
 	interface Props {
@@ -21,8 +21,8 @@
 	let amount = $state('');
 	let previewedMinor = $state(0n);
 
-	const source = $derived(enabled === true && session && !session.revoked
-		&& invoice && !invoice.revoked && creditNote && !creditNote.revoked
+	const source = $derived(enabled === true && isLiveSnapshot(session)
+		&& isLiveSnapshot(invoice) && isLiveSnapshot(creditNote)
 		? { session: { ...session }, invoice: { ...invoice }, note: { ...creditNote } }
 		: null);
 
