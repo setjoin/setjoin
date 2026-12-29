@@ -313,6 +313,24 @@ describe('/office/word', () => {
 		expectReadOnly();
 	});
 
+	it('omits directly hidden runs from the editor, outline and notes while preserving explicit off values', async () => {
+		const runs = `<w:r><w:rPr><w:vanish/></w:rPr><w:t>Draft</w:t></w:r>
+			<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>Public</w:t></w:r>
+			<w:r><w:rPr><w:vanish w:val="true"/></w:rPr><w:t>Internal</w:t></w:r>`;
+		const region = await openFixture(fixture(undefined, '', {
+			'word/document.xml': `<w:document ${ns}><w:body><w:p>
+				<w:pPr><w:pStyle w:val="Heading2"/></w:pPr>${runs}
+			</w:p></w:body></w:document>`,
+			'word/footnotes.xml': `<w:footnotes ${ns}><w:footnote w:id="1"><w:p>${runs}</w:p></w:footnote></w:footnotes>`
+		}));
+		expect(within(region).getByRole('textbox')).toHaveValue('Public');
+		expect(screen.getByRole('treeitem', { name: 'Public, page 1' })).toBeVisible();
+		await fireEvent.click(button('Notes · Sources'));
+		const drawer = screen.getByRole('dialog', { name: 'References' });
+		expect(drawer).toHaveTextContent('Public');
+		expect(drawer).not.toHaveTextContent(/Draft|Internal/);
+	});
+
 	it('omits unresolved alternate runs without clearing the replacement block', async () => {
 		const region = await openFixture(fixture(undefined, '', {
 			'word/document.xml': `<w:document ${ns} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
