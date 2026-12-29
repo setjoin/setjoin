@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(87);
+SELECT plan(108);
 
 
 SELECT mk_account('migration-source') AS mailbox_id \gset
@@ -312,6 +312,159 @@ SELECT is((SELECT jsonb_build_array(total_count,unread_count) FROM tags
 SELECT is((SELECT count(*) FROM messages
             WHERE mailbox_id=:mailbox_id AND raw_ref=repeat('e',64)),1::bigint,
           'no second target with or without tag membership');
+
+-- #19. Both worker forms must survive provisioning with the same caller boundary.
+SELECT ok((SELECT count(*)=2 AND bool_and(
+            p.proowner='setjoin_worker'::regrole AND p.prosecdef
+            AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+            AND p.proconfig IS NOT DISTINCT FROM ARRAY['search_path=pg_catalog, public, pg_temp']
+            AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+            AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+            AND EXISTS (SELECT FROM aclexplode(p.proacl) g
+                         WHERE g.grantee='setjoin_owner'::regrole AND g.privilege_type='EXECUTE'))
+          FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
+            AND p.proname IN ('migration_apply_mail_object','migration_apply_mail_object_v2')),
+          'only the worker can execute either migration projection from a runtime pool');
+
+SELECT is((SELECT sent_at FROM messages WHERE mailbox_id=:mailbox_id AND id=:flag_id),
+          :'flag_at'::timestamptz,'the legacy wrapper uses receipt time for both columns');
+
+-- Use the existing unheld job for replacement and rollback. The earlier
+-- 24-argument imports and their committed checkpoints must remain intact.
+SELECT b.used_bytes AS bytes_before_dates,b.quota_bytes AS quota_before_dates,
+       t.total_count AS total_before_dates,t.unread_count AS unread_before_dates
+  FROM mailboxes b JOIN tags t ON t.mailbox_id=b.id
+ WHERE b.id=:mailbox_id AND t.id=:inbox_tag_id \gset
+SELECT migration_apply_mail_object_v2(
+  99531,'e1000000-0000-4000-8000-000000000001','mail-dates','v1','inbox','upsert',
+  repeat('1',64),:inbox_tag_id,'<mail-dates@test>','dates','from@test','','[]','[]','[]',
+  '','','body','',4,true,true,'inline','2026-11-07 09:00:00Z','2026-11-07 10:58:33.123456+02')
+  AS dates \gset
+SELECT is(:'dates'::jsonb->>'outcome','imported','two-date projection imports once');
+SELECT (:'dates'::jsonb->>'targetId')::bigint AS date_id \gset
+SELECT is((SELECT count(*) FROM messages m JOIN message_tags t
+             ON (m.id,m.received_at)=(t.message_id,t.received_at)
+           WHERE m.id=:date_id AND m.mailbox_id=:mailbox_id AND m.is_read AND m.is_flagged
+             AND m.received_at='2026-11-07 09:00:00Z' AND m.sent_at='2026-11-07 08:58:33.123456Z'
+             AND t.tag_id=:inbox_tag_id AND t.is_primary),
+          1::bigint,'only the receipt instant determines the original membership key');
+
+-- Capture the delivery and all durable side effects except the new operation
+-- receipt legitimately created by a same-version observation.
+CREATE TEMP VIEW t08_projection AS
+SELECT jsonb_build_object(
+  'messages',(SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM messages m
+                WHERE m.mailbox_id=b.id AND m.message_id='<mail-dates@test>'),
+  'memberships',(SELECT jsonb_agg(to_jsonb(t) ORDER BY t.message_id,t.tag_id)
+                   FROM message_tags t JOIN messages m ON (m.id,m.received_at)=(t.message_id,t.received_at)
+                  WHERE m.mailbox_id=b.id AND m.message_id='<mail-dates@test>'),
+  'used',b.used_bytes,'state',b.jmap_email_state,
+  'inbox',(SELECT to_jsonb(t) FROM tags t WHERE t.mailbox_id=b.id AND t.id=:inbox_tag_id),
+  'binding',(SELECT to_jsonb(o) FROM migration_source_objects o
+               JOIN migration_source_instances i ON i.id=o.source_instance_id
+              WHERE i.job_id=j.id AND o.object_type='mail' AND o.source_object_id='mail-dates'),
+  'checkpoints',(SELECT jsonb_agg(to_jsonb(c) ORDER BY c.scope_key,c.cursor_kind)
+                   FROM migration_checkpoints c WHERE c.job_id=j.id),
+  'cursor',j.resume_cursor,
+  'notifications',(SELECT count(*) FROM notify_intents WHERE channel='tag:'||b.id)
+) AS state
+FROM migration_jobs j JOIN mailboxes b ON b.id=j.target_mailbox_id AND b.user_id=j.user_id
+WHERE j.id=99531 AND b.id=:mailbox_id;
+SELECT state AS original_dates FROM t08_projection \gset
+
+SELECT is(migration_apply_mail_object_v2(
+  99531,'e1000000-0000-4000-8000-000000000001','mail-dates','v1','inbox','upsert',
+  repeat('1',64),:inbox_tag_id,'<mail-dates@test>','dates','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'inline','2026-11-08 09:00:00Z','2026-11-08 08:59:00Z')->>'outcome',
+  'replayed','operation replay ignores changed observations');
+SELECT is((SELECT state FROM t08_projection),:'original_dates'::jsonb,
+  'operation replay preserves the original timestamps and every projection effect');
+SELECT is(migration_apply_mail_object_v2(
+  99531,'e1000000-0000-4000-8000-000000000002','mail-dates','v1','inbox','upsert',
+  repeat('1',64),:inbox_tag_id,'<mail-dates@test>','dates','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'inline','2026-11-09 09:00:00Z',NULL)->>'outcome',
+  'unchanged','same version under another operation leaves the delivery alone');
+SELECT is((SELECT state FROM t08_projection),:'original_dates'::jsonb,
+  'same version never overwrites measured times with fallback values');
+
+SELECT id AS foreign_tag FROM tags WHERE mailbox_id=:foreign_mailbox_id AND name='Inbox' \gset
+SELECT throws_ok(format($q$SELECT migration_apply_mail_object_v2(
+  99531,'e1000000-0000-4000-8000-000000000003','mail-dates','v2','inbox','upsert',
+  repeat('2',64),%s,'<mail-dates@test>','dates','from@test','','[]','[]','[]',
+  '','','newer','',5,false,false,'inline','2026-11-10 09:00:00Z','2026-11-10 08:59:00Z')$q$,:foreign_tag),
+  'BZ002',format('Tag %s does not belong to mailbox %s',:foreign_tag,:mailbox_id),
+  'two-date replacement refuses a foreign tag');
+SELECT is((SELECT state FROM t08_projection),:'original_dates'::jsonb,
+  'foreign tag rejection leaves the original delivery intact');
+
+UPDATE mailboxes SET quota_bytes=used_bytes WHERE id=:mailbox_id;
+SELECT throws_ok(format($q$SELECT migration_apply_mail_object_v2(
+  99531,'e1000000-0000-4000-8000-000000000004','mail-dates','v2','inbox','upsert',
+  repeat('2',64),%s,'<mail-dates@test>','dates','from@test','','[]','[]','[]',
+  '','','newer','',5,false,false,'inline','2026-11-10 09:00:00Z','2026-11-10 08:59:00Z')$q$,:inbox_tag_id),
+  'BZ001','Mailbox over quota','oversized replacement fails after releasing the old bytes');
+SELECT is((SELECT state FROM t08_projection),:'original_dates'::jsonb,
+  'quota failure restores both dates, membership, usage, binding, checkpoint and notifications');
+SELECT is((SELECT count(*) FROM migration_object_operations WHERE job_id=99531
+             AND source_object_id='mail-dates'),2::bigint,'both rejected operations roll back completely');
+UPDATE mailboxes SET quota_bytes=:quota_before_dates WHERE id=:mailbox_id;
+SELECT is(migration_apply_mail_object_v2(
+  99531,'e1000000-0000-4000-8000-000000000004','mail-dates','v2','inbox','upsert',
+  repeat('2',64),:inbox_tag_id,'<mail-dates@test>','dates','from@test','','[]','[]','[]',
+  '','','newer','',5,false,false,'inline','2026-11-10 09:00:00Z','2026-11-10 08:59:00Z')->>'outcome',
+  'updated','retry of the rejected replacement commits after quota is restored');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(m.received_at,m.sent_at,t.received_at,m.body_text))
+             FROM messages m JOIN message_tags t ON (t.message_id,t.received_at)=(m.id,m.received_at)
+            WHERE m.mailbox_id=:mailbox_id AND m.message_id='<mail-dates@test>' AND t.tag_id=:inbox_tag_id),
+          jsonb_build_array(jsonb_build_array('2026-11-10 09:00:00Z'::timestamptz,
+             '2026-11-10 08:59:00Z'::timestamptz,'2026-11-10 09:00:00Z'::timestamptz,'newer')),
+          'the replacement has one membership at the new receipt instant and its own sent time');
+SELECT is((SELECT jsonb_build_array(b.used_bytes,t.total_count,t.unread_count)
+             FROM mailboxes b JOIN tags t ON t.mailbox_id=b.id
+            WHERE b.id=:mailbox_id AND t.id=:inbox_tag_id),
+          jsonb_build_array(:bytes_before_dates::bigint+5,:total_before_dates::bigint+1,
+            :unread_before_dates::bigint+1),'only the replacement contributes to usage and counts');
+
+SELECT migration_apply_mail_object_v2(
+  99531,'e1000000-0000-4000-8000-000000000006','receipt-only','v1','inbox','upsert',
+  repeat('4',64),:inbox_tag_id,'<receipt-only@test>','dates','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'inline','2026-11-07 09:00:00Z',NULL)
+  AS receipt_only \gset
+SELECT is((SELECT count(*) FROM messages m JOIN message_tags t
+             ON (m.id,m.received_at)=(t.message_id,t.received_at)
+           WHERE m.mailbox_id=:mailbox_id AND m.id=(:'receipt_only'::jsonb->>'targetId')::bigint
+             AND m.received_at='2026-11-07 09:00:00Z' AND m.sent_at=m.received_at
+             AND t.tag_id=:inbox_tag_id AND t.is_primary),
+          1::bigint,'a new projection with explicit NULL sent time uses the receipt instant');
+
+-- A post-insert timestamp correction would create a false held version.
+SELECT mk_account('migration-dates-held') AS held_box \gset
+UPDATE mailboxes SET litigation_hold=true WHERE id=:held_box
+  RETURNING user_id AS held_user,domain_id AS held_domain \gset
+SELECT id AS held_inbox FROM tags WHERE mailbox_id=:held_box AND name='Inbox' \gset
+INSERT INTO migration_jobs(id,user_id,source_type,target_mailbox_id)
+  VALUES (99533,:held_user,'ews',:held_box);
+SELECT migration_source_bind(99533,'ews','held-mail',repeat('f',64)) AS held_instance \gset
+SELECT count(*) AS captures_before FROM notify_intents
+ WHERE channel='exchange:'||:held_domain::text AND payload::jsonb->>'event'='recoverable.capture' \gset
+SELECT migration_apply_mail_object_v2(
+  99533,'e1000000-0000-4000-8000-000000000005','held-mail','v1','inbox','upsert',
+  repeat('3',64),:held_inbox,'<held-dates@test>','dates','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'inline','2026-11-07 09:00:00Z','2026-11-07 08:59:00Z')
+  AS held_dates \gset
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:held_box
+            AND id=(:'held_dates'::jsonb->>'targetId')::bigint
+            AND sent_at='2026-11-07 08:59:00Z' AND received_at='2026-11-07 09:00:00Z'),
+          1::bigint,'held mail starts with two independent instants');
+SELECT is((SELECT count(*) FROM recoverable_item_versions WHERE mailbox_id=:held_box
+            AND tenant_id=:held_domain AND user_id=:held_user),0::bigint,
+          'initial held import creates no historical version');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE target_type='mailbox'
+            AND target_id=:held_box AND action='exchange.recoverable.capture'),0::bigint,
+          'initial held import creates no recovery audit');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='exchange:'||:held_domain::text
+            AND payload::jsonb->>'event'='recoverable.capture'),:captures_before::bigint,
+          'initial held import emits no recovery capture notification');
 
 SELECT * FROM finish();
 ROLLBACK;

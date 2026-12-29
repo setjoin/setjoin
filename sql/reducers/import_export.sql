@@ -24,6 +24,8 @@
 -- INPUT: p_subject, p_from_addr, p_body_text (TEXT) — message content
 -- INPUT: p_size_bytes (BIGINT) — checked against check_quota() before INSERT
 -- INPUT: p_is_read, p_is_flagged (BOOL) — initial flags
+-- INPUT: p_date, p_sent_at (TIMESTAMPTZ) — receipt and send instants.
+-- A single supplied instant fills both columns. Undated mail uses transaction time.
 
 -- ──────────────────────────────────────────────────────────────────────────
 -- admin_can_reach_mailbox(p_actor_id, p_domain_scope, p_mailbox_id)
@@ -86,16 +88,16 @@ CREATE OR REPLACE FUNCTION admin_can_reach_mailbox(
   END;
 $$;
 
--- Upgrade-proofing: drop the stale legacy 20-argument form (pre-round-3: no
--- p_actor_id/p_domain_scope tail). CREATE OR REPLACE cannot change the identity
--- of an existing signature, so an upgraded installation would otherwise keep
--- BOTH overloads and every 18-argument call would become ambiguous (42725).
--- On a fresh database this DROP is a no-op.
-DROP FUNCTION IF EXISTS import_message(
+-- #19. Drop only the exact older forms. Their trailing defaults would
+-- otherwise make existing positional and named imports ambiguous (42725).
+DROP FUNCTION IF EXISTS public.import_message(
   BIGINT, BIGINT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT,
   TEXT, TEXT, BIGINT, BOOL, BOOL, TEXT, TIMESTAMPTZ, BIGINT, TEXT);
+DROP FUNCTION IF EXISTS public.import_message(
+  BIGINT, BIGINT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT,
+  TEXT, TEXT, BIGINT, BOOL, BOOL, TEXT, TIMESTAMPTZ, BIGINT, TEXT, BIGINT, BIGINT);
 
-CREATE OR REPLACE FUNCTION import_message(
+CREATE OR REPLACE FUNCTION public.import_message(
   p_mailbox_id     BIGINT,
   p_tag_id         BIGINT,        -- NULL = Inbox tag
   p_message_id     TEXT,
@@ -113,18 +115,21 @@ CREATE OR REPLACE FUNCTION import_message(
   p_is_read        BOOL,
   p_is_flagged     BOOL,
   p_raw_ref        TEXT,
-  p_date           TIMESTAMPTZ,   -- NULL = now()
+  p_date           TIMESTAMPTZ,   -- receipt date, falling back to sent time then now()
   p_user_id        BIGINT DEFAULT NULL,  -- vestigial, never passed; signature stability only
   p_list_id        TEXT DEFAULT NULL,
   p_actor_id       BIGINT DEFAULT NULL,  -- NULL = system path (migration) → skip predicate
-  p_domain_scope   BIGINT DEFAULT NULL   -- caller's admin domain scope (0/NULL = none)
-) RETURNS BIGINT AS $$
+  p_domain_scope   BIGINT DEFAULT NULL,  -- caller's admin domain scope (0/NULL = none)
+  p_sent_at        TIMESTAMPTZ DEFAULT NULL
+) RETURNS BIGINT
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_tag_id      BIGINT;
   v_tag_name    TEXT;
   v_thread_id   TEXT;
   v_imap_uid    BIGINT;
   v_message_id  BIGINT;
+  v_received_at TIMESTAMPTZ := COALESCE(p_date, p_sent_at, now());
 BEGIN
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
@@ -195,7 +200,7 @@ BEGIN
     p_body_text, p_body_html,
     p_size_bytes, COALESCE(p_is_read, FALSE), COALESCE(p_is_flagged, FALSE),
     p_raw_ref, v_thread_id, v_imap_uid,
-    COALESCE(p_date, now()), COALESCE(p_date, now()),
+    v_received_at, COALESCE(p_sent_at, v_received_at),
     normalize_list_id(p_list_id)
   WHERE (
     p_actor_id IS NULL
@@ -218,7 +223,7 @@ BEGIN
     END IF;
 
     -- Add tag (trigger handles counters)
-    PERFORM tag_message(v_message_id, COALESCE(p_date, now())::TIMESTAMPTZ, v_tag_name, p_mailbox_id, 'import', TRUE);
+    PERFORM tag_message(v_message_id, v_received_at, v_tag_name, p_mailbox_id, 'import', TRUE);
 
     -- Notify connected clients
     PERFORM app_notify(
@@ -233,4 +238,14 @@ BEGIN
 
   RETURN v_message_id;
 END;
-$$ LANGUAGE plpgsql;
+$$;
+
+-- Changing the argument list creates a new function with fresh privileges.
+REVOKE ALL ON FUNCTION public.import_message(
+  BIGINT, BIGINT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT,
+  TEXT, TEXT, BIGINT, BOOL, BOOL, TEXT, TIMESTAMPTZ, BIGINT, TEXT, BIGINT, BIGINT, TIMESTAMPTZ)
+  FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.import_message(
+  BIGINT, BIGINT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT,
+  TEXT, TEXT, BIGINT, BOOL, BOOL, TEXT, TIMESTAMPTZ, BIGINT, TEXT, BIGINT, BIGINT, TIMESTAMPTZ)
+  TO setjoin_app, setjoin_worker;

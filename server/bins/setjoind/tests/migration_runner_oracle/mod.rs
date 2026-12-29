@@ -25,10 +25,23 @@ mod projection;
 mod providers;
 mod reply;
 mod state;
+mod times;
 use plan::{Fx, Setup};
 use reply::Outcome;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// Use the first host in the fixture profile for the named IMAP peer.
+// The test dialer always connects to the local listener.
+fn imap_peer_ip(port: u16) -> Result<std::net::IpAddr, BoxError> {
+    let profile: Value = serde_json::from_str(&plan::profile(port))?;
+    let network = profile["private_cidrs"][0]
+        .as_str()
+        .ok_or("missing IMAP fixture network")?
+        .parse::<ipnet::Ipv4Net>()?;
+    let host = network.hosts().next().ok_or("empty IMAP fixture network")?;
+    Ok(host.into())
+}
 
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -213,15 +226,9 @@ async fn exercise(
     )?;
     // Resolution is deterministic. Every allowed socket reaches only our local fixture.
     let target = imap.address;
+    let peer_ip = imap_peer_ip(target.port())?;
     let dialer = Dialer::custom(
-        |host| {
-            Box::pin(async move {
-                // The named host uses the range configured by the private profile.
-                Ok(vec![host
-                    .parse::<std::net::IpAddr>()
-                    .unwrap_or_else(|_| "172.17.0.1".parse().unwrap())])
-            })
-        },
+        move |host| Box::pin(async move { Ok(vec![host.parse().unwrap_or(peer_ip)]) }),
         move |address| {
             Box::pin(async move {
                 if address.port() != target.port() {

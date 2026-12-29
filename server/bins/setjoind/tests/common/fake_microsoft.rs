@@ -116,7 +116,8 @@ impl Peer {
                                 let (f, tag, payload) = if body.contains("calendar-item") {("calendar", "CalendarItem", ICS)} else if body.contains("contacts-item") {("contacts", "Contact", VCF)} else {("inbox", "Message", MAIL)};
                                 let properties = match tag {
                                     "CalendarItem" if body.contains("calendar:UID") => "<t:UID>m7-event</t:UID>",
-                                    "Message" => "<t:IsRead>false</t:IsRead><t:DateTimeReceived>2026-11-07T09:00:00Z</t:DateTimeReceived>",
+                                    "Message" if scenario == "contacts-only" => "<t:IsRead>false</t:IsRead><t:DateTimeReceived>2026-11-07T09:00:00Z</t:DateTimeReceived>",
+                                    "Message" => "<t:IsRead>false</t:IsRead><t:DateTimeReceived>2026-11-07T09:00:00Z</t:DateTimeReceived><t:DateTimeSent>2026-11-07T10:58:33.123456+02:00</t:DateTimeSent>",
                                     _ => "",
                                 };
                                 format!(r#"<m:Items><t:{tag}><t:ItemId Id="{f}-item" ChangeKey="v1"/>{properties}<t:MimeContent>{}</t:MimeContent></t:{tag}></m:Items>"#, STANDARD.encode(payload))

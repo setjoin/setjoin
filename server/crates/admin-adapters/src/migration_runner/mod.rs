@@ -90,10 +90,15 @@ pub struct MailFlags {
 }
 
 impl MailFlags {
+    // Receipt time selects the message and membership partition.
     fn message_date(self) -> Option<String> {
         self.received_at
             .or(self.sent_at)
             .map(|date| date.to_string())
+    }
+
+    fn sent_date(self) -> Option<String> {
+        self.sent_at.map(|date| date.to_string())
     }
 }
 
@@ -1797,6 +1802,7 @@ impl Inner {
                 .await;
         }
         let message_date = item.flags.message_date();
+        let sent_date = item.flags.sent_date();
         self.project_mail(
             db,
             mailbox,
@@ -1805,7 +1811,7 @@ impl Inner {
             "SELECT 'imported'::text, import_message($1,$2,$3,$4,$5,$6, \
              $7::text::jsonb,$8::text::jsonb,$9::text::jsonb,$10,$11,$12,$13, \
              $14,$15,$16,$17,$18::text::timestamptz, \
-             p_actor_id => NULL, p_domain_scope => NULL)",
+             p_actor_id => NULL, p_domain_scope => NULL, p_sent_at => $19::text::timestamptz)",
             &[
                 (&mailbox, Type::INT8),
                 (&tag, Type::INT8),
@@ -1825,6 +1831,7 @@ impl Inner {
                 (&item.flags.is_flagged, Type::BOOL),
                 (&reference, Type::TEXT),
                 (&message_date, Type::TEXT),
+                (&sent_date, Type::TEXT),
             ],
         )
         .await
@@ -1858,15 +1865,16 @@ impl Inner {
             flags,
         } = item.mail_payload(fields);
         let message_date = flags.message_date();
+        let sent_date = flags.sent_date();
         self.project_mail(
             db,
             mailbox,
             tag,
             item,
             "SELECT receipt->>'outcome', (receipt->>'targetId')::bigint \
-             FROM migration_apply_mail_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
+             FROM migration_apply_mail_object_v2($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
              $13::text::jsonb,$14::text::jsonb,$15::text::jsonb,$16,$17,$18,$19, \
-             $20,$21,$22,$23,$24::text::timestamptz) AS result(receipt)",
+             $20,$21,$22,$23,$24::text::timestamptz,$25::text::timestamptz) AS result(receipt)",
             &[
                 (&id, Type::INT8),
                 (&operation, Type::TEXT),
@@ -1892,6 +1900,7 @@ impl Inner {
                 (&flags.is_flagged, Type::BOOL),
                 (&raw_ref, Type::TEXT),
                 (&message_date, Type::TEXT),
+                (&sent_date, Type::TEXT),
             ],
         )
         .await
@@ -2083,12 +2092,20 @@ mod tests {
     fn message_date_prefers_received_then_sent_and_leaves_undated_mail_null() {
         let mut source = item(1, "mail");
         assert_eq!(source.flags.message_date(), None);
+        assert_eq!(source.flags.sent_date(), None);
         let sent = Some("2025-04-01T13:45:00+02:00");
         let received = "2025-04-01T11:46:00.123456Z";
         for (date, expected) in [(None, "2025-04-01T11:45:00Z"), (Some(received), received)] {
-            microsoft::mail_state(&mut source, false, false, date, sent, []).unwrap();
+            assert!(microsoft::mail_state(&mut source, false, false, date, sent, []).is_ok());
             assert_eq!(source.flags.message_date().as_deref(), Some(expected));
+            assert_eq!(
+                source.flags.sent_date().as_deref(),
+                Some("2025-04-01T11:45:00Z")
+            );
         }
+        assert!(microsoft::mail_state(&mut source, false, false, Some(received), None, []).is_ok());
+        assert_eq!(source.flags.message_date().as_deref(), Some(received));
+        assert_eq!(source.flags.sent_date(), None);
     }
 
     #[test]
@@ -2168,6 +2185,7 @@ mod tests {
             assert_eq!(removed.size, 0);
             assert!(!removed.flags.is_read && !removed.flags.is_flagged);
             assert_eq!(removed.flags.message_date(), None);
+            assert_eq!(removed.flags.sent_date(), None);
             assert_eq!([removed.to, removed.cc, removed.bcc], ["[]"; 3]);
         }
     }
