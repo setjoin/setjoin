@@ -130,6 +130,7 @@ fn format_runs(
 ) -> Result<(), NotesError> {
     let mut line = Vec::new();
     let mut previous_cr = false;
+    let last_text = leaves.iter().rposition(|leaf| leaf["text"] != "");
     for (i, leaf) in leaves.iter().enumerate() {
         let text = leaf["text"].as_str().ok_or(NotesError::InvalidDocument)?;
         if !text.chars().any(char::is_control) {
@@ -151,7 +152,7 @@ fn format_runs(
         previous_cr = text.ends_with('\r');
         // A following paragraph can already represent the LF of a split
         // CRLF. At the end of the document a trailing CR is itself a break.
-        let text = if i + 1 == leaves.len() && next.is_some_and(|n| n["type"] == "paragraph") {
+        let text = if Some(i) == last_text && next.is_some_and(|n| n["type"] == "paragraph") {
             text.strip_suffix('\r').unwrap_or(text)
         } else {
             text
@@ -647,6 +648,30 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["content"][0]["text"], "First");
         assert_eq!(lines[1]["content"][0]["text"], "Second");
+    }
+
+    #[test]
+    fn empty_marked_runs_preserve_existing_and_terminal_breaks() -> Result<(), NotesError> {
+        let mut record = note("");
+        let empty = json!({"type":"text","text":"","marks":[{"type":"italic"}]});
+        record["content"]["content"] = json!([
+            {"type":"paragraph","content":[{"type":"text","text":"First\r"},empty]},
+            {"type":"paragraph","content":[{"type":"text","text":"Second\r"},empty]}
+        ]);
+        let raw = json!({"targetMode":"quick_notes","items":[record]}).to_string();
+        let staged = validate(Action::BatchCreate, raw.as_bytes())?;
+        assert_eq!(
+            staged["items"][0]["content"]["content"],
+            json!([
+                {"type":"paragraph","content":[{"type":"text","text":"First"},empty]},
+                {"type":"paragraph","content":[{"type":"text","text":"Second"}]},
+                {"type":"paragraph","content":[empty]}
+            ])
+        );
+        let patch = json!({"expectedRevision":2,"record":record}).to_string();
+        let corrected = validate(Action::ItemCorrect, patch.as_bytes())?;
+        assert_eq!(corrected["record"], staged["items"][0]);
+        Ok(())
     }
 
     #[test]
