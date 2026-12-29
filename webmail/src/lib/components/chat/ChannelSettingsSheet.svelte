@@ -216,8 +216,7 @@
 		try {
 			await inviteGuestAdmin({ email, displayName });
 			if (request !== guestPreviewRequestId) return;
-			guestDeliveryWarning = null;
-			guestInviteNeedsRefresh = false;
+			resetGuestPreview();
 			guestSuccess = t('chat.guestAdd.invited');
 		} catch (e) {
 			if (request !== guestPreviewRequestId) return;
@@ -245,8 +244,7 @@
 		try {
 			await reinviteGuest(warning.guestUserId);
 			if (request !== guestPreviewRequestId) return;
-			guestDeliveryWarning = null;
-			guestInviteNeedsRefresh = false;
+			resetGuestPreview();
 			guestSuccess = t('chat.guestAdd.invited');
 		} catch (e) {
 			if (request !== guestPreviewRequestId) return;

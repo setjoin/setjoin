@@ -88,7 +88,10 @@
 		loadError = '';
 		loading = false;
 		if (!open) return;
-		if (loginChanged) return onClose();
+		if (loginChanged) {
+			onClose();
+			return;
+		}
 		void load();
 	});
 

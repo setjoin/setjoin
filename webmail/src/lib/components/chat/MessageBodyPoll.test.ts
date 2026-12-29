@@ -90,6 +90,18 @@ describe('MessageBodyPoll', () => {
 		expect(screen.getAllByText(/vote/).length).toBe(2);
 	});
 
+	it('binds options without non-reactive property warnings when results arrive', async () => {
+		vi.mocked(chatApi.pollResults).mockResolvedValueOnce(results());
+		const warn = vi.spyOn(console, 'warn');
+		try {
+			render(MessageBodyPoll, { ...baseProps, message: pollMsg() });
+			expect(await screen.findAllByRole('radio')).toHaveLength(2);
+			expect(warn.mock.calls.flat()).not.toContainEqual(expect.stringContaining('binding_property_non_reactive'));
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	it('voting calls chatApi.votePoll then reloads results', async () => {
 		vi.mocked(chatApi.pollResults).mockResolvedValue(results());
 		vi.mocked(chatApi.votePoll).mockResolvedValue(undefined);
