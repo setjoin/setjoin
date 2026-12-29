@@ -118,7 +118,12 @@ describe('CN travel corporate card reconciliation (#1988)', () => {
 			{ ...outbound, id: 'bad-date', transactionDate: '2028-02-30' },
 			{ ...outbound, id: ' ' }
 		];
-		for (const charges of [[outbound, pending, inbound], [...excluded, inbound]]) {
+		const conflicting: CardCharge = {
+			...outbound, id: outbound.id + ' ', currency: 'USD', status: 'reconciled'
+		};
+		for (const charges of [
+			[outbound, conflicting, inbound], [outbound, pending, inbound], [...excluded, inbound]
+		]) {
 			await rerender({ snapshot: { ...snapshot, charges } });
 			expectBlocked(/Receipt 1.*unmatched corporate card charge/);
 			expect(payment(1)).toHaveValue('');
