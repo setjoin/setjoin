@@ -46,6 +46,19 @@ function hasDataSlot(bindings: readonly unknown[], index: number): boolean {
 	return descriptor !== undefined && Object.hasOwn(descriptor, 'value');
 }
 
+function watchFields(value: unknown, fields: readonly string[]): () => boolean {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) return () => true;
+	// Capture in-place edits without invoking accessors a second time.
+	const initial = fields.map(field => Object.getOwnPropertyDescriptor(value, field));
+	return () => fields.every((field, index) => {
+		const before = initial[index];
+		const after = Object.getOwnPropertyDescriptor(value, field);
+		if (!before || !after) return before === after;
+		return Object.hasOwn(before, 'value') === Object.hasOwn(after, 'value') &&
+			Object.is(before.value, after.value) && before.get === after.get;
+	});
+}
+
 function identifier(value: unknown): value is string {
 	return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value);
 }
@@ -70,7 +83,11 @@ export function validateErpShell(snapshot: unknown): ErpShellView {
 
 function readSnapshot(snapshot: unknown): ErpShellView {
 	if (ownField(snapshot, 'enabled') !== true) return { state: 'off' };
+	const checks = [watchFields(snapshot, ['enabled', 'asOf'])];
 	const session = ownField(snapshot, 'session');
+	const scopeFields = ['tenantId', 'companyId', 'subjectId'];
+	checks.push(watchFields(snapshot, ['session']));
+	checks.push(watchFields(session, [...scopeFields, 'guest', 'companyName']));
 	if (ownField(session, 'guest') !== false) return { state: 'unavailable' };
 
 	const tenantId = ownField(session, 'tenantId');
@@ -88,17 +105,23 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	}
 
 	const roles = new SvelteMap<string, boolean>();
+	checks.push(watchFields(snapshot, ['bindings']));
+	const bindingFields = [...scopeFields, 'role', 'active'];
 	// A getter can remove a later revocation or add a grant, even in a sparse array.
 	const length = bindings.length;
 	const keys = Object.getOwnPropertyNames(bindings);
-	const entries: [number, unknown][] = [];
+	const entries: [number, unknown, () => boolean][] = [];
 	for (const key of keys) {
 		const index = Number(key);
 		if (!Number.isInteger(index) || index < 0 || String(index) !== key) continue;
 		if (index >= length || !hasDataSlot(bindings, index)) return { state: 'unavailable' };
-		entries.push([index, bindings[index]]);
+		const binding: unknown = bindings[index];
+		entries.push([index, binding, watchFields(binding, bindingFields)]);
 	}
-	for (const [, binding] of entries) {
+	for (const [, binding, unchanged] of entries) {
+		// A later getter could restore a temporarily altered revocation.
+		if (!unchanged()) return { state: 'unavailable' };
+		checks.push(unchanged);
 		if (
 			ownField(binding, 'tenantId') === tenantId &&
 			ownField(binding, 'companyId') === companyId &&
@@ -125,5 +148,6 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 		.filter(([, allowed]) => allowed.some((role: ErpRole) => roles.get(role) === true))
 		.map(([id]) => id);
 	if (!modules.length) return { state: 'denied' };
+	if (!checks.every(unchanged => unchanged())) return { state: 'unavailable' };
 	return { state: 'ready', companyName: companyName.trim(), asOf, modules };
 }
