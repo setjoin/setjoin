@@ -68,7 +68,7 @@ describe('J03 rolling audit adjudication', () => {
 	});
 
 	it('separates source channels, even for the same service change and version pair', () => {
-		const change = candidate(1, { kind: 'service-change', toVersion: '1.0' });
+		const change = candidate(1, { kind: 'service-change' });
 		const rows = [
 			reviewed(change, 'propose'),
 			reviewed({ ...change, slot: 2, source: 'tenant-admin', sourceRef: 'fixture:notice' }, 'observe'),
@@ -84,6 +84,47 @@ describe('J03 rolling audit adjudication', () => {
 		]);
 		expect(result.rows[4].allowed).toEqual(['exclude']);
 		expect(result.rows[5].allowed).toEqual(['exclude']);
+	});
+
+	// J03 rolling_candidate_audit::Provenance::validate requires a case-sensitive
+	// version difference before any disposition, even for observations and exclusions.
+	it('withholds review targets for unchanged or incomplete versions across candidate kinds', () => {
+		const signed = reviewed(candidate(1, { kind: 'service-change' }), 'propose');
+		const rows = [
+			{ ...signed, toVersion: '1.0' },
+			candidate(2, {
+				kind: 'service-change', changeId: signed.changeId, round: 5, duplicateOf: 1, toVersion: '1.0'
+			}),
+			candidate(3, { kind: 'preview', source: 'public-preview', toVersion: '1.0' }),
+			candidate(4, { source: 'retirement', toVersion: '1.0' }),
+			candidate(5, { kind: 'service-change', source: 'tenant-admin', toVersion: ' 1.0 ' }),
+			candidate(6, { kind: 'service-change', fromVersion: ' ' }),
+			candidate(7, { kind: 'preview', source: 'public-preview', toVersion: '' }),
+			candidate(8, { kind: 'service-change', toVersion: '1.0' })
+		];
+		const result = adjudicateRollingAudit(rows, period);
+		for (const row of result.rows.slice(0, rows.length)) {
+			expect(row).toMatchObject({
+				verdict: 'pending', issues: ['missing-version-delta'], target: null, allowed: []
+			});
+		}
+		expect(result.counts).toEqual({ pending: 68, propose: 0, observe: 0, exclude: 0, duplicate: 0 });
+	});
+
+	it('requires a current owner decision for each case-sensitive service version pair', () => {
+		const change = candidate(1, { kind: 'service-change', fromVersion: 'v2', toVersion: 'V2' });
+		const draft = adjudicateRollingAudit([change], period).rows[0];
+		expect(draft).toMatchObject({
+			verdict: 'pending', issues: ['owner-review-required'], allowed: ['propose', 'observe', 'exclude']
+		});
+		const signed = reviewed(change, 'propose');
+		expect(adjudicateRollingAudit([signed], period).rows[0].verdict).toBe('propose');
+		const revised = { ...signed, toVersion: 'v3' };
+		expect(adjudicateRollingAudit([revised], period).rows[0]).toMatchObject({
+			verdict: 'pending', issues: ['stale-review']
+		});
+		const updated = adjudicateRollingAudit([reviewed(revised, 'observe')], period);
+		expect(updated.counts).toEqual({ pending: 67, propose: 0, observe: 1, exclude: 0, duplicate: 0 });
 	});
 
 	it('holds both sides of a source reference labelled as two different channels', () => {

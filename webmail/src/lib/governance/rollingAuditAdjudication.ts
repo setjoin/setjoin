@@ -78,7 +78,7 @@ function checkEvidence(row: RollingCandidate, window: AuditWindow): string[] {
 		issues.push('invalid-source-dates');
 	}
 	if (!present(row.fromVersion) || !present(row.toVersion) ||
-		(row.kind === 'version' && row.fromVersion.trim() === row.toVersion.trim())) {
+		row.fromVersion.trim() === row.toVersion.trim()) {
 		issues.push('missing-version-delta');
 	}
 	if (![row.basis, row.expected, row.actual, row.difference].every(present)) {
