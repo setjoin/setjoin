@@ -11,10 +11,10 @@ pub const MAX_METADATA_BYTES: usize = 64 << 20;
 const LOCK_KEY: i64 = 0x5245_5354;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
-#[serde(default)]
 pub struct BlobManifest {
+    #[serde(default)]
     pub timestamp: String,
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     pub kind: String,
     pub hashes: Vec<String>,
     pub count: i64,
@@ -25,20 +25,23 @@ pub struct BlobManifest {
 
 /// Go's `backup.BackupManifest`; field order is the canonical-JSON order the signature covers.
 #[derive(Serialize, Deserialize, Clone, Default)]
-#[serde(default)]
 pub struct Index {
+    #[serde(default)]
     pub schema_version: i64,
+    #[serde(default)]
     pub timestamp: String,
+    #[serde(default)]
     pub config_size_bytes: i64,
+    #[serde(default)]
     pub config_sha256: String,
     pub blob_manifest: BlobManifest,
     pub blob_count: i64,
     pub blob_total_size_bytes: i64,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signing_key_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signing_public_key: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signature: String,
 }
 
@@ -443,6 +446,37 @@ async fn verify_digest_at(store: &Store, key: &str, hash: &str, size: u64) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_restore_requires_an_explicit_blob_inventory() -> Result<(), String> {
+        let empty = serde_json::json!({
+            "blob_manifest": {"hashes": [], "count": 0, "total_size": 0},
+            "blob_count": 0,
+            "blob_total_size_bytes": 0
+        });
+        let index: Index = serde_json::from_value(empty.clone()).map_err(|e| e.to_string())?;
+        verify_embedded(&index)?;
+        for (path, field) in [
+            ("", "blob_manifest"),
+            ("", "blob_count"),
+            ("", "blob_total_size_bytes"),
+            ("/blob_manifest", "hashes"),
+            ("/blob_manifest", "count"),
+            ("/blob_manifest", "total_size"),
+        ] {
+            let mut incomplete = empty.clone();
+            let object = incomplete
+                .pointer_mut(path)
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or("missing fixture object")?;
+            assert!(object.remove(field).is_some());
+            assert!(
+                serde_json::from_value::<Index>(incomplete).is_err(),
+                "{field}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn restore_requires_unambiguous_protected_configuration() -> Result<(), String> {
