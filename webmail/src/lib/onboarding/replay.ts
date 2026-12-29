@@ -10,7 +10,7 @@ export async function replayTour(): Promise<void> {
 	const attempt = ++latest;
 	requestTour(true);
 	try {
-		await goto(resolve('/inbox'));
+		await goto(resolve('/inbox', {}));
 	} catch {
 		if (attempt === latest && tourRequest.force) consumeRequest();
 	}
