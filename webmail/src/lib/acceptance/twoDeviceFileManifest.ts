@@ -59,6 +59,16 @@ function relativeKey(path: string): string | null {
 	return windowsPathKey('C:/' + path);
 }
 
+// A live file cannot also be a directory required by another file in the same inventory.
+function hasFileAncestor(paths: ReadonlySet<string>): boolean {
+	for (const key of paths) {
+		for (let end = key.lastIndexOf('\\'); end > 0; end = key.lastIndexOf('\\', end - 1)) {
+			if (paths.has(key.slice(0, end))) return true;
+		}
+	}
+	return false;
+}
+
 function validEntry(file: FileManifestEntry): boolean {
 	if (!validId(file.fileId) || !Array.isArray(file.restoreHistory)
 		|| ![...file.restoreHistory].every(validId)) return false;
@@ -200,6 +210,7 @@ export function compareTwoDeviceFileManifests(
 			observations.push({ source, key, file: snapshot(file) });
 			byId.set(file.fileId, observations);
 		}
+		if (hasFileAncestor(paths)) stops.add('duplicate-path');
 	}
 	if (stops.size) return result('stopped');
 

@@ -135,6 +135,34 @@ describe('F07 synthetic Windows file inventories', () => {
 		expect(compare(a, b, { ...gateway, files: [original, collision] }).stops).toEqual(['duplicate-path']);
 	});
 
+	it.each(['ancestor first', 'descendant first'])('rejects a live file used as a directory (%s)', order => {
+		const ancestor = { ...original, fileId: 'ancestor', path: 'Team/Docs' };
+		const descendant = { ...original, path: 'team\\DOCS\\archive/report.txt' };
+		const files = order === 'ancestor first' ? [ancestor, descendant] : [descendant, ancestor];
+		expect(compare({ ...a, files }, { ...b, files }, { ...gateway, files })).toMatchObject({
+			comparison: 'stopped', stops: ['duplicate-path'], files: [], labStatus: 'pending',
+		});
+	});
+
+	it('allows a tombstoned ancestor and a live file sharing only a text prefix', () => {
+		const files = [
+			original,
+			{ ...tombstone, fileId: 'former', path: 'DOCS' },
+			{ ...original, fileId: 'prefix', path: 'Doc' },
+		];
+		expect(compare({ ...a, files }, { ...b, files }, { ...gateway, files }).comparison).toBe('matching');
+	});
+
+	it('checks file ancestors separately in each inventory', () => {
+		const ancestor = { ...original, fileId: 'ancestor', path: 'DOCS' };
+		expect(compare(a, b, { ...gateway, files: [ancestor] })).toMatchObject({
+			comparison: 'different', stops: [],
+		});
+		expect(compare(a, b, { ...gateway, files: [ancestor, original] })).toMatchObject({
+			comparison: 'stopped', stops: ['duplicate-path'], files: [],
+		});
+	});
+
 	it.each([
 		{ path: '../outside' }, { path: 'C:\\outside' }, { path: '\\\\server\\share' },
 		{ path: 'Docs//file' }, { path: 'Docs/NUL.txt' }, { path: 'name.' }, { path: 'bad\nname' },
