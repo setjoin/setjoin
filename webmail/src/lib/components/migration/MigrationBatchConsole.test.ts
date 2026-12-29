@@ -312,6 +312,23 @@ describe('MigrationBatchConsole', () => {
 		expect(screen.getByText('Freeze requested for Finance.')).toBeVisible();
 	});
 
+	it('blocks a conflicting action on the same revision until the pending action settles', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onAction = vi.fn().mockReturnValueOnce(pending.promise);
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		expect(onAction).toHaveBeenCalledExactlyOnceWith({ batchId: 'finance', revision: 'r4', action: 'freeze' });
+
+		await rerender({ batches: [{ ...copying, status: 'paused' }, paused] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(button('Resume Finance')).toBeDisabled();
+		expect(button('Resume Research')).toBeEnabled();
+		await act(pending.resolve);
+		expect(button('Resume Finance')).toBeEnabled();
+		expect(screen.queryByText('Freeze requested for Finance.')).toBeNull();
+	});
+
 	it('announces a revision change and unlocks actions while the old request is pending', async () => {
 		const pending = Promise.withResolvers<void>();
 		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction: () => pending.promise });

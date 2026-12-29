@@ -124,8 +124,7 @@
 
 	function canBegin(batch: MigrationBatch) {
 		return allowed(batch) && !busy && ![...pending].some(request =>
-			request.batchId === batch.batchId && request.revision === batch.revision &&
-			request.action === statuses[batch.status].action
+			request.batchId === batch.batchId && request.revision === batch.revision
 		);
 	}
 
