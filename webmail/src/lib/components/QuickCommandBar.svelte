@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { on } from 'svelte/events';
+	import { blockDialogShortcuts } from '$lib/actions/blockDialogShortcuts';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { t } from '$lib/i18n';
@@ -26,17 +26,6 @@
 	const preferences = $derived(owner ? forOwner(owner) : null);
 	let editing = $state<QuickCommands | null>(null);
 	let editorAttempt = $state(0);
-	let panel: HTMLDivElement | undefined = $state();
-
-	// The shared focus trap owns Tab and Escape. Keep single-key inbox shortcuts
-	// (including archive and delete) out of the entire drawer, including its header.
-	$effect(() => {
-		const dialog = panel?.closest<HTMLElement>('[role="dialog"]');
-		if (!dialog) return;
-		return on(dialog, 'keydown', event => {
-			if (event.key.length === 1 && !event.ctrlKey && !event.metaKey) event.stopPropagation();
-		});
-	});
 
 	function label(id: QuickCommand) {
 		return t(id === 'compose' ? 'compose.title' : `app.${id}`);
@@ -122,7 +111,7 @@
 		<CommandBar {items} label={t('quickCommands.title')} size="md" />
 	</div>
 	<Drawer open={editing === prefs} mode="overlay" title={t('quickCommands.edit')} onClose={() => editing = null}>
-		<div bind:this={panel} use:preserveFocus>
+		<div use:blockDialogShortcuts use:preserveFocus>
 			{#key editorAttempt}
 				{#await import('./QuickCommandEditor.svelte')}
 					<Spinner label={t('common.loading')} />

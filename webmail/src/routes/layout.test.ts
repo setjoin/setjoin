@@ -17,6 +17,7 @@ import { createRawSnippet, tick } from 'svelte';
 import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import { jmapSession, effectiveCaps, firstEnabledApp, sessionResolved } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
+import { registerShortcut } from '$lib/hooks/useKeyboard.svelte';
 import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { Toast, showToast, clearToasts } from '$lib/components/ui';
@@ -1391,6 +1392,118 @@ describe('main landmark ownership (#893)', () => {
 	);
 });
 
+describe('Signed-in shell overlays', () => {
+	const loadActual = () => vi.importActual<typeof import('$lib/components/shellOverlays')>(
+		'$lib/components/shellOverlays'
+	);
+
+	afterEach(() => {
+		vi.doUnmock('$lib/components/shellOverlays');
+	});
+
+	it('leaves the overlay bundle unloaded at login, then starts it once when the shell mounts', async () => {
+		const load = vi.fn(loadActual);
+		vi.doMock('$lib/components/shellOverlays', load);
+		setPathname('/');
+		setUnauthenticated();
+		const { queryByRole, getByRole } = render(Layout);
+		await vi.dynamicImportSettled();
+		expect(load).not.toHaveBeenCalled();
+		expect(queryByRole('button', { name: 'Menu' })).toBeNull();
+
+		setAuthenticated();
+		await tick();
+		expect(getByRole('button', { name: 'Menu' })).toBeInTheDocument();
+		await vi.dynamicImportSettled();
+		expect(load).toHaveBeenCalledOnce();
+		expect(queryByRole('dialog')).toBeNull();
+	});
+
+	function delayOverlays() {
+		let release!: () => void;
+		const waiting = new Promise<void>(resolve => { release = resolve; });
+		vi.doMock('$lib/components/shellOverlays', async () => {
+			await waiting;
+			return loadActual();
+		});
+		return release;
+	}
+
+	it('keeps first-use focus, dismisses pending work and opens only the latest request', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		const menu = getByRole('button', { name: 'Menu' });
+		const archive = vi.fn();
+		const stopArchive = registerShortcut('e', archive);
+		try {
+			await fireEvent.click(menu);
+			const pending = await findByRole('dialog', { name: t('common.loading') });
+			expect(pending).toHaveFocus();
+			await fireEvent.keyDown(within(pending).getByRole('button', { name: 'Close' }), { key: 'e' });
+			expect(archive).not.toHaveBeenCalled();
+			await fireEvent.keyDown(pending, { key: 'Escape' });
+			expect(menu).toHaveFocus();
+			expect(queryByRole('dialog')).toBeNull();
+			await fireEvent.keyDown(menu, { key: 'e' });
+			expect(archive).toHaveBeenCalledOnce();
+			await fireEvent.keyDown(menu, { key: 'k', ctrlKey: true });
+			const loadingPalette = getByRole('dialog', { name: t('common.loading') });
+			expect(loadingPalette).toHaveFocus();
+			await fireEvent.keyDown(loadingPalette, { key: 'e' });
+			expect(archive).toHaveBeenCalledOnce();
+		} finally {
+			stopArchive();
+			release();
+		}
+
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		expect(queryByRole('dialog', { name: 'Navigation menu' })).toBeNull();
+		const input = within(palette).getByRole('combobox');
+		await waitFor(() => expect(input).toHaveFocus());
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		expect(menu).toHaveFocus();
+	});
+
+	it('drops a pending shortcut request when its shell disappears', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { findByRole, queryByRole } = render(Layout);
+		try {
+			await fireEvent.keyDown(document, { key: '?' });
+			expect(await findByRole('dialog', { name: t('common.loading') })).toHaveFocus();
+			setUnauthenticated();
+			await tick();
+			expect(queryByRole('dialog')).toBeNull();
+			setGuestAuthenticated();
+			await tick();
+		} finally {
+			release();
+		}
+		await vi.dynamicImportSettled();
+		expect(queryByRole('dialog')).toBeNull();
+		await fireEvent.keyDown(document, { key: '?' });
+		const dialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
+		expect(within(dialog).queryByRole('heading', { name: 'Mail' })).toBeNull();
+	});
+
+	it('offers a local retry after an import failure without losing the drawer trigger', async () => {
+		vi.doMock('$lib/components/shellOverlays', () => { throw new Error('untrusted chunk URL'); });
+		setAuthenticated();
+		const { getByRole, findByRole, container } = render(Layout);
+		const trigger = getByRole('button', { name: 'Menu' });
+		await fireEvent.click(trigger);
+		const retry = await findByRole('button', { name: 'Retry' });
+		expect(container.textContent).not.toContain('untrusted chunk URL');
+		vi.doUnmock('$lib/components/shellOverlays');
+		await fireEvent.click(retry);
+		const drawer = await findByRole('dialog', { name: 'Navigation menu' });
+		expect(drawer).toHaveFocus();
+		await fireEvent.keyDown(drawer, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+});
+
 // ── Theme toggle persistence & sync (#693) ───────────────────────────────────
 
 describe('global navigation focus and theme persistence', () => {
@@ -1417,10 +1530,10 @@ describe('global navigation focus and theme persistence', () => {
 	it('restores the global menu trigger when a tap did not focus it', async () => {
 		setPathname('/inbox');
 		setAuthenticated();
-		const { getByRole } = render(Layout);
+		const { getByRole, findByRole } = render(Layout);
 		const trigger = getByRole('button', { name: 'Menu' });
 		await fireEvent.click(trigger);
-		const drawer = getByRole('dialog', { name: 'Navigation menu' });
+		const drawer = await findByRole('dialog', { name: 'Navigation menu' });
 		expect(drawer).toHaveFocus();
 		await fireEvent.keyDown(drawer, { key: 'Escape' });
 		expect(trigger).toHaveFocus();
@@ -1429,10 +1542,10 @@ describe('global navigation focus and theme persistence', () => {
 	it('toggling from GlobalDrawer persists sj-theme and stays in sync with rail', async () => {
 		setPathname('/inbox');
 		setAuthenticated();
-		const { getByLabelText, getByRole } = render(Layout);
+		const { getByLabelText, findByRole } = render(Layout);
 
 		await fireEvent.click(getByLabelText('Menu'));
-		const drawer = getByRole('dialog', { name: 'Navigation menu' });
+		const drawer = await findByRole('dialog', { name: 'Navigation menu' });
 		const drawerThemeBtn = within(drawer).getByRole('button', { name: 'Dark mode' });
 		await fireEvent.click(drawerThemeBtn);
 

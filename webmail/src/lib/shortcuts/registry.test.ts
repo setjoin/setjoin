@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import { EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
+import { COMMAND_PALETTE_SHORTCUT } from './format';
 import {
 	SHORTCUT_CATEGORIES,
 	SHORTCUT_REGISTRY,
@@ -25,6 +26,8 @@ describe('shortcuts registry', () => {
 	});
 
 	it('formats OS-aware modifier shortcuts cleanly', () => {
+		expect(SHORTCUT_REGISTRY.find(shortcut => shortcut.id === 'global.command_palette'))
+			.toBe(COMMAND_PALETTE_SHORTCUT);
 		expect(formatShortcutById('global.command_palette', true)).toBe('⌘K');
 		expect(formatShortcutById('global.command_palette', false)).toBe('Ctrl+K');
 		expect(formatShortcutById('meet.toggle_camera', true)).toBe('⌘E');

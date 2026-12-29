@@ -7,6 +7,7 @@ import {
 	createTourRun,
 } from './tour.svelte';
 import type { TourStep } from './steps';
+import { requestTour as requestFromShell, tourRequest as shellRequest } from './request.svelte';
 
 describe('tour store — seen flag', () => {
 	beforeEach(() => {
@@ -28,6 +29,14 @@ describe('tour store — seen flag', () => {
 
 describe('tour store — request signal', () => {
 	beforeEach(() => consumeRequest());
+
+	it('consumes the original shell request when the tour becomes available', () => {
+		requestFromShell();
+		expect(tourRequest).toBe(shellRequest);
+		expect(tourRequest.pending).toBe(true);
+		consumeRequest();
+		expect(shellRequest.pending).toBe(false);
+	});
 
 	it('requestTour sets pending + force; consumeRequest clears', () => {
 		requestTour(true);
