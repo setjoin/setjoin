@@ -5,9 +5,9 @@
 #![forbid(unsafe_code)]
 
 use crate::control_allowlist::{
-    RequestControl, MAX_CONTROLS, MAX_OID_BYTES, MAX_TOTAL_VALUE_BYTES, MAX_VALUE_BYTES,
+    numeric_oid, RequestControl, MAX_CONTROLS, MAX_OID_BYTES, MAX_TOTAL_VALUE_BYTES,
+    MAX_VALUE_BYTES,
 };
-use crate::schema_attr_validator::validate_oid;
 use ldap3_proto::proto::LdapResultCode::{
     self, AdminLimitExceeded, InsufficentAccessRights, OperationsError, ProtocolError, Unavailable,
     UnavailableCriticalExtension, UnwillingToPerform,
@@ -167,20 +167,6 @@ impl ControlAllowlistGuard {
     }
 }
 
-// The schema validator checks bounded canonical decimal arcs, but also
-// permits descriptors. Require numeric roots as in the GAL sort guard.
-fn valid_control_oid(oid: &str) -> bool {
-    if validate_oid(oid).is_err() {
-        return false;
-    }
-    let mut arcs = oid.split('.');
-    match (arcs.next(), arcs.next()) {
-        (Some("0" | "1"), Some(second)) => second.parse::<u8>().is_ok_and(|n| n <= 39),
-        (Some("2"), Some(_)) => true,
-        _ => false,
-    }
-}
-
 impl Policy<'_> {
     fn validate(&self) -> Result<(), LdapResultCode> {
         if !(1..=MAX_CONTROLS).contains(&self.max_controls)
@@ -191,9 +177,7 @@ impl Policy<'_> {
             return Err(OperationsError);
         }
         for (index, oid) in self.allowed_oids.iter().enumerate() {
-            if !valid_control_oid(oid)
-                || self.allowed_oids.iter().take(index).any(|prev| prev == oid)
-            {
+            if !numeric_oid(oid) || self.allowed_oids.iter().take(index).any(|prev| prev == oid) {
                 return Err(OperationsError);
             }
         }
@@ -214,7 +198,7 @@ impl Policy<'_> {
             if control.oid.len() > MAX_OID_BYTES {
                 return Err(AdminLimitExceeded);
             }
-            if !valid_control_oid(control.oid) {
+            if !numeric_oid(control.oid) {
                 return Err(ProtocolError);
             }
             if control.criticality && !self.allowed_oids.contains(&control.oid) {

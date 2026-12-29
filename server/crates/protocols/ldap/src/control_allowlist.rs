@@ -228,14 +228,17 @@ pub fn validate_controls<'a>(
     Ok(admitted)
 }
 
-// RFC 4512 numericoid. In particular, leading zeroes cannot alias an OID.
-fn numeric_oid(s: &str) -> bool {
-    s.contains('.')
-        && s.split('.').all(|arc| {
-            !arc.is_empty()
-                && (arc.len() == 1 || !arc.starts_with('0'))
-                && arc.bytes().all(|b| b.is_ascii_digit())
-        })
+// RFC 4511 LDAPOID requires numeric arcs with a valid ASN.1 root.
+pub(super) fn numeric_oid(oid: &str) -> bool {
+    if crate::schema_attr_validator::validate_oid(oid).is_err() {
+        return false;
+    }
+    let mut arcs = oid.split('.');
+    match (arcs.next(), arcs.next()) {
+        (Some("0" | "1"), Some(second)) => second.parse::<u8>().is_ok_and(|n| n <= 39),
+        (Some("2"), Some(_)) => true,
+        _ => false,
+    }
 }
 
 fn identifier(bytes: &[u8], allow_options: bool) -> Result<&str, LdapResultCode> {
@@ -477,6 +480,33 @@ mod tests {
         );
         for len in 1..field.len() {
             assert_eq!(decode_controls(&field[..len], User), Err(ProtocolError));
+        }
+    }
+
+    #[test]
+    fn invalid_oid_roots_refuse_the_whole_paged_request() {
+        let page = encoded(PAGED_RESULTS_OID, None, Some(PAGE));
+        for oid in ["3.1", "0.40", "1.40", "1.256.1"] {
+            for flag in [None, Some(0xff)] {
+                let mut controls = page.clone();
+                controls.extend(encoded(oid, flag, None));
+                let field = tlv(0xa0, &controls);
+                assert_eq!(decode_controls(&field, User), Err(ProtocolError));
+            }
+        }
+        for oid in ["0.39", "1.39.0", "2.999"] {
+            let mut controls = page.clone();
+            controls.extend(encoded(oid, None, None));
+            assert_eq!(
+                decode_controls(&tlv(0xa0, &controls), User),
+                Ok(vec![AdmittedControl {
+                    criticality: false,
+                    control: GalControl::PagedResults {
+                        size: 128,
+                        cookie: b"\xff\x00",
+                    },
+                }])
+            );
         }
     }
 
@@ -723,6 +753,8 @@ mod tests {
             &b"\x30\x00"[..],
             b"\x30\x06\x30\x04\x04\x02c;",
             b"\x30\x06\x30\x04\x04\x02\xffx",
+            b"\x30\x07\x30\x05\x04\x033.1",
+            b"\x30\x0c\x30\x0a\x04\x02cn\x80\x041.40",
         ] {
             assert_eq!(
                 validate_controls(&[request(SERVER_SIDE_SORT_OID, value)], User),
