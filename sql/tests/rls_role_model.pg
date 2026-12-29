@@ -162,7 +162,7 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
      'bigint', '5daf82cf61655bb2eee42cefe14128a29aa8cd2851da0dbd9fdf6666789b1e60'),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
      false, true, true, false, 0, NULL::text,
-     'bigint', '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6'),
+     'bigint', 'a2843de6455c6defbd4eee4ed3c023c1e753d88c9a93249c3b8932e50fa2dc3c'),
     ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
      false, true, true, false, 0, NULL::text,
      'jsonb', '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e'),

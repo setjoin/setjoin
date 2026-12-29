@@ -1205,6 +1205,10 @@ BEGIN
       spam_headers=CASE WHEN v_snapshot ? 'spam_headers' THEN
         COALESCE(spam_headers,'{}')||(v_snapshot->'spam_headers') ELSE spam_headers END
     WHERE mailbox_id=p_mailbox_id AND id=v_id AND received_at=p_source_received_at;
+    DELETE FROM public.message_tags mt USING public.tags t
+      WHERE mt.message_id=v_id AND mt.received_at=p_source_received_at
+        AND mt.tag_id=t.id AND t.mailbox_id=p_mailbox_id
+        AND t.exclusive_group='snooze';
     IF NOT EXISTS (
       SELECT 1 FROM public.message_tags
       WHERE message_id=v_id AND received_at=p_source_received_at

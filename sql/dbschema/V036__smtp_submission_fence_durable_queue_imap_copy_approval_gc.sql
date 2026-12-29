@@ -14527,6 +14527,10 @@ BEGIN
       spam_headers=CASE WHEN v_snapshot ? 'spam_headers' THEN
         COALESCE(spam_headers,'{}')||(v_snapshot->'spam_headers') ELSE spam_headers END
     WHERE mailbox_id=p_mailbox_id AND id=v_id AND received_at=p_source_received_at;
+    DELETE FROM public.message_tags mt USING public.tags t
+      WHERE mt.message_id=v_id AND mt.received_at=p_source_received_at
+        AND mt.tag_id=t.id AND t.mailbox_id=p_mailbox_id
+        AND t.exclusive_group='snooze';
     IF NOT EXISTS (
       SELECT 1 FROM public.message_tags
       WHERE message_id=v_id AND received_at=p_source_received_at
@@ -16634,7 +16638,7 @@ BEGIN
         ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)',
          'cfa24fdca669d080b982b32334c9e70614014efb7ca7cc414559744a58f98227', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
-         '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6', 0),
+         'a2843de6455c6defbd4eee4ed3c023c1e753d88c9a93249c3b8932e50fa2dc3c', 0),
         ('public.drain_outbound_hot()',
          '883bb5abcecc89993837ae364331951a6f0cbfe718effee711442aadb49ede4f', 0),
         ('public.jmap_email_get(bigint,bigint[],text[])',

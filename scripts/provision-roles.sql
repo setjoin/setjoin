@@ -2014,7 +2014,7 @@ BEGIN
         ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)',
          'cfa24fdca669d080b982b32334c9e70614014efb7ca7cc414559744a58f98227', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
-         '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6', 0),
+         'a2843de6455c6defbd4eee4ed3c023c1e753d88c9a93249c3b8932e50fa2dc3c', 0),
         ('public.drain_outbound_hot()',
          '883bb5abcecc89993837ae364331951a6f0cbfe718effee711442aadb49ede4f', 0),
         ('public.jmap_email_get(bigint,bigint[],text[])',
