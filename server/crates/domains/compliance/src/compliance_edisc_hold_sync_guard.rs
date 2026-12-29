@@ -411,6 +411,12 @@ impl ComplianceEdiscHoldSyncGuard {
         if !(0..=now).contains(&source.captured_at) || !(0..=now).contains(&request.captured_at) {
             return Err(Denial::InvalidClock);
         }
+        let advances = source.version > self.version && request.version == source.version;
+        if advances
+            && (source.captured_at != request.captured_at || source.captured_at < self.captured_at)
+        {
+            return Err(Denial::InvalidClock);
+        }
         let oldest = now
             .checked_sub(floor.max_sync_lag_secs)
             .ok_or(Denial::InvalidClock)?;
@@ -431,11 +437,8 @@ impl ComplianceEdiscHoldSyncGuard {
         if self.consumed.contains_key(&source.operation.0) {
             return Err(Denial::Replay);
         }
-        if source.version <= self.version || request.version != source.version {
+        if !advances {
             return Err(Denial::Drift(DriftAlert::Version));
-        }
-        if source.captured_at != request.captured_at || source.captured_at < self.captured_at {
-            return Err(Denial::InvalidClock);
         }
         if source.captured_at < oldest {
             return Err(Denial::Drift(DriftAlert::Lag));
@@ -861,6 +864,26 @@ mod tests {
         assert_eq!(g.last_now, 10);
         assert!(g.held_floor == STRICT);
         assert_eq!(g.check(&strict, req, 11, granted), Err(Replay));
+        let next = request(3, 11, TWO);
+        assert_eq!(g.check(&live(next, 2), next, 11, granted), Ok(()));
+    }
+
+    #[test]
+    fn invalid_capture_times_preserve_clock_policy_and_replay_history() {
+        let mut g = guard();
+        let first = request(2, 10, TWO);
+        assert_eq!(g.check(&live(first, 1), first, 10, granted), Ok(()));
+        for (source, proposed) in [(9, 9), (11, 12)] {
+            let evidence = Live {
+                policy: Some(STRICT),
+                ..live(request(3, source, TWO), 2)
+            };
+            let next = request(3, proposed, TWO);
+            assert_eq!(g.check(&evidence, next, 20, granted), Err(InvalidClock));
+            assert_eq!(g.last_now, 10);
+            assert!(g.held_floor == Policy::MAX);
+            assert_eq!(g.consumed.get(&[1; 16]), Some(&10));
+        }
         let next = request(3, 11, TWO);
         assert_eq!(g.check(&live(next, 2), next, 11, granted), Ok(()));
     }

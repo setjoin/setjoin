@@ -301,34 +301,25 @@ pub const AUDIT_POLICY_SET: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-pub const AUDIT_LIST_COUNT: SqlContract = SqlContract {
-    id: "compliance.audit_list_count",
-    domain: "compliance",
-    sql: "SELECT count(*) FROM admin_audit_log al LEFT JOIN users u ON u.id=al.user_id \
-          WHERE ($1::text = '' OR al.action = $1) \
-            AND (CASE WHEN $2::text = '' THEN TRUE ELSE al.user_id = $2::bigint END) \
-            AND ($3::text = '' OR al.target_type = $3) \
-            AND ($4::text = '' OR al.notes ILIKE $4 OR al.action ILIKE $4)",
-    params: &[Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const AUDIT_LIST_ROWS: SqlContract = SqlContract {
     id: "compliance.audit_list_rows",
     domain: "compliance",
     sql:
-        "SELECT al.id,to_char(al.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-          al.user_id,COALESCE(u.email,'system'),COALESCE(al.ip::text,''),al.action,al.target_type, \
-          al.target_id,al.before_state::text,al.after_state::text,COALESCE(al.notes,'') \
-          FROM admin_audit_log al LEFT JOIN users u ON u.id=al.user_id \
+        "WITH filtered AS NOT MATERIALIZED ( \
+          SELECT al.id,al.occurred_at,al.user_id,al.ip,al.action,al.target_type,al.target_id, \
+                 al.before_state,al.after_state,al.notes FROM admin_audit_log al \
           WHERE ($1::text = '' OR al.action = $1) \
             AND (CASE WHEN $2::text = '' THEN TRUE ELSE al.user_id = $2::bigint END) \
             AND ($3::text = '' OR al.target_type = $3) \
-            AND ($4::text = '' OR al.notes ILIKE $4 OR al.action ILIKE $4) \
-          ORDER BY al.occurred_at DESC, al.id DESC LIMIT $5 OFFSET $6",
+            AND ($4::text = '' OR al.notes ILIKE $4 OR al.action ILIKE $4)) \
+          SELECT al.id,to_char(al.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+          al.user_id,COALESCE(u.email,'system'),COALESCE(al.ip::text,''),al.action,al.target_type, \
+          al.target_id,al.before_state::text,al.after_state::text,COALESCE(al.notes,''),t.total \
+          FROM (SELECT count(*) AS total FROM filtered) t \
+          LEFT JOIN (SELECT al.* FROM filtered al \
+                     ORDER BY al.occurred_at DESC, al.id DESC LIMIT $5 OFFSET $6) al ON TRUE \
+          LEFT JOIN users u ON u.id=al.user_id \
+          ORDER BY al.occurred_at DESC, al.id DESC",
     params: &[
         Type::TEXT,
         Type::TEXT,
@@ -349,6 +340,7 @@ pub const AUDIT_LIST_ROWS: SqlContract = SqlContract {
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::named("total", Type::INT8),
     ],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -745,7 +737,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     AUDIT_REASON_REQUIRED,
     AUDIT_MISSING_REASON,
     AUDIT_POLICY_SET,
-    AUDIT_LIST_COUNT,
     AUDIT_LIST_ROWS,
     AUDIT_CSV,
     AUDIT_VERIFY,
@@ -790,6 +781,15 @@ mod tests {
                 .sql
                 .contains("ORDER BY m.received_at DESC, m.id DESC LIMIT 500"));
         }
+    }
+
+    #[test]
+    fn audit_page_keeps_the_filtered_total_even_past_the_last_row() {
+        let sql = AUDIT_LIST_ROWS.sql;
+        assert!(sql.contains("FROM (SELECT count(*) AS total FROM filtered) t"));
+        assert!(sql.contains("LEFT JOIN (SELECT al.* FROM filtered al"));
+        assert!(sql.contains("LIMIT $5 OFFSET $6) al ON TRUE"));
+        assert!(sql.ends_with("ORDER BY al.occurred_at DESC, al.id DESC"));
     }
 
     #[test]
