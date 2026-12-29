@@ -29,76 +29,16 @@
 // meeting state).
 import * as meetApi from '$lib/meet/api';
 import { MeetError, type Meeting, type MeetToken } from '$lib/meet/api';
-import { CaptureDeviceError, MeetRoom } from '$lib/meet/room.svelte';
+import {
+	CaptureDeviceError, DEFAULT_PREJOIN_CHOICE, PreJoinRoom, type MeetRoom, type PreJoinChoice,
+} from '$lib/meet/room.svelte';
 import { MeetActions, type MeetActionHost, type MeetView, type MoveInterstitial } from '$lib/meet/actions.svelte';
 import { PresentationStore } from '$lib/meet/presentationStore.svelte';
-import type { MeetCodec } from '$lib/meet/codecProbe';
 import { goto } from '$app/navigation';
 import { t } from '$lib/i18n';
 import { showToast } from '$lib/components/ui';
 
-export type PreJoinChoice = {
-	micOn: boolean;
-	camOn: boolean;
-	codec: MeetCodec;
-	blurEnabled: boolean;
-	audioDeviceId: string | null;
-	videoDeviceId: string | null;
-};
-
-const DEFAULT_CHOICE: PreJoinChoice = {
-	micOn: false, camOn: false, codec: 'vp8', blurEnabled: false, audioDeviceId: null, videoDeviceId: null,
-};
-
-// moveTo builds a new LiveKit Room and calls this.connect again. Set exact
-// capture defaults before MeetRoom can enable either track, even for a
-// participant who joins muted and enables capture later.
-class MemberRoom extends MeetRoom {
-	#closed = false;
-	#choice: PreJoinChoice;
-
-	constructor(choice: PreJoinChoice, meetingId: number) {
-		super(choice.codec, `cc:${meetingId}`);
-		this.#choice = choice;
-		this.localMuted = !choice.micOn;
-		this.localCameraOff = !choice.camOn;
-	}
-
-	override async connect(...args: Parameters<MeetRoom['connect']>): Promise<void> {
-		const { audioDeviceId, videoDeviceId } = this.#choice;
-		this.#ensureOpen();
-		for (const [kind, id] of [['audioinput', audioDeviceId], ['videoinput', videoDeviceId]] as const) {
-			if (!id) continue;
-			const selected = await this.room.switchActiveDevice(kind, id, true).catch(() => false);
-			if (!selected) throw new CaptureDeviceError();
-			this.#ensureOpen();
-		}
-		try {
-			await super.connect(args[0], args[1], {
-				...args[2],
-				requireMicrophone: !!audioDeviceId,
-				requireCamera: !!videoDeviceId,
-			});
-			this.#ensureOpen();
-		} finally {
-			// The transport can finish opening after the first disconnect.
-			if (this.#closed) super.disconnect();
-		}
-	}
-
-	#ensureOpen(): void {
-		// A cancelled connect must also stop moveTo from announcing success.
-		if (this.#closed) throw new DOMException('Meeting closed', 'AbortError');
-	}
-
-	override disconnect(): void {
-		this.#closed = true;
-		// A pending MeetRoom.connect reads these flags after its handshake.
-		this.localMuted = true;
-		this.localCameraOff = true;
-		super.disconnect();
-	}
-}
+export type { PreJoinChoice };
 
 function errText(e: unknown): string {
 	if (e instanceof CaptureDeviceError) return t('meet.prejoin.deniedTitle');
@@ -412,7 +352,7 @@ export class MeetStore implements MeetActionHost {
 		if (rec && !this.recordingConsented) {
 			this.pendingAdmittedToken = token;
 		} else {
-			void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_CHOICE);
+			void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_PREJOIN_CHOICE);
 		}
 	}
 
@@ -423,7 +363,7 @@ export class MeetStore implements MeetActionHost {
 		if (!token || !this.meeting) return;
 		this.pendingAdmittedToken = null;
 		this.recordingConsented = true;
-		void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_CHOICE);
+		void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_PREJOIN_CHOICE);
 	}
 
 	declinePendingAdmission(): void {
@@ -434,9 +374,9 @@ export class MeetStore implements MeetActionHost {
 		if (!this.meeting || this.room || this.#openingRoom) return;
 		const gen = this.openGeneration;
 		const { meetingId } = this.meeting;
-		let r: MemberRoom | undefined;
+		let r: PreJoinRoom | undefined;
 		try {
-			r = new MemberRoom(choice, meetingId);
+			r = new PreJoinRoom(choice, `cc:${meetingId}`);
 			this.#openingRoom = r;
 			await r.connect(token, wsPath, { blurEnabled: choice.blurEnabled });
 			if (!this.#current(gen, meetingId)) return;

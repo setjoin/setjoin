@@ -3034,18 +3034,24 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
 
 
 def exercise_queue_drift(dsn, owner, run, *, upgraded):
-    previous = sql(owner, f"SELECT last_value,is_called FROM {SEQUENCE}").split("|")
-    maximum = int(
+    last_value, is_called, cold_max, hot_max = json.loads(
         sql(
             owner,
-            """
-        SELECT greatest((SELECT max(id) FROM public.outbound_queue),
-                        (SELECT max(id) FROM public.outbound_queue_hot))
+            f"""
+        SELECT jsonb_build_array(last_value, is_called,
+                   (SELECT max(id) FROM public.outbound_queue),
+                   (SELECT max(id) FROM public.outbound_queue_hot))
+          FROM {SEQUENCE}
     """,
         )
     )
-    require(maximum > 1, "queue boundary fixture requires at least two IDs")
-    restore = f"SELECT setval('{SEQUENCE}',{int(previous[0])},{str(previous[1] == 't').lower()})"
+    maximum = max(cold_max, hot_max)
+    next_id = last_value + int(is_called)
+    require(
+        1 < maximum < next_id,
+        f"invalid queue fixture: {cold_max=}, {hot_max=}, {last_value=}, {is_called=}",
+    )
+    restore = f"SELECT setval('{SEQUENCE}',{last_value},{str(is_called).lower()})"
 
     def refuse(damage, repair):
         reject_drift(
@@ -3076,15 +3082,26 @@ def exercise_queue_drift(dsn, owner, run, *, upgraded):
         refuse(
             f"ALTER SEQUENCE {SEQUENCE} {invalid}", f"ALTER SEQUENCE {SEQUENCE} {valid}"
         )
-    # Use an existing cold ID and a new ID ahead of the sequence. Neither
-    # rejection may consume the ID, move the staged row or modify the cold row.
-    for offset in (0, 5):
+    # Rolled-back sends consume sequence values even though their rows vanish.
+    # Test a real cold ID collision and an ID beyond the next allocation.
+    for queue_id in (cold_max, next_id + 1):
         refuse(
-            f"""INSERT INTO public.outbound_queue_hot
-                 (id,mailbox_id,message_id,from_addr,rcpt_addrs,raw_ref,dedup_key)
-                 SELECT {maximum + offset},mailbox_id,'bad-id',from_addr,rcpt_addrs,'bad-id','bad-id'
-                   FROM public.outbound_queue WHERE mailbox_id=73611 AND dedup_key='v036-cold'""",
-            "DELETE FROM public.outbound_queue_hot WHERE mailbox_id=73611 AND dedup_key='bad-id'",
+            f"""
+            DO $stage$
+            DECLARE inserted integer;
+            BEGIN
+                INSERT INTO public.outbound_queue_hot
+                    (id,mailbox_id,message_id,from_addr,rcpt_addrs,raw_ref,dedup_key)
+                SELECT {queue_id},mailbox_id,'bad-id',from_addr,rcpt_addrs,'bad-id','bad-id'
+                  FROM public.outbound_queue WHERE mailbox_id=73611 AND dedup_key='v036-cold';
+                GET DIAGNOSTICS inserted = ROW_COUNT;
+                IF inserted <> 1 THEN
+                    RAISE EXCEPTION 'expected one staged row for ID {queue_id}, got %', inserted;
+                END IF;
+            END $stage$;
+            """,
+            f"""DELETE FROM public.outbound_queue_hot
+                 WHERE id={queue_id} AND mailbox_id=73611 AND dedup_key='bad-id'""",
         )
     for value, called in ((maximum, "false"), (maximum - 1, "true")):
         refuse(f"SELECT setval('{SEQUENCE}',{value},{called})", restore)

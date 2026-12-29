@@ -766,6 +766,12 @@ async fn put_chunk_bound_state() -> Result<(), BoxError> {
     run("put_chunk", "bound-state").await
 }
 
+// The mounted PUT must copy and register in the scope selected after the tree wait.
+#[tokio::test]
+async fn put_chunk_bound_rechecks_scope_after_tree_wait() -> Result<(), BoxError> {
+    run("put_chunk", "bound-upgrade-state").await
+}
+
 #[tokio::test]
 async fn head_chunk_bound_state() -> Result<(), BoxError> {
     run("head_chunk", "bound-state").await
@@ -858,6 +864,140 @@ async fn delegated_folder_grant() -> Result<(), BoxError> {
 async fn delegated_folder_revoke() -> Result<(), BoxError> {
     run("revoke_member", "delegated-folder").await
 }
+
+async fn reclassify_during_upload(
+    db: &Db,
+    observer: &tokio_postgres::Client,
+    fixture: &expect::Core<'_>,
+    io: &std::sync::Mutex<Vec<Value>>,
+    request: impl std::future::Future<Output = Response<hyper::body::Incoming>>,
+) -> Result<Response<hyper::body::Incoming>, BoxError> {
+    let mut editor = db.connect().await?;
+    let tx = editor.transaction().await?;
+    let pid: i32 = tx
+        .query_one(
+            "SELECT drive_tree_lock(id), pg_backend_pid() FROM drive_spaces
+             WHERE id=$1 AND owner_user_id=$2 AND classification='regular' AND acl_mode='acl'",
+            &[&fixture.space, &fixture.owner],
+        )
+        .await?
+        .try_get(1)?;
+    // The editor holds just this space's tree key. Observe a blocked request
+    // on that same key before changing the classification in the holder.
+    let blocked = async {
+        loop {
+            let waiter = observer
+                .query_opt(
+                    "SELECT w.pid FROM pg_catalog.pg_locks h
+                     JOIN pg_catalog.pg_locks w USING (locktype,database,classid,objid,objsubid)
+                     JOIN pg_catalog.pg_stat_activity a ON a.pid=w.pid
+                     WHERE h.pid=$1 AND h.locktype='advisory' AND h.granted AND NOT w.granted
+                       AND a.datname=current_database() AND a.usename='setjoin_app'
+                       AND h.pid=ANY(pg_catalog.pg_blocking_pids(w.pid))",
+                    &[&pid],
+                )
+                .await?;
+            if waiter.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let calls = io.lock().map_err(|_| "storage observation failed")?;
+            let [start, part, finish] = calls.as_slice() else {
+                return Err("expected completed staging only while the tree is locked".into());
+            };
+            if start["method"] != "POST"
+                || start["query"] != "uploads"
+                || part["method"] != "PUT"
+                || part["query"] != "partNumber=1&uploadId=drive2-upload"
+                || part["key"] != start["key"]
+                || part["body"]["sha256"] != chunk_sha()
+                || part["body"]["length"] != CHUNK.len()
+                || part["copy_source"] != ""
+                || finish["method"] != "POST"
+                || finish["key"] != start["key"]
+                || finish["query"] != "uploadId=drive2-upload"
+            {
+                return Err("unexpected staging sequence while the tree is locked".into());
+            }
+        }
+        Ok::<_, BoxError>(())
+    };
+    tokio::pin!(request);
+    let proof = tokio::select! {
+        biased;
+        early = &mut request => {
+            tx.rollback().await?;
+            return Err(format!("upload returned {} before the tree wait", early.status()).into());
+        }
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), blocked) => {
+            result.unwrap_or_else(|_| Err("upload never waited for the tree lock".into()))
+        }
+    };
+    let change = async {
+        proof?;
+        tx.query_one(
+            "SELECT drive_space_set_classification($1,$2,'secure')",
+            &[&fixture.owner, &fixture.space],
+        )
+        .await?;
+        Ok::<_, BoxError>(())
+    }
+    .await;
+    let released = match change {
+        Ok(()) => tx.commit().await.map_err(BoxError::from),
+        Err(error) => tx.rollback().await.map_err(BoxError::from).and(Err(error)),
+    };
+    // Drain the request after releasing the lock even if the check failed.
+    let response = request.await;
+    released?;
+    Ok(response)
+}
+
+fn check_upgraded_upload(
+    fixture: &expect::Core<'_>,
+    before: &Value,
+    after: &Value,
+    calls: &[Value],
+) -> Result<(), BoxError> {
+    let [start, _, _, copy, delete] = calls else {
+        return Err("expected one stage, one promotion and one cleanup".into());
+    };
+    let stage = start["key"].as_str().ok_or("missing upload stage")?;
+    assert!(stage.starts_with("/mailblobs/tmp/upload/"));
+    let scope = format!("s{}", fixture.space);
+    let sha = chunk_sha();
+    let key = format!("drive/{scope}/{sha}");
+    assert_eq!(copy["method"], "PUT");
+    assert_eq!(copy["query"], "");
+    assert_eq!(copy["copy_source"], stage.trim_start_matches('/'));
+    assert_eq!(copy["key"], format!("/mailblobs/{key}"));
+    assert_eq!(delete["method"], "DELETE");
+    assert_eq!(delete["key"], stage);
+    assert_eq!(delete["query"], "");
+
+    // The concurrent classifier has its own audit and change effects.
+    let space = one(after, "spaces", |r| r["id"] == fixture.space)?;
+    assert_eq!(space["classification"], "secure");
+    let generation = one(before, "generations", |r| r["space_id"] == fixture.space)?;
+    // Match across scopes so a second, global claim or binding also fails.
+    let uploaded = |r: &Value| r["user_id"] == fixture.owner && r["sha256"] == sha;
+    let claim = one(after, "claims", uploaded)?;
+    let binding = one(after, "authorizations", uploaded)?;
+    let chunk = one(after, "chunks", |_| true)?;
+    for row in [claim, binding, chunk] {
+        assert_eq!(row["scope_key"], scope);
+        assert_eq!(row["sha256"], sha);
+    }
+    assert_eq!(binding["space_id"], fixture.space);
+    assert_eq!(binding["target_node_id"], fixture.node);
+    assert_eq!(binding["acl_epoch"], generation["epoch"]);
+    assert_eq!(chunk["storage_ref"], key);
+    assert_eq!(chunk["size_bytes"], CHUNK.len());
+    Ok(())
+}
+
 async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let case = case.trim_end_matches("-state-v2");
@@ -1264,7 +1404,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 )
                 .await?;
             }
-            "bound-state" => {
+            "bound-state" | "bound-upgrade-state" => {
                 c.execute(
                     "UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2",
                     &[&space, &a.user],
@@ -1479,7 +1619,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             let before = snapshot(&c, a.user, b.user).await?;
             let start = clock(&c).await?;
             let receipts = crate::common::operation_receipts(&c).await?;
-            let response = send_request().await;
+            let response = if case == "bound-upgrade-state" {
+                reclassify_during_upload(&db, &c, &fixture, &io, send_request()).await?
+            } else {
+                send_request().await
+            };
             let headers = response.headers().clone();
             let actual = response.status().as_u16();
             let bytes = common::body_bytes(response).await;
@@ -1491,6 +1635,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             }
             assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
             let after = snapshot(&c, a.user, b.user).await?;
+            if case == "bound-upgrade-state" {
+                fixture.reply(&(201, Value::Null), actual, &headers, &bytes)?;
+                let calls = io.lock().map_err(|_| "storage observation failed")?;
+                check_upgraded_upload(&fixture, &before, &after, &calls)?;
+                let fallback = forwarded
+                    .lock()
+                    .map_err(|_| "fallback observation failed")?;
+                assert!(fallback.is_empty(), "unexpected fallback");
+                continue;
+            }
             let mut effects = Effects::new(
                 &before,
                 &after,

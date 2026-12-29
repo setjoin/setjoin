@@ -152,11 +152,15 @@ pub async fn apply(
         bind(e, id, source)?;
     }
     let failure = match label {
-        "bad-login" => Some("imap login: Authentication failed."),
-        "no-port" => Some(
-            "IMAP destination is not allowed: dial tcp 172.17.0.1:993: connect: connection refused"),
+        "bad-login" => Some("imap login: Authentication failed.".to_owned()),
+        "no-port" => Some(format!(
+            "IMAP destination is not allowed: dial tcp {}:993: connect: connection refused",
+            imap_peer_ip(port)?
+        )),
         "bare" => Some(
-            "IMAP destination is not allowed: URL is not allowed (must be http/https to a public host)"),
+            "IMAP destination is not allowed: URL is not allowed (must be http/https to a public host)"
+                .to_owned(),
+        ),
         _ => None,
     };
     if outcome == Stalled {
@@ -175,7 +179,7 @@ pub async fn apply(
     } else if outcome == CalendarConflict {
         // A fresh EWS job imports the first page. The calendar UID already
         // belongs to the earlier job, so the calendar page must roll back.
-        let items = mail::imported(c, e, fx, label).await?;
+        let items = mail::imported(c, e, fx, id, label).await?;
         projection::verify(e, fx, id, label, items, true)?;
         want["status"] = json!("failed");
         want["source_config_enc"] = retained_config(c, fx, id, port, label).await?;
@@ -191,7 +195,7 @@ pub async fn apply(
         want["error_log"] = json!([failure]);
     } else {
         if connector {
-            let mut items = mail::imported(c, e, fx, label).await?;
+            let mut items = mail::imported(c, e, fx, id, label).await?;
             auxiliary::provider(e, fx, label, &mut items)?;
             projection::verify(e, fx, id, label, items, false)?;
             let (count, folder, mail) = match source {

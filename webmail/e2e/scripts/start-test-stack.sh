@@ -473,7 +473,8 @@ run_host() {
         export S3_SECURE="false"
         export SETJOIN_CONTROL_SOCKET="$CONTROL_SOCKET"
         if [ "${E2E_BROWSER_COMPLETE:-0}" = "1" ]; then
-            export RUST_WORKERS_ON=email-address-policy-jobs,migration-runner,calendar-subscription-sync
+            # Compose schedules delivery until the undo window expires.
+            export RUST_WORKERS_ON=email-address-policy-jobs,migration-runner,calendar-subscription-sync,work-queue
         fi
         export GATEWAY_LISTEN="127.0.0.1:${GATEWAY_PORT}"
         export GATEWAY_TRUSTED_PROXIES="127.0.0.1"

@@ -391,9 +391,9 @@ SELECT ok(
 );
 
 SELECT ok(
-  position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint)'::regprocedure)) > 0
-  AND position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint)'::regprocedure))
-      < position('check_quota(' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint)'::regprocedure)),
+  position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint,timestamp with time zone)'::regprocedure)) > 0
+  AND position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint,timestamp with time zone)'::regprocedure))
+      < position('check_quota(' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint,timestamp with time zone)'::regprocedure)),
   'import_message pre-locks mailboxes FOR UPDATE before check_quota'
 );
 

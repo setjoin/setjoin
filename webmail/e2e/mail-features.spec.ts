@@ -84,6 +84,7 @@ test.describe('Mail features smoke @user', () => {
   test('save-all attachments: a 2-attachment message renders the bulk download link', async ({ page }, testInfo) => {
     const subject = `E2E save-all ${testInfo.project.name} ${ts}`;
 
+    await page.addInitScript(() => localStorage.setItem('sj-undo-window', '5'));
     await loginAsUser(page);
     await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
     await page.getByRole('button', { name: 'Compose' }).click();
@@ -164,6 +165,7 @@ test.describe('Mail features smoke @user', () => {
   test('resend after NDR: a bounced recipient surfaces the Resend action', async ({ page }) => {
     const subject = `E2E resend-ndr ${ts}`;
 
+    await page.addInitScript(() => localStorage.setItem('sj-undo-window', '5'));
     await loginAsUser(page);
     await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
     await page.getByRole('button', { name: 'Compose' }).click();

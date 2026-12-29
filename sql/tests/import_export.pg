@@ -7,9 +7,8 @@
 -- anchors that LIVE authority to the MAILBOX'S OWN domain (a wrong-domain
 -- authority denies an owner-less mailbox in another domain), and exactly ONE
 -- import_message signature is installed.
--- Executed 2026-09-05: green against mailserver_test (pg_prove).
 BEGIN;
-SELECT plan(18);
+SELECT plan(24);
 
 INSERT INTO domains (name, is_local) VALUES ('import.test', TRUE);
 -- ADR-003: DIVERGENT ids (user 108001 != mailbox 8001). import_message() takes
@@ -220,24 +219,61 @@ SELECT is(
   'live authority on the mailbox own domain admits the owner-less mailbox'
 );
 
--- Test 15: signature unification — exactly ONE import_message overload is
--- installed. The round-3 CREATE OR REPLACE left the stale 20-argument HEAD
--- form beside the 22-argument body on upgrade, making every bare 18-argument
--- call ambiguous; this reducer now drops the legacy signature first.
+-- #19. The optional sent instant must leave a single unambiguous signature
+-- for older positional and named callers on both fresh and upgraded databases.
 SELECT is(
   (SELECT count(*) FROM pg_proc WHERE proname = 'import_message'),
   1::BIGINT,
-  'exactly one import_message signature (stale 20-arg overload dropped)'
+  'exactly one import_message signature after removing old 20 and 22 argument forms'
 );
 
--- Test 16: …and it is the unified 22-argument form (18 + p_user_id/p_list_id/
--- p_actor_id/p_domain_scope). The 18-argument calls in tests 1-2 resolving
--- proves DEFAULT resolution against that single signature.
 SELECT is(
   (SELECT pronargs FROM pg_proc WHERE proname = 'import_message'),
-  22::SMALLINT,
-  'import_message is the unified 22-argument signature'
+  23::SMALLINT,
+  'import_message has a trailing optional sent timestamp'
 );
+
+SELECT ok((SELECT NOT p.prosecdef AND p.pronargdefaults=5
+              AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+              AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+              AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+             FROM pg_proc p WHERE p.pronamespace='public'::regnamespace AND p.proname='import_message'),
+          'import_message preserves caller privileges and its five optional arguments');
+
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=8001
+            AND message_id IN ('<msg1@test>','<msg3@test>') AND sent_at=now() AND received_at=now()),
+          2::bigint,'undated legacy positional and named imports keep the transaction time');
+
+SELECT import_message(8001,NULL,'<legacy20@test>','Legacy','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'raw','2026-11-07 09:00:00Z',NULL,NULL) AS legacy20 \gset
+SELECT import_message(8001,NULL,'<legacy22@test>','Legacy','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'raw','2026-11-07 09:00:00Z',NULL,NULL,108005,NULL) AS legacy22 \gset
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=8001 AND id IN (:legacy20,:legacy22)
+             AND sent_at=received_at AND received_at='2026-11-07 09:00:00Z'),
+          2::bigint,'20 and 22 argument imports retain the one supplied date');
+
+SELECT import_message(8001,NULL,'<sent-only@test>','Sent only','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'raw',NULL,p_actor_id=>108005,p_domain_scope=>NULL,
+  p_sent_at=>'2026-11-07 10:58:33.123456+02') AS sent_only \gset
+SELECT is((SELECT count(*) FROM messages m JOIN message_tags t
+               ON (t.message_id,t.received_at)=(m.id,m.received_at)
+             WHERE m.mailbox_id=8001 AND m.id=:sent_only AND m.sent_at='2026-11-07 08:58:33.123456Z'
+               AND m.received_at=m.sent_at AND t.tag_id=m.folder_id AND t.is_primary),
+          1::bigint,'the sent-only fallback also determines the primary membership partition');
+
+SELECT import_message(8001,NULL,'<both@test>','Both','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'raw','2026-11-07 09:00:00Z',NULL,NULL,108005,NULL,
+  '2026-11-07 08:59:00Z') AS both_dates \gset
+SELECT is((SELECT count(*) FROM messages m JOIN message_tags t
+               ON (t.message_id,t.received_at)=(m.id,m.received_at)
+             WHERE m.mailbox_id=8001 AND m.id=:both_dates AND m.sent_at='2026-11-07 08:59:00Z'
+               AND m.received_at='2026-11-07 09:00:00Z' AND t.tag_id=m.folder_id AND t.is_primary),
+          1::bigint,'the final positional argument preserves sent time without moving membership');
+
+SELECT is(import_message(8001,NULL,'<denied@test>','Denied','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,'raw','2026-11-07 09:00:00Z',p_actor_id=>108003,
+  p_domain_scope=>NULL,p_sent_at=>'2026-11-07 08:59:00Z'),NULL::bigint,
+  'supplying both times keeps the existing actor check');
 
 SELECT * FROM finish();
 ROLLBACK;

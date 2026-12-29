@@ -1,5 +1,5 @@
 -- migration_apply_mail_object.sql: exactly-once mail projection for one source object.
-CREATE OR REPLACE FUNCTION public.migration_apply_mail_object(
+CREATE OR REPLACE FUNCTION public.migration_apply_mail_object_v2(
   p_job_id bigint,
   p_operation_id uuid,
   p_source_object_id text,
@@ -23,7 +23,8 @@ CREATE OR REPLACE FUNCTION public.migration_apply_mail_object(
   p_is_read boolean,
   p_is_flagged boolean,
   p_raw_ref text,
-  p_date timestamptz
+  p_date timestamptz,
+  p_sent_at timestamptz
 ) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
@@ -169,7 +170,7 @@ BEGIN
       p_from_addr,p_from_name,p_to_addrs,p_cc_addrs,p_bcc_addrs,p_in_reply_to,
       p_references_hdr,p_body_text,p_body_html,p_size_bytes,p_is_read,p_is_flagged,
       p_raw_ref,p_date,
-      p_actor_id => NULL, p_domain_scope => NULL);
+      p_actor_id => NULL, p_domain_scope => NULL, p_sent_at => p_sent_at);
     -- import_message holds the mailbox lock but only checks headroom.
     UPDATE public.mailboxes SET used_bytes=used_bytes+p_size_bytes
      WHERE id=v_mailbox_id AND used_bytes+p_size_bytes <= quota_bytes;
@@ -210,8 +211,48 @@ BEGIN
 END;
 $$;
 
--- This definer calls the system import path. Preserve this exact worker-only
--- signature in the post-provisioning exclusions from broad EXECUTE grants.
+-- Preserve the exact one-date ABI for older workers, including named calls.
+-- Both entry points use the same operation ledger and transaction.
+CREATE OR REPLACE FUNCTION public.migration_apply_mail_object(
+  p_job_id bigint,
+  p_operation_id uuid,
+  p_source_object_id text,
+  p_source_version text,
+  p_source_folder_id text,
+  p_source_change text,
+  p_content_hash text,
+  p_tag_id bigint,
+  p_message_id text,
+  p_subject text,
+  p_from_addr text,
+  p_from_name text,
+  p_to_addrs jsonb,
+  p_cc_addrs jsonb,
+  p_bcc_addrs jsonb,
+  p_in_reply_to text,
+  p_references_hdr text,
+  p_body_text text,
+  p_body_html text,
+  p_size_bytes bigint,
+  p_is_read boolean,
+  p_is_flagged boolean,
+  p_raw_ref text,
+  p_date timestamptz
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.migration_apply_mail_object_v2(
+    p_job_id,p_operation_id,p_source_object_id,p_source_version,p_source_folder_id,
+    p_source_change,p_content_hash,p_tag_id,p_message_id,p_subject,p_from_addr,p_from_name,
+    p_to_addrs,p_cc_addrs,p_bcc_addrs,p_in_reply_to,p_references_hdr,p_body_text,p_body_html,
+    p_size_bytes,p_is_read,p_is_flagged,p_raw_ref,p_date,NULL::timestamptz);
+END;
+$$;
+
+-- Keep both worker-only entry points in the post-provisioning exclusions.
+ALTER FUNCTION public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz) TO setjoin_worker, setjoin_owner;
 ALTER FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) FROM PUBLIC, setjoin_app, setjoin_owner;
-GRANT EXECUTE ON FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) TO setjoin_worker, setjoin_owner;

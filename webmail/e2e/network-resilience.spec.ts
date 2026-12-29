@@ -95,7 +95,7 @@ async function destroyTasksViaApi(
   expect(destroyed.map(String).sort()).toEqual([...ids].sort());
 }
 
-async function submitComposeAndExpect401Recovery(
+async function saveDraftAndExpect401Recovery(
   page: Page,
   to: string,
   subject: string,
@@ -137,7 +137,10 @@ async function submitComposeAndExpect401Recovery(
   };
   await page.route(isJmapUrl, handler);
 
-  await compose.getByRole('button', { name: 'Send', exact: true }).click();
+  // Recovery preserves drafts but deliberately excludes in-flight submissions.
+  await compose.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Unsaved draft' })
+    .getByRole('button', { name: 'Save and close' }).click();
   await page.waitForURL(
     (url) =>
       url.pathname === '/' &&
@@ -356,7 +359,7 @@ test.describe('Network resilience @user-parallel', () => {
       const draftBody = `Recovered body ${workerUser.index}-${ts}`;
 
       await loginAs(page, workerUser.email, workerUser.password);
-      await submitComposeAndExpect401Recovery(
+      await saveDraftAndExpect401Recovery(
         page,
         draftTo,
         draftSubject,
@@ -397,7 +400,7 @@ test.describe('Network resilience @user-parallel', () => {
       const freshTo = TEST_USERS.alice.email;
       const freshSubject = `E2E 401 cross-user ${workerUser.index}-${ts}`;
       const freshBody = `Cross-user secret draft ${workerUser.index}-${ts}`;
-      await submitComposeAndExpect401Recovery(
+      await saveDraftAndExpect401Recovery(
         page,
         freshTo,
         freshSubject,

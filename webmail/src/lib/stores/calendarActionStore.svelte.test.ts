@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { CalendarEvent } from '$lib/types/jmap';
+import { originalSlot, type CalendarOccurrence } from '$lib/calendar/occurrence';
 
 // ── stores/calendar pass-through mocks (assertSetApplied's throwing contract is
 //    tested in calendar.test.ts; here they are plain spies) ──
@@ -400,6 +401,54 @@ describe('CalendarActionStore.dispatch — applyScope', () => {
 		});
 
 		expect(updateOccurrence).toHaveBeenCalledWith('e1', recurring.start, 'this', { title: 'Edited title' });
+	});
+
+	// The master-only getter does not return detached color, privacy,
+	// all-day or alarms. The reducer preserves absent fields on scope this.
+	const projected: CalendarOccurrence = {
+		...ev('e1', { ...MOVED, recurrenceRule: 'FREQ=DAILY', privacy: 'public', color: '#123456',
+			isAllDay: false, valarm: [{ trigger: '2026-07-07T13:45:00Z', action: 'DISPLAY' }] }),
+		[originalSlot]: SNAP.start
+	};
+	const form = {
+		...MOVED, title: 'New title', description: 'Notes', location: 'West',
+		privacy: 'public', color: '#123456', isAllDay: false
+	} as const;
+
+	it('omits unchanged master defaults when saving a projected occurrence from the form', async () => {
+		const store = new CalendarActionStore(makeHost());
+		store.requestScope(projected);
+		await store.dispatch({ type: 'applyScope', scope: 'this', eventData: () => Object.freeze(form) });
+		expect(updateOccurrence).toHaveBeenCalledWith('e1', SNAP.start, 'this', {
+			...MOVED, title: 'New title', description: 'Notes', location: 'West'
+		});
+	});
+
+	it('retains intentional occurrence changes and clears, and keeps full series edits intact', async () => {
+		const store = new CalendarActionStore(makeHost());
+		const changed = { ...form, privacy: 'private' as const, color: '#654321', isAllDay: true, valarm: [] };
+		store.requestScope(projected);
+		await store.dispatch({ type: 'applyScope', scope: 'this', eventData: () => changed });
+		expect(updateOccurrence).toHaveBeenCalledWith('e1', SNAP.start, 'this', changed);
+		store.requestScope(projected);
+		await store.dispatch({ type: 'applyScope', scope: 'series', eventData: () => form });
+		expect(updateEvent).toHaveBeenCalledWith('e1', form);
+	});
+
+	it.each(['drag', 'unchanged offset', 'new offset'])('preserves the detached reminder on %s unless changed', async (entry) => {
+		const store = new CalendarActionStore(makeHost());
+		const interval = { start: '2026-07-07T16:00:00Z', end: '2026-07-07T17:00:00Z' };
+		const trigger = entry === 'new offset' ? '2026-07-07T15:30:00Z' : '2026-07-07T15:45:00Z';
+		const data = { ...interval, valarm: [{ trigger, action: 'DISPLAY' }] };
+		if (entry === 'drag') {
+			await store.dispatch({ type: 'dragCommit', event: { ...projected, ...interval },
+				patch: data, snapshot: { id: projected.id, ...MOVED } });
+		} else {
+			store.requestScope(projected);
+		}
+		await store.dispatch({ type: 'applyScope', scope: 'this', eventData: () => data });
+		expect(updateOccurrence).toHaveBeenCalledWith('e1', SNAP.start, 'this', entry === 'new offset' ? data : interval);
+		expect(data.valarm).toEqual([{ trigger, action: 'DISPLAY' }]);
 	});
 
 	it('INVARIANT (a) rollback 2/3: a rejected scope-apply for a dragged occurrence restores the pre-drag times and rethrows', async () => {

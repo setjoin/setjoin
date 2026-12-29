@@ -8,6 +8,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { tick as flushUI } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
+import { Room } from 'livekit-client';
 import { page } from '$app/state';
 import GuestJoinPage from './[slug]/+page.svelte';
 import { authenticated, authInitializing } from '$lib/stores/auth';
@@ -64,6 +66,7 @@ const { FakeRoomInner, roomState } = vi.hoisted(() => {
 		handlers = new Map<string, Handler[]>();
 		localParticipant = new FakeLocalParticipant();
 		remoteParticipants = new Map<string, unknown>();
+		switchActiveDevice = vi.fn(async () => true);
 		connect = vi.fn(async () => undefined);
 		disconnect = vi.fn(async () => undefined);
 		constructor(public opts: unknown) {}
@@ -77,7 +80,7 @@ const { FakeRoomInner, roomState } = vi.hoisted(() => {
 			for (const h of this.handlers.get(event) ?? []) h(...args);
 		}
 	}
-	const roomState: { lastRoom?: InstanceType<typeof FakeRoomInner> } = {};
+	const roomState: { lastRoom?: FakeRoomInner; onCreate?: (room: FakeRoomInner) => void } = {};
 	return { FakeRoomInner, roomState };
 });
 
@@ -87,6 +90,7 @@ vi.mock('livekit-client', () => {
 		constructor(opts: unknown) {
 			super(opts);
 			roomState.lastRoom = this;
+			roomState.onCreate?.(this);
 		}
 	}
 	class FakeLocalVideoTrack {
@@ -141,6 +145,8 @@ beforeEach(() => {
 	authenticated.set(false);
 	authInitializing.set(false);
 	roomState.lastRoom = undefined;
+	localStorage.removeItem('meet.devicePrefs');
+	vi.mocked(Room.getLocalDevices).mockReset().mockResolvedValue([]);
 	// mockResolvedValueOnce queues survive vi.clearAllMocks() (it only clears
 	// calls/instances, not queued implementations) — an unconsumed queue
 	// entry from one multi-step test would otherwise leak into the next.
@@ -150,6 +156,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	roomState.onCreate = undefined;
+	localStorage.removeItem('meet.devicePrefs');
 	vi.clearAllMocks();
 	vi.unstubAllGlobals();
 	(page as unknown as { params: Record<string, string> }).params = {};
@@ -197,6 +205,10 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		expect(roomState.lastRoom!.connect).toHaveBeenCalledWith(`ws://${location.host}/rtc`, 'tok');
 		await vi.waitFor(() => expect(screen.getByText("Guests in this meeting can't see chat")).toBeTruthy());
 		expectSinglePageHeading();
+		const live = roomState.lastRoom!;
+		expect(live.switchActiveDevice).not.toHaveBeenCalled();
+		expect(live.localParticipant.setMicrophoneEnabled.mock.calls).toEqual([[false]]);
+		expect(live.localParticipant.setCameraEnabled.mock.calls).toEqual([[false]]);
 		// no host controls for a guest: no lock/end-for-all surface
 		expect(screen.queryByText('Lock meeting')).toBeNull();
 		expect(screen.queryByText('End meeting for all')).toBeNull();
@@ -447,6 +459,158 @@ describe('guest waiting controls (#897)', () => {
 	const admission = { state: 'admitted', token: String(31), wsPath: '/rtc', expiresAt: 'later' };
 	const request = (id: number) => ({ requestId: id, secret: String(id) });
 	const exit = () => screen.getByRole('button', { name: 'Leave waiting room' });
+
+	const selected = [['audioinput', 'desk-mic', true], ['videoinput', 'desk-camera', true]];
+
+	// DOX Meet requires the submitted preview choices on each fresh room.
+	// Keep the poll pending so the real device pickers can be used first.
+	async function submitGuestPreview() {
+		const waiting = Promise.withResolvers<typeof admission>();
+		guestJoinRequest.mockResolvedValueOnce(request(1));
+		guestPoll.mockReturnValueOnce(waiting.promise);
+		const inputs = (kind: MediaDeviceKind, chosen: string): MediaDeviceInfo[] =>
+			['built-in', chosen].map(deviceId => ({ kind, deviceId, label: deviceId, groupId: '', toJSON: () => ({}) }));
+		vi.mocked(Room.getLocalDevices)
+			.mockResolvedValueOnce(inputs('audioinput', 'desk-mic'))
+			.mockResolvedValueOnce(inputs('videoinput', 'desk-camera'));
+		const acquire = vi.fn(async () => fakeStream());
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: acquire } });
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		const mic = await screen.findByRole('combobox', { name: 'Microphone' });
+		await fireEvent.change(mic, { target: { value: 'desk-mic' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Camera' }), { target: { value: 'desk-camera' } });
+		expect(acquire).toHaveBeenLastCalledWith({
+			audio: { deviceId: { exact: 'desk-mic' } }, video: { deviceId: { exact: 'desk-camera' } },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Unmute' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Start video' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Join' }));
+		expect(screen.queryByTestId('prejoin-preview')).toBeNull();
+		expect(roomState.lastRoom).toBeUndefined();
+		return waiting;
+	}
+
+	function expectGuestCapture(live: InstanceType<typeof FakeRoomInner>) {
+		expect(live.switchActiveDevice.mock.calls).toEqual(selected);
+		expect(live.connect).toHaveBeenCalledOnce();
+		const connected = live.connect.mock.invocationCallOrder[0];
+		expect(live.switchActiveDevice.mock.invocationCallOrder[1]).toBeLessThan(connected);
+		for (const enable of [live.localParticipant.setMicrophoneEnabled, live.localParticipant.setCameraEnabled]) {
+			expect(enable.mock.calls).toEqual([[true]]);
+			expect(enable.mock.invocationCallOrder[0]).toBeGreaterThan(connected);
+		}
+	}
+
+	async function failedGuestCapture() {
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent("We couldn't access your camera or microphone");
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+		expect(exit()).toBeEnabled();
+		expect(screen.queryByRole('toolbar', { name: 'Meeting controls' })).toBeNull();
+		expect(screen.queryByTestId('leave')).toBeNull();
+		expect(guestPoll).toHaveBeenCalledOnce();
+		const failed = roomState.lastRoom!;
+		expect(failed.disconnect).toHaveBeenCalledOnce();
+		return failed;
+	}
+
+	it('applies the guest preview devices after consent on admission and reconnect', async () => {
+		const waiting = await submitGuestPreview();
+		const recording = { ...admission, recordingActive: true };
+		guestPoll.mockResolvedValueOnce(recording);
+		waiting.resolve(recording);
+		const approve = await screen.findByRole('button', { name: 'Join' });
+		expect(roomState.lastRoom).toBeUndefined();
+		await fireEvent.click(approve);
+		await screen.findByTestId('leave');
+		const first = roomState.lastRoom!;
+		expectGuestCapture(first);
+		first.emit('disconnected', 'SERVER_SHUTDOWN');
+		const reconnect = await screen.findByRole('button', { name: 'Join' });
+		expect(roomState.lastRoom).toBe(first);
+		await fireEvent.click(reconnect);
+		await screen.findByTestId('leave');
+		const second = roomState.lastRoom!;
+		expect(second).not.toBe(first);
+		expectGuestCapture(second);
+	});
+
+	it.each([
+		{ input: 'microphone', rejects: false },
+		{ input: 'microphone', rejects: true },
+		{ input: 'camera', rejects: false },
+		{ input: 'camera', rejects: true },
+	])('stops before connecting if guest $input selection fails (rejection $rejects)', async ({ input, rejects }) => {
+		const waiting = await submitGuestPreview();
+		roomState.onCreate = ({ switchActiveDevice }) => {
+			if (input === 'camera') switchActiveDevice.mockResolvedValueOnce(true);
+			if (rejects) switchActiveDevice.mockRejectedValueOnce(new Error('Device unavailable'));
+			else switchActiveDevice.mockResolvedValueOnce(false);
+		};
+		waiting.resolve(admission);
+		const failed = await failedGuestCapture();
+		expect(failed.switchActiveDevice.mock.calls).toEqual(selected.slice(0, input === 'camera' ? 2 : 1));
+		expect(failed.connect).not.toHaveBeenCalled();
+		expect(failed.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+		expect(failed.localParticipant.setCameraEnabled).not.toHaveBeenCalled();
+	});
+
+	it.each(['microphone', 'camera'])('disconnects on guest %s publication failure and retries on demand', async (device) => {
+		const waiting = await submitGuestPreview();
+		roomState.onCreate = ({ localParticipant }) => {
+			const { setMicrophoneEnabled, setCameraEnabled } = localParticipant;
+			const capture = device === 'microphone' ? setMicrophoneEnabled : setCameraEnabled;
+			capture.mockRejectedValueOnce(new Error('Device unavailable'));
+		};
+		waiting.resolve(admission);
+		const failed = await failedGuestCapture();
+		expect(failed.switchActiveDevice.mock.calls).toEqual(selected);
+		expect(failed.connect).toHaveBeenCalledOnce();
+		expect(failed.localParticipant.setMicrophoneEnabled.mock.calls).toEqual([[true]]);
+		expect(failed.localParticipant.setCameraEnabled.mock.calls).toEqual(device === 'camera' ? [[true]] : []);
+		roomState.onCreate = undefined;
+		guestPoll.mockResolvedValueOnce(admission);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await screen.findByTestId('leave');
+		expect(roomState.lastRoom).not.toBe(failed);
+		expectGuestCapture(roomState.lastRoom!);
+		expect(guestJoinRequest).toHaveBeenCalledOnce();
+		expect(guestPoll).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['leave', 'link change'])('retires a pending guest device selection after %s', async (exitKind) => {
+		const link = new SvelteMap([['slug', 'meet-slug-1']]);
+		Object.defineProperty(page.params, 'slug', { configurable: true, get: () => link.get('slug') });
+		const waiting = await submitGuestPreview();
+		const selection = Promise.withResolvers<boolean>();
+		roomState.onCreate = room => room.switchActiveDevice.mockReturnValueOnce(selection.promise);
+		waiting.resolve(admission);
+		await vi.waitFor(() => expect(roomState.lastRoom?.switchActiveDevice).toHaveBeenCalledOnce());
+		const original = roomState.lastRoom!;
+		if (exitKind === 'leave') await fireEvent.click(exit());
+		else link.set('slug', 'meet-slug-2');
+		await screen.findByLabelText('Your name');
+		expect(original.disconnect).toHaveBeenCalledOnce();
+		roomState.onCreate = undefined;
+		guestJoinRequest.mockResolvedValueOnce(request(2));
+		guestPoll.mockResolvedValueOnce(admission);
+		await fillNameAndSubmit();
+		await screen.findByTestId('leave');
+		const replacement = roomState.lastRoom!;
+		expect(replacement).not.toBe(original);
+		selection.resolve(exitKind === 'leave');
+		await selection.promise;
+		await flushUI();
+		expect(original.switchActiveDevice.mock.calls).toEqual(selected.slice(0, 1));
+		expect(original.connect).not.toHaveBeenCalled();
+		expect(original.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+		expect(original.localParticipant.setCameraEnabled).not.toHaveBeenCalled();
+		expect(original.disconnect).toHaveBeenCalledOnce();
+		expect(replacement.disconnect).not.toHaveBeenCalled();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByTestId('leave')).toBeInTheDocument();
+	});
 
 	it('leaves locally, stops the preview and permits a fresh request with an edited name', async () => {
 		const stream = fakeStream();

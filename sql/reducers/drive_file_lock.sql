@@ -55,6 +55,17 @@ BEGIN
       HINT='{"type":"branchError","detail":"branch not open on this file"}';
   END IF;
 
+  -- An explicit checkout may name an older revision of this file.
+  -- The file and its tree are locked above, as in drive_file_put_version.
+  IF p_version_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.drive_file_versions v
+     WHERE v.id = p_version_id AND v.file_node_id = p_node_id
+       AND v.space_id = v_space_id
+  ) THEN
+    RAISE EXCEPTION 'version does not belong to this file' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"versionId must belong to this file"}';
+  END IF;
+
   v_version_id := COALESCE(p_version_id,
     (SELECT COALESCE(b.head_version_id, f.head_version_id)
        FROM drive_files f LEFT JOIN drive_file_branches b ON b.id = p_branch_id

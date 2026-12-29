@@ -170,7 +170,7 @@ export const CONSOLES: ConsoleDef[] = [
     icon: "Cpu",
     label: "admin.console.system",
     items: [
-      { label: "admin.sidebar.system", path: "/admin/system", perm: ["system.config", "backup.read"], icon: "Cpu" },
+      { label: "admin.sidebar.system", path: "/admin/system", perm: ["system.config", "system.upgrade", "backup.read"], icon: "Cpu" },
       {
         label: "admin.sidebar.welcome_email",
         path: "/admin/system/welcome-email",
@@ -179,7 +179,7 @@ export const CONSOLES: ConsoleDef[] = [
       {
         label: "admin.sidebar.offline",
         path: "/admin/offline",
-        perm: "mail.offline_policy",
+        perm: ["mail.offline_policy", "mam.read"],
         icon: "CloudOff",
       },
       { label: "admin.sidebar.deploy", path: "/admin/deploy", perm: "system.upgrade", icon: "Package" },

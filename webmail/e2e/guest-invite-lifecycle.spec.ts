@@ -104,12 +104,17 @@ test.describe('Guest invitation terminal lifecycle @admin', () => {
     }
     await page.screenshot({ path: join(EVIDENCE, '02-superseded.png'), fullPage: true });
 
+    await currentInvite.getByRole('button', { name: 'Revoke invitation' }).click();
+    const revokeDialog = page.getByRole('dialog', { name: 'Revoke invitation' });
+    await expect(revokeDialog.locator('code')).toHaveText(replacement.inviteId);
     const revokeAck = page.waitForResponse((response) =>
       response.url().includes(`/api/admin/guests/${created.guestUserId}/invite`)
       && response.request().method() === 'DELETE',
     );
-    await currentInvite.getByRole('button', { name: 'Revoke invitation' }).click();
-    expect((await revokeAck).status()).toBe(200);
+    await revokeDialog.getByRole('button', { name: 'Revoke invitation' }).click();
+    const revokeResponse = await revokeAck;
+    expect(revokeResponse.request().postDataJSON()).toEqual({ expectedInviteId: replacement.inviteId });
+    expect(revokeResponse.status()).toBe(200);
 
     await expect(currentInvite).toContainText('No pending invitation.');
     await expect(history).toContainText(replacement.inviteId);

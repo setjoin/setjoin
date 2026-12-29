@@ -531,6 +531,51 @@ describe('MeetApp signed-in join lifetime', () => {
 		expect(join).toHaveBeenCalledTimes(2);
 	});
 
+	// DOX Meet requires enabled tracks to start even when the user keeps
+	// the system defaults. A breakout must honor changes made in the room.
+	it.each([
+		{ device: 'microphone', stage: 'join' },
+		{ device: 'camera', stage: 'join' },
+		{ device: 'microphone', stage: 'breakout' },
+		{ device: 'camera', stage: 'breakout' },
+	])('disconnects when the enabled default $device fails on $stage', async ({ device, stage }) => {
+		join.mockResolvedValueOnce(grant);
+		openLink();
+		if (stage === 'breakout') {
+			await clickPreJoinJoin();
+			await screen.findByTestId('leave');
+			const initial = roomState.lastRoom!;
+			expect(initial.localParticipant.setMicrophoneEnabled.mock.calls).toEqual([[false]]);
+			expect(initial.localParticipant.setCameraEnabled.mock.calls).toEqual([[false]]);
+		}
+		const mic = await screen.findByRole('button', { name: 'Unmute' });
+		await vi.waitFor(() => expect(mic).toBeEnabled());
+		await fireEvent.click(mic);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start video' }));
+		roomState.onCreate = (room) => {
+			const { setMicrophoneEnabled, setCameraEnabled } = room.localParticipant;
+			const capture = device === 'microphone' ? setMicrophoneEnabled : setCameraEnabled;
+			capture.mockRejectedValueOnce(new Error('Default device unavailable'));
+		};
+		if (stage === 'breakout') assignBreakout();
+		else await clickPreJoinJoin();
+
+		await screen.findByText("We couldn't access your camera or microphone");
+		const failed = roomState.lastRoom!;
+		expect(failed.switchActiveDevice).not.toHaveBeenCalled();
+		const { setMicrophoneEnabled, setCameraEnabled } = failed.localParticipant;
+		expect(setMicrophoneEnabled.mock.calls).toEqual([[true]]);
+		expect(setCameraEnabled.mock.calls).toEqual(device === 'microphone' ? [] : [[true]]);
+		if (device === 'camera') {
+			expect(setMicrophoneEnabled.mock.invocationCallOrder[0]).toBeLessThan(setCameraEnabled.mock.invocationCallOrder[0]);
+		}
+		expect(failed.disconnect).toHaveBeenCalledOnce();
+		expect(screen.queryByRole('toolbar', { name: 'Meeting controls' })).toBeNull();
+		expect(screen.queryByTestId('leave')).toBeNull();
+		expect(join).toHaveBeenCalledOnce();
+		expect(joinBreakout).toHaveBeenCalledTimes(stage === 'breakout' ? 1 : 0);
+	});
+
 	it.each(['microphone', 'camera', 'breakout camera'])(
 		'disconnects when the selected %s fails after successful device selection', async (device) => {
 			localStorage.setItem('meet.devicePrefs', JSON.stringify(devices));

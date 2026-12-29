@@ -2,7 +2,7 @@
 -- break, TTL, lock list. Spec §5.4/§6.3; AUTOPLAN batch-1 #1 (race), batch-3
 -- #2 (heartbeat vs escalation).
 BEGIN;
-SELECT plan(37);
+SELECT plan(52);
 SELECT set_config('app.capture_notify', 'on', true);
 
 -- M=manager, E=editor, B=editor(second saver/break), V=viewer, O=outsider,
@@ -121,6 +121,67 @@ SELECT is((:'ll1'::jsonb->'locks'->0->>'holderId')::bigint, :e::bigint, 'lock_li
 SELECT drive_lock_list(:adm, :sid) AS ll2 \gset
 SELECT is(jsonb_array_length(:'ll2'::jsonb->'locks'), 1, 'drive.manage admin non-member also sees the lock list');
 SELECT throws_ok(format($$ SELECT drive_lock_list(%s, %s) $$, :o, :sid), 'BZ139', NULL, 'outsider lock_list → BZ139');
+
+-- All three files are visible to the same owner. Only the target's own
+-- revisions may be recorded as its open-from version.
+SELECT drive_node_create(:m, :sid, NULL, 'file', 'target.bin') AS target \gset
+SELECT drive_chunk_register(:m, :sid, repeat('2',64), 10);
+SELECT (drive_file_put_version(:m, :target, repeat('2',64), 10, NULL, NULL,
+  format('[{"sha256":"%s","size":10}]', repeat('2',64))::jsonb, NULL, 'test')->>'versionId')::bigint AS old_vid \gset
+SELECT (drive_file_put_version(:m, :target, repeat('3',64), 0, NULL, :old_vid,
+  '[]', NULL, 'test')->>'versionId')::bigint AS new_vid \gset
+SELECT drive_space_create(:m, 'Other', 'regular') AS other_space \gset
+SELECT drive_node_create(:m, :other_space, NULL, 'file', 'other.bin') AS other_file \gset
+SELECT (drive_file_put_version(:m, :other_file, repeat('3',64), 0, NULL, NULL,
+  '[]', NULL, 'test')->>'versionId')::bigint AS other_vid \gset
+
+SELECT count(*) AS initial_audits FROM drive_audit_log
+ WHERE space_id=:sid AND user_id=:m AND action='lock.acquire' \gset
+SELECT notify_count('drive') AS initial_notices \gset
+SELECT set_config('app.current_user_id', :m::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$ SELECT drive_file_lock(%s,%s,'soft',NULL,%s) $$, :m,:target,:v1),
+  'BZ141', 'version does not belong to this file', 'another file in the same space cannot supply the checkout version');
+SELECT throws_ok(format($$ SELECT drive_file_lock(%s,%s,'soft',NULL,-1) $$, :m,:target),
+  'BZ141', 'version does not belong to this file', 'an absent version has the same argument error');
+SELECT throws_ok(format($$ SELECT drive_file_lock(%s,%s,'soft',-1,%s) $$, :m,:target,:v1),
+  'BZ150', NULL, 'an invalid branch is still rejected before the version');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM drive_file_locks WHERE node_id=:target), 0::bigint,
+  'failed acquisition creates no checkout');
+SELECT is((SELECT count(*) FROM drive_audit_log WHERE space_id=:sid AND user_id=:m AND action='lock.acquire'),
+  :initial_audits::bigint, 'failed acquisition writes no lock audit');
+SELECT is(notify_count('drive') - :initial_notices, 0, 'failed acquisition emits no notification');
+
+SET LOCAL ROLE setjoin_app;
+SELECT is(drive_file_lock(:m,:target,'soft',NULL,:old_vid,'editor',15)->>'status', 'acquired',
+  'a previous revision of this file is a valid checkout');
+RESET ROLE;
+SELECT to_jsonb(l) AS prior_lock FROM drive_file_locks l WHERE node_id=:target AND user_id=:m \gset
+SELECT is((:'prior_lock'::jsonb->>'version_id')::bigint, :old_vid::bigint,
+  'explicit checkout records the original revision instead of the newer head');
+SELECT count(*) AS prior_audits FROM drive_audit_log
+ WHERE space_id=:sid AND user_id=:m AND action='lock.acquire' \gset
+SELECT notify_count('drive') AS prior_notices \gset
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$ SELECT drive_file_lock(%s,%s,'soft',NULL,%s,'different',120) $$,
+  :m,:target,:v1), 'BZ141', 'version does not belong to this file',
+  'a heartbeat cannot switch to another file in the same space');
+SELECT throws_ok(format($$ SELECT drive_file_lock(%s,%s,'hard',NULL,%s,'different',120) $$,
+  :m,:target,:other_vid), 'BZ141', 'version does not belong to this file',
+  'escalation cannot switch to a revision from another space');
+RESET ROLE;
+SELECT is((SELECT to_jsonb(l) FROM drive_file_locks l WHERE node_id=:target AND user_id=:m),
+  :'prior_lock'::jsonb, 'rejected heartbeat and escalation preserve the entire checkout');
+SELECT is((SELECT count(*) FROM drive_audit_log WHERE space_id=:sid AND user_id=:m AND action='lock.acquire'),
+  :prior_audits::bigint, 'rejected heartbeat and escalation write no lock audit');
+SELECT is(notify_count('drive') - :prior_notices, 0, 'rejected heartbeat and escalation emit no notification');
+
+SET LOCAL ROLE setjoin_app;
+SELECT is(drive_file_lock(:m,:target,'soft')->>'status', 'renewed', 'an omitted version permits renewal');
+RESET ROLE;
+SELECT is((SELECT version_id FROM drive_file_locks WHERE node_id=:target AND user_id=:m),
+  :new_vid::bigint, 'implicit checkout still follows the current head');
 
 SELECT * FROM finish();
 ROLLBACK;

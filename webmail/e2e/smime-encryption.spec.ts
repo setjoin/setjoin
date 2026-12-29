@@ -8,7 +8,7 @@ import { test, expect, type Page } from './fixtures/test';
 //   - certs:      GET/POST/DELETE /auth/me/smime/recipient-certs, GET /auth/me/smime/certs
 //   - compose:    POST /jmap → EmailSubmission/set notCreated{type,addresses} (fail-closed)
 
-const ACCOUNT = 'u1';
+const ACCOUNT = '1';
 
 const SESSION = {
   apiUrl: '/jmap',
@@ -173,14 +173,14 @@ test.describe('SP1 S/MIME web functions (mocked backend)', () => {
       emails: [
         {
           id: 'msg-dec', threadId: 't1', mailboxIds: { 'inbox-id': true }, keywords: {},
-          from: [{ name: 'Bank', email: 'bank@trust.example' }], to: [{ email: 'alice@test.local' }],
+          from: [{ name: 'Bank A', email: 'a@trust.example' }], to: [{ email: 'alice@test.local' }],
           subject: 'Confidential Statement A', receivedAt: iso(-1), hasAttachment: false, preview: '',
           cryptoType: 'smime-encrypted', decryptState: 'decrypted',
           bodyText: 'SECRET-DECRYPTED-BODY-ALPHA', bodyHTML: null,
         },
         {
           id: 'msg-nokey', threadId: 't2', mailboxIds: { 'inbox-id': true }, keywords: {},
-          from: [{ name: 'Bank', email: 'bank@trust.example' }], to: [{ email: 'alice@test.local' }],
+          from: [{ name: 'Bank B', email: 'b@trust.example' }], to: [{ email: 'alice@test.local' }],
           subject: 'Confidential Statement B', receivedAt: iso(-2), hasAttachment: false, preview: '',
           cryptoType: 'smime-encrypted', decryptState: 'no_key', bodyText: null, bodyHTML: null,
         },
@@ -189,9 +189,11 @@ test.describe('SP1 S/MIME web functions (mocked backend)', () => {
     await installMocks(page, state);
     await page.goto('/inbox');
 
-    // Both rows render the encrypted placeholder (not a cleartext preview).
-    await expect(page.getByText('Confidential Statement A')).toBeVisible({ timeout: 15000 });
-    await expect(page.getByText('Encrypted message').first()).toBeVisible();
+    // Only envelope fields identify encrypted rows until a scoped full read.
+    const rows = page.getByRole('grid', { name: 'Messages' });
+    await expect(rows.getByText('Encrypted message', { exact: true })).toHaveCount(2, { timeout: 15000 });
+    await expect(rows.getByText('S/MIME Encrypted', { exact: true })).toHaveCount(2);
+    await expect(page.getByText(/Confidential Statement [AB]|SECRET-DECRYPTED-BODY-ALPHA/)).toHaveCount(0);
 
     // Open the rows via the row button at a top-left position. The hover action
     // cluster is absolutely positioned bottom-right and, in the narrow split-view
@@ -199,15 +201,16 @@ test.describe('SP1 S/MIME web functions (mocked backend)', () => {
     // click on the subject lands on the cluster and MailRow.handleRowClick bails.
     // A top-left click always hits the row body, never the cluster, so opening the
     // SECOND message is deterministic.
-    const openRow = (subject: string) =>
-      page.getByRole('button', { name: new RegExp(subject) }).click({ position: { x: 8, y: 8 } });
+    const openRow = (sender: string) =>
+      rows.getByRole('button', { name: new RegExp(`message from ${sender}: Encrypted message`) })
+        .click({ position: { x: 8, y: 8 } });
 
     // Open the decryptable one → ReadingPane shows the server-decrypted body.
-    await openRow('Confidential Statement A');
+    await openRow('Bank A');
     await expect(page.getByText('SECRET-DECRYPTED-BODY-ALPHA')).toBeVisible({ timeout: 10000 });
 
     // Open the no-key one → can't-decrypt state with the Settings → Security link.
-    await openRow('Confidential Statement B');
+    await openRow('Bank B');
     await expect(page.getByText(/private key isn't on the server/i)).toBeVisible({ timeout: 10000 });
     await expect(page.getByText(/Go to Settings/i)).toBeVisible();
     // The cleartext body of the OTHER message must NOT leak into this view.

@@ -338,6 +338,27 @@ deadlines must still block deletion and roll back the simulated expiry.
 Commit message deletion before removing aliases, mailboxes, users and the
 domain together. Check that both sender and recipient lose their retention
 tags and membership UIDs through normal foreign key cascades.
+
+Run the [cleanup probes](tests/support/submission_cleanup.rs) from `server/`
+with `REQUIRE_DB=1`, `TZ=UTC` and `PGTZ=UTC`. Use a fixture owner with database
+creation privileges and an idle, schema-loaded PG17 `LANE_TEMPLATE_DB` separate
+from the assigned test database. Each probe creates and drops its own lane
+clone, including on assertion failure. Never clear a hold for teardown.
+
+```sh
+cargo test --locked -p setjoin-smtp --test suite_misc -- --test-threads=1 submission::contract::cleanup::
+```
+
+- Run cleanup twice after a domain-only seed and twice after a full seed.
+  Check the unrelated Inbox membership, UID and deadline after every call.
+- Expect `BZ015` separately for a held item alone, a 31-day deadline, a held
+  item with default retention, mailbox litigation hold and an indefinite hold.
+  A clone-local sequence records one attempted expiry of the ordinary companion
+  across rollback. A fresh connection must see the original memberships,
+  deadlines and policies.
+- A domain foreign key refusal (`23503`) must preserve the alias, three
+  mailboxes, five users and domain after the message purge has committed.
+
 `international_subjects_and_recipients_round_trip_through_sent`
 checks folded encoded words and native SMTPUTF8 on one connection, including
 Sent subjects, recipient names and addresses, local delivery, queued recipients

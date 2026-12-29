@@ -124,7 +124,7 @@ test.describe('Inbox synchronization @user', () => {
     // psql prints the delivery key as text; the changes reducer returns numeric IDs.
     expect(deliveredId).toMatch(/^[1-9][0-9]*$/);
     expect(methodResponses).toContainEqual(['Email/changes', expect.objectContaining({
-      created: expect.arrayContaining([Number(deliveredId)]),
+      created: expect.arrayContaining([deliveredId]),
     }), expect.any(String)]);
     await expect(page.getByRole('button', { name: new RegExp(subject) })).toBeVisible();
     expect(connections).toBe(2);

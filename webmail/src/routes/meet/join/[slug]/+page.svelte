@@ -31,10 +31,11 @@
 	import { authenticated, authInitializing } from '$lib/stores/auth';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type MeetToken } from '$lib/meet/api';
-	import { MeetRoom } from '$lib/meet/room.svelte';
+	import {
+		CaptureDeviceError, DEFAULT_PREJOIN_CHOICE, PreJoinRoom, type MeetRoom, type PreJoinChoice,
+	} from '$lib/meet/room.svelte';
 	import { RoomEvent } from 'livekit-client';
 	import { classifyPostDisconnect } from '$lib/meet/guestReconnect';
-	import type { MeetCodec } from '$lib/meet/codecProbe';
 	import { Card, Button, Input, EmptyState, Spinner } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import PreJoin from '$lib/components/meet/PreJoin.svelte';
@@ -46,17 +47,7 @@
 
 	const slug = $derived(page.params.slug ?? '');
 
-	interface DeviceChoice {
-		micOn: boolean;
-		camOn: boolean;
-		codec: MeetCodec;
-		blurEnabled: boolean;
-	}
-	// design #11's default-muted posture, reused here for the case a guest
-	// gets admitted before ever touching the embedded PreJoin.
-	const DEFAULT_CHOICE: DeviceChoice = { micOn: false, camOn: false, codec: 'vp8', blurEnabled: false };
-
-	type View = 'form' | 'waiting' | 'connecting' | 'in-room' | 'removed' | 'ended' | 'reconnecting';
+	type View = 'form' | 'waiting' | 'connecting' | 'in-room' | 'removed' | 'ended' | 'reconnecting' | 'device-error';
 	let view = $state<View>('form');
 
 	let displayName = $state('');
@@ -65,7 +56,7 @@
 
 	let requestId = $state<number | null>(null);
 	let secret = $state('');
-	let deviceChoice = $state<DeviceChoice | null>(null);
+	let deviceChoice = $state<PreJoinChoice | null>(null);
 	let askAgainPending = $state(false);
 	let askAgainError = $state('');
 	let leftWaiting = $state(false);
@@ -136,7 +127,7 @@
 		}
 	}
 
-	function captureChoice(choice: DeviceChoice): void {
+	function captureChoice(choice: PreJoinChoice): void {
 		deviceChoice = choice;
 	}
 
@@ -166,17 +157,15 @@
 	async function connectRoom(token: MeetToken): Promise<void> {
 		if (requestId === null || opening) return;
 		const current = currentAttempt();
-		const choice = deviceChoice ?? DEFAULT_CHOICE;
+		const choice = deviceChoice ?? DEFAULT_PREJOIN_CHOICE;
 		// B3 retro fix (design findings #4/#5): the admitted grant's own
 		// ccIdentity ('cc:' || meetingId, meeting_lobby.sql) — the old gap
 		// (this surface carried no meeting id, so a guest's MeetRoom always
 		// failed closed to '') is dissolved; the guest attests real cc frames
 		// exactly like a member does.
-		const r = new MeetRoom(choice.codec, guestCcIdentity);
+		const r = new PreJoinRoom(choice, guestCcIdentity, current);
 		opening = r;
 		view = 'connecting';
-		r.localMuted = !choice.micOn;
-		r.localCameraOff = !choice.camOn;
 		// design #7: a direct listener on the underlying Room, not a reactive
 		// $effect over connectionState — a real Disconnected is a one-shot
 		// event, and `view === 'in-room'` read here (plain, not tracked) is
@@ -193,9 +182,10 @@
 			}
 			room = r;
 			view = 'in-room';
-		} catch {
-			r.disconnect();
-			if (current()) view = 'reconnecting';
+		} catch (error) {
+			// Leaving during device selection has already closed the old room.
+			if (opening === r) r.disconnect();
+			if (current()) view = error instanceof CaptureDeviceError ? 'device-error' : 'reconnecting';
 		} finally {
 			if (opening === r) opening = null;
 		}
@@ -379,11 +369,15 @@
 	<div class="sj-guestjoin-page"><EmptyState title={t('meet.waiting.removed')} /></div>
 {:else if view === 'ended'}
 	<div class="sj-guestjoin-page"><EmptyState title={t('meet.waiting.ended')} /></div>
-{:else if view === 'reconnecting'}
+{:else if view === 'reconnecting' || view === 'device-error'}
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-reconnecting">
-			<Spinner />
-			<p>{t('meet.guestJoin.reconnecting')}</p>
+			{#if view === 'device-error'}
+				<p class="sj-guestjoin-error" role="alert">{t('meet.prejoin.deniedTitle')}</p>
+			{:else}
+				<Spinner />
+				<p>{t('meet.guestJoin.reconnecting')}</p>
+			{/if}
 			<Button variant="secondary" disabled={reconciling} onclick={handlePostDisconnect}>{t('common.retry')}</Button>
 			<Button variant="ghost" onclick={leaveWaiting}>{t('meet.waiting.leave')}</Button>
 		</div>

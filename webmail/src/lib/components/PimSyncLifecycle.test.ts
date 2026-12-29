@@ -325,7 +325,7 @@ function createLifecycleHarness() {
 					const filter = (args.filter ?? {}) as Record<string, unknown>;
 					const isCalendarDueQuery = 'afterDue' in filter || 'beforeDue' in filter;
 					if (isCalendarDueQuery) {
-						responses.push([name, { ids: [], total: 0 }, callId]);
+						responses.push([name, { accountId: '71', state: 'tk1', position: args.position, ids: [], total: 0 }, callId]);
 					} else {
 						counts.tasksRefresh += 1;
 						if (holdAllTaskQueries) {

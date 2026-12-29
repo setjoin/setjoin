@@ -96,7 +96,7 @@ test.describe('Migration latest receipt @user', () => {
 	test('renders ICS-only category totals', async ({ page }) => {
 		const calls = await installSyntheticSession(page, () => ({ body: completedIcs }));
 		await page.goto('/settings/migration');
-		await expect(page.getByRole('heading', { name: /completed/i })).toBeVisible();
+		await expect(page.getByRole('heading', { name: 'Run ended. Review required.', exact: true })).toBeVisible();
 		const heading = page.getByRole('heading', { name: 'Calendar', exact: true });
 		await expect(heading).toBeVisible();
 		const category = page.getByRole('listitem').filter({ has: heading });
@@ -172,7 +172,7 @@ test.describe('Migration latest receipt @user', () => {
 		expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 	});
 
-	for (const [language, status, category] of [['zh', '迁移已完成', '日历'], ['de', 'Migration abgeschlossen', 'Kalender']]) {
+	for (const [language, status, category] of [['zh', '任务已结束，请核查结果。', '日历'], ['de', 'Lauf beendet. Prüfung erforderlich.', 'Kalender']]) {
 		test(`shows localized receipt and no actions from the previous run in ${language}`, async ({ page }) => {
 			await page.setViewportSize({ width: 320, height: 568 });
 			await page.emulateMedia({ forcedColors: 'active', reducedMotion: 'reduce' });
