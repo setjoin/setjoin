@@ -84,6 +84,7 @@
 	let blurOn = $state(loadBlurPref());
 	let blurSupported = $derived(isBlurAvailable(codec));
 	let localVideoTrack = $state<LocalVideoTrack | null>(null);
+	let pendingBlur = $state.raw<LocalVideoTrack | null>(null);
 	let previewGeneration = 0;
 	let blurGeneration = 0;
 	let disposed = false;
@@ -122,17 +123,22 @@
 	}
 
 	async function toggleBlur(): Promise<void> {
-		blurOn = !blurOn;
-		if (localVideoTrack) {
-			const track = localVideoTrack;
-			const ok = await setBlur(track, blurOn);
+		const track = localVideoTrack;
+		if (controlsDisabled || !track || pendingBlur === track) return;
+		const before = blurOn;
+		pendingBlur = track;
+		blurOn = !before;
+		try {
+			const ok = await setBlur(track, blurOn).catch(() => false);
 			if (track !== localVideoTrack) {
 				releaseBlur(track);
 				return;
 			}
-			if (!ok) blurOn = !blurOn; // revert — never claim a state the processor didn't reach
+			if (!ok) blurOn = before;
+			saveBlurPref(blurOn);
+		} finally {
+			if (pendingBlur === track) pendingBlur = null;
 		}
-		saveBlurPref(blurOn);
 	}
 
 	function applyTrackEnabled(): void {
@@ -306,7 +312,7 @@
 				variant={blurOn ? 'secondary' : 'ghost'}
 				aria-pressed={blurOn}
 				onclick={toggleBlur}
-				disabled={controlsDisabled || !localVideoTrack}
+				disabled={controlsDisabled || !localVideoTrack || pendingBlur === localVideoTrack}
 			>
 				<Icon name="Sparkles" size={16} />
 				{blurOn ? t('meet.prejoin.blurOn') : t('meet.prejoin.blurOff')}

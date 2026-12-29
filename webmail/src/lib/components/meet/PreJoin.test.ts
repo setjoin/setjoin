@@ -158,6 +158,28 @@ describe('PreJoin', () => {
 		expect(onJoin).toHaveBeenCalledWith(expect.objectContaining({ blurEnabled: true }));
 	});
 
+	it.each(['returns false', 'rejects'])('serializes preview blur changes and rolls back when start %s', async (failure) => {
+		isBlurAvailable.mockReturnValue(true);
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: async () => fakeStream() } });
+		const onJoin = vi.fn();
+		render(PreJoin, { onJoin });
+		const blur = await screen.findByRole('button', { name: 'Background blur off' });
+		await vi.waitFor(() => expect(blur).toBeEnabled());
+		const pending = Promise.withResolvers<boolean>();
+		setBlur.mockClear().mockReturnValueOnce(pending.promise);
+		await fireEvent.click(blur);
+		expect(blur).toBeDisabled();
+		await fireEvent.click(blur);
+		expect(setBlur).toHaveBeenCalledExactlyOnceWith(expect.any(FakeLocalVideoTrack), true);
+
+		if (failure === 'rejects') pending.reject(new Error('processor unavailable'));
+		else pending.resolve(false);
+		await vi.waitFor(() => expect(blur).toBeEnabled());
+		expect(blur).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(screen.getByRole('button', { name: 'Join' }));
+		expect(onJoin).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ blurEnabled: false }));
+	});
+
 	it('clears the blur indicator and join choice if the replacement camera cannot apply blur', async () => {
 		isBlurAvailable.mockReturnValue(true);
 		const cameras: MediaDeviceInfo[] = ['desk', 'laptop'].map((id) => ({

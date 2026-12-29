@@ -15,6 +15,7 @@
 	// room.localParticipant/room.mediaRevision/room.connectionQuality and passes them down,
 	// which keeps this component trivially testable with plain fakes.
 	import { Track, ConnectionQuality, type Participant } from 'livekit-client';
+	import { untrack } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { getPresence } from '$lib/chat/api';
 	import type { LocalPresence } from '$lib/components/ui';
@@ -123,8 +124,10 @@
 	let polledPresence = $state<Record<string, LocalPresence>>({});
 
 	function parseOrgUserId(identity: string): number | null {
-		const m = /^(?:u:)?(\d+)$/.exec(identity);
-		return m ? Number(m[1]) : null;
+		const m = /^(?:u:)?([1-9]\d*)$/.exec(identity);
+		if (!m) return null;
+		const id = Number(m[1]);
+		return Number.isSafeInteger(id) ? id : null;
 	}
 
 	function isOrgParticipant(p: Participant): boolean {
@@ -132,7 +135,10 @@
 	}
 
 	$effect(() => {
-		if (presenceByIdentity || !isOrgParticipant(localParticipant)) return;
+		if (presenceByIdentity || !isOrgParticipant(localParticipant)) {
+			polledPresence = {};
+			return;
+		}
 		const all = [localParticipant, ...remoteParticipants];
 		const idToIdentity = new SvelteMap<number, string>();
 		for (const p of all) {
@@ -140,6 +146,12 @@
 			const uid = parseOrgUserId(p.identity);
 			if (uid !== null) idToIdentity.set(uid, p.identity);
 		}
+		const current = new SvelteSet(idToIdentity.values());
+		untrack(() => {
+			for (const identity of Object.keys(polledPresence)) {
+				if (!current.has(identity)) delete polledPresence[identity];
+			}
+		});
 		if (idToIdentity.size === 0) return;
 
 		let active = true;
