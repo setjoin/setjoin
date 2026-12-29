@@ -505,6 +505,26 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await vi.waitFor(() => expect(onLabelsChanged).toHaveBeenCalled());
 	});
 
+	it('keeps a label removal single-flight across a same-file refresh and unlocks on failure', async () => {
+		const pending = Promise.withResolvers<never>();
+		removeLabel.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(undefined);
+		history.mockRejectedValue({ status: 404 });
+		const { rerender, refresh } = protectionDrawer({ labels: ['Approved'] });
+		const remove = screen.getByRole('button', { name: 'Remove label Approved' });
+		await fireEvent.click(remove);
+		await rerender({ node: node({ name: 'renamed.txt' }), versions: [version({ labels: ['Approved'] })] });
+		expect(remove).toHaveAttribute('aria-disabled', 'true');
+		await fireEvent.click(remove);
+		expect(removeLabel).toHaveBeenCalledOnce();
+		pending.reject(new Error('offline'));
+		await screen.findByRole('alert');
+		expect(remove).toHaveAttribute('aria-disabled', 'false');
+		expect(refresh).not.toHaveBeenCalled();
+		await fireEvent.click(remove);
+		expect(removeLabel).toHaveBeenCalledTimes(2);
+		await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+	});
+
 	it('adds a label via the inline add-label input', async () => {
 		listBranches.mockResolvedValue([]);
 		setLabel.mockResolvedValue(undefined);
@@ -831,6 +851,32 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await fireEvent.click(screen.getByRole('tab', { name: 'Details' }));
 		expect(screen.getAllByText('Source ID').length).toBeGreaterThan(0);
 		expect(screen.getByText('a-19')).toBeTruthy();
+	});
+
+	it('keeps Details and retries the same history cursor after a transient page failure', async () => {
+		const event = {
+			occurredAt: '2026-07-10T02:00:00Z', sourceRank: 1, sourceId: 'v-20',
+			source: 'version', kind: 'version.accepted', details: {},
+		};
+		const page = {
+			items: [event], hasMore: true, nextCursor: 'older',
+			coverage: { mode: 'direct', freshnessSeconds: 0, coveredSources: ['versions'], omissions: [] },
+			generatedAt: event.occurredAt,
+		};
+		history.mockResolvedValueOnce(page).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
+			...page, items: [{ ...event, sourceId: 'v-19' }], hasMore: false, nextCursor: null,
+		});
+		protectionDrawer({});
+		await fireEvent.click(await screen.findByRole('tab', { name: 'Details' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load file history.');
+		expect(screen.getByText('v-20')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		await screen.findByText('v-19');
+		expect(screen.getByText('v-20')).toBeInTheDocument();
+		expect(history.mock.calls.map(call => call[1].cursor)).toEqual([null, 'older', 'older']);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
 	});
 
 	it('hides history tabs when the endpoint is not available', async () => {

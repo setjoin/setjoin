@@ -103,8 +103,11 @@
 	let destroyError = $state('');
 	let trashedNoticeAction = $state(false);
 
+	let previousBranchFileId: number | undefined;
 	$effect(() => {
-		void selectedFile?.id;
+		const id = selectedFile?.id;
+		if (previousBranchFileId === id) return;
+		previousBranchFileId = id;
 		branchDrawerOpen = false;
 	});
 
@@ -1000,11 +1003,17 @@
 		}
 	}
 
+	function trackSpaceAction() {
+		const login = loginGeneration;
+		const spaceId = selectedSpaceId;
+		return () => login === loginGeneration && selectedSpaceId === spaceId;
+	}
+
 	async function handleTrash(node: DriveNode) {
-		const targetSpaceId = selectedSpaceId;
+		const current = trackSpaceAction();
 		try {
 			await api.trashNode(node.id);
-			if (selectedSpaceId !== targetSpaceId) return;
+			if (!current()) return;
 			if (selectedFile?.id === node.id) {
 				fileVersionGen += 1;
 				selectedFile = null;
@@ -1015,14 +1024,14 @@
 			trashedNoticeAction = true;
 			await loadListing();
 		} catch (e) {
-			if (selectedSpaceId !== targetSpaceId) return;
+			if (!current()) return;
 			if (isUnauthorizedError(e)) {
 				handleSessionExpired();
 				return;
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadListing();
-				if (selectedSpaceId !== targetSpaceId || bannerError) return;
+				if (!current() || bannerError) return;
 				bannerError = t('drive.errors.unknownOutcome');
 				return;
 			}
@@ -1031,22 +1040,22 @@
 	}
 
 	async function handleRestore(node: DriveNode) {
-		const targetSpaceId = selectedSpaceId;
+		const current = trackSpaceAction();
 		try {
 			await api.restoreNode(node.id);
-			if (selectedSpaceId !== targetSpaceId) return;
+			if (!current()) return;
 			bannerNotice = t('drive.tree.restoredNotice', { name: node.name });
 			trashedNoticeAction = false;
 			await loadListing();
 		} catch (e) {
-			if (selectedSpaceId !== targetSpaceId) return;
+			if (!current()) return;
 			if (isUnauthorizedError(e)) {
 				handleSessionExpired();
 				return;
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadListing();
-				if (selectedSpaceId !== targetSpaceId || bannerError) return;
+				if (!current() || bannerError) return;
 				bannerError = t('drive.errors.unknownOutcome');
 				return;
 			}
@@ -1068,23 +1077,23 @@
 	async function confirmDestroy() {
 		const target = destroyTarget;
 		if (!target || destroyBusy || !listing.some((item) => item.id === target.id)) return;
-		const targetSpaceId = selectedSpaceId;
+		const current = trackSpaceAction();
 		destroyBusy = true;
 		destroyError = '';
 		try {
 			await api.destroyNode(target.id);
-			if (selectedSpaceId !== targetSpaceId) return;
+			if (!current()) return;
 			destroyTarget = null;
 			await loadListing();
 		} catch (e) {
-			if (selectedSpaceId !== targetSpaceId) return;
+			if (!current()) return;
 			if (isUnauthorizedError(e)) {
 				handleSessionExpired();
 				return;
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadListing();
-				if (selectedSpaceId !== targetSpaceId) return;
+				if (!current()) return;
 				if (!listing.some((item) => item.id === target.id)) {
 					destroyTarget = null;
 					destroyError = '';
@@ -1095,7 +1104,7 @@
 			}
 			destroyError = driveErrorMessage(e);
 		} finally {
-			if (selectedSpaceId === targetSpaceId) destroyBusy = false;
+			if (current()) destroyBusy = false;
 		}
 	}
 
@@ -1107,14 +1116,18 @@
 	// ponytail: good enough for a live nudge; the Subscription manager list is
 	// the durable source of truth.
 	async function handleWatchToggle(node: DriveNode) {
+		const login = loginGeneration;
 		try {
 			await driveWatches.watch(node.id);
+			if (login !== loginGeneration) return;
 			showToast(t('drive.watch.watchingToast', { name: node.name }), {
 				actionLabel: t('common.undo'),
-				onAction: () => void driveWatches.unwatch(node.id).catch(() => {}),
+				onAction: () => {
+					if (login === loginGeneration) void driveWatches.unwatch(node.id).catch(() => {});
+				},
 			});
 		} catch (e) {
-			bannerError = driveErrorMessage(e);
+			if (login === loginGeneration) bannerError = driveErrorMessage(e);
 		}
 	}
 
@@ -1129,17 +1142,18 @@
 		const name = newFolderName.trim();
 		if (!name || !canCreate || selectedSpaceId === null || creatingFolder) return;
 		const targetSpaceId = selectedSpaceId;
+		const current = trackSpaceAction();
 		creatingFolder = true;
 		newFolderError = '';
 		try {
 			await api.createNode({ spaceId: targetSpaceId, parentId: currentFolderId, kind: 'folder', name });
-			if (selectedSpaceId !== targetSpaceId) return;
+			if (!current()) return;
 			showNewFolderDialog = false;
 			newFolderName = '';
 			newFolderError = '';
 			await loadListing();
 		} catch (e) {
-			if (selectedSpaceId !== targetSpaceId) return;
+			if (!current()) return;
 			if (isUnauthorizedError(e)) {
 				showNewFolderDialog = false;
 				handleSessionExpired();
@@ -1147,13 +1161,13 @@
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadListing();
-				if (selectedSpaceId !== targetSpaceId) return;
+				if (!current()) return;
 				newFolderError = t('drive.errors.unknownOutcome');
 				return;
 			}
 			newFolderError = driveErrorMessage(e);
 		} finally {
-			if (selectedSpaceId === targetSpaceId) creatingFolder = false;
+			if (current()) creatingFolder = false;
 		}
 	}
 
@@ -1161,17 +1175,20 @@
 	async function submitNewSpace() {
 		const name = newSpaceName.trim();
 		if (!name || creatingSpace) return;
+		const login = loginGeneration;
 		creatingSpace = true;
 		newSpaceError = '';
 		try {
 			const { id } = await api.createSpace({ name, classification: newSpaceClassification });
+			if (login !== loginGeneration) return;
 			showNewSpaceDialog = false;
 			newSpaceName = '';
 			newSpaceClassification = 'regular';
 			newSpaceError = '';
 			await loadSpaces();
-			selectSpace(id);
+			if (login === loginGeneration) selectSpace(id);
 		} catch (e) {
+			if (login !== loginGeneration) return;
 			if (isUnauthorizedError(e)) {
 				showNewSpaceDialog = false;
 				handleSessionExpired();
@@ -1179,12 +1196,13 @@
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadSpaces();
+				if (login !== loginGeneration) return;
 				newSpaceError = t('drive.errors.unknownOutcome');
 				return;
 			}
 			newSpaceError = driveErrorMessage(e);
 		} finally {
-			creatingSpace = false;
+			if (login === loginGeneration) creatingSpace = false;
 		}
 	}
 
@@ -1247,6 +1265,15 @@
 			loginGeneration++;
 			initialUploads.clear();
 			clearFolderAccess();
+			closedEntry = '';
+			showNewSpaceDialog = false;
+			newSpaceName = '';
+			newSpaceClassification = 'regular';
+			newSpaceError = '';
+			creatingSpace = false;
+			newFolderName = '';
+			newFolderError = '';
+			creatingFolder = false;
 			selectedSpaceId = null;
 			spaces = [];
 			bannerError = '';

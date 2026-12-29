@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { writable } from 'svelte/store';
+import { authenticated, user } from '$lib/stores/auth';
 import { t } from '$lib/i18n';
 import DriveApp from './DriveApp.svelte';
 
@@ -79,6 +81,23 @@ describe('DriveApp', () => {
 			expect(screen.getByText('first part')).toBeTruthy();
 			expect(screen.queryByText('Roadmap.docx')).toBeNull();
 			expect(h.changes).not.toHaveBeenCalled();
+		} finally { await view.unmount(); }
+	});
+
+	it('keeps a branch draft when sync replaces the selected file with a fresh row', async () => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const view = render(DriveApp);
+		try {
+			await fireEvent.click(await screen.findByText(file.name));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Branches' }));
+			await fireEvent.input(screen.getByLabelText('Branch name'), { target: { value: 'Review' } });
+			h.changesPage.mockResolvedValueOnce({ changed: [{ seq: 9 }], newState: 9, hasMore: false, bytes: 60 });
+			h.treePage.mockResolvedValueOnce({ nodes: [{ ...file, name: 'Revised.docx' }], head: 9, hasMore: false, bytes: 80 });
+			const coordinator = getWebmailSyncCoordinator('member');
+			coordinator.handleWakeup({ scopeKind: 'space', scopeId: '7', seq: 9 });
+			await screen.findByText('Word document (DOCX) · Revised.docx');
+			await coordinator.flush();
+			expect(screen.getByLabelText('Branch name')).toHaveValue('Review');
 		} finally { await view.unmount(); }
 	});
 
@@ -179,6 +198,95 @@ describe('DriveApp', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent(/session has expired/);
 		expect(screen.queryByText(file.name)).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
+	});
+
+	function renderSignedIn() {
+		const signedIn = vi.spyOn(authenticated, 'subscribe').mockImplementation(writable(true).subscribe);
+		user.set({ email: 'first@example.test', userId: 1, isAdmin: false, hasMailbox: true });
+		const view = render(DriveApp);
+		return {
+			async switchAccount() {
+				h.tree.mockResolvedValue([{ ...file, name: 'Current.docx' }]);
+				user.set({ email: 'second@example.test', userId: 2, isAdmin: false, hasMailbox: true });
+				await screen.findByText('Current.docx');
+			},
+			async close() {
+				await view.unmount();
+				signedIn.mockRestore();
+				user.set(null);
+			},
+		};
+	}
+
+	it.each(['New space', 'New folder'])('retires the %s draft and pending receipt across accounts in the same space', async title => {
+		const pending = Promise.withResolvers<{ id: number }>();
+		const create = title === 'New space' ? h.createSpace : h.createNode;
+		create.mockReturnValueOnce(pending.promise);
+		const view = renderSignedIn();
+		try {
+			await screen.findByText(file.name);
+			await fireEvent.click(screen.getByRole('button', { name: title }));
+			const dialog = screen.getByRole('dialog', { name: title });
+			await fireEvent.input(dialog.querySelector('input')!, { target: { value: 'Private draft' } });
+			await fireEvent.click(dialog.querySelector('.sj-btn--primary')!);
+			expect(create).toHaveBeenCalledOnce();
+
+			await view.switchAccount();
+			expect(dialog).not.toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button', { name: title }));
+			const current = screen.getByRole('dialog', { name: title }).querySelector('input')!;
+			expect(current).toHaveValue('');
+			await fireEvent.input(current, { target: { value: 'New draft' } });
+			pending.resolve({ id: 8 });
+			await pending.promise;
+			await tick();
+			expect(current).toBeInTheDocument();
+			expect(current).toHaveValue('New draft');
+			expect(h.listSpaces).toHaveBeenCalledTimes(2);
+		} finally { await view.close(); }
+	});
+
+	it.each([
+		['Move to trash', h.trashNode], ['Restore', h.restoreNode], ['Delete permanently', h.destroyNode],
+		['Watch this', h.watch],
+	] as const)('ignores a late %s result after another account opens the same space', async (action, write) => {
+		const pending = Promise.withResolvers<void>();
+		write.mockReturnValueOnce(pending.promise);
+		h.tree.mockResolvedValue([file]);
+		const view = renderSignedIn();
+		try {
+			await screen.findByText(file.name);
+			if (action === 'Restore' || action === 'Delete permanently') {
+				await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+			}
+			await fireEvent.click(await screen.findByRole('button', { name: action }));
+			if (action === 'Delete permanently') {
+				const dialog = screen.getByRole('dialog', { name: action });
+				await fireEvent.click(dialog.querySelector('.sj-btn--danger')!);
+			}
+			expect(write).toHaveBeenCalledWith(file.id);
+			await view.switchAccount();
+			h.tree.mockClear();
+			pending.resolve();
+			await pending.promise;
+			await tick();
+			expect(h.tree).not.toHaveBeenCalled();
+			expect(h.showToast).not.toHaveBeenCalled();
+			expect(screen.queryByText(/Roadmap\.docx/)).toBeNull();
+		} finally { await view.close(); }
+	});
+
+	it('prevents an earlier account’s watch notification from undoing the current account’s watch', async () => {
+		h.tree.mockResolvedValue([file]);
+		const view = renderSignedIn();
+		try {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Watch this' }));
+			expect(h.showToast).toHaveBeenCalledOnce();
+			const undo = h.showToast.mock.calls[0][1].onAction;
+			await view.switchAccount();
+			await undo();
+			expect(h.unwatch).not.toHaveBeenCalled();
+		} finally { await view.close(); }
 	});
 
 	it('retains a rejected space name and submits the corrected name once', async () => {
