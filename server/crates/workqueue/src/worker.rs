@@ -833,14 +833,20 @@ impl WorkScheduledActionConsumer {
             let Some(item) = items.into_iter().next() else {
                 break;
             };
-            let _ = self
+            let outcome = self
                 .queue
                 .execute_scheduled_action_and_settle(
                     &item,
                     &self.config.worker_id,
                     &self.config.backoff,
                 )
-                .await;
+                .await?;
+            if outcome == ScheduledActionOutcome::LeaseLost {
+                return Err(WorkQueueError::LeaseLost {
+                    id: item.id,
+                    claim_generation: item.claim_generation,
+                });
+            }
             executed += 1;
         }
         Ok(executed)
@@ -848,7 +854,11 @@ impl WorkScheduledActionConsumer {
 
     /// Run until `shutdown` is cancelled, waking immediately on `ListenHub`
     /// `"work"` notifications / reconnect resyncs and falling back to polling.
+    /// Refuse to start with a zero poll or reclaim interval.
     pub async fn run_until(self, shutdown: CancellationToken) {
+        if self.config.poll_interval.is_zero() || self.config.reclaim_interval.is_zero() {
+            return;
+        }
         let mut sub = match &self.listen_hub {
             Some(hub) => hub.subscribe(WORK_WAKEUP_CHANNEL).await.ok(),
             None => None,
@@ -910,7 +920,7 @@ async fn parse_work_item_row(
             id,
             claim_generation,
             worker_id,
-            "undecodable work payload",
+            crate::UNDECODABLE_PAYLOAD,
         )
         .await?;
         return match outcome {
