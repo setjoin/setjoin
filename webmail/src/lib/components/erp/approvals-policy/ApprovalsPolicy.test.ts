@@ -91,6 +91,27 @@ describe('ApprovalsPolicy', () => {
 		}]]);
 	});
 
+	it('keeps a checked route locked on repeated change events until an approver changes', async () => {
+		const onPreview = vi.fn<(preview: RoutingPreview) => void>();
+		render(ApprovalsPolicy, { props: { ...props, onPreview } });
+		await fillDraft();
+		await fireEvent.click(check());
+		await choose(finance(), 'b');
+		expect(status()).toHaveTextContent('Routing checked');
+		expect(check()).toBeDisabled();
+		await fireEvent.click(check());
+		expect(onPreview).toHaveBeenCalledTimes(1);
+
+		await choose(finance(), 'c');
+		expect(check()).toBeEnabled();
+		await fireEvent.click(check());
+		expect(onPreview).toHaveBeenCalledTimes(2);
+		expect(onPreview).toHaveBeenLastCalledWith({
+			requestId: policy.requestId, revision: policy.revision,
+			assignments: [{ tierId: first.id, approverId: 'a' }, { tierId: second.id, approverId: 'c' }],
+		});
+	});
+
 	it('displays exact cents and applies the inclusive floor beyond safe integer precision', async () => {
 		const amountMinor = 900_719_925_474_099_301n;
 		const thresholdMinor = amountMinor + 1n;
@@ -135,6 +156,22 @@ describe('ApprovalsPolicy', () => {
 		expect(status()).toHaveTextContent('Routing is on hold');
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(screen.queryByRole('combobox')).toBeNull();
+	});
+
+	it('clears a ready draft if a linked tier has an incomplete approver list', async () => {
+		const onPreview = vi.fn();
+		const { rerender } = render(ApprovalsPolicy, { props: { ...props, onPreview } });
+		await fillDraft();
+		const approvers = [...third.approvers];
+		approvers.length += 1;
+		await rerender({ snapshot: { ...policy, tiers: [first, second, { ...third, approvers }] } });
+		expect(status()).toHaveTextContent('Routing is on hold');
+		expect(screen.queryByText(policy.subject)).toBeNull();
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender(props);
+		expectBlankDraft();
+		expect(onPreview).not.toHaveBeenCalled();
 	});
 
 	it('holds routing when two required tiers share their only eligible approver', async () => {

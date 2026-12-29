@@ -1,3 +1,6 @@
+import { untrack } from 'svelte';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 /** Display fence only. The host supplies the authenticated CompanyTx projection.
  * Setjoin Approvals owns decisions, eligibility and revocation in the same database. */
 interface Scope {
@@ -68,35 +71,47 @@ function validAmount(value: unknown): boolean {
 	return typeof value === 'bigint' && value >= 0n;
 }
 
+function hasTierAccess(tiers: readonly ApprovalTier[]): boolean {
+	if (!Array.isArray(tiers)) return false;
+	for (const tier of tiers) {
+		if (tier?.access !== 'active') return false;
+	}
+	return true;
+}
+
 function validTier(tier: ApprovalTier, previous: bigint): boolean {
-	const ids = new Set<string>();
-	return validId(tier.id) && !!tier.label.trim() &&
-		validAmount(tier.thresholdMinor) && tier.thresholdMinor > previous &&
-		tier.approvers.every(({ id, name }) => {
-			if (!validId(id) || !name.trim() || ids.has(id)) return false;
-			ids.add(id);
-			return true;
-		});
+	if (!validId(tier.id) || typeof tier.label !== 'string' || !tier.label.trim() ||
+		!validAmount(tier.thresholdMinor) || tier.thresholdMinor <= previous ||
+		!Array.isArray(tier.approvers)) return false;
+
+	const ids = new SvelteSet<string>();
+	for (const person of tier.approvers) {
+		if (!validId(person?.id) || typeof person.name !== 'string' || !person.name.trim() ||
+			ids.has(person.id)) return false;
+		// Validation runs in a derived. Keep only the local collection writes untracked.
+		untrack(() => ids.add(person.id));
+	}
+	return true;
 }
 
 /** Only the requester and recorded signers are fixed. A draft can still be edited. */
 function hasDistinctApprovers(tiers: readonly ApprovalTier[], locked: ReadonlySet<string>): boolean {
-	const matched = new Map<string, ApprovalTier>();
+	const matched = new SvelteMap<string, ApprovalTier>();
 
 	function assign(tier: ApprovalTier, visited: Set<string>): boolean {
 		for (const { id } of tier.approvers) {
 			if (locked.has(id) || visited.has(id)) continue;
-			visited.add(id);
+			untrack(() => visited.add(id));
 			// Free this approver if their current tier can use someone else.
 			const current = matched.get(id);
 			if (current && !assign(current, visited)) continue;
-			matched.set(id, tier);
+			untrack(() => matched.set(id, tier));
 			return true;
 		}
 		return false;
 	}
 
-	return tiers.every((tier) => assign(tier, new Set<string>()));
+	return tiers.every((tier) => assign(tier, new SvelteSet<string>()));
 }
 
 /** Check the entire chain, including linked references above the current amount,
@@ -110,20 +125,21 @@ export function validatePolicy(
 		!validId(context.tenantId) || context.tenantId !== policy.tenantId ||
 		!validId(context.companyId) || context.companyId !== policy.companyId ||
 		!validId(context.identityId) || context.identityId !== policy.identityId ||
-		policy.tiers.some((tier) => tier.access !== 'active')) {
+		!hasTierAccess(policy.tiers)) {
 		return { state: 'unavailable' };
 	}
 
 	const invalid = { state: 'invalid' } as const;
 	if (!validId(policy.requestId) || !validId(policy.revision) || !validId(policy.requesterId) ||
-		!policy.subject.trim() || !['CNY', 'EUR', 'USD'].includes(policy.currency) ||
+		typeof policy.subject !== 'string' || !policy.subject.trim() ||
+		!['CNY', 'EUR', 'USD'].includes(policy.currency) ||
 		!Number.isSafeInteger(policy.createdAtMs) || Math.abs(policy.createdAtMs) > 8.64e15 ||
 		!validAmount(policy.amountMinor) || policy.tiers.length === 0) return invalid;
 
 	const rows: Row[] = [];
-	const tierIds = new Set<string>();
-	const used = new Set<string>();
-	const locked = new Set([policy.requesterId]);
+	const tierIds = new SvelteSet<string>();
+	const used = new SvelteSet<string>();
+	const locked = new SvelteSet([policy.requesterId]);
 	const assignments: RoutingPreview['assignments'] = [];
 	let conflict: Conflict | undefined;
 	let missing = false;
@@ -132,7 +148,7 @@ export function validatePolicy(
 		if (tierIds.has(tier.id) || !validTier(tier, policy.tiers[index - 1]?.thresholdMinor ?? -1n)) {
 			return invalid;
 		}
-		tierIds.add(tier.id);
+		untrack(() => tierIds.add(tier.id));
 		if (tier.thresholdMinor > policy.amountMinor) {
 			if (tier.approvedById !== undefined) return invalid;
 			rows.push({ tier, index, status: 'below' });
@@ -144,7 +160,7 @@ export function validatePolicy(
 			const id = tier.approvedById;
 			const person = tier.approvers.find((candidate) => candidate.id === id);
 			if (pendingTiers.length > 0 || !person || locked.has(id)) return invalid;
-			locked.add(id);
+			untrack(() => locked.add(id));
 			rows.push({ tier, index, status: 'approved', approvedName: person.name });
 			continue;
 		}
@@ -165,7 +181,7 @@ export function validatePolicy(
 			rows.push({ tier, index, status: reason });
 			continue;
 		}
-		used.add(id);
+		untrack(() => used.add(id));
 		rows.push({ tier, index, status: 'assigned' });
 		assignments.push({ tierId: tier.id, approverId: id });
 	}

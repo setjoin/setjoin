@@ -42,6 +42,7 @@
 	});
 
 	function select(index: number, id: string) {
+		if (selections[index] === id) return;
 		selections[index] = id;
 		checked = false;
 	}
