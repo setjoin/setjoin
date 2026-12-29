@@ -956,9 +956,23 @@ async fn cancel_rejects_invalid_requests_and_reports_missing_targets() {
 
 #[tokio::test]
 async fn cancel_stops_an_active_directory_query() {
+    stop_active_directory_query(false).await;
+}
+
+#[tokio::test]
+async fn abandon_stops_an_active_directory_query_without_a_reply() {
+    stop_active_directory_query(true).await;
+}
+
+async fn stop_active_directory_query(abandon: bool) {
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
-    let db = Db::for_case("ldap-active-cancel").expect("LDAP tests require disposable PostgreSQL");
+    let case = if abandon {
+        "ldap-active-abandon"
+    } else {
+        "ldap-active-cancel"
+    };
+    let db = Db::for_case(case).expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
@@ -1010,25 +1024,33 @@ async fn cancel_stops_an_active_directory_query() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    use tokio_util::codec::Encoder;
-    let request = ldap3_proto::proto::LdapMsg {
-        msgid: 2,
-        op: ldap3_proto::proto::LdapOp::ExtendedRequest(ldap3_proto::proto::LdapExtendedRequest {
+    if abandon {
+        client::send(&mut socket, client::message(2, LdapOp::AbandonRequest(1))).await;
+        // Bind drains earlier operations. Its reply must be the next message
+        // even while the directory table remains locked.
+        client::verify_ready(&mut socket).await;
+    } else {
+        let request = LdapOp::ExtendedRequest(ldap3_proto::proto::LdapExtendedRequest {
             name: "1.3.6.1.1.8".into(),
             value: Some(vec![0x30, 3, 2, 1, 1]),
-        }),
-        ctrl: vec![],
-    };
-    let mut bytes = bytes::BytesMut::new();
-    ldap3_proto::LdapCodec::default()
-        .encode(request, &mut bytes)
-        .unwrap();
-    socket.write_all(&bytes).await.unwrap();
-    let mut replies = [
-        client::receive(&mut socket).await,
-        client::receive(&mut socket).await,
-    ];
-    replies.sort_by_key(|reply| reply.msgid);
+        });
+        client::send(&mut socket, client::message(2, request)).await;
+        let mut replies = [
+            client::receive(&mut socket).await,
+            client::receive(&mut socket).await,
+        ];
+        replies.sort_by_key(|reply| reply.msgid);
+        assert_eq!(
+            replies,
+            [
+                client::message(
+                    1,
+                    LdapOp::SearchResultDone(client::result(LdapResultCode::Canceled, ""))
+                ),
+                client::message(2, client::extended(LdapResultCode::Success, "")),
+            ]
+        );
+    }
 
     let mut cancelled = false;
     for _ in 0..100 {
@@ -1046,20 +1068,10 @@ async fn cancel_stops_an_active_directory_query() {
         .batch_execute(include_str!("../oracle/cleanup.sql"))
         .await
         .unwrap();
-    assert_eq!(
-        replies,
-        [
-            client::message(
-                1,
-                LdapOp::SearchResultDone(client::result(LdapResultCode::Canceled, ""))
-            ),
-            client::message(2, client::extended(LdapResultCode::Success, "")),
-        ]
-    );
     assert!(observed, "test did not reach the blocked real query");
     assert!(
         cancelled,
-        "Cancel left the directory query waiting for its SQL deadline"
+        "{case} left the directory query waiting for its SQL deadline"
     );
 }
 #[tokio::test]

@@ -519,11 +519,7 @@ pub async fn mail_get_thread(
     };
 
     // Final hard guarantee that entire serialized response stays <= 256 KiB.
-    while let Ok(encoded) = serde_json::to_vec(&resp) {
-        if encoded.len() <= MAX_RESPONSE_BYTES {
-            break;
-        }
-        let excess = encoded.len() - MAX_RESPONSE_BYTES;
+    crate::framing::cap_response(&mut resp, |resp, excess| {
         if let Some(last) = resp.messages.last_mut() {
             if !last.body.content.is_empty() {
                 let keep = last.body.content.len().saturating_sub(excess + 32);
@@ -531,17 +527,18 @@ pub async fn mail_get_thread(
                 last.body.content = sliced.to_owned();
                 last.body.truncated = true;
                 resp.truncated = true;
-                continue;
+                return true;
             }
         }
         if resp.messages.len() > 1 {
             resp.messages.pop();
             resp.has_more = true;
             resp.truncated = true;
+            true
         } else {
-            break;
+            false
         }
-    }
+    })?;
 
     let mut audit_ids = vec![thread_owned];
     for id in msg_ids.iter().take(24) {

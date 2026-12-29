@@ -106,11 +106,13 @@ fn privacy_from_classification(classification: &str) -> String {
     }
 }
 
-fn freebusy_status(status: &str, transp: &str) -> String {
-    if status == "tentative" {
-        "tentative".to_owned()
-    } else if transp == "TRANSPARENT" {
+fn freebusy_status(status: &str, explicit: Option<&str>) -> String {
+    if status.eq_ignore_ascii_case("cancelled") {
         "free".to_owned()
+    } else if let Some(value) = explicit {
+        value.to_owned()
+    } else if status.eq_ignore_ascii_case("tentative") {
+        "tentative".to_owned()
     } else {
         "busy".to_owned()
     }
@@ -134,6 +136,10 @@ fn shared_calendar_rows(rows: &[Value], calendar_id: Option<i64>) -> impl Iterat
 }
 
 fn cap_calendar_list(resp: &mut AgentCalendarListResponse) -> Result<(), AgentError> {
+    if resp.calendars.len() > MAX_LIST_ITEMS {
+        resp.calendars.truncate(MAX_LIST_ITEMS);
+        resp.truncated = true;
+    }
     let invalid = || AgentError::Unavailable("invalid calendar list response".into());
     while serde_json::to_vec(resp).map_err(|_| invalid())?.len() > MAX_RESPONSE_BYTES {
         if resp.events.pop().is_some() {
@@ -202,7 +208,9 @@ async fn shared_calendar_list(
 
     let mut may_read_details_by_cal: BTreeMap<String, bool> = BTreeMap::new();
     let mut calendars = Vec::new();
+    let mut truncated = false;
     if let Some(arr) = cal_json.get("list").and_then(Value::as_array) {
+        truncated = calendar_id.is_none() && arr.len() > MAX_LIST_ITEMS;
         for c in shared_calendar_rows(arr, calendar_id) {
             let cid = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             let may_details = c
@@ -268,6 +276,7 @@ async fn shared_calendar_list(
                 continue;
             };
 
+            let status = ev["status"].as_str().unwrap_or("confirmed");
             filtered.push(AgentCalendarEventSummary {
                 id: ev
                     .get("id")
@@ -284,16 +293,8 @@ async fn shared_calendar_list(
                     .get("timeZone")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                status: ev
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("confirmed")
-                    .to_owned(),
-                free_busy_status: if ev.get("status").and_then(Value::as_str) == Some("tentative") {
-                    "tentative".into()
-                } else {
-                    "busy".into()
-                },
+                status: status.to_owned(),
+                free_busy_status: freebusy_status(status, None),
                 privacy: if redacted {
                     "private".into()
                 } else {
@@ -315,7 +316,7 @@ async fn shared_calendar_list(
         calendars,
         events,
         has_more,
-        truncated: false,
+        truncated,
     })
 }
 
@@ -517,7 +518,10 @@ pub async fn calendar_list(
                 end,
                 all_day,
                 timezone,
-                free_busy_status: freebusy_status(&status, &transp),
+                free_busy_status: freebusy_status(
+                    &status,
+                    (transp == "TRANSPARENT").then_some("free"),
+                ),
                 status,
                 privacy: privacy_from_classification(&classification),
                 is_meeting,
@@ -745,11 +749,7 @@ pub async fn calendar_get(
             end,
             all_day,
             timezone,
-            free_busy_status: if status == "tentative" {
-                "tentative".into()
-            } else {
-                "busy".into()
-            },
+            free_busy_status: freebusy_status(&status, None),
             status,
             privacy: "private".to_owned(),
             recurrence_rule: None,
@@ -839,15 +839,7 @@ pub async fn calendar_get(
             end,
             all_day,
             timezone,
-            free_busy_status: ev_val
-                .get("freeBusyStatus")
-                .and_then(Value::as_str)
-                .unwrap_or(if status == "tentative" {
-                    "tentative"
-                } else {
-                    "busy"
-                })
-                .to_owned(),
+            free_busy_status: freebusy_status(&status, ev_val["freeBusyStatus"].as_str()),
             status,
             privacy: ev_val
                 .get("privacy")
@@ -875,17 +867,16 @@ pub async fn calendar_get(
         }
     };
 
-    if let Ok(encoded) = serde_json::to_vec(&resp) {
-        if encoded.len() > MAX_RESPONSE_BYTES {
-            let excess = encoded.len() - MAX_RESPONSE_BYTES;
-            if let Some(body) = resp.body.as_mut() {
-                let keep = body.content.len().saturating_sub(excess + 32);
-                let (sliced, _) = truncate_utf8(&body.content, keep);
-                body.content = sliced.to_owned();
-                body.truncated = true;
-            }
-        }
-    }
+    crate::framing::cap_response(&mut resp, |resp, excess| {
+        let Some(body) = resp.body.as_mut().filter(|b| !b.content.is_empty()) else {
+            return false;
+        };
+        let keep = body.content.len().saturating_sub(excess + 32);
+        let (sliced, _) = truncate_utf8(&body.content, keep);
+        body.content = sliced.to_owned();
+        body.truncated = true;
+        true
+    })?;
 
     let _ = record_agent_audit(
         tx,
@@ -1793,6 +1784,15 @@ mod tests {
     use setjoin_edge_contract::generated::AgentCalendarAttendeeInput;
 
     #[test]
+    fn cancelled_and_transparent_events_do_not_block_time() {
+        assert_eq!(freebusy_status("cancelled", None), "free");
+        assert_eq!(freebusy_status("CANCELLED", Some("busy")), "free");
+        assert_eq!(freebusy_status("tentative", Some("free")), "free");
+        assert_eq!(freebusy_status("tentative", None), "tentative");
+        assert_eq!(freebusy_status("confirmed", None), "busy");
+    }
+
+    #[test]
     fn calendar_time_order_preserves_fractions_across_offsets() {
         use std::cmp::Ordering;
 
@@ -1858,6 +1858,36 @@ mod tests {
             vec![&rows[25]]
         );
         assert_eq!(shared_calendar_rows(&rows, Some(27)).count(), 0);
+    }
+
+    #[test]
+    fn calendar_metadata_overflow_marks_truncation_without_more_events() {
+        let mut resp = AgentCalendarListResponse {
+            calendars: (1..=MAX_LIST_ITEMS)
+                .map(|id| AgentCalendarSummary {
+                    id: id.to_string(),
+                    name: "Calendar".into(),
+                    description: None,
+                    timezone: "UTC".into(),
+                    is_default: false,
+                    is_shared: false,
+                    is_read_only: false,
+                })
+                .collect(),
+            events: Vec::new(),
+            has_more: false,
+            truncated: false,
+        };
+        cap_calendar_list(&mut resp).unwrap();
+        assert!(!resp.truncated);
+        let mut extra = resp.calendars[0].clone();
+        extra.id = "26".into();
+        resp.calendars.push(extra);
+        cap_calendar_list(&mut resp).unwrap();
+        assert_eq!(resp.calendars.len(), 25);
+        assert_eq!(resp.calendars[24].id, "25");
+        assert!(resp.truncated);
+        assert!(!resp.has_more);
     }
 
     #[test]

@@ -447,8 +447,11 @@ impl Server {
         let (mut sink, mut stream) = framed.split();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Batch>(16);
         let writer = async {
-            while let Some((responses, _connection, _global, _registration)) = rx.recv().await {
+            while let Some((responses, _connection, _global, registration)) = rx.recv().await {
                 for response in responses {
+                    if registration.abandoned() {
+                        break;
+                    }
                     tokio::time::timeout(std::time::Duration::from_secs(30), sink.send(response))
                         .await
                         .map_err(|_| {
@@ -491,12 +494,17 @@ impl Server {
                             *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
                             binding = true;
                             bind_started_at = std::time::SystemTime::now();
-                            pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());
-                        } else if matches!(message.op,LdapOp::AbandonRequest(_)){drop(permit);}else{pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());}
+                        }
+                        let registered = registry.register(&message)?;
+                        pending.push(self.admitted(message,secure,&bound,permit,registered,peer).boxed());
                     }
                     message=stream.next(),if held.is_none()=>{
                         let Some(message)=message else{return Ok(())};let message=message?;
                         if matches!(message.op,LdapOp::UnbindRequest){return Ok(())}
+                        if let LdapOp::AbandonRequest(target) = message.op {
+                            registry.abandon(message.msgid, target);
+                            continue;
+                        }
                         if matches!(message.op,LdapOp::BindRequest(_)) {
                             // Invalidate even if global admission returns Busy.
                             *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -509,11 +517,9 @@ impl Server {
                         }
                         match slots.clone().try_acquire_owned(){
                             Ok(permit)=>{
-                                if matches!(message.op,LdapOp::AbandonRequest(_)) {
-                                    // Abandon has no response; release its admission
-                                    // immediately (owner-approved security fix).
-                                    drop(permit);
-                                }else{pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());}
+                                // A pipelined Abandon can arrive before the first poll.
+                                let registered = registry.register(&message)?;
+                                pending.push(self.admitted(message,secure,&bound,permit,registered,peer).boxed());
                             }
                             Err(_)=>held=Some(message),
                         }
@@ -538,8 +544,8 @@ impl Server {
                                 }
                             }
                         }
-                        if let Some(batch) = responses {
-                            tx.send(batch?).await.map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"LDAP writer closed"))?;
+                        if let Some(batch) = responses.flatten() {
+                            tx.send(batch).await.map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"LDAP writer closed"))?;
                         }
                     }
                 }
@@ -553,17 +559,19 @@ impl Server {
         secure: bool,
         bound: &std::sync::RwLock<Option<BoundPrincipal>>,
         connection: tokio::sync::OwnedSemaphorePermit,
-        registry: &Arc<cancel::Registry>,
+        (registration, mut cancelled): cancel::Pending,
         peer: &str,
-    ) -> io::Result<Batch> {
-        let (registration, mut cancelled) = registry.register(&message)?;
-        Ok(match self.inflight.clone().try_acquire_owned() {
+    ) -> Option<Batch> {
+        Some(match self.inflight.clone().try_acquire_owned() {
             Ok(global) => {
                 let id = message.msgid;
                 let compare = matches!(message.op, LdapOp::CompareRequest(_));
                 let responses = tokio::select! {
                     biased;
                     Ok(()) = cancelled.changed() => {
+                        if registration.abandoned() {
+                            return None;
+                        }
                         let res = result(LdapResultCode::Canceled);
                         let op = if compare {
                             LdapOp::CompareResult(res)
@@ -572,7 +580,7 @@ impl Server {
                         };
                         vec![LdapMsg { msgid: id, op, ctrl: vec![] }]
                     }
-                    response=self.operation(message,secure,bound,registry,peer)=>response,
+                    response=self.operation(message,secure,bound,&registration.registry,peer)=>response,
                 };
                 (responses, connection, Some(global), registration)
             }

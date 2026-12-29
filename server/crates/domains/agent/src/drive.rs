@@ -55,6 +55,33 @@ struct ChunkRef {
     size: u64,
 }
 
+fn read_manifest(meta: &Value) -> Result<(i64, Vec<ChunkRef>), AgentError> {
+    let invalid = || AgentError::Unavailable("invalid drive file manifest".into());
+    let size_bytes = meta["sizeBytes"].as_i64().ok_or_else(invalid)?;
+    let mut remaining = u64::try_from(size_bytes).map_err(|_| invalid())?;
+    if remaining == 0 && meta["manifest"].is_null() {
+        return Ok((0, Vec::new()));
+    }
+    let chunks = meta["manifest"].as_array().ok_or_else(invalid)?;
+    let mut manifest = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let key = chunk["key"]
+            .as_str()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(invalid)?;
+        let size = chunk["size"].as_u64().ok_or_else(invalid)?;
+        remaining = remaining.checked_sub(size).ok_or_else(invalid)?;
+        manifest.push(ChunkRef {
+            key: key.to_owned(),
+            size,
+        });
+    }
+    if remaining != 0 {
+        return Err(invalid());
+    }
+    Ok((size_bytes, manifest))
+}
+
 async fn require_drive_read_scope(
     tx: &TxFactory,
     agent: &AgentPrincipal,
@@ -396,7 +423,6 @@ pub async fn drive_read_text(
         .unwrap_or("")
         .trim()
         .to_owned();
-    let size_bytes = meta.get("sizeBytes").and_then(Value::as_i64).unwrap_or(0);
     let audit_reads = meta
         .get("auditReads")
         .and_then(Value::as_bool)
@@ -423,17 +449,7 @@ pub async fn drive_read_text(
         ));
     }
 
-    let manifest: Vec<ChunkRef> = meta
-        .get("manifest")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| {
-            let key = c.get("key").and_then(Value::as_str)?.to_owned();
-            let size = c.get("size").and_then(Value::as_i64).unwrap_or(0).max(0) as u64;
-            Some(ChunkRef { key, size })
-        })
-        .collect();
+    let (size_bytes, manifest) = read_manifest(&meta)?;
 
     let Some(blobs) = blobs else {
         return Err(AgentError::Unavailable(
@@ -1494,6 +1510,40 @@ mod tests {
             1,
             "must never open chunk1/chunk2 once stream_cap is hit in chunk0"
         );
+    }
+
+    #[test]
+    fn drive_manifest_requires_every_chunk_and_the_exact_file_size() {
+        let mut meta = json!({
+            "sizeBytes": 5,
+            "manifest": [{"key":"first","size":2}, {"key":"second","size":3}]
+        });
+        let (size, chunks) = read_manifest(&meta).unwrap();
+        assert_eq!(size, 5);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1].key, "second");
+        for size in [json!(4), json!(6), json!(-1), Value::Null] {
+            meta["sizeBytes"] = size;
+            assert!(matches!(
+                read_manifest(&meta),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+        meta["sizeBytes"] = json!(2);
+        for malformed in [
+            json!({"size":0}),
+            json!({"key":"second"}),
+            json!({"key":"second","size":-1}),
+            json!({"key":"second","size":u64::MAX}),
+        ] {
+            meta["manifest"][1] = malformed;
+            assert!(matches!(
+                read_manifest(&meta),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+        assert!(read_manifest(&json!({"sizeBytes":1})).is_err());
+        assert!(read_manifest(&json!({"sizeBytes":0,"manifest":[]})).is_ok());
     }
 
     #[tokio::test]

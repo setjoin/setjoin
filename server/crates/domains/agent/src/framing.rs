@@ -45,6 +45,22 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
+pub(crate) fn cap_response<T: Serialize>(
+    response: &mut T,
+    shrink: impl Fn(&mut T, usize) -> bool,
+) -> Result<(), crate::AgentError> {
+    let invalid = || crate::AgentError::Unavailable("invalid agent response size".into());
+    loop {
+        let size = serde_json::to_vec(response).map_err(|_| invalid())?.len();
+        if size <= MAX_RESPONSE_BYTES {
+            return Ok(());
+        }
+        if !shrink(response, size - MAX_RESPONSE_BYTES) {
+            return Err(invalid());
+        }
+    }
+}
+
 pub(crate) fn is_dangerous_unicode(c: char) -> bool {
     matches!(
         c,
@@ -545,6 +561,29 @@ mod tests {
         ] {
             assert!(!out.contains(bad), "char U+{:04X} leaked", bad as u32);
         }
+    }
+
+    #[test]
+    fn response_cap_rechecks_metadata_after_body_is_exhausted() {
+        let mut env = frame_untrusted_content("mail", Some("text"), None, 4);
+        let overhead = serde_json::to_vec(&env).unwrap().len() - env.content.len();
+        env.source
+            .push_str(&"a".repeat(MAX_RESPONSE_BYTES - overhead));
+        let clear_body = |env: &mut UntrustedContentEnvelope, _: usize| {
+            if env.content.is_empty() {
+                return false;
+            }
+            env.content.clear();
+            true
+        };
+        cap_response(&mut env, clear_body).unwrap();
+        assert_eq!(serde_json::to_vec(&env).unwrap().len(), MAX_RESPONSE_BYTES);
+        env.source.push('b');
+        env.content.push('x');
+        assert!(matches!(
+            cap_response(&mut env, clear_body),
+            Err(crate::AgentError::Unavailable(_))
+        ));
     }
 
     #[test]

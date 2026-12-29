@@ -646,7 +646,7 @@ impl S3Store {
     /// Drive's synchronous best-effort GXP retention after metadata commit.
     pub async fn retain(&self, key: &str, mode: &str, until: &str) -> Result<(), String> {
         match self.retain_attempt(key, mode, until).await? {
-            200..=299 => Ok(()),
+            200 | 204 => Ok(()),
             _ => Err("object retention failed".into()),
         }
     }
@@ -666,7 +666,13 @@ impl S3Store {
                 tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
             }
             match self.retain_attempt(key, mode, until).await {
-                Ok(200..=299) => return Ok(()),
+                Ok(200 | 204) => return Ok(()),
+                Ok(status) if (200..300).contains(&status) => {
+                    return Err(RetentionError::Transient(
+                        status,
+                        format!("object retention unconfirmed ({status})"),
+                    ))
+                }
                 Ok(404) => return Err(RetentionError::NotFound),
                 Ok(403) => {
                     return Err(RetentionError::Forbidden(
@@ -1556,6 +1562,14 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
     if !saw_root_end {
         return Err("truncated ListVersionsResult XML".into());
     }
+    if out.is_truncated && out.next_key_marker.is_empty() {
+        return Err("S3 ListObjectVersions truncated without a next key marker".into());
+    }
+    if !out.is_truncated
+        && (!out.next_key_marker.is_empty() || !out.next_version_id_marker.is_empty())
+    {
+        return Err("S3 version listing has continuation markers on a final page".into());
+    }
     Ok(out)
 }
 
@@ -1601,6 +1615,23 @@ fn is_strong_s3_etag(tag: &str) -> bool {
     tag.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
+fn matches_content_range(value: &str, start: u64, end: u64) -> bool {
+    let Some((unit, range)) = value.split_once(' ') else {
+        return false;
+    };
+    let Some((span, total)) = range.split_once('/') else {
+        return false;
+    };
+    let Some((first, last)) = span.split_once('-') else {
+        return false;
+    };
+    let number = |s: &str| s.parse::<u64>().ok().filter(|_| !s.starts_with('+'));
+    unit.eq_ignore_ascii_case("bytes")
+        && number(first) == Some(start)
+        && number(last) == Some(end)
+        && (total == "*" || number(total).is_some_and(|n| n > end))
 }
 
 fn is_non_worm_auth_403_code(code: &str) -> bool {
@@ -1770,9 +1801,6 @@ impl S3Store {
                 }
                 return Ok(VersionListing::Versioned(entries));
             }
-            if parsed.next_key_marker.is_empty() && parsed.next_version_id_marker.is_empty() {
-                return Err("S3 ListObjectVersions truncated without next markers".into());
-            }
             key_marker = Some(parsed.next_key_marker);
             version_id_marker = Some(parsed.next_version_id_marker);
         }
@@ -1910,7 +1938,7 @@ impl S3Store {
             .send_signed_or_unsigned(reqwest::Method::DELETE, key, &query, &headers, timeout)
             .await?;
         match status {
-            200..=299 => {
+            200 | 204 => {
                 let is_dm = resp_headers
                     .get("x-amz-delete-marker")
                     .and_then(|v| v.to_str().ok())
@@ -2193,7 +2221,7 @@ impl S3Store {
                 req = req.timeout(t);
             }
             let response = req.send().await.map_err(|error| error.to_string())?;
-            return if response.status().is_success() {
+            return if matches!(response.status().as_u16(), 200 | 204) {
                 Ok(())
             } else {
                 Err(format!("S3 delete returned HTTP {}", response.status()))
@@ -2205,7 +2233,7 @@ impl S3Store {
             bucket.set_request_timeout(Some(t));
         }
         let response = bucket.delete_object(key).await.map_err(|e| e.to_string())?;
-        if (200..300).contains(&response.status_code()) {
+        if matches!(response.status_code(), 200 | 204) {
             Ok(())
         } else {
             Err(format!(
@@ -2283,7 +2311,7 @@ impl S3Store {
     /// Read one exact, bounded recording chunk. A proxy ignoring Range must
     /// never turn a small read into an allocation for the whole recording.
     pub async fn read_range(&self, key: &str, start: u64, len: u64) -> Result<Vec<u8>, String> {
-        use futures_util::StreamExt;
+        use s3::request::{tokio_backend::ReqwestRequest, Request};
         if !(1..=4 * 1024 * 1024).contains(&len) {
             return Err("invalid S3 range length".into());
         }
@@ -2295,17 +2323,24 @@ impl S3Store {
                 .parse()
                 .map_err(|_| "invalid S3 range")?,
         );
-        let mut response = bucket
-            .get_object_stream(key)
+        let mut response = ReqwestRequest::new(&bucket, key, s3::command::Command::GetObject)
+            .await
+            .map_err(|e| e.to_string())?
+            .response()
             .await
             .map_err(|e| e.to_string())?;
-        if response.status_code != 206 {
-            return Err(format!("S3 range returned HTTP {}", response.status_code));
+        let status = response.status().as_u16();
+        if status != 206 {
+            return Err(format!("S3 range returned HTTP {status}"));
+        }
+        let mut ranges = response.headers().get_all("content-range").into_iter();
+        let range = ranges.next().and_then(|v| v.to_str().ok());
+        if !range.is_some_and(|v| matches_content_range(v, start, end)) || ranges.next().is_some() {
+            return Err("S3 range did not match requested offsets".into());
         }
         let len = len as usize;
         let mut block = Vec::with_capacity(len);
-        while let Some(bytes) = response.bytes.next().await {
-            let bytes = bytes.map_err(|e| e.to_string())?;
+        while let Some(bytes) = response.chunk().await.map_err(|e| e.to_string())? {
             if bytes.len() > len - block.len() {
                 return Err("S3 range exceeded requested size".into());
             }
@@ -2448,7 +2483,7 @@ impl S3Store {
             .await
             .map_err(|e| e.to_string())?
         };
-        if !response.status().is_success() {
+        if response.status() != reqwest::StatusCode::OK {
             return Err("object unavailable".into());
         }
         Ok(response)
@@ -3517,7 +3552,8 @@ mod tests {
 
         for value in ["true", "1", "tr&#117;e", "t<![CDATA[ru]]>e", "tr<!-- -->ue"] {
             let xml = format!(
-                "<ListVersionsResult><IsTruncated>{value}</IsTruncated></ListVersionsResult>"
+                "<ListVersionsResult><IsTruncated>{value}</IsTruncated>\
+                 <NextKeyMarker>key</NextKeyMarker></ListVersionsResult>"
             );
             assert!(parse_list_versions_xml(&xml).unwrap().is_truncated, "{xml}");
         }
@@ -3530,6 +3566,11 @@ mod tests {
             "<ListVersionsResult><IsTruncated>maybe</IsTruncated></ListVersionsResult>",
             "<ListVersionsResult><IsTruncated>false<flag/></IsTruncated></ListVersionsResult>",
             "<ListVersionsResult><IsTruncated>0</IsTruncated><IsTruncated>1</IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><NextKeyMarker>key</NextKeyMarker></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>true</IsTruncated>\
+             <NextVersionIdMarker>v1</NextVersionIdMarker></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated>\
+             <NextVersionIdMarker>v1</NextVersionIdMarker></ListVersionsResult>",
         ] {
             assert!(parse_list_versions_xml(invalid).is_err(), "{invalid}");
         }
@@ -3716,6 +3757,69 @@ mod tests {
             );
         }
         assert!(super::is_strong_s3_etag("\"a,b\""));
+    }
+
+    #[tokio::test]
+    async fn accepted_is_not_confirmation_of_deletion_or_retention() {
+        use super::{ObjectStore, RetentionError, DEFAULT_S3_HTTP_TIMEOUT};
+        use http_body_util::BodyExt;
+        use std::net::Ipv4Addr;
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let store = S3Store::new(&endpoint, "mailblobs", "", "")
+            .unwrap()
+            .with_region("us-east-1".into());
+        let peer = async {
+            for method in ["GET", "DELETE", "DELETE", "PUT", "PUT"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                    assert_eq!(req.method().as_str(), method);
+                    req.into_body().collect().await.unwrap();
+                    let response = if method == "GET" {
+                        Response::new(Full::new(Bytes::from_static(
+                            b"<ListVersionsResult><IsTruncated>false</IsTruncated>\
+                              <Version><Key>key</Key><VersionId>v1</VersionId></Version>\
+                              </ListVersionsResult>",
+                        )))
+                    } else {
+                        Response::builder()
+                            .status(202)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap()
+                    };
+                    Ok::<_, std::convert::Infallible>(response)
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            }
+        };
+        let operations = async {
+            assert!(store
+                .delete_blob_checked("key", DEFAULT_S3_HTTP_TIMEOUT)
+                .await
+                .is_err_and(|err| err.contains("HTTP 202")));
+            assert!(store
+                .remove("key")
+                .await
+                .is_err_and(|err| err.contains("202")));
+            let until = "2099-01-01T00:00:00Z";
+            assert!(store.retain("key", "governance", until).await.is_err());
+            assert!(matches!(
+                store.retain_object("key", "governance", until).await,
+                Err(RetentionError::Transient(202, _))
+            ));
+        };
+        tokio::time::timeout(DEFAULT_S3_HTTP_TIMEOUT, async {
+            tokio::join!(peer, operations);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -3992,9 +4096,15 @@ mod tests {
                     let svc = service_fn(|req: Request<Incoming>| async move {
                         let path = req.uri().path().to_owned();
                         let resp = if path.ends_with("/partial") {
+                            let range = req.headers().get("range").and_then(|v| v.to_str().ok());
+                            let span = match range {
+                                Some("bytes=0-8") => "bytes 0-8/20",
+                                Some("bytes=0-10") => "bytes 0-10/20",
+                                _ => "bytes 0-9/20",
+                            };
                             Response::builder()
                                 .status(206)
-                                .header("Content-Range", "bytes 0-9/10")
+                                .header("Content-Range", span)
                                 .header("Last-Modified", "Mon, 02 Nov 2026 00:00:00 GMT")
                                 .body(Full::new(Bytes::from_static(b"0123456789")))
                                 .unwrap()
@@ -4032,6 +4142,9 @@ mod tests {
         let prefix = store.read_prefix("partial", 5).await.expect("206 accepted");
         assert_eq!(prefix, b"01234");
         assert!(store.read_prefix("other", 5).await.is_err());
+        assert!(store.blob_object("partial").await.is_err());
+        assert!(store.blob_object("other").await.is_err());
+        assert!(store.blob_object("legacy-date").await.is_ok());
 
         // Recording ingestion needs an exact range. An ignored Range header,
         // truncated part or overlong reply must never advance the manifest.
@@ -4039,8 +4152,18 @@ mod tests {
             store.read_range("partial", 0, 10).await.unwrap(),
             b"0123456789"
         );
-        assert!(store.read_range("partial", 0, 9).await.is_err());
-        assert!(store.read_range("partial", 0, 11).await.is_err());
+        assert_eq!(
+            store.read_range("partial", 1, 10).await,
+            Err("S3 range did not match requested offsets".into())
+        );
+        assert_eq!(
+            store.read_range("partial", 0, 9).await,
+            Err("S3 range exceeded requested size".into())
+        );
+        assert_eq!(
+            store.read_range("partial", 0, 11).await,
+            Err("incomplete S3 range".into())
+        );
         assert!(store.read_range("bad-date", 0, 4).await.is_err());
         assert!(store.read_range("partial", u64::MAX, 2).await.is_err());
         assert!(store.read_range("partial", 0, 0).await.is_err());
