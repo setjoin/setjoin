@@ -83,8 +83,14 @@ fn request_id_limit_is_in_bytes_and_invalid_ids_are_replaced() {
     let valid = "a".repeat(64);
     let inbound = HeaderValue::from_str(&valid).unwrap();
     assert_eq!(response::request_id(Some(&inbound), [0; 16]), valid);
+    let valid = "é".repeat(32);
+    let inbound = HeaderValue::from_str(&valid).unwrap();
+    assert_eq!(response::request_id(Some(&inbound), [0; 16]), valid);
     for invalid in [
         HeaderValue::from_str(&format!("{}é", "a".repeat(63))).unwrap(),
+        HeaderValue::from_str("a\u{0080}b").unwrap(),
+        HeaderValue::from_str("a\u{00a0}b").unwrap(),
+        HeaderValue::from_str("a\u{2028}b").unwrap(),
         HeaderValue::from_static("a\tb"),
         HeaderValue::from_static("a b"),
         HeaderValue::from_bytes(b"\xff").unwrap(),
