@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, watch, Notify, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
@@ -171,7 +171,12 @@ const MAX_PENDING_TRACKS: usize = 256;
 enum PcEvent {
     Candidate(Target, RTCIceCandidateInit),
     State(Target, RTCPeerConnectionState),
-    Track(Arc<dyn TrackRemote>),
+    Track(Arc<PendingTrack>),
+}
+
+struct PendingTrack {
+    track: Arc<dyn TrackRemote>,
+    changes: Mutex<Option<broadcast::Receiver<ParticipantChange>>>,
 }
 
 struct PeerEvents {
@@ -207,6 +212,7 @@ impl PeerEvents {
 struct Handler {
     target: Target,
     tx: broadcast::Sender<PcEvent>,
+    changes: broadcast::Sender<ParticipantChange>,
 }
 
 #[async_trait]
@@ -220,7 +226,11 @@ impl PeerConnectionEventHandler for Handler {
         let _ = self.tx.send(PcEvent::State(self.target, state));
     }
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        let _ = self.tx.send(PcEvent::Track(track));
+        // A disconnect can arrive while the track is still in the peer event queue.
+        let _ = self.tx.send(PcEvent::Track(Arc::new(PendingTrack {
+            track,
+            changes: Mutex::new(Some(self.changes.subscribe())),
+        })));
     }
 }
 
@@ -228,6 +238,7 @@ async fn build_pc(
     ice: &[lk::IceServer],
     target: Target,
     tx: broadcast::Sender<PcEvent>,
+    participants: &Participants,
     options: &Options,
 ) -> Result<Arc<dyn PeerConnection>, LkError> {
     let mut media = MediaEngine::default();
@@ -252,7 +263,11 @@ async fn build_pc(
         .with_media_engine(media)
         .with_setting_engine(setting)
         .with_interceptor_registry(registry)
-        .with_handler(Arc::new(Handler { target, tx }))
+        .with_handler(Arc::new(Handler {
+            target,
+            tx,
+            changes: participants.changed.clone(),
+        }))
         .with_udp_addrs(options.udp_bind.clone())
         .build()
         .await
@@ -396,15 +411,24 @@ impl Room {
             return Err(LkError("invalid LiveKit local participant".into()));
         }
 
+        let participants = Arc::new(Participants::default());
         let (pc_tx, pc_rx) = PeerEvents::channel();
         let publisher = build_pc(
             &join.ice_servers,
             Target::Publisher,
             pc_tx.clone(),
+            &participants,
             &options,
         )
         .await?;
-        let subscriber = build_pc(&join.ice_servers, Target::Subscriber, pc_tx, &options).await?;
+        let subscriber = build_pc(
+            &join.ice_servers,
+            Target::Subscriber,
+            pc_tx,
+            &participants,
+            &options,
+        )
+        .await?;
 
         // The lossy channel is created first, then the reliable one, as in Go.
         let lossy = publisher
@@ -445,7 +469,6 @@ impl Room {
             events,
         });
 
-        let participants = Arc::new(Participants::default());
         for p in &join.other_participants {
             participants.update(p);
         }
@@ -611,17 +634,31 @@ struct Participant {
     stop: OnceLock<CancellationToken>,
 }
 
-/// sid -> identity of every other participant, with a wake-up for late tracks.
-#[derive(Default)]
+#[derive(Clone)]
+enum ParticipantChange {
+    Available,
+    Revoked(Arc<str>),
+}
+
 struct Participants {
     by_sid: Mutex<HashMap<String, Arc<Participant>>>,
-    changed: Notify,
+    changed: broadcast::Sender<ParticipantChange>,
+}
+
+impl Default for Participants {
+    fn default() -> Self {
+        Self {
+            by_sid: Mutex::default(),
+            changed: broadcast::channel(MAX_PC_EVENTS).0,
+        }
+    }
 }
 
 impl Participants {
     fn update(&self, info: &lk::ParticipantInfo) {
         let mut map = self.by_sid.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = if info.state == lk::participant_info::State::Disconnected as i32 {
+        let disconnected = info.state == lk::participant_info::State::Disconnected as i32;
+        let previous = if disconnected {
             map.remove(&info.sid)
         } else if map
             .get(&info.sid)
@@ -637,12 +674,16 @@ impl Participants {
                 }),
             )
         };
-        if let Some(previous) = previous {
+        if let Some(previous) = &previous {
             // Disconnect can win after lookup but before the first worker starts.
             previous.stop.get_or_init(CancellationToken::new).cancel();
         }
-        drop(map);
-        self.changed.notify_waiters();
+        let change = if disconnected || previous.is_some() {
+            ParticipantChange::Revoked(Arc::from(info.sid.as_str()))
+        } else {
+            ParticipantChange::Available
+        };
+        let _ = self.changed.send(change);
     }
 
     fn participant(&self, sid: &str) -> Option<Arc<Participant>> {
@@ -651,6 +692,24 @@ impl Participants {
             .unwrap_or_else(|e| e.into_inner())
             .get(sid)
             .cloned()
+    }
+
+    async fn resolve_track(
+        &self,
+        sid: &str,
+        mut changes: broadcast::Receiver<ParticipantChange>,
+    ) -> Option<Arc<Participant>> {
+        loop {
+            // Check changes through this snapshot before trusting a possibly reused SID.
+            let current = self.participant(sid);
+            if current.is_some() && changes.is_empty() {
+                return current;
+            }
+            let change = changes.recv().await.ok()?;
+            if matches!(change, ParticipantChange::Revoked(id) if id.as_ref() == sid) {
+                return None;
+            }
+        }
     }
 }
 
@@ -847,10 +906,14 @@ async fn handle_signal(
 fn spawn_track(
     inner: &Arc<Inner>,
     participants: &Arc<Participants>,
-    track: Arc<dyn TrackRemote>,
+    pending: Arc<PendingTrack>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let (inner, participants) = (inner.clone(), participants.clone());
+    let Some(changes) = pending.changes.lock().ok().and_then(|mut rx| rx.take()) else {
+        return;
+    };
+    let track = pending.track.clone();
     tokio::spawn(async move {
         let _permit = permit;
         if track.kind().await != RtpCodecKind::Audio {
@@ -860,17 +923,13 @@ fn spawn_track(
         let track_id = track.track_id().await.to_string();
         let sid = stream_id.split('|').next().unwrap_or_default().to_owned();
         // A track can arrive before its participant's info: wait for it (Go defers).
-        let participant = loop {
-            let notified = participants.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(participant) = participants.participant(&sid) {
-                break participant;
-            }
-            tokio::select! {
-                _ = notified => {}
-                _ = inner.closed.cancelled() => return,
-            }
+        let participant = tokio::select! {
+            biased;
+            _ = inner.closed.cancelled() => return,
+            result = participants.resolve_track(&sid, changes) => match result {
+                Some(participant) => participant,
+                None => return,
+            },
         };
         let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
         let closed = inner.closed.clone();
@@ -1002,6 +1061,7 @@ mod tests {
         let handler = Handler {
             target: Target::Subscriber,
             tx,
+            changes: Participants::default().changed,
         };
         handler.on_connection_state_change(Connected).await;
         handler.on_connection_state_change(Failed).await;
@@ -1096,6 +1156,75 @@ mod tests {
             Some(Resp::Update(update))
                 if update.participants[0].state == lk::participant_info::State::Disconnected as i32
         ));
+    }
+
+    #[tokio::test]
+    async fn pending_tracks_cannot_follow_a_disconnected_sid_to_a_replacement() {
+        let participants = Participants::default();
+        let changes = || participants.changed.subscribe();
+        let pending = participants.resolve_track("a", changes());
+        let other = participants.resolve_track("b", changes());
+        tokio::pin!(pending, other);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(futures_util::poll!(&mut other).is_pending());
+        let delayed = changes();
+        participants.update(&lk::ParticipantInfo {
+            sid: "a".into(),
+            state: lk::participant_info::State::Disconnected as i32,
+            ..Default::default()
+        });
+        assert!(matches!(
+            futures_util::poll!(&mut pending),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(futures_util::poll!(&mut other).is_pending());
+
+        let replacement = lk::ParticipantInfo {
+            sid: "a".into(),
+            identity: "replacement".into(),
+            state: lk::participant_info::State::Active as i32,
+            ..Default::default()
+        };
+        participants.update(&replacement);
+        assert!(participants.resolve_track("a", delayed).await.is_none());
+        let fresh = participants.resolve_track("a", changes()).await.unwrap();
+        assert_eq!(fresh.identity, "replacement");
+        let queued = changes();
+        participants.update(&lk::ParticipantInfo {
+            identity: "new speaker".into(),
+            ..replacement.clone()
+        });
+        assert!(participants.resolve_track("a", queued).await.is_none());
+        participants.update(&lk::ParticipantInfo {
+            sid: "b".into(),
+            identity: "other".into(),
+            ..replacement
+        });
+        assert!(matches!(
+            futures_util::poll!(&mut other),
+            std::task::Poll::Ready(Some(p)) if p.identity == "other"
+        ));
+    }
+
+    #[tokio::test]
+    async fn pending_track_fails_closed_when_a_revocation_is_overwritten() {
+        let participants = Participants::default();
+        let changes = participants.changed.subscribe();
+        let mut info = lk::ParticipantInfo {
+            sid: "a".into(),
+            state: lk::participant_info::State::Disconnected as i32,
+            ..Default::default()
+        };
+        participants.update(&info);
+        info.sid = "b".into();
+        for _ in 0..MAX_PC_EVENTS {
+            participants.update(&info);
+        }
+        info.sid = "a".into();
+        info.identity = "replacement".into();
+        info.state = lk::participant_info::State::Active as i32;
+        participants.update(&info);
+        assert!(participants.resolve_track("a", changes).await.is_none());
     }
 
     #[tokio::test]
