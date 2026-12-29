@@ -265,7 +265,7 @@ enum ItemRead {
 
 fn get_item_results(bytes: &[u8], requested: &[ItemId]) -> Option<Vec<ItemRead>> {
     let receipts = item_receipts(bytes, Operation::GetItem, requested.len())?;
-    receipts
+    let reads = receipts
         .into_iter()
         .zip(requested)
         .map(|(receipt, requested)| {
@@ -287,7 +287,32 @@ fn get_item_results(bytes: &[u8], requested: &[ItemId]) -> Option<Vec<ItemRead>>
                 _ => None,
             }
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    if reads.len() == 1 {
+        return Some(reads);
+    }
+    // One host reply represents one snapshot. A stale key can differ by
+    // position, but there is only one current result for each item.
+    let mut current = std::collections::BTreeMap::new();
+    for (id, read) in requested.iter().zip(&reads) {
+        if *read != ItemRead::Stale
+            && current.insert(&id.id, read).is_some_and(|old| old != read)
+        {
+            return None;
+        }
+    }
+    for (id, read) in requested.iter().zip(&reads) {
+        if *read != ItemRead::Stale {
+            continue;
+        }
+        match current.get(&id.id) {
+            None => {}
+            Some(ItemRead::Found(item) | ItemRead::Message(item))
+                if item.change_key != id.change_key => {}
+            _ => return None,
+        }
+    }
+    Some(reads)
 }
 
 enum ItemReceipt {
@@ -973,6 +998,37 @@ mod tests {
             "ErrorItemNotFound",
         ]) {
             assert!(message.contains(expected));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_item_one_snapshot_rejects_conflicting_repetitions() -> Result<(), BoxError> {
+        let id = "<t:ItemId Id='a'/>";
+        let keyed = "<t:ItemId Id='a' ChangeKey='v1'/>";
+        let stale = MISSING.replace("ErrorItemNotFound", "ErrorInvalidChangeKey");
+        for (first, second, messages) in [
+            (id, id, format!("{FOUND}{}", FOUND.replace("v1", "v2"))),
+            (id, id, format!("{MISSING}{FOUND}")),
+            (keyed, keyed, format!("{stale}{MISSING}")),
+            (keyed, id, format!("{stale}{FOUND}")),
+            (id, keyed, format!("{FOUND}{stale}")),
+        ] {
+            let request = sample("GetItem").replace(id, &format!("{first}{second}"));
+            let reply = dispatch_get_item_mode(request, true, |_| {
+                response::plain_response(
+                    get_item_reply(&messages),
+                    StatusCode::OK,
+                    "https",
+                    REQUEST_ID,
+                )
+            })
+            .await?;
+            check(&reply, StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = reply.into_body().collect().await?.to_bytes();
+            let xml = std::str::from_utf8(&bytes)?;
+            assert!(xml.contains("ErrorInternalServerError"));
+            assert!(!xml.contains("NoError") && !xml.contains("ItemId"));
         }
         Ok(())
     }
