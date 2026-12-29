@@ -244,6 +244,8 @@ export class MirrorService {
 		if (this.serverOrigin && this.serverOrigin !== cfg.serverOrigin) {
 			throw new Error('Drive origin changed');
 		}
+		const selected = new Map(cfg.spaces.map(space => [space.spaceId, space]));
+		if (selected.size !== cfg.spaces.length) throw new Error('Duplicate Drive space');
 		const expiry = paired ? this.checkBearer(paired.token, paired.expiresAt) : null;
 		this.serverOrigin = cfg.serverOrigin;
 		this.pendingSpaces = cfg.spaces;
@@ -251,11 +253,12 @@ export class MirrorService {
 		// configure. Never open a new Windows root using a previous login.
 		if (this.deps.windowsRoots) this.replaceToken(paired?.token ?? null, expiry);
 		// Deselecting a space ends its display state even if the store is locked.
-		if (this.detachedSelections.size && Array.isArray(this.pendingSpaces)) {
-			const selected = new Set(this.pendingSpaces.map((space) => space?.spaceId));
-			for (const id of this.detachedSelections) {
-				if (!selected.has(id)) this.detachedSelections.delete(id);
-			}
+		for (const id of this.detachedSelections) {
+			if (!selected.has(id)) this.detachedSelections.delete(id);
+		}
+		// Fence uploads and pending Office launches before any store or network wait.
+		for (const [id, rt] of this.spaces) {
+			if (selected.get(id)?.acceptUnmanagedAclRisk !== true) rt.mirror.aclMode = undefined;
 		}
 		await this.refreshConfiguredSpaces();
 	}
@@ -923,15 +926,17 @@ export class MirrorService {
 
 	private async applySpaces(): Promise<void> {
 		if (!this.index || this.shutdown.signal.aborted) return;
-		const wanted = new Set(this.pendingSpaces.map((s) => s.spaceId));
+		const wanted = new Map(this.pendingSpaces.map(s => [s.spaceId, s]));
 		for (const [id, rt] of this.spaces) {
-			if (!wanted.has(id)) {
+			const cfg = wanted.get(id);
+			if (cfg?.acceptUnmanagedAclRisk !== true) {
 				this.adapterUnsubs.get(id)?.();
 				this.adapterUnsubs.delete(id);
 				await rt.mirror.stop();
 				this.spaces.delete(id); // files stay on disk -- un-mirroring never deletes
+				if (cfg) this.blockedSpaces.set(id, { spaceId: id, name: rt.name });
 			} else {
-				const next = this.pendingSpaces.find((s) => s.spaceId === id)?.excludes ?? rt.excludes;
+				const next = cfg.excludes;
 				if (rt.excludes.some((prefix) => !next.includes(prefix))) rt.reconcileOnNextPass = true;
 				rt.excludes = next;
 			}
@@ -970,12 +975,11 @@ export class MirrorService {
 			const remoteSpace = remoteById.get(cfg.spaceId);
 			const name = remoteSpace?.name ?? `space-${cfg.spaceId}`;
 			const aclMode = remoteSpace?.aclMode === 'acl' ? remoteSpace.aclMode : undefined;
-			const invalidMode = remoteSpace !== undefined && !aclMode;
+			const invalidMode = remoteSpace !== undefined && (!aclMode || remoteSpace?.classification !== 'regular');
 			// An incomplete Windows list cannot admit or revoke a root, but an
 			// invalid mode for this space must still stop its uploads.
 			if (invalidWindowsList && !invalidMode) continue;
-			if (cfg.acceptUnmanagedAclRisk !== true || invalidMode ||
-				(this.deps.windowsRoots && remoteSpace?.classification !== 'regular')) {
+			if (cfg.acceptUnmanagedAclRisk !== true || invalidMode || (this.deps.windowsRoots && !remoteSpace)) {
 				const active = this.spaces.get(cfg.spaceId);
 				if (active) {
 					active.mirror.aclMode = undefined;
