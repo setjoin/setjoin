@@ -480,19 +480,23 @@
 
 	// Relay the recipient's read-receipt consent to the server. The reducer is the hard
 	// privacy gate: 'never' suppresses regardless of consent, 'ask' needs consent=true.
-	async function sendReadReceipt(consent: boolean) {
-		if (!sharedCanSend || !guardMutate()) return;
-
-		if (!store.selectedEmail) return;
-		try {
-			await httpRequest('/auth/me/read-receipt', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ messageId: store.selectedEmail.id, consent }),
-			});
-		} catch (e) {
-			logger.error('inbox: read-receipt send failed', e);
-		}
+	function readReceiptAction() {
+		const messageId = store.selectedEmail?.id;
+		const owner = workspace(true);
+		const signal = store.workspaceSignal;
+		const current = () => mountedLogin() && owner() && sharedCanMutate && !signal.aborted;
+		return async (consent: boolean) => {
+			if (!messageId || !current() || store.selectedEmail?.id !== messageId) return;
+			try {
+				await httpRequest('/auth/me/read-receipt', {
+					method: 'POST', signal, stillCurrent: current,
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ messageId, consent }),
+				});
+			} catch (e) {
+				if (current()) logger.error('inbox: read-receipt send failed', e);
+			}
+		};
 	}
 
 	// ── View / tag selection ──
@@ -503,8 +507,7 @@
 		// /recover link). Searches typed while in All Mail still keep its scope
 		// because they stay in the same view.
 		leaveFilters();
-		paneEpoch++;
-		store.threadEmails = [];
+		resetListSelection();
 		store.selectView(v);
 		if (v === 'inbox') loadBundles();
 	}
@@ -515,6 +518,7 @@
 		// override it. Typing a label (or text/date) from the All Mail search box
 		// keeps All Mail's scope.
 		leaveFilters();
+		resetListSelection();
 		if (store.view === 'trash' || store.isScheduled) store.view = 'all';
 		store.selectTag(tagId);
 	}
@@ -656,6 +660,20 @@
 		} catch { /* navigation may not be available in test */ }
 	}
 
+	let dismissedLink: { epoch: number; thread: string } | undefined;
+
+	function resetListSelection() {
+		paneEpoch++;
+		store.selectedEmail = null;
+		store.threadEmails = [];
+		const thread = $page?.url?.searchParams?.get('t');
+		if (!thread) return;
+		dismissedLink = { epoch: paneEpoch, thread };
+		const url = new URL($page.url);
+		url.searchParams.delete('t');
+		replaceState(url, $page.state);
+	}
+
 	// Shallow replacement preserves the mailbox, thread, hash and router state.
 	function consumeFolderParam(): ViewId | undefined {
 		const view = VIEWS.find(item => item.id === folderParam)?.id;
@@ -672,7 +690,7 @@
 	function restoreDeepLink() {
 		try {
 			const t = $page?.url?.searchParams?.get('t');
-			if (!t) return;
+			if (!t || (dismissedLink?.epoch === paneEpoch && dismissedLink.thread === t)) return;
 			const selectedId = store.selectedEmail?.id;
 			const member = store.threadList.find((th) => th.id === t)?.emails.find((email) => email.id === selectedId);
 			const match = member ?? selectionFromUrl(
@@ -1248,7 +1266,7 @@
 		onRecall: recallEmail,
 		onNotSpam: notSpam,
 		onVoteResponse: castVote,
-		onReadReceipt: sendReadReceipt,
+		onReadReceipt: readReceiptAction(),
 		// Read-on-expand (WAVE-5 #6): the pane fires this for an UNREAD message
 		// whose card becomes visible (auto-expanded newest on open, or a collapsed
 		// card the user expands). Collapsed older messages stay unread.
@@ -1260,8 +1278,7 @@
 	// ── Search ──
 	function handleSearch() {
 		if (store.isScheduled) return;
-		paneEpoch++;
-		store.selectedEmail = null;
+		resetListSelection();
 		loadEmails();
 	}
 
@@ -1770,8 +1787,7 @@
 					disabled={store.flatForView}
 					onChange={(id: string) => {
 						store.viewMode = id === 'flat' ? 'flat' : 'threaded';
-						paneEpoch++;
-						store.selectedEmail = null;
+						resetListSelection();
 					}}
 				/>
 			</div>
