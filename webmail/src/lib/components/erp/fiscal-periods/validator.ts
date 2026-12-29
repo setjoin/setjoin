@@ -1,4 +1,6 @@
 // ERP-04 preview only. A server must independently authorize and record real changes.
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 export type PeriodState = 'open' | 'closing' | 'closed';
 
 /** The caller supplies the current session's membership for the selected company. */
@@ -66,7 +68,7 @@ function utcDay(value: string): number {
 	}
 	const ms = Date.parse(value + 'T00:00:00Z');
 	// Date.parse normalizes some impossible dates (e.g. February 30).
-	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value ? ms : NaN;
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString().slice(0, 10) === value ? ms : NaN;
 }
 
 /** Require an explicit UTC instant, with seconds and optional millisecond precision. */
@@ -131,7 +133,7 @@ export function validateFxRates(snapshot?: FxSnapshot): Issue | null {
 	if (!Number.isFinite(asOf)) return { code: 'invalidSnapshot' };
 	if (!currencyCode(snapshot.baseCurrency)) return { code: 'invalidCurrency' };
 
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const quote of snapshot.rates) {
 		if (!quote || !currencyCode(quote.currency) || quote.currency === snapshot.baseCurrency) {
 			return { code: 'invalidCurrency' };

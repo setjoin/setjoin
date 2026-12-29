@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import FiscalPeriods from './FiscalPeriods.svelte';
@@ -101,6 +102,24 @@ describe('FiscalPeriods', () => {
 		expect(screen.getByRole('region').textContent).toBe(status);
 	});
 
+	it('validates transitions against the current membership after a same-actor refresh', async () => {
+		const revoked = new SvelteSet<string>();
+		const previous = { ...membership, get revoked() { return revoked.has('previous'); } };
+		const current = { ...membership, get revoked() { return revoked.has('current'); } };
+		const view = render(FiscalPeriods, { ...props, membership: previous });
+		await fireEvent.click(screen.getByRole('button', { name: 'Start closing' }));
+		await view.rerender({ membership: current });
+		revoked.add('previous');
+		await tick();
+		const close = screen.getByRole('button', { name: 'Close period' });
+		expect(close).toBeEnabled();
+		await fireEvent.click(close);
+		expect(screen.getByRole('status')).toHaveTextContent('Closed');
+		revoked.add('current');
+		await tick();
+		expectUnavailable();
+	});
+
 	it('withholds data during a company switch until both period and quotes match', async () => {
 		const view = render(FiscalPeriods, props);
 		await fireEvent.click(screen.getByRole('button'));
@@ -136,6 +155,22 @@ describe('FiscalPeriods', () => {
 		render(FiscalPeriods, { ...props, period: { ...period, end: '2024-02-31' } });
 		expect(screen.getByRole('status')).toHaveTextContent('Please check the period');
 		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('consumes only one transition per double-click or synchronous repeat', async () => {
+		render(FiscalPeriods, props);
+		const start = screen.getByRole('button', { name: 'Start closing' });
+		start.click();
+		start.click();
+		await tick();
+		const close = screen.getByRole('button', { name: 'Close period' });
+		await fireEvent.click(close, { detail: 2 });
+		expect(screen.getByRole('status')).toHaveTextContent('Closing');
+		const history = screen.getByRole('list', { name: 'Audit history' });
+		expect(within(history).getAllByRole('listitem')).toHaveLength(1);
+		await fireEvent.click(close, { detail: 1 });
+		expect(screen.getByRole('status')).toHaveTextContent('Closed');
+		expect(within(history).getAllByRole('listitem')).toHaveLength(2);
 	});
 
 	it('announces each change and records a reason only on authorized reopening', async () => {
@@ -207,6 +242,25 @@ describe('FiscalPeriods', () => {
 		expect(close).toBeEnabled();
 		await fireEvent.click(close);
 		expect(status).toHaveTextContent('Closed');
+	});
+
+	it('rejects non-scalar FX fields without coercing them into quote text', async () => {
+		const view = render(FiscalPeriods, { ...props, period: { ...period, state: 'closing' } });
+		const close = screen.getByRole('button', { name: 'Close period' });
+		const malformed = { toString: null } as unknown as string;
+		for (const [patch, message] of [
+			[{ baseCurrency: malformed }, 'three uppercase letters'],
+			[{ rates: [{ ...fx.rates[0], currency: malformed }] }, 'three uppercase letters'],
+			[{ rates: [{ ...fx.rates[0], rate: malformed }] }, 'EUR · Please provide a positive decimal exchange rate.']
+		] as const) {
+			await view.rerender({ fx: { ...fx, ...patch } });
+			expect(close).toBeDisabled();
+			expect(screen.getByRole('status')).toHaveTextContent(message);
+			expect(screen.queryByRole('listitem')).toBeNull();
+		}
+		await view.rerender({ fx });
+		expect(screen.getByText('1 EUR = 1.0800 USD')).toBeInTheDocument();
+		expect(close).toBeEnabled();
 	});
 
 	it('switches language and UTC date formatting in place without losing the draft', async () => {
