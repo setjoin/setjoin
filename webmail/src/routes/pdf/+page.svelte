@@ -13,6 +13,7 @@
 	import PdfWasmViewport from '$lib/components/pdfset/wasm-viewport/PdfWasmViewport.svelte';
 	import type { ViewportProps } from '$lib/components/pdfset/wasm-viewport/viewportModel';
 	import { createWasmHostAdapter, type WasmHostOptions } from '$lib/components/pdfset/wasm-viewport/wasmHostAdapter';
+	import { renderWorkerTile, type WasmQualification } from '$lib/components/pdfset/wasm-viewport/wasmWorker';
 	import { Badge, Button, ListSkeleton } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { visibleSuiteApps } from '$lib/nav/suiteApps';
@@ -28,7 +29,10 @@
 		pdfWasmEnabled?: boolean;
 		pdf?: PdfPageContext & {
 			envelopeEvidence?: EnvelopeEvidence;
-			wasm?: Omit<WasmHostOptions, 'enabled' | 'document'> & { pageCount: number };
+			wasm?: Omit<WasmHostOptions, 'enabled' | 'document'> & {
+				pageCount: number;
+				qualification?: WasmQualification;
+			};
 		};
 	}
 
@@ -101,7 +105,7 @@
 		zh: 'PDF 预览不可用。',
 		de: 'PDF-Vorschau nicht verfügbar.'
 	}[$locale]);
-	let viewport = $state.raw<ViewportProps>();
+	let viewport = $state.raw<'loading' | ViewportProps>();
 	$effect.pre(() => {
 		if (!wasmEnabled || viewer.kind !== 'document' || !data?.pdf?.wasm) return;
 		const { version, wasm } = data.pdf;
@@ -122,7 +126,7 @@
 			// Missing isolation or invalid host inputs leave the viewport unavailable.
 			return;
 		}
-		viewport = {
+		const props: ViewportProps = {
 			...preview,
 			redaction: viewer.redaction === 'verified_zero_text' && redaction?.audit ? {
 				true_burn: redaction.method === 'true_burn',
@@ -130,7 +134,25 @@
 				recoverable_text_count: redaction.audit.recoverableTextCount
 			} : undefined
 		};
+		// The projection without a worker still exercises the static DOM shell.
+		// A worker-backed preview publishes text and pixels together for this
+		// page only, even if a previous host resolved just before navigation.
+		let retired = false;
+		if (wasm.qualification === undefined) {
+			viewport = props;
+		} else {
+			viewport = 'loading';
+			const unavailable = () => {
+				if (retired) return;
+				host.close();
+				viewport = undefined;
+			};
+			void renderWorkerTile(host, wasm.qualification).then(pixels => {
+				if (!retired) viewport = { ...props, pixels, onPaintError: unavailable };
+			}, unavailable);
+		}
 		return () => {
+			retired = true;
 			host.close();
 			viewport = undefined;
 		};
@@ -219,10 +241,16 @@
 									{/key}
 								</fieldset>
 							{/if}
-							{#if wasmEnabled && viewport}
-								<PdfWasmViewport {...viewport} enabled={wasmEnabled} />
-							{:else if wasmEnabled}
-								{@render notice(previewUnavailable)}
+							{#if wasmEnabled}
+								{#if viewport === 'loading'}
+									<ListSkeleton rows={1} />
+								{:else if viewport}
+									{#key viewport}
+										<PdfWasmViewport {...viewport} enabled={wasmEnabled} />
+									{/key}
+								{:else}
+									{@render notice(previewUnavailable)}
+								{/if}
 							{/if}
 						</div>
 					{/if}

@@ -26,6 +26,9 @@ export interface ViewportProps {
 	integrity?: string;
 	tile?: Tile;
 	textLayer?: readonly TextRun[];
+	/** Private copy of the validated worker tile, supplied by the offline host. */
+	pixels?: Uint8ClampedArray;
+	onPaintError?: () => void;
 	/** Only the host supplies a successful server audit for this exact copy. */
 	redaction?: RedactionAudit | null;
 }

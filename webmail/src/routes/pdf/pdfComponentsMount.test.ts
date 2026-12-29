@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svel
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { WasmWorkerRequest } from '$lib/components/pdfset/wasm-viewport/wasmWorker';
 import { authGeneration, user } from '$lib/stores/auth';
 import { discoveryRevision, jmapSession, sessionResolved } from '$lib/stores/session';
 import type { JmapSession } from '$lib/types/jmap';
@@ -61,6 +62,73 @@ function expectNoExtras(container: HTMLElement) {
 	expect(screen.queryByRole('button', { name: 'Save redacted copy' })).toBeNull();
 	expect(screen.queryByText(/PDF preview unavailable/)).toBeNull();
 	expect(screen.queryByText('Preview text')).toBeNull();
+}
+
+// #1521 qualification uses synthetic RGBA8 pixels. Keep a copy of the actual
+// listener so a queued reply can run even after removeEventListener and terminate.
+const size = { width: 2, height: 1 };
+const fresh = [17, 31, 47, 255, 63, 79, 95, 255];
+const reply = { kind: 'tile', sequence: 1, tile: { ...size, sha256: 'c'.repeat(64) } };
+
+function heldWorker() {
+	const worker = Object.assign(new EventTarget(), {
+		postMessage: vi.fn<(message: WasmWorkerRequest) => void>(), terminate: vi.fn()
+	});
+	const added = vi.spyOn(worker, 'addEventListener');
+	const removed = vi.spyOn(worker, 'removeEventListener');
+	return {
+		worker,
+		createWorker: vi.fn(() => worker),
+		get job() { return worker.postMessage.mock.calls[0][0]; },
+		queuedReply() {
+			const listener = added.mock.calls.find(([name]) => name === 'message')?.[1];
+			if (typeof listener !== 'function') throw new Error('Missing message listener');
+			const event = new MessageEvent('message', { data: reply });
+			return () => listener.call(worker, event);
+		},
+		send(data: unknown = reply) {
+			worker.dispatchEvent(new MessageEvent('message', { data }));
+		},
+		expectRetired() {
+			expect(worker.terminate).toHaveBeenCalledOnce();
+			expect(added.mock.calls.map(([name]) => name).sort()).toEqual(['error', 'message', 'messageerror']);
+			expect(removed.mock.calls).toEqual(added.mock.calls);
+		}
+	};
+}
+
+function qualified(worker: ReturnType<typeof heldWorker>, page = 1, pdf = context()) {
+	return {
+		pdfWasmEnabled: true,
+		pdf: {
+			...pdf,
+			wasm: {
+				...wasm, pageCount: 2, tile: size,
+				textLayer: [{ x: 0, y: 0, ...size, text: `Preview page ${page}` }],
+				qualification: {
+					input: { page, zoom: 1, dpi: 96 }, extent: { x: 612, y: 792 },
+					createWorker: worker.createWorker
+				}
+			}
+		}
+	};
+}
+
+function capturePaint() {
+	const putImageData = vi.fn();
+	const context = {
+		createImageData(width: number, height: number) {
+			return { width, height, data: new Uint8ClampedArray(width * height * 4) };
+		},
+		putImageData
+	};
+	vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D);
+	return putImageData;
+}
+
+async function flushRender() {
+	await vi.advanceTimersByTimeAsync(0);
+	await tick();
 }
 
 beforeEach(() => {
@@ -186,5 +254,199 @@ describe('PDF page component opt-ins', () => {
 		await rerender({ data: enabled });
 		expect(screen.getByRole('region', { name: 'Sample pages' })).toBeVisible();
 		expectNoExtras(container);
+	});
+});
+
+describe('PdfSet offline worker qualification (#1521, ARCH-048)', () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+	});
+
+	afterEach(() => {
+		cleanup();
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	it('replaces a held page with isolated memory and paints only the new sequence 1', async () => {
+		const paint = capturePaint();
+		const old = heldWorker();
+		const next = heldWorker();
+		const { container, rerender, unmount } = render(Page, { data: qualified(old) });
+		expect(old.job.request).toEqual({ kind: 'render', page: 1, zoom: 1, dpi: 96, sequence: 1 });
+		expect(Object.keys(old.job).sort()).toEqual(['admission', 'integrity', 'memory', 'request', 'tile', 'wasmPath']);
+		expect(old.job.memory.buffer).toBeInstanceOf(SharedArrayBuffer);
+		new Uint8Array(old.job.memory.buffer).fill(200);
+		const late = old.queuedReply();
+		expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+		expect(container.querySelector('canvas')).toBeNull();
+		expect(screen.queryByText('Preview page 1')).toBeNull();
+
+		await rerender({ data: qualified(next, 2) });
+		old.expectRetired();
+		expect(vi.getTimerCount()).toBe(1);
+		expect(next.job.request).toEqual({ kind: 'render', page: 2, zoom: 1, dpi: 96, sequence: 1 });
+		expect(next.job.memory.buffer).not.toBe(old.job.memory.buffer);
+		const bytes = new Uint8Array(next.job.memory.buffer);
+		expect(bytes[0]).toBe(0);
+		bytes.set(fresh);
+		late();
+		await flushRender();
+		expect(next.worker.terminate).not.toHaveBeenCalled();
+		expect(paint).not.toHaveBeenCalled();
+		expect(screen.queryByText('Preview page 2')).toBeNull();
+		expect(screen.queryByText(/PDF preview unavailable/)).toBeNull();
+
+		const duplicate = next.queuedReply();
+		next.send();
+		await flushRender();
+		next.expectRetired();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(container.querySelector('canvas')).toHaveAttribute('width', '2');
+		expect(screen.getByRole('region', { name: 'PDF page text' })).toHaveTextContent('Preview page 2');
+		expect(screen.queryByText('Preview page 1')).toBeNull();
+		expect(paint).toHaveBeenCalledWith({ ...size, data: new Uint8ClampedArray(fresh) }, 0, 0);
+		bytes.fill(0);
+		late();
+		duplicate();
+		await flushRender();
+		expect(paint).toHaveBeenCalledOnce();
+		expect(Array.from(paint.mock.calls[0][0].data)).toEqual(fresh);
+		await unmount();
+		old.expectRetired();
+		next.expectRetired();
+	});
+
+	it.each(['revocation', 'unmount'])('ignores a queued callback after %s and reopening', async reason => {
+		const paint = capturePaint();
+		const old = heldWorker();
+		const first = render(Page, { data: qualified(old) });
+		const late = old.queuedReply();
+		if (reason === 'revocation') {
+			jmapSession.set(session(false));
+			await tick();
+			expect(screen.getByText(/PDF viewer disabled/)).toBeVisible();
+		} else {
+			await first.unmount();
+		}
+		old.expectRetired();
+		expect(vi.getTimerCount()).toBe(0);
+		const next = heldWorker();
+		if (reason === 'revocation') {
+			jmapSession.set(session());
+			await first.rerender({ data: qualified(next) });
+		} else {
+			render(Page, { data: qualified(next) });
+		}
+		expect(old.job.request.sequence).toBe(1);
+		expect(next.job.request.sequence).toBe(1);
+		expect(next.job.memory).not.toBe(old.job.memory);
+		late();
+		await flushRender();
+		expect(paint).not.toHaveBeenCalled();
+		expect(next.worker.terminate).not.toHaveBeenCalled();
+		expect(screen.queryByText('Preview page 1')).toBeNull();
+		new Uint8Array(next.job.memory.buffer).set(fresh);
+		next.send();
+		await flushRender();
+		expect(paint).toHaveBeenCalledOnce();
+		expect(paint).toHaveBeenCalledWith({ ...size, data: new Uint8ClampedArray(fresh) }, 0, 0);
+		expect(screen.getByText('Preview page 1')).toBeVisible();
+		old.expectRetired();
+		next.expectRetired();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('drops a delivered reply when the version changes before publication', async () => {
+		const paint = capturePaint();
+		const old = heldWorker();
+		const next = heldWorker();
+		const { container, rerender } = render(Page, { data: qualified(old) });
+		const pdf = context();
+		pdf.versionId = 12;
+		pdf.version.protection = { ...pdf.version.protection, versionId: 12 };
+		pdf.version.signed = true;
+		old.send();
+		await rerender({ data: qualified(next, 1, pdf) });
+		await flushRender();
+		old.expectRetired();
+		expect(next.job.admission).toBe('ReadOnly');
+		expect(container.querySelector('canvas')).toBeNull();
+		expect(paint).not.toHaveBeenCalled();
+		next.send();
+		await flushRender();
+		next.expectRetired();
+		expect(paint).toHaveBeenCalledOnce();
+		expect(screen.getByRole('button', { name: 'Save new copy' })).toBeDisabled();
+		await rerender({ data: { pdf, pdfWasmEnabled: false } });
+		expect(container.querySelector('canvas')).toBeNull();
+		expect(screen.queryByText('Preview page 1')).toBeNull();
+	});
+
+	it('terminates exactly at the deadline without affecting a separately approved export', async () => {
+		const paint = capturePaint();
+		const held = heldWorker();
+		const pdf = verifiedContext();
+		const { container } = render(Page, { data: qualified(held, 1, pdf) });
+		const late = held.queuedReply();
+		await vi.advanceTimersByTimeAsync(wasm.budget.timeoutMs - 1);
+		expect(held.worker.terminate).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		held.expectRetired();
+		late();
+		await flushRender();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(paint).not.toHaveBeenCalled();
+		expect(container.querySelector('canvas')).toBeNull();
+		expect(screen.queryByText('Preview page 1')).toBeNull();
+		expect(screen.getByText('PDF preview unavailable.')).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Export copy' }));
+		expect(pdf.request?.exportCopy).toHaveBeenCalledOnce();
+		held.expectRetired();
+	});
+
+	it.each(['error', 'messageerror', 'post', 'malformed', 'size', 'sequence', 'failure', 'canvas'])(
+		'clears the channel and shows no page or text after %s failure', async failure => {
+			const paint = capturePaint();
+			const held = heldWorker();
+			if (failure === 'post') held.worker.postMessage.mockImplementation(() => { throw new Error('DataCloneError'); });
+			if (failure === 'canvas') vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+			const { container } = render(Page, { data: qualified(held) });
+			switch (failure) {
+				case 'error': case 'messageerror': held.worker.dispatchEvent(new Event(failure)); break;
+				case 'malformed': held.send({ kind: 'tile', sequence: 1 }); break;
+				case 'size': held.send({ ...reply, tile: { ...reply.tile, width: 1 } }); break;
+				case 'sequence': held.send({ ...reply, sequence: 2 }); break;
+				case 'failure': held.send({ kind: 'failure', sequence: 1, reason: 'Trap' }); break;
+				case 'canvas': held.send(); break;
+			}
+			await flushRender();
+			held.expectRetired();
+			expect(vi.getTimerCount()).toBe(0);
+			expect(paint).not.toHaveBeenCalled();
+			expect(screen.getByText('PDF preview unavailable.')).toBeVisible();
+			expect(container.querySelector('canvas')).toBeNull();
+			expect(screen.queryByText('Preview page 1')).toBeNull();
+		}
+	);
+
+	it.each(['disabled', 'policy', 'admission', 'page', 'extent'])('does not create a worker for invalid %s', async reason => {
+		const held = heldWorker();
+		const data = qualified(held);
+		switch (reason) {
+			case 'disabled': data.pdfWasmEnabled = false; break;
+			case 'policy': data.pdf.wasm.rendererCsp = ''; break;
+			case 'admission': data.pdf.version.admission = 'Rejected'; break;
+			case 'page': data.pdf.wasm.qualification.input.page = 3; break;
+			case 'extent': data.pdf.wasm.qualification.extent.x = 0; break;
+		}
+		const { container } = render(Page, { data });
+		await flushRender();
+		expect(held.createWorker).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(container.querySelector('canvas')).toBeNull();
+		expect(screen.queryByText('Preview page 1')).toBeNull();
+		if (reason === 'disabled' || reason === 'admission') expectNoExtras(container);
+		else expect(screen.getByText('PDF preview unavailable.')).toBeVisible();
 	});
 });

@@ -11,7 +11,7 @@ const DENY_DIRECTIVES = new Set([
 	'manifest-src', 'child-src'
 ]);
 
-export interface WasmHostOptions extends Omit<ViewportProps, 'redaction'> {
+export interface WasmHostOptions extends Omit<ViewportProps, 'redaction' | 'pixels' | 'onPaintError'> {
 	/** Current server facts for one authorized version, separate from renderer input. */
 	readonly document?: ViewportDocument & PdfAdmissionVersion;
 	readonly budget?: Budget;
@@ -96,6 +96,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 			// Settle even if the worker never replies or ignores cancellation.
 			const outcome = await new Promise<unknown>((resolve, reject) => {
 				abortRender = error => {
+					clearTimeout(timer);
 					reject(error);
 					controller.abort(error);
 				};
@@ -113,7 +114,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 			}
 			return { sequence: request.sequence, tile: result };
 		} finally {
-			clearTimeout(timer);
+			if (!signal.aborted) clearTimeout(timer);
 			abortRender = undefined;
 		}
 	}

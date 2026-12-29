@@ -3,6 +3,7 @@ import type { CopyAudit, WorkerReply } from '$lib/pdfset/wasmViewportBridge';
 import {
 	createWasmHostAdapter, viewportKeyCommand, type WasmHostOptions, type WasmRenderContext
 } from './wasmHostAdapter';
+import { renderWorkerTile, type WasmWorkerRequest } from './wasmWorker';
 
 const options = {
 	enabled: true,
@@ -147,6 +148,52 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(first.channelSignal.reason).toEqual(new Error('Cancelled'));
 		expect(first.signal.aborted).toBe(false);
 		expect(second.signal.aborted).toBe(false);
+	});
+
+	it('keeps direct overlap Busy and releases a held worker immediately on close (#1521)', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), {
+			postMessage: vi.fn<(message: WasmWorkerRequest) => void>(), terminate: vi.fn()
+		});
+		const createWorker = vi.fn(() => worker);
+		const pending = renderWorkerTile(host, { input, extent, createWorker });
+		await expect(renderWorkerTile(host, { input: { ...input, page: 2 }, extent, createWorker }))
+			.rejects.toThrow('Busy');
+		expect(createWorker).toHaveBeenCalledOnce();
+		expect(worker.postMessage).toHaveBeenCalledOnce();
+		expect(worker.terminate).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(1);
+		host.close();
+		host.close();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		await expect(pending).rejects.toThrow('Cancelled');
+		await expect(renderWorkerTile(host, { input, extent, createWorker })).rejects.toThrow('Closed');
+		expect(createWorker).toHaveBeenCalledOnce();
+	});
+
+	it('stops a worker cancelled during startup before posting any message', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const createWorker = () => {
+			host.close();
+			return worker;
+		};
+		await expect(renderWorkerTile(host, { input, extent, createWorker })).rejects.toThrow('Cancelled');
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('stops a worker if listener setup fails before dispatch', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		vi.spyOn(worker, 'addEventListener').mockImplementationOnce(() => { throw new Error('Startup'); });
+		await expect(renderWorkerTile(host, { input, extent, createWorker: () => worker })).rejects.toThrow('Trap');
+		host.close();
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it('aborts at the original deadline and discards a non-cooperative late reply', async () => {

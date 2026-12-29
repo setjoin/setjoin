@@ -6,6 +6,21 @@
 
 	let props: ViewportProps = $props();
 	const view = $derived(viewportModel(props));
+
+	function paint(canvas: HTMLCanvasElement) {
+		const { pixels } = props;
+		if (!pixels) return;
+		try {
+			const context = canvas.getContext('2d');
+			if (!context || pixels.length !== canvas.width * canvas.height * 4) throw new Error('InvalidTile');
+			const image = context.createImageData(canvas.width, canvas.height);
+			image.data.set(pixels);
+			context.putImageData(image, 0, 0);
+		} catch {
+			props.onPaintError?.();
+		}
+	}
+
 	const labels = $derived({
 		en: {
 			page: 'PDF page text',
@@ -43,7 +58,7 @@
 	</div>
 	<section aria-label={labels.page}>
 		<div class="tile">
-			<canvas aria-hidden="true" width={view.tile.width} height={view.tile.height}></canvas>
+			<canvas aria-hidden="true" width={view.tile.width} height={view.tile.height} {@attach paint}></canvas>
 			{#each view.textLayer as run, index (index)}
 				<span
 					dir="auto"
