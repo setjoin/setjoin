@@ -96,6 +96,11 @@ describe('perpetual inventory valuation', () => {
 });
 
 describe('input validation', () => {
+	it.each([null, undefined])('rejects a missing valuation (%s) without throwing', (input) => {
+		expect(validateInventoryValuation(input as unknown as ValuationInput))
+			.toEqual({ ok: false, error: 'invalidMethod' });
+	});
+
 	it.each(['', ' ', ' 10', '1e2', '1.5', '-1', '+2', '0x20', '1,000', '9'.repeat(41)])(
 		'rejects malformed quantities and costs (%j)', (value) => {
 			expect(validateInventoryValuation({ method: 'fifo', movements: [receipt(value, '1')] }))
