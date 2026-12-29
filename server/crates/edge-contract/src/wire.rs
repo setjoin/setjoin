@@ -155,19 +155,21 @@ pub(crate) fn rule_params<'de, D: serde::Deserializer<'de>>(
     unique_rule_map(deserializer).map(Some)
 }
 
+const TYPED_PREFERENCE_FIELDS: [&str; 7] = [
+    "defaultView",
+    "readingPane",
+    "senderImages",
+    "extSenderWarning",
+    "smartMute",
+    "undoSendDelay",
+    "offlineWindow",
+];
+
 pub(crate) fn preference_extras<S: serde::Serializer>(
     extra: &BTreeMap<String, serde_json::Value>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    for field in [
-        "defaultView",
-        "readingPane",
-        "senderImages",
-        "extSenderWarning",
-        "smartMute",
-        "undoSendDelay",
-        "offlineWindow",
-    ] {
+    for field in TYPED_PREFERENCE_FIELDS {
         if extra.contains_key(field) {
             return Err(serde::ser::Error::custom("reserved view preference key"));
         }
@@ -181,11 +183,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reserved_keys_match_generated_view_preferences() -> Result<(), serde_json::Error> {
+        let prefs = ViewPreferences {
+            default_view: Some(None),
+            reading_pane: Some(None),
+            sender_images: Some(None),
+            ext_sender_warning: Some(None),
+            smart_mute: Some(None),
+            undo_send_delay: Some(None),
+            offline_window: Some(None),
+            extra: Default::default(),
+        };
+        let reserved = super::TYPED_PREFERENCE_FIELDS.map(|key| (key, serde_json::Value::Null));
+        let expected = super::BTreeMap::from(reserved);
+        assert_eq!(expected.len(), 7);
+        assert_eq!(serde_json::to_value(prefs)?, serde_json::to_value(expected)?);
+        Ok(())
+    }
+
+    #[test]
     fn preference_extras_cannot_shadow_typed_fields() -> Result<(), serde_json::Error> {
         let valid = json!({"senderImages":false,"defaultView":null,"custom":null});
         let mut prefs: ViewPreferences = serde_json::from_value(valid.clone())?;
         assert_eq!(serde_json::to_value(&prefs)?, valid);
-        for key in ["senderImages", "defaultView", "undoSendDelay"] {
+        for key in super::TYPED_PREFERENCE_FIELDS {
             prefs.extra.insert(key.to_owned(), json!(true));
             assert!(serde_json::to_string(&prefs).is_err(), "{key}");
             assert!(serde_json::to_value(&prefs).is_err(), "{key}");
