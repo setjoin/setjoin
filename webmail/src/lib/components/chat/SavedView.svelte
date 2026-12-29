@@ -8,16 +8,18 @@
 	// is self-only state, chat_save_toggle never fans out a notify — see
 	// chat/AGENTS.md — so there's nothing to subscribe to here).
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import * as chatApi from '$lib/chat/api';
 	import type { ChatMessage } from '$lib/chat/api';
-	import { chatStore } from '$lib/chat/store.svelte';
-	import { EmptyState, Spinner, Button } from '$lib/components/ui';
+	import { chatErrorMessage, chatStore } from '$lib/chat/store.svelte';
+	import { EmptyState, Spinner, Button, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatRelativeTime, localeCode } from '$lib/i18n';
 
 	let { onJump }: { onJump: (channelId: number, seq: number) => void } = $props();
 
 	let rows = $state<ChatMessage[]>([]);
+	const removing = new SvelteSet<number>();
 	let loading = $state(true);
 	// [UX #7/#14, pipeline review] a fetch failure used to render identically
 	// to "no saved messages" — distinguish the two, with a retry affordance.
@@ -55,22 +57,26 @@
 	}
 
 	function formatTime(iso: string): string {
-		const diffSec = (Date.now() - new Date(iso).getTime()) / 1000;
+		const time = Date.parse(iso);
+		if (!Number.isFinite(time)) return '';
+		const diffSec = (Date.now() - time) / 1000;
 		if (diffSec < 60) return t('chat.time.justNow');
 		if (diffSec < 3600) return formatRelativeTime(-Math.round(diffSec / 60), 'minute');
 		if (diffSec < 86400) return formatRelativeTime(-Math.round(diffSec / 3600), 'hour');
-		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(time);
 	}
 
 	async function unsave(m: ChatMessage, e: Event): Promise<void> {
 		e.stopPropagation();
-		const before = rows;
-		rows = rows.filter((r) => r.messageId !== m.messageId);
+		if (removing.has(m.messageId)) return;
+		removing.add(m.messageId);
 		try {
 			const { saved } = await chatApi.toggleSave(m.messageId);
-			if (saved) rows = before;
-		} catch {
-			rows = before;
+			if (saved === false) rows = rows.filter((r) => r.messageId !== m.messageId);
+		} catch (err) {
+			showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			removing.delete(m.messageId);
 		}
 	}
 </script>
@@ -97,7 +103,7 @@
 						</span>
 						<span class="saved-view__snippet">{snippet(m)}</span>
 					</button>
-					<button type="button" class="saved-view__unsave" aria-label={t('chat.row.unsave')} onclick={(e) => unsave(m, e)}>
+					<button type="button" class="saved-view__unsave" aria-label={t('chat.row.unsave')} disabled={removing.has(m.messageId)} onclick={(e) => unsave(m, e)}>
 						<Icon name="Bookmark" size={14} />
 					</button>
 				</li>

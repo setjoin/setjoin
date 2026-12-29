@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import PinsPanel from './PinsPanel.svelte';
+import { tick } from 'svelte';
+import { clearToasts, toasts } from '$lib/components/ui';
 import type { ChatMessage, RosterMember } from '$lib/chat/api';
 
 const listPins = vi.fn();
@@ -45,6 +47,7 @@ function member(over: Partial<RosterMember> = {}): RosterMember {
 const noop = vi.fn();
 
 afterEach(() => {
+	clearToasts();
 	vi.clearAllMocks();
 });
 
@@ -53,6 +56,41 @@ beforeEach(() => {
 });
 
 describe('PinsPanel', () => {
+	it('ignores an old channel response and rejects mismatched pins', async () => {
+		const first = Promise.withResolvers<ChatMessage[]>();
+		listPins.mockReturnValueOnce(first.promise).mockResolvedValueOnce([
+			msg({ channelId: 6, messageId: 2, body: 'current pin' }),
+			msg({ channelId: 5, body: 'wrong channel' }),
+		]);
+		const view = render(PinsPanel, { channelId: 5, onClose: noop, onJump: noop });
+		await view.rerender({ channelId: 6 });
+		await screen.findByText('current pin');
+		first.resolve([msg({ body: 'stale pin' })]);
+		await first.promise;
+		await tick();
+		expect(screen.getByText('current pin')).toBeTruthy();
+		expect(screen.queryByText(/wrong channel|stale pin/)).toBeNull();
+	});
+
+	it('keeps a confirmed removal when an earlier removal fails', async () => {
+		const first = Promise.withResolvers<{ pinned: boolean }>();
+		listPins.mockResolvedValueOnce([msg({ body: 'keep' }), msg({ messageId: 2, body: 'remove' })]);
+		togglePin.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ pinned: false });
+		render(PinsPanel, { channelId: 5, onClose: noop, onJump: noop });
+		const [one, two] = await screen.findAllByLabelText('Unpin message');
+		await fireEvent.click(one);
+		expect(one).toBeDisabled();
+		await fireEvent.click(one);
+		await fireEvent.click(two);
+		await waitFor(() => expect(screen.queryByText('remove')).toBeNull());
+		first.reject(new Error('network'));
+		await waitFor(() => expect(toasts.at(-1)?.variant).toBe('danger'));
+		expect(togglePin.mock.calls).toEqual([[1], [2]]);
+		expect(screen.getByText('keep')).toBeTruthy();
+		expect(screen.getByLabelText('Unpin message')).toBeEnabled();
+		expect(screen.queryByText('remove')).toBeNull();
+	});
+
 	it('loads and renders pinned messages for the channel', async () => {
 		listPins.mockResolvedValue([msg({ messageId: 1, body: 'ship it' })]);
 		render(PinsPanel, { channelId: 5, roster: [member()], onClose: noop, onJump: noop });

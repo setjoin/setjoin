@@ -10,6 +10,8 @@
 	// newest-first on the GLOBAL id (chat/AGENTS.md), so grouping by
 	// first-occurrence order naturally orders the groups by "most recent hit
 	// per channel first" with zero extra sort.
+	import { onDestroy, tick, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import * as chatApi from '$lib/chat/api';
 	import type { ChatMessage } from '$lib/chat/api';
 	import { chatStore } from '$lib/chat/store.svelte';
@@ -28,10 +30,6 @@
 		onJump: (channelId: number, seq: number) => void;
 	} = $props();
 
-	// Seeded to their real values by the mount-time run of the effect below
-	// (lastKey starts null, so the first run always seeds) — not seeded
-	// directly from the props here, which would only capture their value at
-	// mount and never react to a later prop change on the same instance.
 	let query = $state('');
 	let scopeToChannel = $state(false);
 	let rows = $state<ChatMessage[]>([]);
@@ -43,41 +41,41 @@
 	// failure doesn't read as "no messages match."
 	let error = $state(false);
 
-	// Reseed local state when the caller re-triggers this SAME mounted
-	// instance with a different query/scope (ChatApp reuses one SearchView
-	// across every "search in this channel" click) — mirrors ThreadPane's
-	// lastParentId re-seed-on-prop-change pattern.
-	let lastKey: string | null = null;
-	$effect(() => {
-		const key = `${initialQuery}:${initialChannelId}`;
-		if (lastKey === key) return;
-		lastKey = key;
+	// A cursor belongs to the submitted query and scope, never to unsent edits.
+	let submitted = '';
+	let submittedChannel: number | null = null;
+	let request = 0;
+	onDestroy(() => { request++; });
+	$effect.pre(() => {
 		query = initialQuery;
 		scopeToChannel = initialChannelId != null;
-		if (initialQuery.trim()) void runSearch();
-		else {
-			rows = [];
-			hasSearched = false;
-		}
+		untrack(() => void runSearch());
 	});
 
-	function currentScopeId(): number | undefined {
-		return scopeToChannel && initialChannelId != null ? initialChannelId : undefined;
-	}
-
 	async function runSearch(before?: number): Promise<void> {
-		const q = query.trim();
-		if (!q) return;
-		loading = true;
+		if (before != null && (loading || !hasMore)) return;
+		const id = ++request;
+		if (before == null) {
+			submitted = query.trim();
+			submittedChannel = scopeToChannel ? initialChannelId : null;
+			rows = [];
+			hasMore = false;
+			hasSearched = false;
+		}
+		loading = !!submitted;
 		error = false;
+		if (!submitted) return;
 		try {
-			const filters: chatApi.ChatSearchFilters = { ...(currentScopeId() != null ? { in: currentScopeId() } : {}), ...(before != null ? { before } : {}) };
-			const page = await chatApi.searchMessages(q, filters);
+			const filters: chatApi.ChatSearchFilters = {};
+			if (submittedChannel != null) filters.in = submittedChannel;
+			if (before != null) filters.before = before;
+			const page = await chatApi.searchMessages(submitted, filters);
+			if (id !== request) return;
 			rows = before != null ? [...rows, ...page] : page;
 			hasMore = page.length >= PAGE_LIMIT;
 			hasSearched = true;
 		} catch {
-			hasMore = false;
+			if (id !== request) return;
 			hasSearched = true;
 			if (before == null) {
 				rows = [];
@@ -88,12 +86,12 @@
 				showToast(t('chat.search.error'), { variant: 'danger' });
 			}
 		} finally {
-			loading = false;
+			if (id === request) loading = false;
 		}
 	}
 
 	function onKeydown(e: KeyboardEvent): void {
-		if (e.key === 'Enter') void runSearch();
+		if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) void runSearch();
 	}
 
 	function loadMore(): void {
@@ -113,18 +111,20 @@
 	}
 
 	function formatTime(iso: string): string {
-		const diffSec = (Date.now() - new Date(iso).getTime()) / 1000;
+		const time = Date.parse(iso);
+		if (!Number.isFinite(time)) return '';
+		const diffSec = (Date.now() - time) / 1000;
 		if (diffSec < 60) return t('chat.time.justNow');
 		if (diffSec < 3600) return formatRelativeTime(-Math.round(diffSec / 60), 'minute');
 		if (diffSec < 86400) return formatRelativeTime(-Math.round(diffSec / 3600), 'hour');
-		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(time);
 	}
 
 	// Groups preserve chat_search's newest-first order; a channel's FIRST
 	// occurrence in that order is its most recent hit, so Map insertion order
 	// already sorts groups "most-recently-active channel first" for free.
 	let groups = $derived.by(() => {
-		const byChannel = new Map<number, ChatMessage[]>();
+		const byChannel = new SvelteMap<number, ChatMessage[]>();
 		for (const m of rows) {
 			const list = byChannel.get(m.channelId);
 			if (list) list.push(m);
@@ -141,7 +141,7 @@
 	</div>
 	{#if initialChannelId != null}
 		<div class="search-view__scope">
-			<Checkbox bind:checked={scopeToChannel} label={t('chat.search.scopeChannel')} onchange={() => void runSearch()} />
+			<Checkbox bind:checked={scopeToChannel} label={t('chat.search.scopeChannel')} onchange={() => void tick().then(() => runSearch())} />
 		</div>
 	{/if}
 	<div class="search-view__results">

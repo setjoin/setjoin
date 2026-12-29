@@ -20,6 +20,7 @@
 	// for MessageRow — fetched once per channel by ChatApp and passed straight
 	// through (single fetch, not duplicated per row).
 	import { tick } from 'svelte';
+	import { SvelteDate } from 'svelte/reactivity';
 	import { chatStore } from '$lib/chat/store.svelte';
 	import type { RosterMember } from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
@@ -33,14 +34,15 @@
 	// "Yesterday at 11pm" and "Today at 1am" correctly fall on either side of a
 	// divider even though they're <24h apart.
 	function startOfLocalDay(d: Date): number {
-		return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+		return new SvelteDate(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 	}
 	function isNewDay(prev: { createdAt: string } | undefined, cur: { createdAt: string }): boolean {
+		if (!Number.isFinite(Date.parse(cur.createdAt))) return false;
 		if (!prev) return true;
-		return startOfLocalDay(new Date(prev.createdAt)) !== startOfLocalDay(new Date(cur.createdAt));
+		return startOfLocalDay(new SvelteDate(prev.createdAt)) !== startOfLocalDay(new SvelteDate(cur.createdAt));
 	}
 	function dayLabel(iso: string): string {
-		const diffDays = Math.round((startOfLocalDay(new Date()) - startOfLocalDay(new Date(iso))) / 86_400_000);
+		const diffDays = Math.round((startOfLocalDay(new SvelteDate(Date.now())) - startOfLocalDay(new SvelteDate(iso))) / 86_400_000);
 		if (diffDays === 0) return t('chat.messageList.dateToday');
 		if (diffDays === 1) return t('chat.messageList.dateYesterday');
 		return formatDate(iso, 'medium');
@@ -110,11 +112,13 @@
 	// mark-read) can no longer re-invalidate this effect and drag the
 	// divider along with it.
 	let frozenForChannelId: number | null = null;
+	let historyRevision = 0;
 
 	$effect(() => {
 		const cid = channelId;
 		if (frozenForChannelId === cid) return;
 		frozenForChannelId = cid;
+		historyRevision++;
 		const conv = chatStore.conversations.find((c) => c.channelId === cid);
 		frozenLastReadSeq = conv?.lastReadSeq ?? 0;
 		exhausted = false;
@@ -169,19 +173,21 @@
 		if (containerEl.scrollTop > NEAR_TOP_PX) return;
 		const oldest = messages[0];
 		if (!oldest) return;
+		const revision = historyRevision;
 		loadingOlder = true;
 		const prevScrollHeight = containerEl.scrollHeight;
 		const prevScrollTop = containerEl.scrollTop;
 		try {
 			const added = await chatStore.loadOlderMessages(channelId, oldest.seq);
+			if (revision !== historyRevision) return;
 			if (added === 0) {
 				exhausted = true;
 				return;
 			}
 			await tick();
-			if (containerEl) containerEl.scrollTop = containerEl.scrollHeight - prevScrollHeight + prevScrollTop;
+			if (revision === historyRevision && containerEl) containerEl.scrollTop = containerEl.scrollHeight - prevScrollHeight + prevScrollTop;
 		} finally {
-			loadingOlder = false;
+			if (revision === historyRevision) loadingOlder = false;
 		}
 	}
 
@@ -201,6 +207,7 @@
 	});
 
 	function handleKeydown(e: KeyboardEvent): void {
+		if (e.target !== e.currentTarget) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			focusedIndex = Math.min(focusedIndex + 1, messages.length - 1);
@@ -256,7 +263,7 @@
 							showHeader={!sameGroup(messages[i - 1], m)}
 							focused={i === focusedIndex}
 							authorName={authorName(m.authorId, m.federatedSenderAddr)}
-							isMine={m.authorId === selfUserId}
+							isMine={selfUserId != null && m.authorId === selfUserId}
 							{canModerate}
 							{roster}
 							{isFederatedRoom}

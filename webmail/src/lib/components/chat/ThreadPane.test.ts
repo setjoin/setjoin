@@ -58,6 +58,36 @@ afterEach(() => {
 });
 
 describe('ThreadPane', () => {
+	it('drops the prior seed immediately and ignores late replies after switching threads', async () => {
+		const pending = Promise.withResolvers<StoreMessage[]>();
+		threadMessages.mockResolvedValueOnce([msg({ body: 'first root' })])
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce([
+				msg({ messageId: 3, body: 'current root' }),
+				msg({ messageId: 4, parentMessageId: 3, channelId: 2, body: 'other channel' }),
+				msg({ messageId: 5, parentMessageId: 1, body: 'other thread' }),
+			]);
+		const view = render(ThreadPane, { parentId: 1, channelId: 1, onClose: vi.fn() });
+		await screen.findByText('first root');
+		await view.rerender({ parentId: 2 });
+		expect(screen.queryByText('first root')).toBeNull();
+		await view.rerender({ parentId: 3 });
+		await screen.findByText('current root');
+		pending.resolve([msg({ messageId: 2, body: 'late root' })]);
+		await pending.promise;
+		await tick();
+		expect(screen.getByText('current root')).toBeTruthy();
+		expect(screen.queryByText(/late root|other channel|other thread/)).toBeNull();
+	});
+
+	it('does not grant author actions to a remote sender when self is unresolved', async () => {
+		threadMessages.mockResolvedValue([msg({ authorId: null, federatedSenderAddr: 'peer@example.test' })]);
+		render(ThreadPane, { parentId: 1, channelId: 1, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByLabelText('More actions'));
+		expect(screen.queryByText('Edit')).toBeNull();
+		expect(screen.queryByText('Delete')).toBeNull();
+	});
+
 	it('fetches and renders root + replies ascending; the close button calls onClose', async () => {
 		threadMessages.mockResolvedValue([msg({ messageId: 1, seq: 1, body: 'root' }), msg({ messageId: 2, seq: 2, body: 'a reply', parentMessageId: 1 })]);
 		const onClose = vi.fn();

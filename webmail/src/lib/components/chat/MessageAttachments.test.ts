@@ -75,6 +75,45 @@ afterEach(() => {
 });
 
 describe('MessageAttachments — Chat A2 Task 8 attachments', () => {
+	it.each([
+		{ nodeId: 6, headVersionId: 9 },
+		{ nodeId: 5, headVersionId: 0 },
+		{ nodeId: 5, headVersionId: 1.5 },
+	])('rejects mismatched or invalid file metadata %o', async (metadata) => {
+		getNodesMeta.mockResolvedValue([metadata]);
+		render(MessageAttachments, { message: msg({ attachments: [attachment()] }) });
+		await screen.findByText('Attachment unavailable');
+		expect(fetchVersionContent).not.toHaveBeenCalled();
+		expect(createObjectURL).not.toHaveBeenCalled();
+	});
+
+	it('closes the download dialog and releases the thumbnail when guest access becomes view-only', async () => {
+		getNodesMeta.mockResolvedValue([{ nodeId: 5, headVersionId: 9, deletedAt: null }]);
+		fetchVersionContent.mockResolvedValue({ blob: async () => new Blob(['x']) });
+		render(MessageAttachments, { message: msg({ attachments: [attachment()] }) });
+		await fireEvent.click((await screen.findByAltText('pic.png')).closest('button')!);
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		user.set({ email: 'guest@partner.example', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		await screen.findByText('View-only: original file unavailable');
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByAltText('pic.png')).toBeNull();
+		expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-url');
+		expect(fetchVersionContent).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not create a thumbnail URL after teardown during blob decoding', async () => {
+		const decode = Promise.withResolvers<Blob>();
+		const blob = vi.fn(() => decode.promise);
+		getNodesMeta.mockResolvedValue([{ nodeId: 5, headVersionId: 9, deletedAt: null }]);
+		fetchVersionContent.mockResolvedValue({ blob });
+		const view = render(MessageAttachments, { message: msg({ attachments: [attachment()] }) });
+		await waitFor(() => expect(blob).toHaveBeenCalledTimes(1));
+		view.unmount();
+		decode.resolve(new Blob(['x']));
+		await decode.promise;
+		expect(createObjectURL).not.toHaveBeenCalled();
+	});
+
 	it('no attachments -> no attachment markup at all', () => {
 		const { container } = render(MessageAttachments, { message: msg({ attachments: [] }) });
 		expect(container.querySelector('.mrow__attachments')).toBeNull();

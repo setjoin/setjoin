@@ -15,6 +15,7 @@
 	// open appears without a second fetch. The seed only supplies which ids
 	// belong to this thread and their fallback content before the channel
 	// array catches up.
+	import { SvelteMap } from 'svelte/reactivity';
 	import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
@@ -55,24 +56,28 @@
 
 	let seedRows = $state<StoreMessage[]>([]);
 	let loading = $state(true);
-	let lastParentId: number | null = null;
 
-	$effect(() => {
+	$effect.pre(() => {
 		const pid = parentId;
-		if (lastParentId === pid) return;
-		lastParentId = pid;
+		const cid = channelId;
+		let current = true;
+		seedRows = [];
 		loading = true;
 		chatApi
 			.threadMessages(pid)
 			.then((rows) => {
-				seedRows = rows.map((m) => ({ ...m, status: 'sent' as const }));
+				if (!current) return;
+				seedRows = rows
+					.filter((m) => m.channelId === cid && (m.messageId === pid || m.parentMessageId === pid))
+					.map((m) => ({ ...m, status: 'sent' as const }));
 			})
 			.catch(() => {
-				seedRows = [];
+				if (current) seedRows = [];
 			})
 			.finally(() => {
-				loading = false;
+				if (current) loading = false;
 			});
+		return () => { current = false; };
 	});
 
 	// Pillar C2 Task 7 — same signal MessageList derives, threaded to this
@@ -85,7 +90,7 @@
 	let rows = $derived.by(() => {
 		const channelRows = chatStore.messagesByChannel[channelId] ?? [];
 		const live = channelRows.filter((r) => r.messageId === parentId || r.parentMessageId === parentId);
-		const byId = new Map<number, StoreMessage>();
+		const byId = new SvelteMap<number, StoreMessage>();
 		for (const r of seedRows) byId.set(r.messageId, r);
 		for (const r of live) byId.set(r.messageId, r); // live push data supersedes the seed
 		return [...byId.values()].sort((a, b) => a.seq - b.seq);
@@ -119,7 +124,7 @@
 							{channelId}
 							showHeader={!sameGroup(rows[i - 1], m)}
 							authorName={authorName(m.authorId, m.federatedSenderAddr)}
-							isMine={m.authorId === selfUserId}
+							isMine={selfUserId != null && m.authorId === selfUserId}
 							{canModerate}
 							{roster}
 							{isFederatedRoom}

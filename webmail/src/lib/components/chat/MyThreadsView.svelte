@@ -51,11 +51,13 @@
 
 	function formatTime(iso: string | null): string {
 		if (!iso) return '';
-		const diffSec = (Date.now() - new Date(iso).getTime()) / 1000;
+		const time = Date.parse(iso);
+		if (!Number.isFinite(time)) return '';
+		const diffSec = (Date.now() - time) / 1000;
 		if (diffSec < 60) return t('chat.time.justNow');
 		if (diffSec < 3600) return formatRelativeTime(-Math.round(diffSec / 60), 'minute');
 		if (diffSec < 86400) return formatRelativeTime(-Math.round(diffSec / 3600), 'hour');
-		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(time);
 	}
 </script>
 

@@ -12,9 +12,11 @@
 	// message's seq under change_seq, DES's own replay path; this panel just
 	// re-fetches on open — a stale pin list while it's open is cheap to accept,
 	// same "no live fetch for invisible state" posture DES-010 already uses).
+	import { SvelteSet } from 'svelte/reactivity';
 	import * as chatApi from '$lib/chat/api';
 	import type { ChatMessage, RosterMember } from '$lib/chat/api';
-	import { EmptyState, Spinner, Button } from '$lib/components/ui';
+	import { chatErrorMessage } from '$lib/chat/store.svelte';
+	import { EmptyState, Spinner, Button, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatRelativeTime, localeCode } from '$lib/i18n';
 
@@ -31,30 +33,33 @@
 	} = $props();
 
 	let rows = $state<ChatMessage[]>([]);
+	const removing = new SvelteSet<number>();
 	let loading = $state(true);
-	let lastChannelId: number | null = null;
+	let revision = 0;
 	// [UX #7/#14, pipeline review] a fetch failure used to render identically
 	// to "no pinned messages" — distinguish the two, with a retry affordance.
 	let error = $state(false);
 
 	async function load(): Promise<void> {
+		const owner = ++revision;
+		removing.clear();
 		loading = true;
 		error = false;
 		try {
-			rows = await chatApi.listPins(channelId);
+			const pins = await chatApi.listPins(channelId);
+			if (owner === revision) rows = pins.filter((m) => m.channelId === channelId);
 		} catch {
+			if (owner !== revision) return;
 			rows = [];
 			error = true;
 		} finally {
-			loading = false;
+			if (owner === revision) loading = false;
 		}
 	}
 
-	$effect(() => {
-		const cid = channelId;
-		if (lastChannelId === cid) return;
-		lastChannelId = cid;
+	$effect.pre(() => {
 		void load();
+		return () => { revision++; };
 	});
 
 	// Pillar C1 Task 3: authorId is null for a federated inbound message —
@@ -72,22 +77,27 @@
 	}
 
 	function formatTime(iso: string): string {
-		const diffSec = (Date.now() - new Date(iso).getTime()) / 1000;
+		const time = Date.parse(iso);
+		if (!Number.isFinite(time)) return '';
+		const diffSec = (Date.now() - time) / 1000;
 		if (diffSec < 60) return t('chat.time.justNow');
 		if (diffSec < 3600) return formatRelativeTime(-Math.round(diffSec / 60), 'minute');
 		if (diffSec < 86400) return formatRelativeTime(-Math.round(diffSec / 3600), 'hour');
-		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(time);
 	}
 
 	async function unpin(m: ChatMessage, e: Event): Promise<void> {
 		e.stopPropagation();
-		const before = rows;
-		rows = rows.filter((r) => r.messageId !== m.messageId);
+		if (removing.has(m.messageId)) return;
+		const owner = revision;
+		removing.add(m.messageId);
 		try {
 			const { pinned } = await chatApi.togglePin(m.messageId);
-			if (pinned) rows = before; // server disagreed (already re-pinned elsewhere) — restore
-		} catch {
-			rows = before;
+			if (owner === revision && pinned === false) rows = rows.filter((r) => r.messageId !== m.messageId);
+		} catch (err) {
+			if (owner === revision) showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			if (owner === revision) removing.delete(m.messageId);
 		}
 	}
 </script>
@@ -121,7 +131,7 @@
 							</span>
 							<span class="pins-panel__snippet">{snippet(m)}</span>
 						</button>
-						<button type="button" class="pins-panel__unpin" aria-label={t('chat.row.unpin')} onclick={(e) => unpin(m, e)}>
+						<button type="button" class="pins-panel__unpin" aria-label={t('chat.row.unpin')} disabled={removing.has(m.messageId)} onclick={(e) => unpin(m, e)}>
 							<Icon name="Pin" size={14} />
 						</button>
 					</li>

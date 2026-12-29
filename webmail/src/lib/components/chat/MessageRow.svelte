@@ -1,12 +1,12 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
-	// Design F1 grouping rule, exported so MessageList (its sole caller) computes
-	// showHeader without duplicating the 5-minute constant.
+	// A null author ID is shared by remote senders and system markers.
 	export const GROUP_WINDOW_MS = 5 * 60 * 1000;
 	export function sameGroup(prev: { authorId: number | null; createdAt: string } | undefined, cur: { authorId: number | null; createdAt: string }): boolean {
-		if (!prev || prev.authorId !== cur.authorId) return false;
-		return new Date(cur.createdAt).getTime() - new Date(prev.createdAt).getTime() <= GROUP_WINDOW_MS;
+		if (!prev || cur.authorId == null || prev.authorId !== cur.authorId) return false;
+		const elapsed = Date.parse(cur.createdAt) - Date.parse(prev.createdAt);
+		return elapsed >= 0 && elapsed <= GROUP_WINDOW_MS;
 	}
 
 	// ponytail: one small fixed emoji set (M1 has no picker) — reused by the
@@ -107,11 +107,15 @@
 	let canTranslate = $derived(isLive);
 	let hasOverflow = $derived(canPin || canSave || canTranslate || canEdit || canDelete);
 	let saved = $state(false);
+	let pinPending = $state(false);
+	let savePending = $state(false);
 
 	async function doTogglePin(): Promise<void> {
+		if (pinPending || !canPin) return;
 		moreOpen = false;
 		const rows = chatStore.messagesByChannel[channelId];
 		if (!rows) return;
+		pinPending = true;
 		const idx = rows.findIndex((r) => r.messageId === message.messageId);
 		const before = idx >= 0 ? rows[idx].pinned : undefined;
 		if (idx >= 0) rows[idx] = { ...rows[idx], pinned: !before };
@@ -126,18 +130,25 @@
 			// bare onclick handler — an unhandled promise rejection with no user
 			// feedback. Toast instead, matching the standard chat error idiom.
 			showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			pinPending = false;
 		}
 	}
 
 	async function doToggleSave(): Promise<void> {
+		if (savePending || !canSave) return;
 		moreOpen = false;
+		savePending = true;
 		const before = saved;
 		saved = !before;
 		try {
 			const res = await chatApi.toggleSave(message.messageId);
 			saved = res.saved;
-		} catch {
+		} catch (err) {
 			saved = before;
+			showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			savePending = false;
 		}
 	}
 
@@ -209,8 +220,7 @@
 
 	// isCall selects the MessageBodyCall genre in the dispatch chain below;
 	// MessageAttachments re-derives isVoice from `message.msgType` itself
-	// (it renders unconditionally and self-gates — nothing left in MessageRow
-	// needs to know whether a given row is a voice message).
+	// when the row can display attachments.
 	let isCall = $derived(message.msgType === 'call');
 
 	// ── federated-DM sender badge (Pillar C1 Task 3, ExternalSenderBanner
@@ -441,11 +451,13 @@
 	// absolute locale clock time beyond 24h — day grouping is MessageList's
 	// date-divider job, not this row's.
 	function formatTime(iso: string): string {
-		const diffSec = (Date.now() - new Date(iso).getTime()) / 1000;
+		const time = Date.parse(iso);
+		if (!Number.isFinite(time)) return '';
+		const diffSec = (Date.now() - time) / 1000;
 		if (diffSec < 60) return t('chat.time.justNow');
 		if (diffSec < 3600) return formatRelativeTime(-Math.round(diffSec / 60), 'minute');
 		if (diffSec < 86400) return formatRelativeTime(-Math.round(diffSec / 3600), 'hour');
-		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(time);
 	}
 
 	$effect(() => {
@@ -473,8 +485,7 @@
 	// Attachment resolution (node-meta -> content-blob) + the voice/image/
 	// file/lightbox rendering all live in MessageAttachments.svelte now (see
 	// $lib/components/chat/MessageAttachments.svelte) — MessageRow just
-	// mounts it unconditionally below; it self-gates on `message.attachments`/
-	// `message.msgType` and renders nothing for a plain text row.
+	// mounts it for visible content and skips deleted or hidden attachments.
 </script>
 
 {#if message.msgType === 'system'}
@@ -597,7 +608,7 @@
 		{/if}
 	{/if}
 
-	{#if !isQuarantined || quarantineRevealed}
+	{#if !isDeleted && (!isQuarantined || quarantineRevealed)}
 		<MessageAttachments {message} />
 	{/if}
 
@@ -711,12 +722,12 @@
 					{#if moreOpen}
 						<div class="mrow__more-menu" role="menu">
 							{#if canPin}
-								<button type="button" class="mrow__more-item" role="menuitem" onclick={doTogglePin}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={pinPending} onclick={doTogglePin}>
 									{message.pinned ? t('chat.row.unpin') : t('chat.row.pin')}
 								</button>
 							{/if}
 							{#if canSave}
-								<button type="button" class="mrow__more-item" role="menuitem" onclick={doToggleSave}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={savePending} onclick={doToggleSave}>
 									{saved ? t('chat.row.unsave') : t('chat.row.save')}
 								</button>
 							{/if}

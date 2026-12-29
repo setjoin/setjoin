@@ -105,6 +105,10 @@ describe('sameGroup (5-minute same-author grouping boundary)', () => {
 	const FIVE_MIN_MS = 5 * 60 * 1000;
 	const base = { authorId: 1, createdAt: '2026-07-11T00:00:00Z' };
 
+	it('does not group a timestamp earlier than the preceding message', () => {
+		expect(sameGroup(base, { authorId: 1, createdAt: '2026-07-10T00:00:00Z' })).toBe(false);
+	});
+
 	it('same author within 5 min -> true', () => {
 		const cur = { authorId: 1, createdAt: new Date(new Date(base.createdAt).getTime() + FIVE_MIN_MS - 1).toISOString() };
 		expect(sameGroup(base, cur)).toBe(true);
@@ -362,6 +366,15 @@ describe('MessageRow — Task 16 locale-aware relative timestamps', () => {
 // moved to their own components). This smoke test proves MessageRow still
 // mounts MessageAttachments for a real attachment.
 describe('MessageRow — attachments (wiring smoke test; see MessageAttachments.test.ts)', () => {
+	it('does not resolve or display attachments retained on a deleted row', () => {
+		const { container } = render(MessageRow, {
+			...baseProps, message: msg({ deletedAt: '2026-07-11T00:05:00Z', attachments: [attachment()] }),
+		});
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(container.querySelector('.mrow__attachments')).toBeNull();
+		expect(getNodesMeta).not.toHaveBeenCalled();
+	});
+
 	it('an image attachment resolves and renders a thumbnail through the mounted MessageAttachments child', async () => {
 		getNodesMeta.mockResolvedValue([{ nodeId: 5, headVersionId: 9, deletedAt: null }]);
 		fetchVersionContent.mockResolvedValue({ blob: async () => new Blob(['x'], { type: 'image/png' }) });
@@ -429,6 +442,30 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 			await waitFor(() => expect(toasts.at(-1)?.message).toBe('not a member'));
 			expect(toasts.at(-1)?.variant).toBe('danger');
 		});
+	});
+
+	it('blocks repeated pin and bookmark toggles independently across menu reopens', async () => {
+		const pin = Promise.withResolvers<{ pinned: boolean }>();
+		const save = Promise.withResolvers<{ saved: boolean }>();
+		vi.mocked(chatApi.togglePin).mockReturnValueOnce(pin.promise);
+		vi.mocked(chatApi.toggleSave).mockReturnValueOnce(save.promise);
+		chatStore.messagesByChannel = { 1: [msg({ pinned: false })] };
+		render(MessageRow, { ...baseProps, message: msg(), canModerate: true });
+		const more = screen.getByLabelText('More actions');
+		await fireEvent.click(more);
+		await fireEvent.click(screen.getByText('Pin message'));
+		await fireEvent.click(more);
+		expect(screen.getByText('Pin message')).toBeDisabled();
+		await fireEvent.click(screen.getByText('Save message'));
+		await fireEvent.click(more);
+		expect(screen.getByText('Remove from saved')).toBeDisabled();
+		pin.resolve({ pinned: true });
+		save.reject(chatError('BZ161', 'access denied'));
+		await waitFor(() => expect(screen.getByText('Save message')).toBeEnabled());
+		expect(screen.getByText('Pin message')).toBeEnabled();
+		expect(chatStore.messagesByChannel[1][0].pinned).toBe(true);
+		expect(toasts.at(-1)?.message).toBe('access denied');
+		clearToasts();
 	});
 
 	it('save is offered to every member and calls chatApi.toggleSave, flipping the label', async () => {
