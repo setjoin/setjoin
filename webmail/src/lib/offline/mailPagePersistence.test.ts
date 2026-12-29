@@ -121,6 +121,31 @@ async function fixture(path = ':memory:') {
 }
 
 describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
+	it('evicts expired bodies with their messages and rolls back all four tables on failure', async () => {
+		const { sqlite, store, controls } = nativeStore();
+		for (const receivedAt of [99, 100]) {
+			const id = String(receivedAt);
+			await store.upsertMessage({ ...toStored(email(id)), receivedAt });
+			sqlite.prepare('INSERT INTO bodies(id,text_body) VALUES (?,?)').run(id, 'cached');
+		}
+		const checkIds = (expected: string[]) => {
+			for (const query of [
+				'SELECT id FROM messages', 'SELECT id FROM messages_fts',
+				'SELECT id FROM bodies', 'SELECT message_id AS id FROM message_tags'
+			]) {
+				expect(sqlite.prepare(query).all().map(row => row.id).sort()).toEqual(expected);
+			}
+		};
+		controls.failCommit = true;
+		await expect(store.deleteOutOfWindow(100)).rejects.toThrow('injected commit failure');
+		checkIds(['100', '99']);
+		controls.failCommit = false;
+		expect(await store.deleteOutOfWindow(100)).toBe(1);
+		checkIds(['100']);
+		expect(await store.deleteOutOfWindow(100)).toBe(0);
+		checkIds(['100']);
+	});
+
 	it('commits page, tags, FTS and checkpoint in exactly one native batch', async () => {
 		const f = await fixture();
 		const result = await f.runWindow([email('1', ['a', 'b'])]);

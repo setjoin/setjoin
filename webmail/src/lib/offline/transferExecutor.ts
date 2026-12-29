@@ -63,6 +63,8 @@ import {
 	type TransferDestinationRejectionReason,
 } from './transferDestination';
 import type { CriticalActivityCounter } from './criticalScope';
+import { parsePersistedTransferCheckpoint } from './jobStore';
+import { SvelteMap } from 'svelte/reactivity';
 
 /** Observation of one native range request; adapters supply facts only. */
 export interface RangeObservation {
@@ -195,56 +197,14 @@ function toPersisted(checkpoint: AttachmentTransferCheckpoint) {
 	};
 }
 
-interface PersistedTransferRow {
-	jobId: string;
-	accountId: string;
-	blobSha256: string;
-	etag: string;
-	expectedSize: number;
-	expectedSha256: string;
-	committedBytes: number;
-	state: string;
-	deadlineUtc: string;
-	attempts: number;
-}
-
-function rowToCheckpoint(row: PersistedTransferRow): AttachmentTransferCheckpoint | null {
-	const candidate: AttachmentTransferCheckpoint = {
-		version: 1,
-		accountId: row.accountId,
-		jobId: row.jobId,
-		blobId: row.blobSha256,
-		etag: row.etag,
-		expectedSize: row.expectedSize,
-		expectedSha256: row.expectedSha256,
-		committedBytes: row.committedBytes,
-		deadlineUtc: row.deadlineUtc,
-		attempts: row.attempts,
-		state: row.state as AttachmentTransferCheckpoint['state'],
-	};
-	// Cheap structural re-check (the full frozen E3 validation runs inside the
-	// controller functions on the next decision); guards against corrupt rows.
-	if (
-		candidate.version !== 1 ||
-		candidate.accountId.length === 0 ||
-		candidate.jobId.length === 0 ||
-		candidate.blobId.length === 0 ||
-		typeof candidate.etag !== 'string' ||
-		candidate.committedBytes < 0 ||
-		candidate.committedBytes > candidate.expectedSize
-	) return null;
-	return candidate;
-}
-
 export function createTransferExecutor(ports: TransferExecutorPorts): TransferExecutor {
 	let disposed = false;
-	const controllers = new Map<string, AbortController>();
+	const controllers = new SvelteMap<string, AbortController>();
 	const unsubscribe = ports.onAuthorizationChange(() => {
 		// Authorization changed mid-flight: abort in-flight requests, drop
 		// bearers (they are locals anyway) and cancel/purge account-scoped
 		// work through the existing paths. Stale results never purge.
 		for (const controller of controllers.values()) controller.abort();
-		controllers.clear();
 	});
 	// E4-I Astra correction: Critical work beginning mid-flight aborts the
 	// transfer immediately — not only at the next cycle boundary.
@@ -284,8 +244,8 @@ export function createTransferExecutor(ports: TransferExecutorPorts): TransferEx
 			// renderer hint is processed; never delay security work.
 			return { kind: 'paused-admission', reason: 'criticalActivity' };
 		}
-		const authorization = await ports.authorization();
-		if (!authorization) return { kind: 'paused-admission', reason: 'authExpired' };
+		// A second cycle must not replace the first cycle's cancellation handle.
+		if (controllers.has(jobId)) return { kind: 'stale-result' };
 
 		// Cancellation ownership is ARMED for the ENTIRE cycle — mint, fetch,
 		// postflight authorization, digest verification and every sink/persist
@@ -303,6 +263,10 @@ export function createTransferExecutor(ports: TransferExecutorPorts): TransferEx
 			reason: ports.critical.isActive() ? 'criticalActivity' : 'authExpired',
 		});
 		try {
+			const current = await ports.authorization();
+			if (interrupted()) return interruption();
+			if (!current) return { kind: 'paused-admission', reason: 'authExpired' };
+			const authorization = { ...current };
 			let checkpoint: AttachmentTransferCheckpoint;
 			if (start) {
 				// Account identity is validated BEFORE any terminal path — including
@@ -336,6 +300,7 @@ export function createTransferExecutor(ports: TransferExecutorPorts): TransferEx
 						// Zero-length attachments complete as an explicit terminal empty
 						// value without entering the sink's non-empty write path.
 						await ports.persist.purgeCheckpoint(jobId);
+						if (interrupted()) return interruption();
 						return { kind: 'promoted', checkpoint: freshEmpty };
 					}
 					return { kind: 'safe-restart', reason: 'invalid-checkpoint', purged: false };
@@ -345,10 +310,12 @@ export function createTransferExecutor(ports: TransferExecutorPorts): TransferEx
 					return await expireNow(checkpoint);
 				}
 				await ports.persist.upsertCheckpoint(toPersisted(checkpoint));
+				if (interrupted()) return interruption();
 			} else {
 				const row = await ports.persist.loadCheckpoint(jobId);
-				const loaded = row ? rowToCheckpoint(row) : null;
-				if (!loaded) return { kind: 'safe-restart', reason: 'invalid-checkpoint', purged: false };
+				if (interrupted()) return interruption();
+				const loaded = parsePersistedTransferCheckpoint(row);
+				if (!loaded || loaded.jobId !== jobId) return { kind: 'safe-restart', reason: 'invalid-checkpoint', purged: false };
 				if (loaded.accountId !== authorization.accountId) {
 					// Cross-account reuse attempt: refuse WITHOUT replaying or
 					// promoting anything, then purge through the existing path.
@@ -448,7 +415,9 @@ export function createTransferExecutor(ports: TransferExecutorPorts): TransferEx
 				// The world may have moved on while the mint was pending.
 				if (interrupted()) return interruption();
 				const preflight = await ports.authorization();
-				if (!preflight || preflight.accountId !== authorization.accountId || preflight.policyGeneration !== mintGeneration) {
+				if (interrupted()) return interruption();
+				if (!preflight || preflight.accountId !== authorization.accountId ||
+					preflight.deviceId !== authorization.deviceId || preflight.policyGeneration !== mintGeneration) {
 					return { kind: 'stale-result' };
 				}
 
@@ -497,7 +466,9 @@ export function createTransferExecutor(ports: TransferExecutorPorts): TransferEx
 					return { kind: 'stale-result' };
 				}
 				const postflight = await ports.authorization();
-				if (!postflight || postflight.accountId !== authorization.accountId || postflight.policyGeneration !== mintGeneration) {
+				if (interrupted()) return interruption();
+				if (!postflight || postflight.accountId !== authorization.accountId ||
+					postflight.deviceId !== authorization.deviceId || postflight.policyGeneration !== mintGeneration) {
 					return { kind: 'stale-result' };
 				}
 
@@ -558,7 +529,7 @@ export function createTransferExecutor(ports: TransferExecutorPorts): TransferEx
 				switch (action.kind) {
 					case 'accepted': {
 						if (action.writeBody) {
-							if (!observation.bodyBytes || observation.bodyBytes.byteLength === 0) {
+							if (!observation.bodyBytes || observation.bodyBytes.byteLength !== action.range.end - action.range.start + 1) {
 								await purgePartial(jobId);
 								return {
 									kind: 'safe-restart', reason: 'body-length-mismatch', purged: true,

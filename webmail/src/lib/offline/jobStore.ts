@@ -215,6 +215,9 @@ function mergeEnqueue(
 	record: OptionalJobRecord,
 ): EnqueueOutcome {
 	if (existing) {
+		if (existing.accountId !== record.accountId) {
+			return { kind: 'rejected-stale-generation', job: record };
+		}
 		if (record.triggerGeneration > existing.triggerGeneration) {
 			// A materially newer authenticated trigger re-opens admission —
 			// INCLUDING over a terminal job (E4-I Astra correction: the r1
@@ -292,8 +295,8 @@ export function createMemoryJobPersistence(): JobPersistence & { snapshotJobs():
 		// is cleared rather than mistaken for the fresh generation's own. A
 		// non-terminal (paused) result survives the coalesce — it is durable
 		// pause state, never a dropped column.
-		const superseded = results.get(record.jobId);
-		if (superseded && resultIsTerminal(superseded.resultState)) results.delete(record.jobId);
+		const superseded = results.get(outcome.job.jobId);
+		if (superseded && resultIsTerminal(superseded.resultState)) results.delete(outcome.job.jobId);
 	}
 	return outcome;
 },
@@ -624,13 +627,13 @@ export function createDurableJobPersistence(
 						result_json = CASE
 							WHEN result_state IN ('complete','failed','expired','cancelled') THEN NULL
 							ELSE result_json END
-						WHERE coalescing_key = ? AND trigger_generation < ?`,
-					params: [record.triggerGeneration, record.coalescingKey, record.triggerGeneration],
+						WHERE coalescing_key = ? AND account_id = ? AND trigger_generation < ?`,
+					params: [record.triggerGeneration, record.coalescingKey, record.accountId, record.triggerGeneration],
 				},
 			]);
 			const existing = await queryJobs(
-				`SELECT ${JOB_ROW_COLUMNS.join(', ')} FROM optional_jobs WHERE coalescing_key = ?`,
-				[record.coalescingKey],
+				`SELECT ${JOB_ROW_COLUMNS.join(', ')} FROM optional_jobs WHERE coalescing_key = ? AND account_id = ?`,
+				[record.coalescingKey, record.accountId],
 			);
 			if (merged === 0 || existing.length === 0) {
 				return { kind: 'rejected-stale-generation', job: existing.length ? rowToJob(existing[0]) : record };
@@ -1003,8 +1006,8 @@ export function createDurableTransferPersistence(db: OfflineDbBridge): Attachmen
 			const rows = await db.query<TransferRow>(
 				'mail',
 				`SELECT job_id, account_id, blob_sha256, etag, expected_size, expected_sha256, committed_bytes, state, deadline_utc, attempts
-				FROM attachment_transfers WHERE job_id = ?`,
-				[jobId],
+				FROM attachment_transfers WHERE job_id = ? AND checkpoint_version = ?`,
+				[jobId, ATTACHMENT_TRANSFER_CHECKPOINT_VERSION],
 			);
 			const row = rows[0];
 			if (!row) return null;

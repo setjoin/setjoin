@@ -127,21 +127,21 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 		ticket.check();
 		if (typeof db.transactionBatch !== 'function') unavailable();
 		try {
-			if (!(await db.isOpen('mail'))) unavailable();
+			if (await db.isOpen('mail') !== true) unavailable();
 		} catch {
 			unavailable();
 		}
 		ticket.check();
 	}
 
-	async function read(query: string, ticket?: Ticket) {
+	async function read(query: string, ticket?: Ticket, mode: 'scan' | 'claim' = 'scan') {
 		const start = ticket && session(ticket).revision;
 		if (ticket) await ready(ticket);
 		ticket?.check();
 		try {
 			const rows = await db.query<Columns>('mail', query, []);
 			ticket?.check();
-			if (!Array.isArray(rows) || (ticket && start !== session(ticket).revision)) unavailable();
+			if (!Array.isArray(rows) || (mode === 'scan' && ticket && start !== session(ticket).revision)) unavailable();
 			return rows;
 		} catch {
 			unavailable();
@@ -204,7 +204,9 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 			if (result !== 'committed') return result;
 			// A read-only scan never reconstructs this right after a crash.
 			try {
-				const rows = await read(sql.pendingSql, ticket);
+				// This row is busy and checked byte-for-byte below. An unrelated
+				// commit must not strand it in awaiting_receipt before dispatch.
+				const rows = await read(sql.pendingSql, ticket, 'claim');
 				ticket.check();
 				const matching = rows.filter((row) => row.id === source.id);
 				if (matching.length !== 1) return 'unknown';

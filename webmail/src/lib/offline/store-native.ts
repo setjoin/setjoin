@@ -571,18 +571,13 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
         `SELECT COUNT(*) AS n FROM messages WHERE received_at < ?`,
         [cutoffMs],
       );
-      await db.exec(
-        A,
-        `DELETE FROM message_tags WHERE message_id IN (SELECT id FROM messages WHERE received_at < ?)`,
-        [cutoffMs],
-      );
-      await db.exec(
-        A,
-        `DELETE FROM messages_fts WHERE id IN (SELECT id FROM messages WHERE received_at < ?)`,
-        [cutoffMs],
-      );
-      await db.exec(A, `DELETE FROM messages WHERE received_at < ?`, [
-        cutoffMs,
+      // Bodies have no cascading foreign key. Keep the parent rows available
+      // to all three child deletes until the same transaction removes them.
+      await executeBatch(db, A, [
+        { sql: "DELETE FROM message_tags WHERE message_id IN (SELECT id FROM messages WHERE received_at < ?)", params: [cutoffMs] },
+        { sql: "DELETE FROM messages_fts WHERE id IN (SELECT id FROM messages WHERE received_at < ?)", params: [cutoffMs] },
+        { sql: "DELETE FROM bodies WHERE id IN (SELECT id FROM messages WHERE received_at < ?)", params: [cutoffMs] },
+        { sql: "DELETE FROM messages WHERE received_at < ?", params: [cutoffMs] },
       ]);
       return before[0]?.n ?? 0;
     },
