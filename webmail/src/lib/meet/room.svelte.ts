@@ -893,4 +893,71 @@ export class MeetRoom {
 	}
 }
 
+export type PreJoinChoice = {
+	micOn: boolean;
+	camOn: boolean;
+	codec: MeetCodec;
+	blurEnabled: boolean;
+	audioDeviceId: string | null;
+	videoDeviceId: string | null;
+};
+
+export const DEFAULT_PREJOIN_CHOICE: PreJoinChoice = {
+	micOn: false, camOn: false, codec: 'vp8', blurEnabled: false, audioDeviceId: null, videoDeviceId: null,
+};
+
+// moveTo builds a new LiveKit Room and calls this.connect again. Set exact
+// capture defaults before MeetRoom can enable either track, even for a
+// participant who joins muted and enables capture later.
+export class PreJoinRoom extends MeetRoom {
+	#closed = false;
+	#choice: PreJoinChoice;
+	#current: () => boolean;
+
+	constructor(choice: PreJoinChoice, ccIdentity: string, current: () => boolean = () => true) {
+		super(choice.codec, ccIdentity);
+		this.#choice = choice;
+		this.#current = current;
+		this.localMuted = !choice.micOn;
+		this.localCameraOff = !choice.camOn;
+	}
+
+	override async connect(...args: Parameters<MeetRoom['connect']>): Promise<void> {
+		const { audioDeviceId, videoDeviceId } = this.#choice;
+		this.#ensureOpen();
+		for (const [kind, id] of [['audioinput', audioDeviceId], ['videoinput', videoDeviceId]] as const) {
+			if (!id) continue;
+			const selected = await this.room.switchActiveDevice(kind, id, true).catch(() => false);
+			if (!selected) throw new CaptureDeviceError();
+			this.#ensureOpen();
+		}
+		try {
+			await super.connect(args[0], args[1], {
+				...args[2],
+				// An enabled default device is required too. On a breakout the
+				// current controls can differ from the original preview choices.
+				requireMicrophone: !this.localMuted,
+				requireCamera: !this.localCameraOff,
+			});
+			this.#ensureOpen();
+		} finally {
+			// The transport can finish opening after the first disconnect.
+			if (this.#closed) super.disconnect();
+		}
+	}
+
+	#ensureOpen(): void {
+		// A cancelled connect must also stop moveTo from announcing success.
+		if (this.#closed || !this.#current()) throw new DOMException('Meeting closed', 'AbortError');
+	}
+
+	override disconnect(): void {
+		this.#closed = true;
+		// A pending MeetRoom.connect reads these flags after its handshake.
+		this.localMuted = true;
+		this.localCameraOff = true;
+		super.disconnect();
+	}
+}
+
 export { Track };

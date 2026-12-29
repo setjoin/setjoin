@@ -11,21 +11,13 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { Room, LocalVideoTrack } from 'livekit-client';
 	import { pickVideoCodec, type MeetCodec } from '$lib/meet/codecProbe';
+	import type { PreJoinChoice } from '$lib/meet/room.svelte';
 	import { isBlurAvailable, loadBlurPref, saveBlurPref, setBlur } from '$lib/meet/blur';
 	import { Button, Select, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 
-	interface JoinChoice {
-		micOn: boolean;
-		camOn: boolean;
-		codec: MeetCodec;
-		audioDeviceId: string | null;
-		videoDeviceId: string | null;
-		blurEnabled: boolean;
-	}
-
-	let { onJoin, joining = false }: { onJoin: (choice: JoinChoice) => void; joining?: boolean } = $props();
+	let { onJoin, joining = false }: { onJoin: (choice: PreJoinChoice) => void; joining?: boolean } = $props();
 
 	const PREFS_KEY = 'meet.devicePrefs';
 	interface StoredPrefs {
