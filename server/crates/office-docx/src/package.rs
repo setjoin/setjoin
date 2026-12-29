@@ -471,6 +471,12 @@ pub(crate) fn inspect(
         _ => None,
     };
     let (mut archive, names) = checked_archive(bytes, limits)?;
+    if archive
+        .has_overlapping_entries()
+        .map_err(|error| OpenError::InvalidZip(error.to_string()))?
+    {
+        return Err(OpenError::InvalidZip("overlapping entries".into()));
+    }
     let mut reasons = Vec::new();
     let mut stories = Vec::new();
     let mut part_names = BTreeSet::new();

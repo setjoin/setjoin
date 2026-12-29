@@ -16,6 +16,7 @@ use crate::{package, save, Limits, OpenError, ReadOnlyReason, SaveError};
 
 pub use image::{Anchor, Image, PositionBase, Wrap, WrapSide};
 pub use layout::{FlowLayout, FlowPage, Fragment, PlacedImage, TextBox};
+pub(crate) use parse::local_bindings;
 pub use rows::{CellFragment, RowFragment};
 
 pub const MAX_ROWS: usize = 16_384;

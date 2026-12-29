@@ -899,6 +899,33 @@ fn hidden_runs_do_not_shift_picture_offsets_or_source_text_indices() {
 }
 
 #[test]
+fn raw_copy_rejects_overlapping_media_entries() -> Result<(), FlowError> {
+    use setjoin_office_docx::OpenError;
+
+    let outer = "word/media/outer.png";
+    let inner = ("word/media/inner.png".to_owned(), vec![1, 2, 3]);
+    let name_len = inner.0.len();
+    let mut payload = support::raw_stored_zip(std::slice::from_ref(&inner));
+    payload.truncate(30 + name_len + inner.1.len());
+    let mut parts = support::base_parts();
+    parts.insert(0, (outer.into(), payload));
+    parts.push(("word/document.xml".into(), doc("<w:p/>").into_bytes()));
+    parts.push(inner);
+    let mut bytes = support::raw_stored_zip(&parts);
+    assert_eq!(FlowDocument::open(&bytes)?.save()?, bytes);
+
+    // Point the last central record at the identical local record inside
+    // the first payload. Both names, sizes and CRCs still match.
+    let offset = bytes.len() - 22 - name_len - 4;
+    bytes[offset..offset + 4].copy_from_slice(&(30 + outer.len() as u32).to_le_bytes());
+    assert!(matches!(
+        FlowDocument::open(&bytes),
+        Err(FlowError::Open(OpenError::InvalidZip(detail))) if detail == "overlapping entries"
+    ));
+    Ok(())
+}
+
+#[test]
 fn media_part_names_cannot_differ_only_by_ascii_case() {
     use setjoin_office_docx::OpenError;
 
