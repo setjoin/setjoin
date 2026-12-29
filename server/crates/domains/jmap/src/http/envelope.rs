@@ -153,6 +153,22 @@ pub(crate) fn i64_field(raw: &str) -> Result<Option<i64>, String> {
         .map_err(|_| "invalid integer argument".to_owned())
 }
 
+/// A supplied change limit must be positive and fit JMAP's UnsignedInt.
+pub(super) fn max_changes_field(raw: &str) -> Result<Option<usize>, String> {
+    let Some(limit) = i64_field(raw)? else {
+        return Ok(None);
+    };
+    if limit <= 0 {
+        return Err("maxChanges must be positive".into());
+    }
+    if limit > 9_007_199_254_740_991 {
+        return Err("maxChanges out of range".into());
+    }
+    usize::try_from(limit)
+        .map(Some)
+        .map_err(|_| "maxChanges out of range".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::struct_arguments;

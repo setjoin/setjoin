@@ -338,14 +338,11 @@ impl LdapClient {
 
     fn user_from_entry(&self, entry: &SearchEntry) -> Result<LdapUser, ClientError> {
         validate_text(entry, None)?;
-        for name in [
-            self.subject_attribute.as_str(),
-            "modifyTimestamp",
-            "nsAccountLock",
-            "pwdAccountLockedTime",
-            "userAccountControl",
-        ] {
+        for name in USER_ATTRS {
             validate_scalar(entry, name)?;
+        }
+        if !self.subject_attribute.is_empty() {
+            validate_scalar(entry, &self.subject_attribute)?;
         }
         let lock = text_value(entry, "nsAccountLock");
         let locked_at = text_value(entry, "pwdAccountLockedTime");
@@ -530,23 +527,26 @@ pub(crate) fn validate_text(entry: &SearchEntry, binary: Option<&str>) -> Result
     Ok(())
 }
 
-// LDAP values are unordered. A scalar cannot be selected by position or
-// by the iteration order of differently cased attribute descriptions.
+// LDAP values are unordered. Require one unoptioned description with one
+// value when present, so an optioned lock or anchor cannot appear absent.
 pub(crate) fn validate_scalar(entry: &SearchEntry, name: &str) -> Result<(), ClientError> {
     let text = entry.attrs.iter().map(|(key, values)| (key, values.len()));
     let binary = entry
         .bin_attrs
         .iter()
         .map(|(key, values)| (key, values.len()));
-    let mut counts = text
-        .chain(binary)
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-    if counts.next().is_some_and(|(_, count)| count != 1) || counts.next().is_some() {
-        return Err(ClientError::Search(format!(
+    let mut counts = text.chain(binary).filter(|(key, _)| {
+        key.split(';')
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case(name))
+    });
+    match (counts.next(), counts.next()) {
+        (None, None) => Ok(()),
+        (Some((key, 1)), None) if key.eq_ignore_ascii_case(name) => Ok(()),
+        _ => Err(ClientError::Search(format!(
             "ambiguous LDAP attribute {name}"
-        )));
+        ))),
     }
-    Ok(())
 }
 
 pub(crate) fn text_value<'a>(entry: &'a SearchEntry, name: &str) -> Option<&'a str> {
@@ -659,7 +659,12 @@ mod tests {
             ("nsAccountLock", vec![]),
             ("pwdAccountLockedTime", vec![]),
             ("userAccountControl", vec![]),
+            ("mail", vec!["a@example.org", "b@example.org"]),
+            ("manager", vec!["cn=Bob", "cn=Carol"]),
+            ("NSAccountLock;lang-en", vec!["TRUE"]),
+            ("userAccountControl;range=0-*", vec!["514"]),
             ("ENTRYuuid", vec!["b"]),
+            ("entryUUID;binary", vec!["b"]),
         ] {
             let values = values.into_iter().map(String::from).collect();
             entry.attrs.insert(key.into(), values);
@@ -667,7 +672,7 @@ mod tests {
                 client.user_from_entry(&entry),
                 Err(ClientError::Search(_))
             ));
-            if key == "ENTRYuuid" {
+            if key == "ENTRYuuid" || key == "entryUUID;binary" {
                 assert!(!discovery_facts(std::slice::from_ref(&entry), &candidates)[0].ready);
             }
             entry.attrs.remove(key);

@@ -650,6 +650,84 @@ async fn tls_rpt_worker_keeps_the_whole_batch_on_invalid_counts() {
 }
 
 #[tokio::test]
+async fn tls_rpt_worker_skips_only_invalid_details_and_keeps_session_totals() {
+    use serde_json::{json, Value};
+
+    setjoin_tls::install_default_provider();
+    let client = reqwest::Client::new();
+    let reason = "cert <bad> & \"worse\" \u{2028}";
+    let failure = TlsRptSessionRow {
+        mx_host: "mx.remote.test".into(),
+        mx_ip: String::new(),
+        result: "certificate-expired".into(),
+        failure_reason: reason.into(),
+        session_count: 2,
+    };
+    for include_valid in [true, false] {
+        let mut store = tls_rpt_store("partner.example");
+        let rows = store.rows.get_mut("partner.example").unwrap();
+        rows.extend([
+            TlsRptSessionRow {
+                mx_host: "mx..remote.test".into(),
+                ..failure.clone()
+            },
+            TlsRptSessionRow {
+                failure_reason: "invalid\r\nreason".into(),
+                ..failure.clone()
+            },
+            TlsRptSessionRow {
+                failure_reason: "a".repeat(2049),
+                ..failure.clone()
+            },
+            TlsRptSessionRow {
+                result: "unknown".into(),
+                ..failure.clone()
+            },
+            TlsRptSessionRow {
+                mx_ip: "invalid".into(),
+                ..failure.clone()
+            },
+        ]);
+        if include_valid {
+            rows.push(TlsRptSessionRow {
+                mx_host: "mxé.remote.test".into(),
+                ..failure.clone()
+            });
+        }
+        let runner = TlsRptRunner::with_client(store, "mx.self.test".into(), client.clone(), true);
+        runner.tick().await;
+        let queued = runner.store().enqueued.lock().unwrap();
+        assert_report(&queued, "tls-rpt@mx.self.test", "tlsrpt@partner.example");
+        assert_eq!(runner.store().deleted.lock().unwrap().len(), 1);
+        let mail = mailparse::parse_mail(queued[0].raw.as_bytes()).unwrap();
+        let compressed = mail.subparts[1].get_body_raw().unwrap();
+        let decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let report: Value = serde_json::from_reader(decoder).unwrap();
+        let policy = &report["policies"][0];
+        assert_eq!(
+            policy["summary"],
+            json!({
+                "total-successful-session-count": 3,
+                "total-failure-session-count": if include_valid { 12 } else { 10 },
+            })
+        );
+        let expected = if include_valid {
+            json!([{
+                "result-type": "certificate-expired",
+                "sending-mta-ip": "0.0.0.0",
+                "receiving-mx-hostname": "mxé.remote.test",
+                "receiving-ip": "",
+                "failed-session-count": 2,
+                "additional-information": reason,
+            }])
+        } else {
+            Value::Null
+        };
+        assert_eq!(policy.get("failure-details"), Some(&expected));
+    }
+}
+
+#[tokio::test]
 async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
     let store = tls_rpt_store("partner.example");
     setjoin_tls::install_default_provider();

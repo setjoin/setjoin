@@ -398,29 +398,16 @@ fn parse_date(text: &[u8]) -> Option<Instant> {
     let trim_sp =
         |s: &[u8]| -> usize { s.iter().take_while(|c| **c == b' ' || **c == b'\t').count() };
     p = &p[trim_sp(p)..];
-    let mut date = text.clone();
-    let zone_at = p.iter().position(|c| *c == b'+' || *c == b'-');
-    match zone_at {
-        Some(ind) if p.len() >= ind + 5 => {
-            if is_digit(p, ind + 5) {
-                return None;
-            }
-            date = p[..ind + 5].to_vec();
-            p = &p[ind + 5..];
+    let comment = p.iter().position(|c| *c == b'(').unwrap_or(p.len());
+    let mut date = trim_ws(&p[..comment]);
+    let zone_at = date.iter().position(|c| *c == b'+' || *c == b'-');
+    if let Some(ind) = zone_at.filter(|&i| date.len() >= i + 5) {
+        if is_digit(date, ind + 5) {
+            return None;
         }
-        _ => {
-            let mut ind = p.iter().position(|c| *c == b'T');
-            if ind == Some(0) {
-                ind = p[1..].iter().position(|c| *c == b'T').map(|i| i + 1);
-            }
-            if let Some(i) = ind {
-                if p.len() >= i + 5 {
-                    date = p[..i + 1].to_vec();
-                    p = &p[i + 1..];
-                }
-            }
-        }
+        date = &date[..ind + 5];
     }
+    p = &p[date.len()..];
     // Reject an unterminated comment, including nested comments.
     p = &p[trim_sp(p)..];
     while p.first() == Some(&b'(') {
@@ -441,7 +428,7 @@ fn parse_date(text: &[u8]) -> Option<Instant> {
         }
         p = &p[trim_sp(p)..];
     }
-    layouts().iter().find_map(|l| parse_with(l, &date))
+    layouts().iter().find_map(|l| parse_with(l, date))
 }
 fn replace_crlf(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());

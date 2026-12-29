@@ -573,6 +573,17 @@ async fn admin_reads_respect_domain_scope(a: &Client, b: &Client, domain: i64, o
     }
 }
 
+#[test]
+fn delegate_writes_lock_actor_then_primary_mailbox_for_update() {
+    use setjoin_drive::sql;
+    for contract in [sql::DELEGATE_GRANT, sql::DELEGATE_REVOKE] {
+        let (actor, mailbox) = contract.sql.split_once("FROM actor").unwrap();
+        assert!(actor.contains("FROM users WHERE id=$1 AND enabled FOR SHARE"));
+        assert!(mailbox.contains("FROM mailboxes"));
+        assert!(mailbox.contains("id=$2 AND user_id=actor.id AND is_primary FOR UPDATE"));
+    }
+}
+
 async fn lock_watch_requires_the_nodes_space(a: &Client, b: &Client, owner: i64) {
     let f = file_fixture(a, owner).await;
     let other = id(
@@ -586,6 +597,25 @@ async fn lock_watch_requires_the_nodes_space(a: &Client, b: &Client, owner: i64)
         a.query(setjoin_drive::sql::WATCH_PUT.sql, &[&owner, &f.node, &ops])
             .await,
     );
+    // The lock key is node_id alone. Each mode must leave exactly one row.
+    for mode in ["soft", "hard"] {
+        checked(
+            a.query_one(
+                "SELECT drive_file_lock($1,$2,$3,NULL)",
+                &[&owner, &f.node, &mode],
+            )
+            .await,
+        );
+        let lock = checked(
+            a.query_one(
+                "SELECT user_id,mode::text FROM drive_file_locks WHERE node_id=$1",
+                &[&f.node],
+            )
+            .await,
+        );
+        assert_eq!(lock.get::<_, i64>(0), owner);
+        assert_eq!(lock.get::<_, String>(1), mode);
+    }
     let lookup = setjoin_drive::sql::WATCH_MATCHING_USERS.sql;
     let wrong = checked(b.query(lookup, &[&f.node, &"lock", &other]).await);
     assert!(wrong.is_empty());

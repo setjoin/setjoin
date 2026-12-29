@@ -541,6 +541,29 @@ fn domain_must_include_each_protected_sender_hit_before_offering_a_safe_list() {
     );
 }
 
+fn capped_protected_hits(from: &str) -> RuleReplayResult {
+    let mut sender = result(true);
+    sender.match_count = 26;
+    sender.hurt_count = 25;
+    sender.sample_matches = (10..35)
+        .rev()
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            from_addr: from.into(),
+            ..sender.sample_matches[0].clone()
+        })
+        .collect();
+    sender.hurt_matches = (10..35)
+        .rev()
+        .map(|message_id| ProtectedRuleMatch {
+            message_id,
+            from_addr: from.into(),
+            ..sender.hurt_matches[0].clone()
+        })
+        .collect();
+    sender
+}
+
 #[test]
 fn domain_counts_must_cover_unsampled_sender_hits_by_protection_status() {
     let probes = worklist();
@@ -548,21 +571,7 @@ fn domain_counts_must_cover_unsampled_sender_hits_by_protection_status() {
     let mut list = result(false);
     list.sample_matches[0].from_addr = "editor@example.net".into();
     let first = report(&inputs[0], &list);
-    let mut sender = result(true);
-    sender.match_count = 26;
-    sender.hurt_count = 25;
-    sender.sample_matches = (10..35)
-        .map(|message_id| RuleReplayMatch {
-            message_id,
-            ..sender.sample_matches[0].clone()
-        })
-        .collect();
-    sender.hurt_matches = (10..35)
-        .map(|message_id| ProtectedRuleMatch {
-            message_id,
-            ..sender.hurt_matches[0].clone()
-        })
-        .collect();
+    let sender = capped_protected_hits(SENDER);
     let all_protected = RuleReplayResult {
         hurt_count: 26,
         ..sender.clone()
@@ -577,6 +586,55 @@ fn domain_counts_must_cover_unsampled_sender_hits_by_protection_status() {
     assert_eq!(check(&sender, &sender), Some(&inputs[0]));
     assert_eq!(check(&sender, &all_protected), None);
     assert_eq!(check(&all_protected, &sender), None);
+}
+
+#[test]
+fn capped_sender_and_domain_counts_must_leave_room_for_safe_list_hits() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut list = result(false);
+    let miss = no_hits();
+    // Message 9 is absent from both capped samples but matches the predicate.
+    for (index, from) in [(1, SENDER), (2, "other@example.org")] {
+        let mut later = capped_protected_hits(from);
+        list.sample_matches[0].from_addr = from.into();
+        for (matches, hurt, expected) in [
+            (26, 25, Some(&inputs[0])),
+            (26, 26, None),
+            (27, 26, Some(&inputs[0])),
+        ] {
+            later.match_count = matches;
+            later.hurt_count = hurt;
+            let mut reports = vec![report(&inputs[0], &list)];
+            if index == 2 {
+                reports.push(report(&inputs[1], &miss));
+            }
+            reports.push(report(&inputs[index], &later));
+            assert_eq!(probes.suggestion(&reports), expected);
+        }
+    }
+}
+
+#[test]
+fn domain_must_count_safe_sibling_and_unsampled_sender_separately() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut list = result(false);
+    list.sample_matches[0].from_addr = "other@example.org".into();
+    let sender = capped_protected_hits(SENDER);
+    let mut domain = sender.clone();
+    domain.match_count = 27;
+    let check = |domain: &RuleReplayResult| {
+        probes.suggestion(&[
+            report(&inputs[0], &list),
+            report(&inputs[1], &sender),
+            report(&inputs[2], domain),
+        ])
+    };
+    // Both the sibling and the 26th exact sender hit are unprotected.
+    assert_eq!(check(&domain), Some(&inputs[0]));
+    domain.hurt_count = 26;
+    assert_eq!(check(&domain), None);
 }
 
 #[test]

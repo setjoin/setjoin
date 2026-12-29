@@ -355,6 +355,24 @@ fn malformed_numeric_zones_do_not_create_transit_times() {
 }
 
 #[test]
+fn received_zone_ends_before_trailing_comments() {
+    let mut cases = Examples::new();
+    for (zone, stamp) in [
+        ("UTC (unfinished", None),
+        ("UTC (local) (unfinished", None),
+        ("UTC (clock +0100)", Some(UTC)),
+        ("GMT (UTC-0500)", Some(UTC)),
+        ("+00 (UTC)", Some(UTC)),
+    ] {
+        let date = format!("Mon, 02 Jan 2006 15:04:05 {zone}");
+        cases.check(
+            format!("Received: {RELAY} {date}\r\n\r\n"),
+            single(relay(0, &date, stamp, None)),
+        );
+    }
+}
+
+#[test]
 fn field_boundaries_unfolding_and_invalid_octets() {
     let mut cases = Examples::new();
     let empty = || trace(&[], None, None);

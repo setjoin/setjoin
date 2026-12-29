@@ -185,15 +185,16 @@ impl Labels {
                 || !label.chars().any(char::is_alphanumeric)
                 || label.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '<' | '>' | '\u{034f}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
-                            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                        || matches!(c, '<' | '>' | '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}' | '\u{feff}'
                             // Hangul fillers are alphabetic but render as blank space.
                             | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
                 })
             {
                 return Err(Rejection::InvalidLabel);
             }
-            let name = label.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            let name = label.split_whitespace().collect::<Vec<_>>().join(" ");
             if !seen.insert(name.to_lowercase()) {
                 return Err(Rejection::AmbiguousLabel);
             }
@@ -546,11 +547,20 @@ mod tests {
     #[test]
     fn status_labels_must_remain_distinct_after_accessible_name_whitespace_collapse() {
         let mut data = bundle();
-        data["en"]["unavailable"] = json!("Live  captions");
-        assert_eq!(
-            check_bundle(data.to_string().as_bytes()),
-            Err(Rejection::AmbiguousLabel)
-        );
+        for label in [
+            "Live  captions",
+            "Live\u{00a0}captions",
+            "Live \u{202f}\u{3000}captions",
+        ] {
+            data["en"]["unavailable"] = json!(label);
+            assert_eq!(
+                check_bundle(data.to_string().as_bytes()),
+                Err(Rejection::AmbiguousLabel),
+                "{label:?}"
+            );
+        }
+        data["en"]["unavailable"] = json!("Service\u{00a0}lost");
+        assert_eq!(check_bundle(data.to_string().as_bytes()), Ok(()));
     }
 
     #[test]
@@ -563,6 +573,7 @@ mod tests {
             "Join\nnow",
             "<b>Join</b>",
             "J\u{202e}oin",
+            "Jo\u{00ad}in",
             "Mu\u{034f}te",
             "\u{200b}",
             "\u{115f}",

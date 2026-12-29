@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::exchange_rule_migrator::{Clause, ExchangeRule, RuleKind};
+use crate::exchange_rule_migrator::{resolved_folder, single_line, Clause, ExchangeRule, RuleKind};
 use crate::transport_actions::{ActionError, HeaderAction, HeaderPolicy};
 use serde_json::Value;
 use RuleKind::{InboxRule, TransportRule};
@@ -96,7 +96,7 @@ pub struct Evaluation<'a> {
 }
 
 fn valid_text(s: &str, limit: usize) -> bool {
-    s.len() <= limit && !s.trim().is_empty() && !s.chars().any(char::is_control)
+    s.len() <= limit && !s.trim().is_empty() && single_line(s)
 }
 
 fn domain(s: &str) -> bool {
@@ -479,7 +479,7 @@ fn apply<'a>(
             }),
             (InboxRule, "MoveToFolder") => {
                 let folder = single(value)?;
-                if folder.contains(['/', '\\']) {
+                if !resolved_folder(folder) {
                     return Err(Error::InvalidRule);
                 }
                 result.effects.push(Effect::MoveToFolder(folder));
@@ -935,6 +935,42 @@ mod tests {
                 Some(Error::UnsupportedPredicate)
             );
         }
+    }
+
+    #[test]
+    fn multiline_exceptions_cannot_turn_delete_into_an_unconditional_action() {
+        let headers = [("Subject".into(), "urgent mail".into())];
+        for kind in [InboxRule, TransportRule] {
+            for term in ["urgent\u{2028}mail", "urgent\u{2029}mail"] {
+                let invalid = rule(
+                    kind,
+                    0,
+                    json!([{"Name":"ExceptIfSubjectContainsWords","Value":term}]),
+                    json!([{"Name":"DeleteMessage","Value":true}]),
+                );
+                assert_eq!(
+                    run(&[invalid], &message(&headers)).err(),
+                    Some(Error::InvalidRule)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_archive_destination_rejects_the_whole_plan() {
+        let invalid = rule(
+            InboxRule,
+            0,
+            json!([]),
+            json!([
+                {"Name":"MarkAsRead","Value":true},
+                {"Name":"MoveToFolder","Value":" Archive "}
+            ]),
+        );
+        assert_eq!(
+            run(&[invalid], &message(&[])).err(),
+            Some(Error::InvalidRule)
+        );
     }
 
     #[test]

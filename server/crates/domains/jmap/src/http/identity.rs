@@ -1,4 +1,4 @@
-use super::envelope::{i64_field, string_array_field, string_field, struct_arguments};
+use super::envelope::{max_changes_field, string_array_field, string_field, struct_arguments};
 use super::reply;
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -73,7 +73,7 @@ pub fn classify_call(method: &str, raw_args: &str, _client_id: &str) -> Option<R
             },
         };
         if let Some(raw) = fields.get("maxChanges") {
-            if let Err(msg) = i64_field(raw.get()) {
+            if let Err(msg) = max_changes_field(raw.get()) {
                 return invalid(msg);
             }
         }
@@ -256,6 +256,28 @@ mod tests {
         assert_eq!(result["newState"], "101");
         for field in ["created", "updated", "destroyed"] {
             assert_eq!(result[field], json!([]));
+        }
+    }
+
+    #[test]
+    fn identity_changes_validates_max_changes_even_for_an_empty_delta() {
+        let classify = |limit: Value| {
+            let args = json!({"sinceState":"100","maxChanges":limit});
+            classify_call("Identity/changes", &args.to_string(), "c")
+                .unwrap()
+                .args
+        };
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!(1_u64 << 53),
+        ] {
+            assert!(matches!(classify(bad), Args::Invalid(_)));
+        }
+        for limit in [Value::Null, json!(1)] {
+            assert!(matches!(classify(limit), Args::Changes { .. }));
         }
     }
 

@@ -11,6 +11,7 @@
 //!
 //! Deletes that domain's session rows only after a URI succeeds; keeps rows if all fail.
 //! Launches only when `feature.tls_rpt` is enabled (default ON).
+use crate::tlsrpt_report_parser::{valid_failure_type, MAX_TEXT_BYTES};
 use serde_json::{json, Value};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -28,6 +29,26 @@ pub struct TlsRptSessionRow {
     pub result: String,
     pub failure_reason: String,
     pub session_count: i32,
+}
+
+impl TlsRptSessionRow {
+    fn valid_failure_detail(&self) -> bool {
+        valid_failure_type(&self.result)
+            && (self.mx_ip.is_empty() || self.mx_ip.parse::<std::net::IpAddr>().is_ok())
+            && self.failure_reason.len() <= MAX_TEXT_BYTES
+            && !self.failure_reason.chars().any(char::is_control)
+            && valid_mx_host(&self.mx_host)
+    }
+}
+
+// Validate the IDNA form while preserving the original spelling in the JSON.
+fn valid_mx_host(host: &str) -> bool {
+    if host.is_ascii() {
+        return is_valid_domain(host);
+    }
+    host.len() <= MAX_TEXT_BYTES
+        && !host.contains('%')
+        && matches!(url::Host::parse(host), Ok(url::Host::Domain(name)) if is_valid_domain(&name))
 }
 
 pub trait TlsRptStore: Send + Sync {
@@ -282,6 +303,10 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
                 success += i64::from(s.session_count);
             } else {
                 failure += i64::from(s.session_count);
+                // Invalid detail metadata does not invalidate the session count.
+                if !s.valid_failure_detail() {
+                    continue;
+                }
                 failures.push(json!({
                     "result-type": s.result,
                     "sending-mta-ip": "0.0.0.0",

@@ -167,7 +167,12 @@ fn content_id(fields: &[u8]) -> Result<Option<&[u8]>, WordError> {
 // A second declaration must not change whether we descend into a container.
 fn entity_content_type(fields: &[u8]) -> Result<&[u8], WordError> {
     let mut types = field_values(fields, "Content-Type");
-    let content = types.next().unwrap_or_default();
+    // Only an absent declaration can inherit the entity's default type.
+    let content = match types.next() {
+        Some([]) => return Err(WordError::Invalid),
+        Some(value) => value,
+        None => &[],
+    };
     let mut encodings = field_values(fields, "Content-Transfer-Encoding");
     let encoding = encodings.next();
     if types.next().is_some() || encodings.next().is_some() {
@@ -416,6 +421,8 @@ fn body(msg: &[u8], wanted: &[u8]) -> Vec<u8> {
     let Ok(content) = entity_content_type(&fields) else {
         return Vec::new();
     };
+    // Legacy single-part imports retain text despite malformed unrelated
+    // headers or an unparseable media type. Only HTML needs a positive match.
     if !is_multipart(content) {
         if wanted == b"text/html"
             && !parse_media_type(content).is_ok_and(|(kind, _)| kind == wanted)

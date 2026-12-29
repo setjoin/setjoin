@@ -29,7 +29,7 @@ pub const MAX_POLICIES: usize = 64;
 /// Across the entire report, including policies for different domains.
 pub const MAX_FAILURE_DETAILS: usize = 1024;
 const MAX_POLICY_LINES: usize = 128;
-const MAX_TEXT_BYTES: usize = 2048;
+pub(crate) const MAX_TEXT_BYTES: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParseError {
@@ -348,25 +348,30 @@ impl Policy {
     }
 }
 
+pub(crate) fn valid_failure_type(result: &str) -> bool {
+    matches!(
+        result,
+        "starttls-not-supported"
+            | "certificate-host-mismatch"
+            | "certificate-expired"
+            | "certificate-not-trusted"
+            | "validation-failure"
+            | "tlsa-invalid"
+            | "dnssec-invalid"
+            | "dane-required"
+            | "sts-policy-fetch-error"
+            | "sts-policy-invalid"
+            | "sts-webpki-invalid"
+    )
+}
+
 impl Failure {
     fn valid(&self) -> bool {
-        matches!(
-            self.result_type.as_str(),
-            "starttls-not-supported"
-                | "certificate-host-mismatch"
-                | "certificate-expired"
-                | "certificate-not-trusted"
-                | "validation-failure"
-                | "tlsa-invalid"
-                | "dnssec-invalid"
-                | "dane-required"
-                | "sts-policy-fetch-error"
-                | "sts-policy-invalid"
-                | "sts-webpki-invalid"
-        ) && self
-            .sending_mta_ip
-            .as_ref()
-            .is_none_or(|ip| ip.parse::<IpAddr>().is_ok())
+        valid_failure_type(&self.result_type)
+            && self
+                .sending_mta_ip
+                .as_ref()
+                .is_none_or(|ip| ip.parse::<IpAddr>().is_ok())
             && self
                 .receiving_ip
                 .as_ref()

@@ -470,8 +470,30 @@ mod fuzz_regressions {
     }
 
     #[test]
+    fn single_part_import_preserves_legacy_text_without_inferring_html() {
+        for header in [
+            " Subject: orphan fold",
+            "Subject\u{212a}: first\r\n second",
+            ": missing field name",
+            "From: A\0B <a@example.test>",
+            "Subject: a\0b",
+            "Content-Type: text/plain; charset",
+            "Content-Type: =?UTF-8?Q?text=2Fhtml?=",
+        ] {
+            let wire = format!(
+                "{header}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nlegacy=20body"
+            );
+            let fields = crate::ImportFields::parse(wire.as_bytes());
+            assert_eq!(fields.body_text, b"legacy body", "{header:?}");
+            assert!(fields.body_html.is_empty(), "{header:?}");
+        }
+    }
+
+    #[test]
     fn ambiguous_mime_declarations_fail_at_root_and_in_nested_parts() {
         for declaration in [
+            "Content-Type:",
+            "Content-Type: \t",
             "Content-Type: text/plain\r\ncontent-type: multipart/mixed; boundary=c",
             "Content-Transfer-Encoding: 7bit\r\ncontent-transfer-encoding: base64",
             "Content-Transfer-Encoding:",

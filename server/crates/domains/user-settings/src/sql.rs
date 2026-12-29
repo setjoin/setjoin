@@ -437,6 +437,12 @@ pub const DEVICES_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+macro_rules! filtered_login_events {
+    () => {
+        " FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success'))"
+    };
+}
+
 pub const LOGIN_HISTORY: SqlContract = SqlContract {
     id: "user_settings.login_history",
     domain: "user-settings",
@@ -445,9 +451,15 @@ pub const LOGIN_HISTORY: SqlContract = SqlContract {
         rfc3339_fmt!(),
         "), COALESCE(host(source_ip), ''), COALESCE(location, ''), \
          COALESCE(device_name, ''), COALESCE(platform, ''), COALESCE(client, ''), COALESCE(protocol, ''), COALESCE(auth_method, ''), \
-         success, COALESCE(fail_reason, ''), (session_id IS NOT NULL AND session_id = $4), COUNT(*) OVER () \
-         FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success')) \
-         ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3"
+         success, COALESCE(fail_reason, ''), (session_id IS NOT NULL AND session_id = $4), counts.total \
+         FROM (SELECT COUNT(*) AS total",
+        filtered_login_events!(),
+        user_count_scope!(),
+        ") AS counts LEFT JOIN (SELECT id, occurred_at, source_ip, location, device_name, platform, \
+         client, protocol, auth_method, success, fail_reason, session_id",
+        filtered_login_events!(),
+        " ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3) AS page ON true \
+         ORDER BY page.occurred_at DESC, page.id DESC"
     ),
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[
@@ -711,13 +723,27 @@ mod tests {
     }
 
     #[test]
-    fn history_pages_break_timestamp_ties_and_keep_the_window_count() {
+    fn login_history_is_admitted_as_a_read() {
+        assert!(setjoin_pg::statement::admit_select(LOGIN_HISTORY.sql).is_ok());
+    }
+
+    #[test]
+    fn history_pages_keep_the_scoped_total_even_past_the_last_event() {
         assert!(matches!(
             LOGIN_HISTORY.rls_check,
             RlsCheck::PrepareExplainAndRlsDenyProbe
         ));
         let sql = LOGIN_HISTORY.sql;
-        assert!(sql.contains("COUNT(*) OVER () FROM login_events"));
-        assert!(sql.ends_with("ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3"));
+        let filter =
+            "FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success'))";
+        assert_eq!(sql.matches(filter).count(), 2);
+        assert!(sql.contains("FROM (SELECT COUNT(*) AS total FROM login_events"));
+        assert!(sql.contains(
+            "HAVING $1::bigint::text = current_setting('app.current_user_id', true)) AS counts LEFT JOIN"
+        ));
+        assert!(sql.ends_with(
+            "ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3) AS page ON true \
+             ORDER BY page.occurred_at DESC, page.id DESC"
+        ));
     }
 }

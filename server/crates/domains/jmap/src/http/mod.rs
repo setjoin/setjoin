@@ -936,7 +936,9 @@ impl JmapCommands {
                 let raw = crate::mailbox::read(tx, &read_cap, &read).await;
                 return match raw {
                     Ok(raw) => {
-                        if let Err(error) = other::check_change_limit(&raw, request.max_changes) {
+                        if let Err(error) =
+                            other::check_change_limit(request.method, &raw, request.max_changes)
+                        {
                             return ("error".into(), error);
                         }
                         match get::add_not_found(&raw, &bad) {

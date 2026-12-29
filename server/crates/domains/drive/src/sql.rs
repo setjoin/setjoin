@@ -245,10 +245,17 @@ pub const ACTOR_DOMAIN: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Both reducers need FOR UPDATE on the mailbox. Lock the actor first, then
+// take the full mailbox lock to avoid a deadlock between two lock upgrades.
 pub const DELEGATE_GRANT: SqlContract = SqlContract {
     id: "drive.delegate_grant",
     domain: "drive",
-    sql: "SELECT mailbox_delegate_grant($1,$2,$3,$4) WHERE EXISTS(SELECT 1 FROM mailboxes WHERE id=$2 AND user_id=$1)",
+    sql: r#"WITH actor AS MATERIALIZED (
+        SELECT id FROM users WHERE id=$1 AND enabled FOR SHARE
+    )
+    SELECT mailbox_delegate_grant($1,$2,$3,$4) FROM actor
+    WHERE EXISTS (SELECT 1 FROM mailboxes
+                  WHERE id=$2 AND user_id=actor.id AND is_primary FOR UPDATE)"#,
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::WorkerBypass,
@@ -259,7 +266,12 @@ pub const DELEGATE_GRANT: SqlContract = SqlContract {
 pub const DELEGATE_REVOKE: SqlContract = SqlContract {
     id: "drive.delegate_revoke",
     domain: "drive",
-    sql: "SELECT mailbox_delegate_revoke($1,$2,$3) WHERE EXISTS(SELECT 1 FROM mailboxes WHERE id=$2 AND user_id=$1)",
+    sql: r#"WITH actor AS MATERIALIZED (
+        SELECT id FROM users WHERE id=$1 AND enabled FOR SHARE
+    )
+    SELECT mailbox_delegate_revoke($1,$2,$3) FROM actor
+    WHERE EXISTS (SELECT 1 FROM mailboxes
+                  WHERE id=$2 AND user_id=actor.id AND is_primary FOR UPDATE)"#,
     params: &[Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::WorkerBypass,

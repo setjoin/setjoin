@@ -116,8 +116,8 @@ fn translate(source_index: usize, rule: &ExchangeRule, blocked_stop: bool) -> Ru
     };
     if let Err(reason) = input::validate_name(Some(&rule.name), personal) {
         report(Source::Rule, "Name", reason);
-    } else if rule.name.contains('\0') || rule.name.trim().is_empty() {
-        report(Source::Rule, "Name", "provide a nonblank name without NUL");
+    } else if !single_line(&rule.name) || rule.name.trim().is_empty() {
+        report(Source::Rule, "Name", "provide a nonblank single-line name");
     }
     if !(0..=100).contains(&rule.priority) {
         report(
@@ -258,6 +258,18 @@ fn validate_program(
     Ok(())
 }
 
+// HeaderPolicy rejects Unicode line and paragraph separators even though
+// char::is_control does not. An exception containing either could never fire.
+pub(super) fn single_line(text: &str) -> bool {
+    !text.chars().any(char::is_control) && !text.contains(['\u{2028}', '\u{2029}'])
+}
+
+pub(super) fn resolved_folder(folder: &str) -> bool {
+    // Only an exact Archive name denotes the special archive action.
+    let trimmed = folder.trim();
+    !folder.contains(['\\', '/']) && (trimmed == folder || !trimmed.eq_ignore_ascii_case("archive"))
+}
+
 fn strings(value: &Value) -> Result<Vec<&str>, &'static str> {
     let values = match value {
         Value::Array(items) if items.is_empty() => return Err("supply at least one value"),
@@ -336,9 +348,9 @@ fn predicate(clause: &Clause, kind: RuleKind) -> Result<Node, &'static str> {
             } else if name == "SenderDomainIs" && !valid_domain(value) {
                 return Err("provide an exact sender domain without wildcards");
             } else if (fields.contains(&"subject") || fields.contains(&"from_addr"))
-                && value.chars().any(char::is_control)
+                && !single_line(value)
             {
-                return Err("supply subject and sender search terms without control characters");
+                return Err("supply single-line subject and sender search terms");
             }
             // eval_condition implements contains with LIKE, including its escape character.
             let literal = if op == "contains" {
@@ -382,8 +394,8 @@ fn action(kind: &str, param: Option<(&str, &str)>) -> RuleAction {
 
 fn destinations(value: &Value) -> Result<Vec<&str>, &'static str> {
     let names = strings(value)?;
-    if names.iter().any(|name| name.chars().any(char::is_control)) {
-        return Err("supply folder and category names without control characters");
+    if names.iter().any(|name| !single_line(name)) {
+        return Err("supply single-line folder and category names");
     }
     Ok(names)
 }
@@ -414,10 +426,10 @@ fn append_action(
             let [folder] = values.as_slice() else {
                 return Err("resolve to one destination folder");
             };
-            if folder.contains(['\\', '/']) {
+            if !resolved_folder(folder) {
                 return Err("resolve the Exchange folder path to a Setjoin folder name");
             }
-            actions.push(if folder.trim().eq_ignore_ascii_case("archive") {
+            actions.push(if folder.eq_ignore_ascii_case("archive") {
                 action("archive", None)
             } else {
                 action("move_to", Some(("folder", folder)))
@@ -711,6 +723,24 @@ mod tests {
     }
 
     #[test]
+    fn multiline_names_and_subject_exceptions_withhold_stop_and_later_drafts() {
+        for separator in ['\r', '\n', '\u{2028}', '\u{2029}'] {
+            let text = format!("urgent{separator}mail");
+            let mut named = rule(InboxRule, 1);
+            named.name = text.clone();
+            let mut excepted = rule(InboxRule, 1);
+            excepted.predicates = vec![clause("ExceptIfSubjectContainsWords", json!(text))];
+            excepted.actions = vec![clause("DeleteMessage", json!(true))];
+            for (stop, source) in [(named, Source::Rule), (excepted, Source::Predicate(0))] {
+                let plan = translate_rules(&[stop, rule(InboxRule, 2)]);
+                assert!(plan.iter().all(|r| r.translated.is_none()));
+                assert_eq!(plan[0].remediation[0].source, source);
+                assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
+            }
+        }
+    }
+
+    #[test]
     fn malformed_header_search_terms_block_the_stop_and_later_drafts() {
         for name in [
             "ExceptIfSubjectContainsWords",
@@ -784,9 +814,11 @@ mod tests {
     #[test]
     fn control_characters_in_destinations_block_the_stop_and_later_drafts() {
         for (name, value) in [
+            ("MoveToFolder", json!("Archive\u{2028}")),
             ("MoveToFolder", json!("Archive\r\n")),
             ("MoveToFolder", json!("Sa\tles")),
             ("ApplyCategory", json!(["Blue", "Green\u{7f}"])),
+            ("ApplyCategory", json!(["Blue", "Green\u{2029}"])),
         ] {
             let mut stop = rule(InboxRule, 1);
             stop.actions = vec![clause(name, value)];
@@ -796,6 +828,24 @@ mod tests {
             assert_eq!(plan[0].remediation[0].name, name);
             assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
         }
+    }
+
+    #[test]
+    fn padded_folder_cannot_silently_become_the_archive_action() {
+        let mut stop = rule(InboxRule, 1);
+        stop.actions = vec![clause("MoveToFolder", json!(" Archive "))];
+        let plan = translate_rules(&[stop, rule(InboxRule, 2)]);
+        assert!(plan.iter().all(|r| r.translated.is_none()));
+        assert_eq!(plan[0].remediation[0].source, Source::Action(0));
+        assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
+
+        let mut exact = rule(InboxRule, 1);
+        exact.actions = vec![clause("MoveToFolder", json!("Archive"))];
+        let plan = translate_rules(&[exact]);
+        assert!(matches!(
+            &plan[0].translated,
+            Some(TranslatedRule::Personal(draft)) if draft.actions == [action("archive", None)]
+        ));
     }
 
     #[test]

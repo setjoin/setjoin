@@ -1,5 +1,5 @@
 //! Go `patch.go`: user PATCH operations applied to the current resource, and the
-//! group PATCH operation plan. Paths compare lower-cased, as Go's `ToLower`.
+//! group PATCH operation plan. Paths compare case-insensitively over ASCII.
 use super::wire::{self, Op, User};
 use std::collections::BTreeSet;
 
@@ -18,23 +18,9 @@ pub fn http(status: u16, detail: impl Into<String>, scim_type: &'static str) -> 
     }
 }
 
-/// Go's per-rune `unicode.ToLower` (U+0130 maps to plain `i`).
+/// Only ASCII case variants can match supported SCIM attribute paths.
 pub fn lower(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            if c == '\u{130}' {
-                vec!['i']
-            } else {
-                let mut it = c.to_lowercase();
-                let first = it.next().unwrap_or(c);
-                if it.next().is_some() {
-                    vec![c]
-                } else {
-                    vec![first]
-                }
-            }
-        })
-        .collect()
+    text.to_ascii_lowercase()
 }
 
 const DEPARTMENT: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:user:department";
@@ -260,6 +246,47 @@ fn group_member_ids(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pathless_replace_preserves_invalid_active_detail() {
+        let mut user = User {
+            active: Some(true),
+            ..Default::default()
+        };
+        for value in [json!(null), json!({"active": false})] {
+            let ops = wire::decode_patch(&json!({
+                "Operations": [{"op": "replace", "value": value}]
+            }))
+            .unwrap();
+            let err = apply_user(&mut user, &ops).unwrap_err();
+            assert_eq!((err.status, err.scim_type), (400, "invalidValue"));
+            assert_eq!(err.detail, "Invalid value for active");
+            assert_eq!(user.active, Some(true));
+        }
+    }
+
+    #[test]
+    fn non_ascii_paths_cannot_alias_supported_attributes() {
+        let mut user = User {
+            active: Some(true),
+            ..Default::default()
+        };
+        let mut op = Op {
+            op: "replace".into(),
+            path: "act\u{130}ve".into(),
+            value: Some(json!(false)),
+        };
+        let err = apply_user(&mut user, std::slice::from_ref(&op)).unwrap_err();
+        assert_eq!((err.status, err.scim_type), (400, "invalidPath"));
+        assert_eq!(user.active, Some(true));
+
+        op.path = "d\u{130}splayName".into();
+        op.value = Some(json!("Team"));
+        assert!(matches!(
+            group_step(&op),
+            Err(e) if e.status == 400 && e.scim_type == "invalidPath"
+        ));
+    }
 
     #[test]
     fn invalid_department_suffix_rolls_back_earlier_operations() {

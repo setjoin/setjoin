@@ -617,6 +617,18 @@ mod family_tests {
     use super::*;
 
     #[test]
+    fn empty_batch_omits_method_responses_and_preserves_request_id() {
+        assert_eq!(
+            response("s", &[], None),
+            r#"{"@type":"Response","sessionState":"s"}"#
+        );
+        assert_eq!(
+            response("s", &[], Some("r1")),
+            r#"{"@type":"Response","sessionState":"s","requestId":"r1"}"#
+        );
+    }
+
+    #[test]
     fn mail_gate_covers_the_method_catalog_on_both_transports() {
         let catalog = include_str!("../../../../../bins/setjoind/data/jmap_methods.tsv");
         for row in catalog.lines() {

@@ -370,9 +370,7 @@ impl Probes {
         }
         // The reducer selects the recent population before testing any predicate.
         let total_scanned = reports.first()?.result.total_scanned;
-        let mut population = BTreeMap::new();
-        let mut protected = BTreeMap::new();
-        let mut min_protected = 0;
+        let mut population = ReplayPopulation::default();
         let mut suggestion = None;
         for (input, report) in self.inputs.iter().zip(reports) {
             if report.mailbox != self.mailbox
@@ -384,14 +382,6 @@ impl Probes {
             {
                 return None;
             }
-            // Even unsampled protected and unprotected hits must fit in the
-            // same population. Hits of the same kind can overlap across probes.
-            for hit in &report.result.hurt_matches {
-                protected.insert((hit.message_id, &hit.received_at), hit);
-            }
-            min_protected = min_protected
-                .max(report.result.hurt_count)
-                .max(i32::try_from(protected.len()).ok()?);
             if suggestion.is_none()
                 && report.result.hurt_count == 0
                 && report.result.match_count > 0
@@ -401,31 +391,30 @@ impl Probes {
                 suggestion = Some(input);
             }
         }
+        let protected = i32::try_from(population.protected.len()).ok()?;
+        let unprotected = i32::try_from(population.confirmed_unprotected.len()).ok()?;
+        let mut min_protected = protected;
+        let mut min_unprotected = unprotected;
         // Every observed sender is known across probes. Beyond the sample cap,
         // unseen hits for the exact address must also fit in its domain.
         let unobserved = usize::try_from(total_scanned)
             .ok()?
-            .checked_sub(population.len())?;
+            .checked_sub(population.headers.len())?;
         let mut unseen_address = 0;
-        let mut address_protected = 0;
-        let mut address_unprotected = 0;
+        let mut address_hurt = 0;
+        let mut address_safe = 0;
         for report in reports {
             let (field, value) = predicate(report.input)?;
             let hurt = report.result.hurt_count;
-            let unprotected = report.result.match_count - hurt;
-            if min_protected + unprotected > total_scanned
-                || hurt < address_protected
-                || unprotected < address_unprotected
-            {
-                return None;
-            }
-            // Protection belongs to the message in this snapshot. A sender
-            // predicate also covers matching collisions beyond its sample cap.
-            let known_protected = protected
-                .values()
-                .filter(|hit| match field {
+            let safe = report.result.match_count - hurt;
+            // Sender predicates cover every observed matching address, even
+            // beyond the sample cap. List membership is only known for hits.
+            let mut known = 0;
+            let mut known_protected = 0;
+            let mut known_unprotected = 0;
+            for (&key, (from, _)) in &population.headers {
+                let matches = match field {
                     "list_id" => {
-                        let key = (hit.message_id, &hit.received_at);
                         report
                             .result
                             .sample_matches
@@ -437,26 +426,30 @@ impl Probes {
                                 .iter()
                                 .any(|row| (row.message_id, &row.received_at) == key)
                     }
-                    "from_addr" => hit.from_addr == value,
-                    "sender_domain" => sender_domain(&hit.from_addr) == Some(value),
-                    _ => true,
-                })
-                .count();
-            if known_protected > usize::try_from(hurt).ok()? {
+                    "from_addr" => from.as_str() == value,
+                    "sender_domain" => sender_domain(from) == Some(value),
+                    _ => return None,
+                };
+                if matches {
+                    known += 1;
+                    known_protected += i32::from(population.protected.contains(&key));
+                    known_unprotected += i32::from(population.confirmed_unprotected.contains(&key));
+                }
+            }
+            // Subtract confirmed hits once. The domain must still cover the
+            // exact sender's remainder in addition to confirmed sibling hits.
+            let remaining_hurt = hurt - known_protected;
+            let remaining_safe = safe - known_unprotected;
+            if remaining_hurt < address_hurt || remaining_safe < address_safe {
                 return None;
             }
-            let known = match field {
-                "list_id" => continue,
-                "from_addr" => population
-                    .values()
-                    .filter(|(from, _)| from.as_str() == value)
-                    .count(),
-                "sender_domain" => population
-                    .values()
-                    .filter(|(from, _)| sender_domain(from) == Some(value))
-                    .count(),
-                _ => return None,
-            };
+            if field == "list_id" {
+                min_protected = min_protected.max(hurt);
+                min_unprotected = min_unprotected.max(safe);
+                continue;
+            }
+            min_protected = min_protected.max(protected + remaining_hurt);
+            min_unprotected = min_unprotected.max(unprotected + remaining_safe);
             let unseen = usize::try_from(report.result.match_count)
                 .ok()?
                 .checked_sub(known)?;
@@ -465,22 +458,32 @@ impl Probes {
             }
             if field == "from_addr" {
                 unseen_address = unseen;
-                address_protected = hurt;
-                address_unprotected = unprotected;
+                address_hurt = remaining_hurt;
+                address_safe = remaining_safe;
             }
+        }
+        if min_protected + min_unprotected > total_scanned {
+            return None;
         }
         suggestion
     }
 }
 
-type ReplayHeaders<'a> = BTreeMap<(i64, &'a String), (&'a String, &'a String)>;
+type ReplayKey<'a> = (i64, &'a String);
+
+#[derive(Default)]
+struct ReplayPopulation<'a> {
+    headers: BTreeMap<ReplayKey<'a>, (&'a String, &'a String)>,
+    protected: BTreeSet<ReplayKey<'a>>,
+    confirmed_unprotected: BTreeSet<ReplayKey<'a>>,
+}
 
 // Mirror public.rule_personal_replay's count relationships and sample caps.
 fn complete<'a>(
     input: &RuleReplayInput,
     result: &'a RuleReplayResult,
     as_of: SystemTime,
-    population: &mut ReplayHeaders<'a>,
+    population: &mut ReplayPopulation<'a>,
 ) -> bool {
     use setjoin_edge_contract::generated::{RuleConditionNode, RuleConditionOperator};
 
@@ -570,15 +573,27 @@ fn complete<'a>(
     if !usize::try_from(result.match_count).is_ok_and(|count| samples.len() <= count) {
         return false;
     }
+    // Absence from a truncated HURT sample proves nothing about protection.
+    let all_collisions = usize::try_from(result.hurt_count).ok() == Some(collisions.len());
     for (key, header) in samples {
         if population
+            .headers
             .insert(key, header)
             .is_some_and(|prior| prior != header)
         {
             return false;
         }
+        if collisions.contains(&key) {
+            population.protected.insert(key);
+        } else if all_collisions {
+            population.confirmed_unprotected.insert(key);
+        }
     }
-    usize::try_from(result.total_scanned).is_ok_and(|count| population.len() <= count)
+    population
+        .protected
+        .is_disjoint(&population.confirmed_unprotected)
+        && usize::try_from(result.total_scanned)
+            .is_ok_and(|count| population.headers.len() <= count)
 }
 
 /// Include all recent deliveries, even ordinary mail from a bulk sender.
