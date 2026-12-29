@@ -676,9 +676,14 @@ impl Engine {
             }
         }
     }
-    async fn retention(&self) -> Result<(), String> {
+    async fn retention_depths(&self) -> Result<[usize; 3], String> {
         let mut scheme = "7d4w12m".to_owned();
-        if let Ok(mut tx) = self.pool.begin_repeatable_read_only().await {
+        {
+            let mut tx = self
+                .pool
+                .begin_repeatable_read_only()
+                .await
+                .map_err(|e| e.message)?;
             match tx
                 .query(
                     "SELECT value::text FROM system_config WHERE key='backup.retention_policy'",
@@ -698,8 +703,9 @@ impl Engine {
                         }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     let _ = tx.rollback().await;
+                    return Err(e.message);
                 }
             }
         }
@@ -723,6 +729,10 @@ impl Engine {
                 }
             }
         }
+        Ok(depths)
+    }
+    async fn retention(&self) -> Result<(), String> {
+        let depths = self.retention_depths().await?;
         let rows = {
             let mut tx = self
                 .pool
@@ -746,28 +756,11 @@ impl Engine {
                 }
             }
         };
-        let mut seen: [BTreeSet<String>; 3] = Default::default();
+        let mut seen = Default::default();
         for row in rows {
             let id: i64 = row.get(0);
             let stamp: String = row.get(1);
-            let time = match jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", &stamp) {
-                Ok(t) if t.strftime("%Y%m%dT%H%M%SZ").to_string() == stamp => t,
-                _ => continue,
-            };
-            let week = time.date().iso_week_date();
-            let keys = [
-                time.strftime("%Y-%m-%d").to_string(),
-                format!("{}-W{}", week.year(), week.week()),
-                time.strftime("%Y-%m").to_string(),
-            ];
-            let mut keep = false;
-            for n in 0..3 {
-                if depths[n] > 0 && !seen[n].contains(&keys[n]) && seen[n].len() < depths[n] {
-                    seen[n].insert(keys[n].clone());
-                    keep = true;
-                }
-            }
-            if keep {
+            if retain_manifest_stamp(&mut seen, depths, &stamp) {
                 continue;
             }
             let mut removed = true;
@@ -807,6 +800,34 @@ impl Engine {
         Ok(())
     }
 }
+fn retain_manifest_stamp(
+    seen: &mut [BTreeMap<String, String>; 3],
+    depths: [usize; 3],
+    stamp: &str,
+) -> bool {
+    let time = match jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", stamp) {
+        Ok(t) if t.strftime("%Y%m%dT%H%M%SZ").to_string() == stamp => t,
+        _ => return true,
+    };
+    let week = time.date().iso_week_date();
+    let keys = [
+        time.strftime("%Y-%m-%d").to_string(),
+        format!("{}-W{}", week.year(), week.week()),
+        time.strftime("%Y-%m").to_string(),
+    ];
+    let mut keep = false;
+    for (n, key) in keys.into_iter().enumerate() {
+        // Runs completed in the same second share all three object keys.
+        if let Some(retained) = seen[n].get(&key) {
+            keep |= retained == stamp;
+        } else if seen[n].len() < depths[n] {
+            seen[n].insert(key, stamp.to_owned());
+            keep = true;
+        }
+    }
+    keep
+}
+
 async fn verify(store: &Store, blob: &Blob) -> Result<(), String> {
     let key = format!("blobs/{}", blob.hash);
     let size = store
@@ -885,6 +906,18 @@ async fn replicate(
 mod tests {
     use super::{resolve_incremental_bare_key, resolve_primary_source_key};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn retention_protects_every_row_sharing_a_kept_stamp() {
+        for depths in [[1, 0, 0], [0, 1, 0], [0, 0, 1], [7, 4, 12]] {
+            let mut seen = Default::default();
+            let mut keep = |stamp: &str| super::retain_manifest_stamp(&mut seen, depths, stamp);
+            assert!(keep("20260102T120000Z"));
+            assert!(!keep("20260102T115959Z"));
+            assert!(keep("20260102T120000Z"));
+            assert!(!keep("20260102T115959Z"));
+        }
+    }
 
     #[tokio::test]
     async fn replica_publishes_only_after_matching_blobs_and_metadata() -> Result<(), String> {
@@ -1016,6 +1049,7 @@ mod tests {
             signer,
             replica: None,
         };
+        assert!(engine.retention_depths().await.is_err());
         assert!(engine.retention().await.is_err());
         assert!(engine.fail(1, vec!["err".into()], 0, 0, 0).await.is_err());
         let mut replicas = tokio::task::JoinSet::new();

@@ -2812,8 +2812,8 @@ async fn agent_access_policy_gate_surface_matrix() {
 
     let grant_id: String = owner
         .query_one(
-            "INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at) \
-             VALUES ($1, 'Alice Agent', $2, 'sja_live', ARRAY['mail:read','drive:read']::text[], now() + interval '30 days') \
+            "INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at, allow_delegated_mailboxes) \
+             VALUES ($1, 'Alice Agent', $2, 'sja_live', ARRAY['mail:read','drive:read']::text[], now() + interval '30 days', FALSE) \
              RETURNING id::text",
             &[&alice.user, &tok_hash],
         )
@@ -2902,6 +2902,90 @@ async fn agent_access_policy_gate_surface_matrix() {
     assert_eq!(agent.user().get(), alice.user);
     assert!(agent.has_scope("mail:read"));
     assert!(agent.has_scope("drive:read"));
+    let user = adm.mint_user(&factory).await.unwrap();
+    assert_eq!(user.agent_grant_id(), Some(grant_id.as_str()));
+    assert!(matches!(
+        adm.to_authorized(factory.app_pool(), false).await,
+        Err(GateDenial::InvalidCredential)
+    ));
+    assert!(adm
+        .to_push_identity()
+        .command_authorization(factory.app_pool())
+        .await
+        .is_none());
+
+    owner
+        .execute(
+            "INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES($1, 'calendar', FALSE) \
+             ON CONFLICT(user_id, app) DO UPDATE SET enabled = FALSE",
+            &[&alice.user],
+        )
+        .await
+        .unwrap();
+    let mut denied = req_for(ProtocolSurface::Agent, &raw_tok, None);
+    denied.required_app = Some("calendar");
+    let (reason, audit_user) = gate
+        .admit_with_denied_user(&denied, None)
+        .await
+        .unwrap_err();
+    assert_eq!(reason, GateDenial::EntitlementDenied("calendar".into()));
+    assert_eq!(
+        audit_user.unwrap().agent_grant_id(),
+        Some(grant_id.as_str())
+    );
+    owner
+        .execute(
+            "DELETE FROM user_app_entitlements WHERE user_id = $1 AND app = 'calendar'",
+            &[&alice.user],
+        )
+        .await
+        .unwrap();
+
+    let own = adm.mint_primary_mailbox(&factory).await.unwrap();
+    assert!(own.authority().is_owner());
+    assert_eq!(own.agent_grant_id(), Some(grant_id.as_str()));
+    let bob = fixture::account(&owner, "ag719-bob").await.unwrap();
+    let target = MailboxId::new(bob.mailbox).unwrap();
+    owner
+        .execute(
+            "INSERT INTO mailbox_delegates(mailbox_id, user_id, permission, granted_by) \
+             VALUES ($1, $2, 'read', $3)",
+            &[&bob.mailbox, &alice.user, &bob.user],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        adm.mint_mailbox(&factory, target).await,
+        Err(PrincipalError::Forbidden(_))
+    ));
+    owner
+        .execute(
+            "UPDATE agent_grants SET allow_delegated_mailboxes = TRUE \
+             WHERE id = $1::text::uuid AND user_id = $2",
+            &[&grant_id, &alice.user],
+        )
+        .await
+        .unwrap();
+    let opted_in = gate
+        .admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+        .await
+        .unwrap();
+    let delegated = opted_in.mint_mailbox(&factory, target).await.unwrap();
+    assert_eq!(delegated.agent_grant_id(), Some(grant_id.as_str()));
+    assert!(delegated.require_read().is_ok());
+    assert!(delegated.require_mutate().is_err());
+    owner
+        .execute(
+            "DELETE FROM mailbox_delegates WHERE mailbox_id = $1 AND user_id = $2",
+            &[&bob.mailbox, &alice.user],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        opted_in.mint_mailbox(&factory, target).await,
+        Err(PrincipalError::Forbidden(_))
+    ));
+    fixture::remove(&owner, &bob).await.unwrap();
 
     // 3. sja_... rejected on all non-Agent surfaces even when feature.agent_access is ON.
     for surface in ProtocolSurface::ALL {

@@ -222,6 +222,31 @@ fn refuses_role_and_session_control_everywhere() -> Result<(), GuardError> {
 }
 
 #[test]
+fn refuses_session_advisory_lock_changes_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT pg_catalog.PG_ADVISORY_LOCK($1)",
+            "SELECT pg_advisory_lock_shared($1, $2)",
+            "SELECT pg_try_advisory_lock($1)",
+            "SELECT pg_try_advisory_lock_shared($1, $2)",
+            "SELECT pg_advisory_unlock($1)",
+            "SELECT pg_advisory_unlock_shared($1, $2)",
+            "SELECT pg_advisory_unlock_all()",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT pg_try_advisory_xact_lock($1)")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_channel_truncation_for_quoted_and_unquoted_names() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     let direct = session(Direct);

@@ -15,6 +15,7 @@ pub(super) struct Case<'a> {
     pub preset: Preset,
     pub source: &'a str,
     pub index: usize,
+    pub previous: Option<&'a Reply>,
 }
 
 impl Case<'_> {
@@ -205,6 +206,11 @@ impl Case<'_> {
     }
 
     fn rotate(&self, sign: &SignIn<'_>, x: &mut Observed, raw: &str) -> Result<Expected, Err> {
+        let login: Value = serde_json::from_str(&self.previous.ok_or("no prior login")?.body)?;
+        let token = login["refresh_token"].as_str().ok_or("no parent token")?;
+        let original = common::fixture_keyset()
+            .validate(token, "mailserver", unix_now() as f64)
+            .ok_or("invalid parent token")?;
         let issue: Value = serde_json::from_str(raw)?;
         let rows = x.wanted["oauth"].as_array_mut().unwrap();
         let parent = rows.last_mut().ok_or("no refresh anchor")?;
@@ -217,9 +223,11 @@ impl Case<'_> {
         let refresh = issue["refresh_token"].as_str().ok_or("no refresh token")?;
         let (a, mut wanted) = sign.claims(access, "access", 3600)?;
         wanted["fam"] = family.clone();
+        wanted["auth_time"] = original["iat"].clone();
         check::same("refreshed access claims", &wanted, &a)?;
         let (r, mut wanted) = sign.claims(refresh, "refresh", 2_592_000)?;
         wanted["fam"] = family.clone();
+        wanted["auth_time"] = original["iat"].clone();
         check::same("refreshed refresh claims", &wanted, &r)?;
         if a["iat"] != r["iat"] || a["jti"] == r["jti"] {
             return Err("invalid rotated pair".into());

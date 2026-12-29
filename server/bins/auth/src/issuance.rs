@@ -536,11 +536,9 @@ impl AuthServer {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64());
-                let presented = req
-                    .headers()
-                    .get("dpop")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
+                let Some(presented) = dpop::single_header(&req, "dpop") else {
+                    return Self::unauthorized_bearer();
+                };
                 if !setjoin_authz::dpop::verify(
                     presented,
                     req.method().as_str(),

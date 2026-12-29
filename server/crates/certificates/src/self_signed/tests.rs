@@ -268,6 +268,20 @@ fn dns_wildcards_require_at_least_two_suffix_labels() {
 }
 
 #[test]
+fn dns_sans_reject_hexadecimal_ipv4_aliases() {
+    assert!(valid_dns("0xc0.example.test"));
+    for alias in ["0xC0000201", "0Xc0.0.2.1", "192.0.2.0x1", "*.0xc0.0.2.1"] {
+        let mut params = leaf();
+        let names = [alias];
+        params.dns_names = &names;
+        assert_eq!(
+            generate(&params).unwrap_err(),
+            GenerationError::InvalidDnsName
+        );
+    }
+}
+
+#[test]
 fn rejects_malformed_sans_even_with_valid_identity() {
     for name in [
         "",

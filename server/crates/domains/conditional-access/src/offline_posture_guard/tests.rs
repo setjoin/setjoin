@@ -450,6 +450,46 @@ fn compromise_revokes_the_session_even_after_a_new_clean_attestation() {
 }
 
 #[test]
+fn unavailable_authority_retains_tighter_grace_without_renewing_it() {
+    let mut g = guard();
+    assert_eq!(check(100).run(&mut g, Online), Ok(()));
+    let mut c = check(101);
+    c.policy.offline_grace_secs = 3;
+    assert_eq!(
+        g.evaluate(c.actor, None, Some(c.policy), Some(c.proof), Online, 101),
+        Err(Unavailable)
+    );
+    assert_eq!(check(102).run(&mut g, Offline), Ok(()));
+    assert_eq!(check(103).run(&mut g, Offline), Err(OfflineExpired));
+}
+
+#[test]
+fn unavailable_authority_cannot_mask_current_posture_failures() {
+    for live in [None, Some(check(100).live)] {
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(101);
+        c.proof.compromised = true;
+        assert_eq!(
+            g.evaluate(c.actor, live, Some(c.policy), Some(c.proof), Offline, 101),
+            Err(Revoked)
+        );
+        assert_eq!(check(102).run(&mut g, Online), Err(Revoked));
+
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(101);
+        c.proof.encrypted = false;
+        assert_eq!(
+            g.evaluate(c.actor, live, Some(c.policy), Some(c.proof), Online, 101),
+            Err(Noncompliant)
+        );
+        assert_eq!(check(102).run(&mut g, Offline), Err(OfflineExpired));
+        assert_eq!(check(102).run(&mut g, Online), Ok(()));
+    }
+}
+
+#[test]
 fn failed_posture_ends_grace_and_requires_newer_evidence_and_online_recovery() {
     let proof = check(102).proof;
     for bad in [

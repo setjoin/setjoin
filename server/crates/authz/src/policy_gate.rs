@@ -715,7 +715,7 @@ impl GateAdmission {
 
     /// Mint a sealed mailbox-less [`UserPrincipal`].
     pub async fn mint_user(&self, factory: &TxFactory) -> Result<UserPrincipal, PrincipalError> {
-        factory
+        let user = factory
             .mint_user_principal(
                 self.actor,
                 self.is_guest,
@@ -724,7 +724,8 @@ impl GateAdmission {
                 self.entitlements.clone(),
                 self.audit_meta.clone(),
             )
-            .await
+            .await?;
+        Ok(user.with_agent_grant_id(self.agent_grant_id().map(str::to_owned)))
     }
 
     /// Mint a sealed [`UserPrincipal`] with agent-grant attribution for HTTP
@@ -819,7 +820,7 @@ impl GateAdmission {
         } else {
             None
         };
-        factory
+        let principal = factory
             .mint_mailbox_principal(
                 self.actor,
                 target_mailbox,
@@ -829,7 +830,16 @@ impl GateAdmission {
                 self.audit_meta.clone(),
                 agent_grant_id,
             )
-            .await
+            .await?;
+        if self.surface == ProtocolSurface::Agent
+            && !self.agent_allow_delegated_mailboxes()
+            && !principal.authority().is_owner()
+        {
+            return Err(PrincipalError::Forbidden(
+                "agent grant excludes delegated mailboxes",
+            ));
+        }
+        Ok(principal)
     }
 
     /// Mint a sealed [`MailboxPrincipal`] for the caller's own primary mailbox.
@@ -870,6 +880,9 @@ impl GateAdmission {
         pool: &AppPool,
         resolve_roles: bool,
     ) -> Result<crate::Authorized, GateDenial> {
+        if self.surface == ProtocolSurface::Agent {
+            return Err(GateDenial::InvalidCredential);
+        }
         let state = if self.is_guest {
             crate::gates::SessionState::default()
         } else {
@@ -924,6 +937,7 @@ impl GateAdmission {
             &self.token_id,
             &self.token_family,
             self.impersonator.map(ActorId::get),
+            self.surface == ProtocolSurface::Agent,
         )
     }
 }
@@ -1505,6 +1519,11 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                             )
                             .await
                             .ok()
+                            .map(|user| {
+                                user.with_agent_grant_id(
+                                    verified.agent.as_ref().map(|a| a.grant_id.clone()),
+                                )
+                            })
                     }
                     _ => None,
                 };

@@ -18,6 +18,7 @@ pub struct Writer {
     head: bool,
     overflow: bool,
     ready: Option<oneshot::Sender<Ready>>,
+    finished: oneshot::Sender<()>,
     tx: mpsc::Sender<Result<Bytes, String>>,
 }
 impl Writer {
@@ -54,6 +55,7 @@ impl Writer {
         }
     }
     pub fn finish(mut self) {
+        let _ = self.finished.send(());
         if let Some(ready) = self.ready.take() {
             let _ = ready.send(if self.head && self.overflow {
                 Ready::Stream
@@ -63,7 +65,10 @@ impl Writer {
         }
     }
 }
-pub struct Stream(mpsc::Receiver<Result<Bytes, String>>);
+pub struct Stream {
+    chunks: mpsc::Receiver<Result<Bytes, String>>,
+    finished: Option<oneshot::Receiver<()>>,
+}
 impl hyper::body::Body for Stream {
     type Data = Bytes;
     type Error = BoxError;
@@ -71,12 +76,24 @@ impl hyper::body::Body for Stream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
-        self.0.poll_recv(cx).map(|item| {
-            item.map(|res| match res {
-                Ok(bytes) => Ok(hyper::body::Frame::data(bytes)),
-                Err(err) => Err(err.into()),
-            })
-        })
+        match std::task::ready!(self.chunks.poll_recv(cx)) {
+            Some(Ok(bytes)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes)))),
+            Some(Err(err)) => {
+                self.finished = None;
+                Poll::Ready(Some(Err(err.into())))
+            }
+            None => {
+                // A dropped writer closes the channel even for a partial download.
+                if self
+                    .finished
+                    .take()
+                    .is_some_and(|mut rx| rx.try_recv().is_err())
+                {
+                    return Poll::Ready(Some(Err("incomplete artifact".into())));
+                }
+                Poll::Ready(None)
+            }
+        }
     }
 }
 /// Shared Go 2 KiB framing for bounded artifact producers. Cancellation drops
@@ -90,6 +107,7 @@ where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let (ready, rx) = oneshot::channel();
+    let (finished, completion) = oneshot::channel();
     let (tx, chunks) = mpsc::channel(2);
     let closed = tx.clone();
     let writer = Writer {
@@ -97,12 +115,17 @@ where
         head,
         overflow: false,
         ready: Some(ready),
+        finished,
         tx,
     };
     tokio::spawn(async move {
         tokio::select! {_=closed.closed()=>{},_=produce(writer)=>{}}
     });
-    (rx.await, Stream(chunks))
+    let stream = Stream {
+        chunks,
+        finished: Some(completion),
+    };
+    (rx.await, stream)
 }
 
 /// Shared Go 2 KiB framing for bounded artifact producers. Cancellation drops
@@ -134,7 +157,9 @@ where
                 hyper::header::HeaderValue::from_static("chunked"),
             );
         }
-        Ok(Ready::Error(_)) | Err(_) => {}
+        Ok(Ready::Error(_)) | Err(_) => {
+            return crate::response::status_problem(500, "artifact generation failed", scheme, &id);
+        }
     }
     r.headers_mut().insert(
         "content-type",

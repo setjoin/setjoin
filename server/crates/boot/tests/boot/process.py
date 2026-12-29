@@ -108,6 +108,8 @@ class Storage(http.server.BaseHTTPRequestHandler):
                 + "</LocationConstraint>"
             ).encode()
         elif operation == "uploads":
+            if opts.get("missing_after_listing"):
+                self.server.exists = False
             uploads = ""
             for key, initiated in opts.get("uploads", []):
                 if not key.startswith(query.get("prefix", [""])[0]):

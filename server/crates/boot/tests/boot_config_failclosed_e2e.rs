@@ -306,6 +306,34 @@ async fn legacy_bare_boot_requires_absent_or_empty_request_dsn() {
 }
 
 #[tokio::test]
+async fn auth_rejects_non_unicode_config_path_before_io() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const NAME: &str = "auth_rejects_non_unicode_config_path_before_io";
+    const INVALID: &str = "CONFIG_PATH must be valid UTF-8";
+    if std::env::var_os(CHILD).is_some() {
+        let err = run_for_subsystems(Subsystems::parse("auth").unwrap(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert_eq!(err.message, INVALID);
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env_clear()
+        .env(CHILD, "1")
+        .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+        .env("CONFIG_PATH", OsString::from_vec(vec![0xff]))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(event, serde_json::json!({"level":"ERROR","msg":INVALID}));
+}
+
+#[tokio::test]
 async fn legacy_worker_boot_reaches_request_pool_without_direct_dsn() {
     const NAME: &str = "legacy_worker_boot_reaches_request_pool_without_direct_dsn";
     if std::env::var_os(CHILD).is_some() {

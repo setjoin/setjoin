@@ -8,6 +8,12 @@ fn parse_ranges_distinguishes_overlap_and_syntax() {
     assert_eq!(parse_ranges("bytes=0-3,8-", 10), Ok(vec![(0, 4), (8, 2)]));
     assert_eq!(parse_ranges("bytes=15-20", 10), Err(true));
     assert_eq!(parse_ranges("items=0-1", 10), Err(false));
+    assert_eq!(parse_ranges("bytes=15-14", 10), Err(false));
+    assert_eq!(parse_ranges("bytes=0-x", 0), Err(false));
+    assert_eq!(
+        parse_ranges("bytes=0-1,10-9223372036854775808", 10),
+        Err(false)
+    );
 }
 
 #[test]
@@ -89,4 +95,21 @@ fn validators_precede_ranges_and_require_a_strong_if_range_match() {
         preconditions(&request, &mut response()).as_deref(),
         Some("bytes=3-")
     );
+    request
+        .headers_mut()
+        .append("if-range", "\"old\"".parse().unwrap());
+    assert_eq!(
+        preconditions(&request, &mut response()).as_deref(),
+        Some("")
+    );
+    for invalid in ["", "\"new\"suffix", "\"new\", \"old\""] {
+        request
+            .headers_mut()
+            .insert("if-range", invalid.parse().unwrap());
+        assert_eq!(
+            preconditions(&request, &mut response()).as_deref(),
+            Some(""),
+            "{invalid:?}"
+        );
+    }
 }

@@ -79,17 +79,22 @@ pub async fn handle_internal_search_rpc(
 
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
-    if path == INTERNAL_SEARCH_HEALTH_PATH && !matches!(method, Method::GET | Method::HEAD) {
-        return json_reply(
+    let method_not_allowed = |allow: &'static str| {
+        let mut reply = json_reply(
             StatusCode::METHOD_NOT_ALLOWED,
             r#"{"error":"method not allowed"}"#.to_owned(),
         );
+        reply.headers_mut().insert(
+            hyper::header::ALLOW,
+            hyper::header::HeaderValue::from_static(allow),
+        );
+        reply
+    };
+    if path == INTERNAL_SEARCH_HEALTH_PATH && !matches!(method, Method::GET | Method::HEAD) {
+        return method_not_allowed("GET, HEAD");
     }
     if path == INTERNAL_SEARCH_CANDIDATES_PATH && method != Method::POST {
-        return json_reply(
-            StatusCode::METHOD_NOT_ALLOWED,
-            r#"{"error":"method not allowed"}"#.to_owned(),
-        );
+        return method_not_allowed("POST");
     }
 
     let ts_header = req
@@ -737,15 +742,37 @@ mod tests {
     use http_body_util::StreamBody;
     use hyper::body::Frame;
 
-    #[tokio::test]
-    async fn rpc_rejects_incomplete_and_oversize_bodies_before_signature_checks() {
-        let config = setjoin_search::SearchConfig {
+    fn rpc_config() -> setjoin_search::SearchConfig {
+        setjoin_search::SearchConfig {
             tier2_enabled: true,
             // A file cannot contain an index. Never open a configured search directory.
             index_dir: std::env::current_exe().unwrap(),
             ..Default::default()
-        };
-        let runtime = SearchRuntime::from_config(config, Default::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_method_errors_advertise_only_the_route_methods() {
+        let runtime = SearchRuntime::from_config(rpc_config(), Default::default());
+        for (request, allow) in [
+            (Request::post(INTERNAL_SEARCH_HEALTH_PATH), "GET, HEAD"),
+            (Request::get(INTERNAL_SEARCH_CANDIDATES_PATH), "POST"),
+        ] {
+            let req = request.body(Body::default()).unwrap();
+            let res = handle_internal_search_rpc(Some(&runtime), req).await;
+            assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(res.headers()[hyper::header::ALLOW], allow);
+            assert_eq!(res.headers()["content-type"], "application/json");
+            assert_eq!(
+                res.into_body().collect().await.unwrap().to_bytes(),
+                r#"{"error":"method not allowed"}"#
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_rejects_incomplete_and_oversize_bodies_before_signature_checks() {
+        let runtime = SearchRuntime::from_config(rpc_config(), Default::default());
         for (last, status, message) in [
             (
                 Err("broken stream".into()),

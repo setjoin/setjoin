@@ -467,6 +467,16 @@ async fn bound_token_needs_a_dpop_proof_on_device_register() {
     )
     .await;
     let (good, _) = dpop(&key, "POST", uri, &t, "j3");
+    let (duplicate, _) = send(
+        &s,
+        post(
+            "/device/register",
+            &t,
+            &[("dpop", good.clone()), ("dpop", good.clone())],
+            device_body(),
+        ),
+    )
+    .await;
     let (ok_s, ok_b) = send(
         &s,
         post("/device/register", &t, &[("dpop", good)], device_body()),
@@ -478,6 +488,7 @@ async fn bound_token_needs_a_dpop_proof_on_device_register() {
     fixture::remove(&e.c, &a).await.unwrap();
     assert_eq!(none_s, 401, "{none_b}");
     assert_eq!(wrong_ath, 401);
+    assert_eq!(duplicate, 401);
     assert_eq!(ok_s, 201, "{ok_b}");
 }
 

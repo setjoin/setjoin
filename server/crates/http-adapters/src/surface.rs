@@ -299,6 +299,10 @@ fn text_error(status: u16, message: &str) -> Reply<'static> {
     )
 }
 
+fn download_method_not_allowed() -> Reply<'static> {
+    text_error(405, "method not allowed").header("allow", "GET")
+}
+
 fn problem_status(status: u16, title: &str, detail: &str) -> Reply<'static> {
     // `WriteProblemStatus`: no request path, so `instance` is empty.
     let body = crate::problem::Problem::new(status, detail)
@@ -500,14 +504,13 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
             }
             // The page and the platform redirect refuse every method but GET
             // inside the handler, so a HEAD gets Go's 405.
-            Kind::Downloads if !get => text_error(405, "method not allowed"),
+            Kind::Downloads | Kind::Platform if !get => download_method_not_allowed(),
             Kind::Downloads => Reply::new(
                 200,
                 Some("application/json"),
                 cache_policy(kind, path),
                 downloads::page(),
             ),
-            Kind::Platform if !get => text_error(405, "method not allowed"),
             Kind::Platform => {
                 let Some(slug) = segment(2) else {
                     return Ok(text_error(404, "unknown platform"));
@@ -760,6 +763,15 @@ pub fn unregistered(r: &Request<Body>, proto: &'static str) -> Response<Body> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn download_method_error_advertises_get_only() {
+        let context = crate::response_projection::context();
+        let reply = download_method_not_allowed().build(&context, "request-1".into());
+        assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(reply.headers()[hyper::header::ALLOW], "GET");
+        assert_eq!(reply.headers()[hyper::header::CACHE_CONTROL], "no-store");
+    }
 
     #[test]
     fn apply_settings_preserves_detected_network_mode_when_config_is_empty() {

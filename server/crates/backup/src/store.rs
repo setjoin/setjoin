@@ -31,6 +31,17 @@ async fn file_digest(path: &Path) -> Result<(String, u64), String> {
         .map_err(|e| e.to_string())?
 }
 
+fn check_copy_source(key: &str, size: u64, hash: &str, copied: u64) -> Result<(), String> {
+    if copied != size {
+        return Err("copy source size mismatch".into());
+    }
+    let expected = key.strip_prefix("blobs/").unwrap_or(key);
+    if crate::restore::valid_hash(expected) && hash != expected {
+        return Err("copy source sha-256 mismatch".into());
+    }
+    Ok(())
+}
+
 fn check_full_read(status: StatusCode, headers: &header::HeaderMap) -> Result<(), String> {
     if status != StatusCode::OK || headers.contains_key(header::CONTENT_RANGE) {
         return Err("expected a complete object response".into());
@@ -326,8 +337,8 @@ impl Store {
         expected_size: Option<u64>,
     ) -> Result<(), String> {
         let (hash, size) = file_digest(path).await?;
-        if expected_size.is_some_and(|expected| expected != size) {
-            return Err("copy source size mismatch".into());
+        if let Some(expected) = expected_size {
+            check_copy_source(key, expected, &hash, size)?;
         }
         let file = tokio::fs::File::open(path)
             .await
@@ -449,13 +460,7 @@ impl Store {
             source.get_file(source_key, &stage.temp).await?;
             // The source can change between verification and this transfer.
             let (hash, copied) = file_digest(&stage.temp).await?;
-            if copied != size {
-                return Err("copy source size mismatch".into());
-            }
-            let expected = dest_key.strip_prefix("blobs/").unwrap_or(dest_key);
-            if crate::restore::valid_hash(expected) && hash != expected {
-                return Err("copy source sha-256 mismatch".into());
-            }
+            check_copy_source(dest_key, size, &hash, copied)?;
             return stage.commit().await;
         }
         if let Some(local) = &source.local {
@@ -467,9 +472,7 @@ impl Store {
         // for upload. Keep that streamed pre-read, without a spool or buffer.
         let payload = if !self.minio && !self.oss {
             let (hash, n) = source.body_digest(source_key).await?;
-            if n != size {
-                return Err("copy source size mismatch".into());
-            }
+            check_copy_source(dest_key, size, &hash, n)?;
             hash
         } else {
             "UNSIGNED-PAYLOAD".into()
@@ -527,6 +530,25 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remote_copy_rejects_changed_local_bytes_before_put() -> Result<(), String> {
+        let (_cleanup, source, _) = crate::recovery::tests::verified_fixture().await;
+        let mut target = Store::new("https://storage.invalid", "", "bucket", "", "")?;
+        // Prevent any request even if the pre-upload check regresses.
+        target.endpoint = url::Url::parse("data:,").map_err(|e| e.to_string())?;
+        let hash = digest(b"abc");
+        let blob = format!("blobs/{hash}");
+        assert_eq!(source.body_digest(&blob).await?, (hash.clone(), 3));
+        source.put(&blob, b"abd".to_vec()).await?;
+        for key in [&hash, &blob] {
+            assert_eq!(
+                target.copy_from_key(&source, &blob, key, 3).await,
+                Err("copy source sha-256 mismatch".into())
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn full_reads_reject_partial_or_absent_bodies() {

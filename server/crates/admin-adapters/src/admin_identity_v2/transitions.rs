@@ -420,7 +420,7 @@ async fn generation(
         return e;
     }
     // `identityTransitionGenerationFence`.
-    let Some(expected) = expected_text.parse::<i64>().ok().filter(|n| *n > 0) else {
+    let Some(expected) = super::parse_generation(&expected_text) else {
         return fail(400, "invalid expected transition generation", call);
     };
     if header_text(r, "if-match").trim() != format!("\"{expected_text}\"") {

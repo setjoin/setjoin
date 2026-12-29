@@ -184,27 +184,21 @@ pub(crate) fn check_constraints(
         .get_extension_unique(&ids::OID_X509_EXT_BASIC_CONSTRAINTS)
         .map_err(|_| Denial::InvalidCertificate)?;
     let (ca, limit) = match extension {
-        None => (false, None),
+        None => (None, None),
         Some(ext) => AnyRef::from_der(ext.value)
             .and_then(|seq| {
-                seq.sequence(|r| {
-                    Ok((
-                        Option::<bool>::decode(r)?.unwrap_or(false),
-                        Option::<u32>::decode(r)?,
-                    ))
-                })
+                seq.sequence(|r| Ok((Option::<bool>::decode(r)?, Option::<u32>::decode(r)?)))
             })
             .map_err(|_| Denial::InvalidCertificate)?,
     };
     let usage = cert.key_usage().map_err(|_| Denial::InvalidCertificate)?;
     let Some(depth) = ca_below else {
-        return if ca || limit.is_some() || usage.is_some_and(|u| u.value.key_cert_sign()) {
-            Err(Denial::InvalidLeaf)
-        } else {
-            Ok(())
-        };
+        if ca.is_some() || limit.is_some() || usage.is_some_and(|u| u.value.key_cert_sign()) {
+            return Err(Denial::InvalidLeaf);
+        }
+        return Ok(());
     };
-    if !ca
+    if ca != Some(true)
         || !extension.is_some_and(|ext| ext.critical)
         || usage.is_some_and(|u| !u.value.key_cert_sign())
     {
@@ -494,6 +488,14 @@ mod tests {
             chain[0].extensions = invalid;
             assert_eq!(check(&chain, START), Err(Denial::InvalidLeaf));
         }
+    }
+
+    #[test]
+    fn leaf_basic_constraints_must_omit_default_false() {
+        let mut chain = path(2);
+        assert_eq!(check(&chain, START), Ok(()));
+        chain[0].extensions = extension("2.5.29.19", &seq(&[&false.to_der().unwrap()]));
+        assert_eq!(check(&chain, START), Err(Denial::InvalidLeaf));
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //! request bodies and bare problem documents. Every statement is one existing reducer
 //! on the worker executor, as Go's `workerPool` calls it. See the crate DOX.
 use crate::admin_identity_v2::{
-    body_refusal, header_text, raw_json, raw_json_as, read_body, reason_matches, refusal,
-    rejection, segment, unknown_outcome, SourceSecrets, LIVE, UNSCOPED,
+    body_refusal, header_text, parse_generation, positive_generation, raw_json, raw_json_as,
+    read_body, reason_matches, refusal, rejection, segment, unknown_outcome, SourceSecrets, LIVE,
+    UNSCOPED,
 };
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use base64::Engine as _;
@@ -152,16 +153,33 @@ fn string_of(raw: &Value) -> Option<String> {
 
 /// Go's `identityIfMatch`: empty passes, else the strong ETag must be listed.
 fn if_match(r: &Request<Body>, version: &str) -> bool {
-    let header = header_text(r, "if-match");
-    let header = header.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{a0}');
-    if header.is_empty() {
+    let fields = r.headers().get_all("if-match");
+    let Some(first) = fields.iter().next() else {
+        return true;
+    };
+    let first = first.as_bytes().trim_ascii();
+    if (first.is_empty() || first == b"*") && fields.iter().count() == 1 {
         return true;
     }
     let etag = format!("\"{version}\"");
-    header
-        .split(',')
-        .map(|c| c.trim())
-        .any(|c| c == "*" || c == etag)
+    let mut matched = false;
+    for field in fields.iter() {
+        let mut quoted = false;
+        let tags = field.as_bytes().split(|&b| {
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            b == b',' && !quoted
+        });
+        for tag in tags {
+            let tag = tag.trim_ascii();
+            if tag == b"*" {
+                return false;
+            }
+            matched |= tag == etag.as_bytes();
+        }
+    }
+    matched
 }
 
 /// Go's `validIdentityDigest`.
@@ -296,10 +314,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 return c.problem(403, "Forbidden", &id);
             };
             if let Some(perm) = reason_perm(what) {
-                if r.headers()
-                    .get("x-audit-reason")
-                    .is_none_or(|v| v.as_bytes().is_empty())
-                {
+                if crate::admin_identity::missing_audit_reason(r.headers()) {
                     if let Err(failure) = setjoin_admin_identity::check_missing_reason(
                         &factory,
                         &admin_proof,
@@ -561,7 +576,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
                         return c.problem(status, detail, &id);
                     }
-                    let generation = generation_text.parse::<i64>().ok().filter(|g| *g > 0);
+                    let generation = parse_generation(&generation_text);
                     let (Some(generation), true) = (generation, db::valid_source_key(&source))
                     else {
                         return c.problem(400, "invalid identity canary request", &id);
@@ -611,7 +626,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         }
                         CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     };
-                    let Some(next) = member_text(&raw, "generation") else {
+                    let Some(next) = positive_generation(&raw, "generation") else {
                         return c.problem(500, "identity canary returned an invalid response", &id);
                     };
                     raw_json_as(
@@ -849,30 +864,17 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     if state != "completed" {
                         return c.problem(409, "identity diagnostic bundle is not ready", &id);
                     }
-                    let bundle = match up::diagnostic_download(
+                    let outcome = up::diagnostic_download(
                         &factory,
                         &user_principal,
                         &admin_proof,
                         &job,
                         operation,
                     )
-                    .await
-                    {
-                        CommandOutcome::Committed(Some(bundle)) => bundle,
-                        CommandOutcome::Committed(None) => {
-                            return c.problem(404, "identity diagnostic bundle not found", &id)
-                        }
-                        CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
-                        | CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(e)) => {
-                            return match ops::classify(&e) {
-                                Some(refusal_) => refusal(refusal_, &go_path, &c, &id),
-                                None => c.problem(404, "identity diagnostic bundle not found", &id),
-                            }
-                        }
-                        CommandOutcome::RolledBack(_) => {
-                            return c.problem(404, "identity diagnostic bundle not found", &id)
-                        }
-                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
+                    .await;
+                    let bundle = match download_result(outcome, &go_path, &c, &id) {
+                        Ok(bundle) => bundle,
+                        Err(response) => return response,
                     };
                     let chunked = bundle.artifact.len() > 2048;
                     let mut response =
@@ -951,6 +953,28 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
     }
 }
 
+fn download_result<T>(
+    outcome: CommandOutcome<Option<T>, StatementFailure>,
+    path: &str,
+    c: &RequestContext,
+    id: &str,
+) -> Result<T, Response<Body>> {
+    match outcome {
+        CommandOutcome::Committed(Some(bundle)) => Ok(bundle),
+        CommandOutcome::Committed(None) => {
+            Err(c.problem(404, "identity diagnostic bundle not found", id))
+        }
+        CommandOutcome::RolledBack(e) => Err(rejection(
+            &e,
+            "identity diagnostic download failed",
+            path,
+            c,
+            id,
+        )),
+        CommandOutcome::Unknown { .. } => Err(unknown_outcome(c, id)),
+    }
+}
+
 /// A 202 with the job's `Location` and `Retry-After: 2` (writes never return 304, #180).
 fn accepted(
     raw: String,
@@ -1001,12 +1025,66 @@ fn job_state(raw: &str) -> Option<(String, bool)> {
 
 #[cfg(test)]
 mod response_projection {
-    use super::{accepted, flat, job_state, member_text};
+    use super::{accepted, download_result, flat, if_match, job_state, member_text};
     use crate::admin_identity_v2::{json_reply, rejection, unknown_outcome};
     use crate::problems::response_projection::*;
     use http_body_util::BodyExt;
     use serde_json::json;
-    use setjoin_pg::Rejection;
+    use setjoin_pg::{CommandOutcome, Rejection};
+
+    #[tokio::test]
+    async fn diagnostic_download_distinguishes_rollback_from_missing_bundle() {
+        let ctx = context();
+        let render = |outcome| download_result::<()>(outcome, "/download", &ctx, REQUEST_ID);
+        for error in [
+            Rejection::Unavailable,
+            Rejection::Statement(failure("XX000")),
+            Rejection::Body(failure("XX000")),
+        ] {
+            assert_problem(
+                render(CommandOutcome::RolledBack(error)).unwrap_err(),
+                500,
+                "identity diagnostic download failed",
+                "",
+                None,
+                json!({}),
+            )
+            .await;
+        }
+        assert_problem(
+            render(CommandOutcome::Committed(None)).unwrap_err(),
+            404,
+            "identity diagnostic bundle not found",
+            "",
+            None,
+            json!({}),
+        )
+        .await;
+    }
+
+    #[test]
+    fn canary_if_match_requires_strong_tag_or_lone_wildcard() -> Result<(), crate::BoxError> {
+        for (condition, matches) in [
+            ("*", true),
+            (r#""6", "7""#, true),
+            (r#"W/"7""#, false),
+            (r#""other,*,tag""#, false),
+            (r#""other,*,tag", "7""#, true),
+            (r#""6", *"#, false),
+            (r#""7", *"#, false),
+        ] {
+            let req = hyper::Request::builder()
+                .header("if-match", condition)
+                .body(Default::default())?;
+            assert_eq!(if_match(&req, "7"), matches, "{condition}");
+        }
+        let req = hyper::Request::builder()
+            .header("if-match", r#""6""#)
+            .header("if-match", r#""7""#)
+            .body(Default::default())?;
+        assert!(if_match(&req, "7"));
+        Ok(())
+    }
 
     #[test]
     fn job_documents_keep_typed_flags_and_nonempty_result_fields() {

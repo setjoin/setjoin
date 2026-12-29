@@ -23,6 +23,13 @@ async fn replacing_a_problem_body_preserves_status_headers_and_framing() {
                     .header("x-request-id", "wire-probe")
                     .body(empty)
                     .unwrap();
+                let headers = reply.headers_mut();
+                if size == 2048 {
+                    headers.insert("content-length", "0".parse().unwrap());
+                } else {
+                    headers.insert("transfer-encoding", "chunked".parse().unwrap());
+                    headers.insert("trailer", "x-checksum".parse().unwrap());
+                }
                 let detail = "x".repeat(size - PREFIX.len() - SUFFIX.len());
                 set_body(&mut reply, Problem::new(413, &detail).instance("/x").body());
                 Ok::<_, Infallible>(reply)
@@ -46,6 +53,8 @@ async fn replacing_a_problem_body_preserves_status_headers_and_framing() {
             assert!(headers
                 .lines()
                 .any(|line| line == format!("content-length: {size}")));
+            assert!(!headers.contains("transfer-encoding:"));
+            assert!(!headers.contains("trailer:"));
             if method == "HEAD" {
                 assert!(body.is_empty());
             } else {

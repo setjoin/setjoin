@@ -8,6 +8,8 @@
 //! Copy and recovery populate staging/reconciliation data only. Neither grants
 //! a second production writer. Reload after a conflict or unknown outcome.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
@@ -337,6 +339,7 @@ impl State {
 pub struct Fence {
     state: State,
     version: Version,
+    expired_generation: AtomicU64,
 }
 
 impl Fence {
@@ -373,7 +376,11 @@ impl Fence {
             other => other,
         })?;
         store.commit(None, version, &bytes, Effect::Start)?;
-        Ok(Self { state, version })
+        Ok(Self {
+            state,
+            version,
+            expired_generation: AtomicU64::new(0),
+        })
     }
 
     pub fn resume(store: &mut impl Store, scope: Scope) -> Result<Self, Error> {
@@ -391,7 +398,11 @@ impl Fence {
         if actual != version || canonical != bytes {
             return Err(Error::InvalidCheckpoint);
         }
-        Ok(Self { state, version })
+        Ok(Self {
+            state,
+            version,
+            expired_generation: AtomicU64::new(0),
+        })
     }
 
     pub fn version(&self) -> Version {
@@ -411,6 +422,16 @@ impl Fence {
     fn check_time(&self, now_utc: i64) -> Result<(), Error> {
         if now_utc < self.state.updated_utc {
             return Err(Error::ClockRegression);
+        }
+        // Observing expiry need not commit a revision. A clock rollback must
+        // still never revive that generation on this fence.
+        if let Pending::Leased(c) = self.state.pending {
+            if now_utc >= c.expires_utc {
+                self.expired_generation
+                    .store(c.generation, Ordering::Relaxed);
+            } else if self.expired_generation.load(Ordering::Relaxed) == c.generation {
+                return Err(Error::ClockRegression);
+            }
         }
         Ok(())
     }
@@ -571,6 +592,7 @@ impl Fence {
         claim: Claim,
         now_utc: i64,
     ) -> Result<(), Error> {
+        self.check_time(now_utc)?;
         self.require_live(claim, now_utc)?;
         let mut next = self.next(now_utc)?;
         next.pending = Pending::Waiting {

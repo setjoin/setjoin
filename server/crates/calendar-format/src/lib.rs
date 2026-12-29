@@ -143,11 +143,25 @@ pub fn unfold(data: &str) -> Vec<String> {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("\\n", "\n")
-        .replace("\\r", "\r")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'N') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(c @ ('\\' | ',' | ';')) => out.push(c),
+            Some(c) => {
+                out.push('\\');
+                out.push(c);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Imports may parse a detached occurrence separately from its master.
@@ -305,7 +319,11 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
     let upper = line.to_ascii_uppercase();
     let is = |p: &str| upper.starts_with(p);
     // RFC 5545 sections 3.1 and 3.3.11 keep trailing spaces and tabs in TEXT.
-    let text = || unescape(raw.split_once(':').map_or("", |(_, value)| value));
+    let text = || {
+        raw.split_once(unquoted(':'))
+            .map(|(_, value)| unescape(value))
+            .ok_or("missing TEXT value")
+    };
     let property = upper.split([';', ':']).next().unwrap_or_default();
     if property.trim_end() != property {
         return Err("invalid property name");
@@ -319,14 +337,18 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
         if ev.uid.is_empty() || ev.uid.contains(char::is_control) {
             return Err("invalid UID");
         }
-    } else if is("SUMMARY:") {
-        ev.title = text();
-    } else if is("DESCRIPTION:") {
-        ev.description = text();
-    } else if is("LOCATION:") {
-        ev.location = text();
-    } else if is("STATUS:") {
-        ev.status = strip(line, "STATUS:").to_ascii_lowercase();
+    } else if property == "SUMMARY" {
+        ev.title = text()?;
+    } else if property == "DESCRIPTION" {
+        ev.description = text()?;
+    } else if property == "LOCATION" {
+        ev.location = text()?;
+    } else if property == "STATUS" {
+        let (_, value) = line.split_once(unquoted(':')).ok_or("invalid STATUS")?;
+        if !ev.status.is_empty() || value.is_empty() {
+            return Err("invalid STATUS");
+        }
+        ev.status = value.to_ascii_lowercase();
     } else if property == "TRANSP" && ev.component == "VEVENT" {
         // Omission lets a detached occurrence inherit the saved availability.
         if ev.migration.contains_key("free_busy_status") {
@@ -429,11 +451,11 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
                 }
             }
         }
-    } else if is("PRIORITY:") || is("PERCENT-COMPLETE:") {
-        if let Some((key, value)) = line.split_once(':') {
+    } else if matches!(property, "PRIORITY" | "PERCENT-COMPLETE") {
+        if let Some((_, value)) = line.split_once(unquoted(':')) {
             if let Ok(n) = value.parse::<i64>() {
                 ev.migration.insert(
-                    if key == "PRIORITY" {
+                    if property == "PRIORITY" {
                         "priority"
                     } else {
                         "percent_complete"
@@ -444,50 +466,40 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
             }
         }
     } else if is("COMPLETED:") {
-        if let Some(t) = parse_date_time(strip(line, "COMPLETED:")) {
+        let value = strip(line, "COMPLETED:");
+        if let Some(t) = parse_date_time(value).or_else(|| parse_date(value)) {
             ev.migration
                 .insert("completed_at".into(), serde_json::json!(rfc3339(t)));
         }
-    } else if is("DUE") {
-        let t = if is("DUE;VALUE=DATE:") {
-            ev.all_day = true;
-            parse_date(strip(line, "DUE;VALUE=DATE:"))
-        } else if is("DUE;TZID=") {
-            line.split_once(':').and_then(|(name, value)| {
-                layout_bare(value).and_then(wall_to_utc(unquote(strip(name, "DUE;TZID="))))
-            })
-        } else {
-            parse_date_time(strip(line, "DUE:"))
-        };
-        if let Some(t) = t {
-            ev.migration
-                .insert("due_at".into(), serde_json::json!(rfc3339(t)));
-        }
-    } else if matches!(property, "DTSTART" | "DTEND") {
+    } else if matches!(property, "DTSTART" | "DTEND" | "DUE") {
         let (name, value) = line.split_once(unquoted(':')).ok_or("invalid endpoint")?;
         let (date_only, zone) = date_parameters(name, true).ok_or("invalid endpoint parameters")?;
-        let endpoint = if property == "DTSTART" {
-            &mut ev.start
-        } else {
-            &mut ev.end
-        };
-        if endpoint.is_some() {
-            return Err("duplicate endpoint");
+        if (ev.start.is_some() || ev.end.is_some() || ev.migration.contains_key("due_at"))
+            && ev.all_day != date_only
+        {
+            return Err("mismatched endpoint types");
         }
         let parsed = match (date_only, zone) {
             (true, Some(_)) => return Err("TZID on DATE"),
-            (true, None) => {
-                ev.all_day = true;
-                parse_date(value)
-            }
+            (true, None) => parse_date(value),
             // Empty endpoint TZIDs denote UTC, with or without an explicit Z.
             (false, Some("")) => layout_z(value).or_else(|| layout_bare(value)),
             (false, Some(zone)) => layout_bare(value).and_then(wall_to_utc(zone)),
             (false, None) => parse_date_time(value),
-        };
-        *endpoint = Some(parsed.ok_or("invalid endpoint")?);
-        if property == "DTSTART" {
-            ev.timezone = canonical_tzid(zone.unwrap_or("")).to_owned();
+        }
+        .ok_or("invalid endpoint")?;
+        ev.all_day = date_only;
+        match property {
+            "DTSTART" if ev.start.is_none() => {
+                ev.start = Some(parsed);
+                ev.timezone = canonical_tzid(zone.unwrap_or("")).to_owned();
+            }
+            "DTEND" if ev.end.is_none() => ev.end = Some(parsed),
+            "DUE" if !ev.migration.contains_key("due_at") => {
+                ev.migration
+                    .insert("due_at".into(), serde_json::json!(rfc3339(parsed)));
+            }
+            _ => return Err("duplicate endpoint"),
         }
     }
     // SEQUENCE, ORGANIZER, ATTENDEE, PRIORITY, PERCENT-COMPLETE, COMPLETED and the
@@ -611,7 +623,6 @@ fn parse_date_time(value: &str) -> Option<i64> {
     layout_z(value)
         .or_else(|| layout_offset(value))
         .or_else(|| layout_bare(value))
-        .or_else(|| parse_date(value))
 }
 
 // ---- `time.LoadLocation` ----
@@ -952,14 +963,17 @@ fn date_parameters(name: &str, allow_empty_tzid: bool) -> Option<(bool, Option<&
 
 fn recurrence_parser(name: &str) -> Option<impl Fn(&str) -> Option<i64>> {
     let (date_only, timezone) = date_parameters(name, false)?;
+    if date_only && timezone.is_some() {
+        return None;
+    }
     let to_utc = wall_to_utc(timezone.unwrap_or(""));
     Some(move |value: &str| {
         if date_only {
-            parse_date(value).and_then(&to_utc)
-        } else if value.ends_with(['Z', 'z']) {
-            layout_z(value)
+            parse_date(value)
+        } else if timezone.is_some() {
+            layout_bare(value).and_then(&to_utc)
         } else {
-            layout_offset(value).or_else(|| layout_bare(value).and_then(&to_utc))
+            parse_date_time(value)
         }
     })
 }
@@ -992,14 +1006,22 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
         if in_timezone {
             continue;
         }
-        if line.to_ascii_uppercase().starts_with("METHOD:") {
+        let property = line.split([';', ':']).next().unwrap_or("");
+        if property.trim_end().eq_ignore_ascii_case("METHOD") {
             if !method.is_empty() {
                 return Err("duplicate METHOD");
             }
-            if current.is_some() {
+            if current.is_some() || property.trim_end() != property {
                 return Err("misplaced METHOD");
             }
-            method = strip(line, "METHOD:").to_ascii_uppercase();
+            let (name, value) = line.split_once(unquoted(':')).ok_or("invalid METHOD")?;
+            for param in name.split(unquoted(';')).skip(1) {
+                let (key, _) = param.split_once('=').ok_or("invalid METHOD parameter")?;
+                if key.is_empty() {
+                    return Err("invalid METHOD parameter");
+                }
+            }
+            method = value.to_ascii_uppercase();
             if !matches!(method.as_str(), "REQUEST" | "REPLY" | "CANCEL" | "COUNTER") {
                 return Err("unsupported METHOD");
             }
@@ -1375,6 +1397,37 @@ mod tests {
     }
 
     #[test]
+    fn folded_text_decodes_each_escape_once() {
+        let body = concat!(
+            "BEGIN:VEVENT\r\nUID:a\\\\name\r\n",
+            "SUMMARY:one\\\r\n\t\\next\\Ntwo\\nthree\r\n",
+            "DESCRIPTION:\\\\room\\, A\\; B\r\nEND:VEVENT\r\n",
+        );
+        let (feed, errors) = split_and_parse(body.as_bytes());
+        assert_eq!(errors, 0);
+        let rows: serde_json::Value = serde_json::from_str(&events_to_json(&feed)).unwrap();
+        assert_eq!(rows[0]["uid"], "a\\name");
+        assert_eq!(rows[0]["title"], "one\\next\ntwo\nthree");
+        assert_eq!(rows[0]["description"], "\\room, A; B");
+        assert!(parse_component("BEGIN:VEVENT\nUID:a\\Nname\nEND:VEVENT").is_err());
+    }
+
+    #[test]
+    fn parameterized_text_and_status_use_the_unquoted_separator() {
+        let body = "BEGIN:VEVENT\r\nUID:u\r\nsummary;LANGUAGE=en:Team\\, A\r\n\
+            DESCRIPTION;ALTREP=\"cid:part@example.test\":Notes: one\r\n  \r\n\
+            LOCATION;LANGUAGE=en:Room\\; A\r\nSTATUS;X-NOTE=\"a:b\":CANCELLED\r\nEND:VEVENT";
+        let objects = parse_objects(body).unwrap();
+        let (_, invite) = parse_itip(&format!("METHOD:CANCEL\r\n{body}")).unwrap();
+        for event in [&objects[0], &invite] {
+            assert_eq!(event.title, "Team, A");
+            assert_eq!(event.description, "Notes: one ");
+            assert_eq!(event.location, "Room; A");
+            assert_eq!(event.status, "cancelled");
+        }
+    }
+
+    #[test]
     fn final_fold_preserves_calendar_text_whitespace() {
         // CalDAV unfolds before parsing. Both representations have the same TEXT.
         let folded = concat!(
@@ -1537,6 +1590,9 @@ mod tests {
             "UID:u\nRECURRENCE-ID;VALUE=UNKNOWN:20260302T090000Z",
             "UID:u\nRECURRENCE-ID;VALUE=DATE:20260302T090000Z",
             "UID:u\nRECURRENCE-ID;TZID=:20260302T090000",
+            "UID:u\nRECURRENCE-ID;TZID=America/New_York:20260302T090000Z",
+            "UID:u\nEXDATE;VALUE=DATE;TZID=America/New_York:20260302",
+            "UID:u\nRDATE;TZID=America/New_York:20260302T090000,20260303T090000+0100",
             "UID:u\nEXDATE:20260302T090000Z,bad",
             "UID:u\nEXDATE:20260302T090000.invalidZ",
             "UID:u\nRDATE:bad,20260302T090000Z",
@@ -1554,6 +1610,59 @@ mod tests {
             let (feed, errors) = split_and_parse(body.as_bytes());
             assert!(feed.is_empty(), "{fields}");
             assert_eq!(errors, 1, "{fields}");
+        }
+    }
+
+    #[test]
+    fn task_due_dates_use_the_zone_in_either_parameter_order() {
+        for params in [
+            "VALUE=DATE-TIME;TZID=\"Eastern Standard Time\"",
+            "TZID=America/New_York;VALUE=DATE-TIME",
+        ] {
+            for (wall, expected) in [
+                ("20260308T023000", "2026-03-08T07:30:00Z"),
+                ("20261101T013000", "2026-11-01T05:30:00Z"),
+            ] {
+                let body = format!("BEGIN:VTODO\nUID:u\ndue;{params}:{wall}\nEND:VTODO");
+                let task = parse_component(&body).unwrap();
+                assert_eq!(task.migration["due_at"], expected, "{params}");
+                assert!(!task.all_day);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_case_priority_does_not_overwrite_task_progress() {
+        let body = "BEGIN:VTODO\nUID:u\nPERCENT-COMPLETE:75\nPriority:2\nEND:VTODO";
+        let task = parse_component(body).unwrap();
+        assert_eq!(task.migration["priority"], 2);
+        assert_eq!(task.migration["percent_complete"], 75);
+    }
+
+    #[test]
+    fn endpoints_require_consistent_date_types_in_either_order() {
+        for fields in [
+            "DTSTART:20260308",
+            "DTSTART;VALUE=DATE-TIME:20260308",
+            "DTSTART;VALUE=DATE:20260308\nDTEND:20260309T000000Z",
+            "DTEND;VALUE=DATE:20260309\nDTSTART:20260308T000000Z",
+        ] {
+            let body = format!("BEGIN:VEVENT\nUID:u\n{fields}\nEND:VEVENT");
+            assert!(parse_objects(&body).is_err(), "{fields}");
+            assert!(parse_itip(&format!("METHOD:REQUEST\n{body}")).is_err());
+        }
+        let task = parse_component(
+            "BEGIN:VTODO\nUID:u\nDUE;VALUE=DATE:20260309\nDTSTART;VALUE=DATE:20260308\nEND:VTODO",
+        )
+        .unwrap();
+        assert!(task.all_day);
+        assert_eq!(task.migration["due_at"], "2026-03-09T00:00:00Z");
+        for fields in [
+            "DUE;VALUE=DATE:20260309\nDTSTART:20260308T000000Z",
+            "DUE:20260309T000000Z\nDUE:20260310T000000Z",
+            "DUE;VALUE=DATE:20260229",
+        ] {
+            assert!(parse_component(&format!("BEGIN:VTODO\nUID:u\n{fields}\nEND:VTODO")).is_err());
         }
     }
 
@@ -1789,6 +1898,35 @@ mod tests {
             let (events, errors) = split_and_parse(body.as_bytes());
             assert!(events.is_empty(), "{id:?}");
             assert_eq!(errors, 1, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn parameterized_method_and_status_cannot_hide_conflicting_cancellations() {
+        let method = "method;X-NOTE=\"a:b\":CANCEL";
+        let event = "BEGIN:VEVENT\nUID:u\nEND:VEVENT";
+        let (parsed, _) = parse_itip(&format!("{method}\n{event}")).unwrap();
+        assert_eq!(parsed, "CANCEL");
+        for bad in ["METHOD;X:CANCEL", "METHOD;=x:REQUEST", "METHOD :REQUEST"] {
+            assert!(parse_itip(&format!("{bad}\n{event}")).is_err());
+        }
+        for methods in [
+            format!("METHOD:REQUEST\n{method}"),
+            format!("{method}\nMETHOD:REQUEST"),
+        ] {
+            assert_eq!(
+                parse_itip(&format!("{methods}\n{event}")).unwrap_err(),
+                "duplicate METHOD"
+            );
+        }
+        for fields in [
+            method,
+            "STATUS:CANCELLED\nstatus;X-NOTE=a:CONFIRMED",
+            "STATUS;X-NOTE=a:CANCELLED\nstatus:CONFIRMED",
+            "STATUS:",
+        ] {
+            let body = format!("METHOD:REQUEST\nBEGIN:VEVENT\nUID:u\n{fields}\nEND:VEVENT");
+            assert!(parse_itip(&body).is_err(), "{fields}");
         }
     }
 

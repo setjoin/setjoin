@@ -164,34 +164,22 @@ fn duration_end(event: &Event, duration: &str) -> Option<i64> {
     (end > start).then_some(end.as_second())
 }
 
-fn prepare_rdates(event: &mut Event, lines: &[(&str, &str)]) -> Option<()> {
-    let Some(((_, last), earlier)) = lines.split_last() else {
+fn prepare_rdates(event: &Event, lines: &[(&str, &str)]) -> Option<()> {
+    if lines.is_empty() {
         return Some(());
-    };
+    }
     if event.recurrence_id.is_some() {
         return None;
     }
-    let mut dates = Vec::new();
-    // Reuse the shared parser's TZID aliases and civil-time rules. Only
-    // earlier lines need another parse, as the final list is in migration.
-    for (line, value) in earlier {
-        let parsed = setjoin_calendar_format::parse_component(&format!(
-            "BEGIN:VEVENT\nUID:dates\n{line}\nEND:VEVENT"
-        ))
-        .ok()?;
-        let values = parsed.migration.get("rdate")?.as_array()?;
-        if values.len() != value.split(',').count() || dates.len() + values.len() > MAX_RDATES {
-            return None;
-        }
-        dates.extend_from_slice(values);
-    }
-    let values = event.migration.get_mut("rdate")?.as_array_mut()?;
-    if values.len() != last.split(',').count() || dates.len() + values.len() > MAX_RDATES {
+    let expected = lines.iter().try_fold(0usize, |acc, (_, value)| {
+        acc.checked_add(value.split(',').count())
+    })?;
+    if expected > MAX_RDATES {
         return None;
     }
-    if !dates.is_empty() {
-        dates.append(values);
-        *values = dates;
+    let values = event.migration.get("rdate")?.as_array()?;
+    if values.len() != expected || values.len() > MAX_RDATES {
+        return None;
     }
     Some(())
 }
@@ -298,9 +286,9 @@ fn parse_objects(text: &str) -> Result<Vec<Event>, ParseError> {
     Ok(objects)
 }
 
-// The shared feed parser tolerates malformed start/end dates, ignores TRANSP and
-// DURATION, and retains only the last RDATE line. Check the corresponding
-// unfolded properties per component, excluding nested alarms.
+// The shared feed parser tolerates malformed start/end dates and ignores TRANSP
+// and DURATION. Check the corresponding unfolded properties per component and
+// verify accumulated RDATE cardinality/limits, excluding nested alarms.
 fn prepare(text: &str, objects: &mut [Event]) -> Option<()> {
     let lines = setjoin_calendar_format::unfold(text);
     let mut lines = lines.iter().map(|s| s.trim());

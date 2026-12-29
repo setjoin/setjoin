@@ -187,6 +187,13 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "merge",
         "share",
         "pg_notify",
+        "pg_advisory_lock",
+        "pg_advisory_lock_shared",
+        "pg_try_advisory_lock",
+        "pg_try_advisory_lock_shared",
+        "pg_advisory_unlock",
+        "pg_advisory_unlock_shared",
+        "pg_advisory_unlock_all",
     ];
     !body
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')

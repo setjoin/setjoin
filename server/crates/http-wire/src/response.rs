@@ -58,11 +58,13 @@ pub fn security_headers(h: &mut HeaderMap, scheme: &str) {
 /// Go's `RequestID`: echo a valid inbound `X-Request-ID` (<= 64 bytes, no
 /// control characters or whitespace), else format `random` as UUIDv4.
 pub fn request_id(inbound: Option<&HeaderValue>, random: [u8; 16]) -> String {
-    if let Some(v) = inbound.map(HeaderValue::as_bytes) {
-        if !v.is_empty() && v.len() <= 64 && v.iter().all(|b| *b > 32 && *b != 127) {
-            if let Ok(s) = std::str::from_utf8(v) {
-                return s.to_owned();
-            }
+    if let Some(id) = inbound
+        .map(HeaderValue::as_bytes)
+        .filter(|v| (1..=64).contains(&v.len()))
+        .and_then(|v| std::str::from_utf8(v).ok())
+    {
+        if !id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return id.to_owned();
         }
     }
     let mut b = random;

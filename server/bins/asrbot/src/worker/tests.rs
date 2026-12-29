@@ -338,6 +338,38 @@ async fn session_stop_interrupts_pending_publication_and_discards_queued_results
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn session_stop_wins_when_a_pending_caption_becomes_writable() {
+    let cancel = CancellationToken::new();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let gate = ready.clone();
+    let (collect, frames) = collector();
+    let publish: Publish = Arc::new(move |payload| {
+        let gate = gate.clone();
+        let collect = collect.clone();
+        Box::pin(async move {
+            gate.notified().await;
+            collect(payload).await
+        })
+    });
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(res("pending", true)).unwrap();
+    let drain = read_results(
+        rx,
+        cancel.clone(),
+        publish,
+        "r".into(),
+        "p".into(),
+        "s".into(),
+    );
+    tokio::pin!(drain);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    cancel.cancel();
+    ready.notify_one();
+    assert!(futures_util::poll!(&mut drain).is_ready());
+    assert!(frames.lock().unwrap().is_empty());
+}
+
 #[test]
 fn redact_token_scrubs_the_whole_jwt() {
     let (header, payload, sig) = (

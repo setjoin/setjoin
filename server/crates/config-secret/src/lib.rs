@@ -281,8 +281,32 @@ pub fn open_column(envelope: &[u8], master: &[u8]) -> Result<Vec<u8>, EnvelopeEr
 /// Identify the record before decoding it. A malformed payload with the correct
 /// discriminator must still go through decryption, never the plain-value path.
 pub fn is_config_secret_envelope(value: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(value)
-        .is_ok_and(|v| v["format"] == ENVELOPE_FORMAT && v["version"] == ENVELOPE_VERSION)
+    use serde::de::{Deserializer, MapAccess, Visitor};
+
+    struct Discriminator;
+
+    impl<'de> Visitor<'de> for Discriminator {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a configuration object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+            // A later duplicate must not mask a match before strict decoding.
+            let mut format = false;
+            let mut version = false;
+            while let Some((name, field)) = map.next_entry::<String, Value>()? {
+                format |= name == "format" && field == ENVELOPE_FORMAT;
+                version |= name == "version" && field == ENVELOPE_VERSION;
+            }
+            Ok(format && version)
+        }
+    }
+
+    let mut json = serde_json::Deserializer::from_slice(value);
+    json.deserialize_map(Discriminator)
+        .is_ok_and(|matched| matched && json.end().is_ok())
 }
 
 #[derive(serde::Deserialize)]

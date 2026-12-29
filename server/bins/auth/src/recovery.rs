@@ -1,6 +1,12 @@
 //! Frozen public recovery responses and enumeration controls.
 use super::*;
 use setjoin_identity::recovery;
+use std::time::Duration;
+
+fn recovery_delay(elapsed: Duration) -> Duration {
+    Duration::from_millis(100).saturating_sub(elapsed)
+}
+
 const GENERIC:&str="If an account with that email exists and has multi-factor authentication enabled, a verification challenge has been sent.";
 impl AuthServer {
     fn recovery_json(status: u16, value: Value) -> Response<Body> {
@@ -10,9 +16,9 @@ impl AuthServer {
         Self::not_found()
     }
     async fn recovery_floor(start: std::time::Instant) {
-        let floor = std::time::Duration::from_millis(100);
-        if start.elapsed() < floor {
-            tokio::time::sleep(floor - start.elapsed()).await;
+        let delay = recovery_delay(start.elapsed());
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
     }
     pub(super) async fn recovery_begin(&self, req: Request<Body>) -> Response<Body> {
@@ -195,5 +201,19 @@ impl AuthServer {
             }
             _ => Self::recovery_json(500, json!({"error":"internal error"})),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_delay_stops_at_the_floor() {
+        let floor = Duration::from_millis(100);
+        let tick = Duration::from_nanos(1);
+        assert_eq!(recovery_delay(floor - tick), tick);
+        assert_eq!(recovery_delay(floor), Duration::ZERO);
+        assert_eq!(recovery_delay(floor + tick), Duration::ZERO);
     }
 }

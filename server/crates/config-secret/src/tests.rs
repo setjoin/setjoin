@@ -301,6 +301,35 @@ fn stored_records_use_literal_json_source_names() {
 }
 
 #[test]
+fn conflicting_discriminators_route_to_strict_decryption_in_either_order() {
+    let c = codec(CryptoProfile::Standard, 1, KEY);
+    let key = "tls_key";
+    let stored = c.encrypt(key, b"1").unwrap();
+    let raw = std::str::from_utf8(&stored).unwrap();
+    let fields = &raw[1..raw.len() - 1];
+    for duplicate in [r#""format":"other""#, r#""\u0076ersion":2"#] {
+        for record in [
+            format!("{{{fields},{duplicate}}}"),
+            format!("{{{duplicate},{fields}}}"),
+        ] {
+            assert!(is_config_secret_envelope(record.as_bytes()));
+            assert!(matches!(
+                c.decrypt(key, record.as_bytes()),
+                Err(ConfigSecretError::NotEnvelope { .. })
+            ));
+        }
+    }
+    for other in [
+        r#"{"format":"setjoin-config-secret","version":2}"#,
+        r#"{"format":"other","version":1}"#,
+        r#"{"format":"setjoin-config-secret","nested":{"version":1}}"#,
+        r#"{"format":"setjoin-config-secret","version":1} {}"#,
+    ] {
+        assert!(!is_config_secret_envelope(other.as_bytes()));
+    }
+}
+
+#[test]
 fn stored_config_requires_unambiguous_fields_and_base64() {
     let c = codec(CryptoProfile::Standard, 1, KEY);
     let key = "tls_key";

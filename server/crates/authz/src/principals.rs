@@ -1094,7 +1094,13 @@ impl AdminPrincipal {
                 "global admin scope required for permission",
             ));
         }
-        if !self.allows_any(required) {
+        if !required.iter().any(|&perm| {
+            if GLOBAL_ONLY_PERMISSIONS.contains(&perm) {
+                self.global_permissions.contains(perm)
+            } else {
+                self.has_permission(perm)
+            }
+        }) {
             return Err(PrincipalError::Forbidden(
                 "missing required admin permission",
             ));
@@ -2915,6 +2921,32 @@ mod mixed_role_parity {
         admin.enforced_domain_scope = None;
         assert_eq!(mixed.check(binding, &admin, LOCAL, "users.read"), DENIED);
         assert_eq!(partial.check(binding, &admin, LOCAL, "users.read"), DENIED);
+    }
+
+    #[test]
+    fn object_scoped_audit_grants_cannot_mint_global_only_proofs() {
+        let (mut admin, _) = global_admin();
+        admin.global_permissions.clear();
+        admin.is_unconfined = false;
+        admin.ou_reach = Some(vec!["sales".into()]);
+        for permission in GLOBAL_ONLY_PERMISSIONS {
+            assert!(admin.has_permission(permission));
+            assert!(admin.require_permission(permission).is_err());
+        }
+        assert!(admin.require_permission("users.read").is_ok());
+
+        admin.role_group_ids.push(8);
+        admin.is_unconfined = true;
+        admin.ou_reach = None;
+        admin.global_permissions.insert("users.read".into());
+        assert!(admin
+            .require_any_permission(&GLOBAL_ONLY_PERMISSIONS)
+            .is_err());
+        admin.global_permissions.insert("audit.read".into());
+        assert!(admin
+            .require_any_permission(&GLOBAL_ONLY_PERMISSIONS)
+            .is_ok());
+        assert!(admin.require_permission("audit.export").is_err());
     }
 
     #[test]

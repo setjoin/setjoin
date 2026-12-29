@@ -365,11 +365,7 @@ fn reply(result: Result<String, Error>, scheme: &str, request_id: &str) -> Respo
         Err(error) => {
             let problem = error.problem();
             let mut reply = response::render_problem(&problem, None, scheme, request_id);
-            if problem.status() == StatusCode::METHOD_NOT_ALLOWED {
-                reply
-                    .headers_mut()
-                    .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
-            }
+            crate::erp_company_context_adapter::problem_headers(&mut reply);
             reply
         }
     }
@@ -581,9 +577,13 @@ mod tests {
                 ..context(SEQUENCE)
             },
         ] {
+            let error = Error::Context(Denial::InvalidSession);
+            assert_eq!(prepare(&ON, &req, &ctx, authority()).err(), Some(error));
+            let response = reply(Err(error), "https", "request-1");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             assert_eq!(
-                prepare(&ON, &req, &ctx, authority()).err(),
-                Some(Error::Context(Denial::InvalidSession))
+                response.headers()[header::WWW_AUTHENTICATE],
+                "Negotiate, Bearer realm=\"mailserver\""
             );
         }
     }

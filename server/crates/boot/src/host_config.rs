@@ -139,7 +139,7 @@ impl HostConfig {
         // Installation folds case and replaces dots with underscores. Reserve
         // compiled names even when unset so YAML cannot shadow a checked key
         // (or publish an owner DSN that admission saw as absent).
-        let mut names = BTreeSet::new();
+        let mut names = BTreeSet::from(["WORM__MODE".to_owned()]);
         for (key, alias) in [("tls.cert", "TLS_CERT_FILE"), ("tls.key", "TLS_KEY_FILE")] {
             if file_keys.contains(key) {
                 names.insert(alias.to_owned());
@@ -149,7 +149,12 @@ impl HostConfig {
             if key.contains(['=', '\0']) || value.as_str().is_some_and(|s| s.contains('\0')) {
                 return Err("invalid startup environment name or value".into());
             }
-            if !names.insert(key.replace('.', "_").to_ascii_uppercase()) {
+            let name = key.replace('.', "_").to_ascii_uppercase();
+            if file_keys.contains(key) && SCOPED_SECRET_ENV_KEYS.contains(&name.as_str()) {
+                let secret = value.as_str().ok_or("scoped secret must be a string")?;
+                scoped_secrets.insert(name.clone(), secret.to_owned());
+            }
+            if !names.insert(name) {
                 return Err("ambiguous startup environment setting".into());
             }
         }
@@ -816,6 +821,38 @@ mod tests {
 
         let quoted = HostConfig::parse("s3:\n  secure: \"1.0\"\n", &BTreeMap::new()).unwrap();
         assert!(!quoted.boolean("s3.secure"));
+    }
+
+    #[test]
+    fn scoped_secrets_validate_the_value_exported_at_startup() {
+        let http = crate::Subsystems::parse("http").unwrap();
+        let env = [
+            ("DB_DSN".into(), "user=app host=db.example.org".into()),
+            ("MINIO_ACCESS_KEY".into(), "ak".into()),
+            ("MINIO_SECRET_KEY".into(), "sk".into()),
+        ];
+        for (yaml, name) in [
+            ("approval:\n  link_secret: short", "APPROVAL_LINK_SECRET"),
+            ("device_hmac_key: short", "DEVICE_HMAC_KEY"),
+        ] {
+            let host = HostConfig::parse_ordered(yaml, &env).unwrap();
+            assert!(host.validate_for(http).unwrap_err().contains(name));
+        }
+        let mut overrides = env.to_vec();
+        overrides.push(("APPROVAL_LINK_SECRET".into(), "ab".repeat(32)));
+        let host =
+            HostConfig::parse_ordered("approval:\n  link_secret: short", &overrides).unwrap();
+        assert!(host.validate_for(http).is_ok());
+        assert_eq!(*host.approval_link_root().unwrap().unwrap(), [0xab; 32]);
+    }
+
+    #[test]
+    fn yaml_cannot_shadow_worm_mode_through_the_runtime_alias() {
+        let yaml = "worm:\n  mode: compliance\nworm__mode: ''";
+        assert_eq!(
+            HostConfig::parse_ordered(yaml, &[]).err().as_deref(),
+            Some("ambiguous startup environment setting")
+        );
     }
 
     #[test]

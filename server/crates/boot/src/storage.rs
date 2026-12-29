@@ -279,7 +279,7 @@ impl Store {
         }
         Ok(())
     }
-    pub async fn ping(&self, db: &setjoin_pg::AppPool) {
+    pub async fn ping(&self, db: &setjoin_pg::AppPool, object_lock: bool) {
         use setjoin_pg::Type;
         let name = self.bucket.name();
         let result = self.exists().await;
@@ -289,7 +289,7 @@ impl Store {
             Ok(true) => {}
             Ok(false) => {
                 crate::log("INFO", "blob bucket missing, creating");
-                if let Err(error) = self.create(false).await {
+                if let Err(error) = self.create(object_lock).await {
                     status = "error";
                     details =
                         format!("MinIO reachable but bucket {name:?} creation failed: {error}");

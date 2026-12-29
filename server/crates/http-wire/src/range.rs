@@ -40,19 +40,19 @@ pub fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, bool> {
             continue;
         }
         let start = integer(start)?;
+        let end = if end.is_empty() {
+            u64::MAX
+        } else {
+            integer(end)?
+        };
+        if end < start {
+            return Err(false);
+        }
         if start >= size {
             no_overlap = true;
             continue;
         }
-        let end = if end.is_empty() {
-            size - 1
-        } else {
-            let end = integer(end)?;
-            if end < start {
-                return Err(false);
-            }
-            end.min(size - 1)
-        };
+        let end = end.min(size - 1);
         ranges.push((start, end - start + 1));
     }
     if no_overlap && ranges.is_empty() {
@@ -126,15 +126,19 @@ where
         return None;
     }
     let range = get("range");
-    let ir = get("if-range");
-    let range_matches = if let Some((tag, _)) = scan_etag(&ir) {
-        !tag.starts_with("W/") && tag == etag
+    let mut validators = req.headers().get_all("if-range").iter();
+    let Some(value) = validators.next() else {
+        return Some(range);
+    };
+    let ir = value.to_str().unwrap_or("").trim_matches([' ', '\t']);
+    let range_matches = if let Some((tag, rest)) = scan_etag(ir) {
+        rest.is_empty() && !tag.starts_with("W/") && tag == etag
     } else {
         modified
-            .zip(http_timestamp(&ir))
+            .zip(http_timestamp(ir))
             .is_some_and(|(modified, since)| modified == since)
     };
-    if !range.is_empty() && !ir.is_empty() && !range_matches {
+    if validators.next().is_some() || !range_matches {
         return Some(String::new());
     }
     Some(range)
