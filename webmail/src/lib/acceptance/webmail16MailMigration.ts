@@ -5,6 +5,8 @@ import { isTerminal, legalActions } from '../../routes/settings/migration/migrat
 import {
 	validateCsv, type CsvAuthMode, type CsvSourceKey
 } from '../../routes/admin/(mail)/migration/migrationCsv';
+import { hasMissingEntry } from './evidenceBounds';
+import { instant } from './evidenceTime';
 
 export const webmail16MailMigration = Object.freeze({
 	stage: 0, enabled: false, liveVerification: 'pending', automaticRetry: false
@@ -86,7 +88,8 @@ export function personalMigration(input: Readonly<{
 type SourceScope = Readonly<{ source: CsvSourceKey; revision: number; request: number }>;
 
 function sameSource(current: SourceScope, captured: SourceScope): boolean {
-	return current.source === captured.source && current.revision === captured.revision
+	return Number.isSafeInteger(current.revision) && current.revision >= 0
+		&& current.source === captured.source && current.revision === captured.revision
 		&& current.request === captured.request && positive(current.request);
 }
 
@@ -117,6 +120,7 @@ type Review = Run & Readonly<{
 
 function sameRun(a: Run, b: Run): boolean {
 	return positive(a.projectId) && positive(a.runId) && positive(a.request)
+		&& Number.isSafeInteger(a.generation) && a.generation >= 0
 		&& a.projectId === b.projectId && a.runId === b.runId
 		&& a.generation === b.generation && a.request === b.request;
 }
@@ -176,9 +180,10 @@ export function mailboxTransfer(input: Readonly<{
 	reviewedAfterLoss?: boolean;
 }>) {
 	const { selected, choice, reply, request } = input;
-	const matches = input.rows.filter(row => row.id === selected?.id);
+	const matches = hasMissingEntry(input.rows) ? [] : input.rows.filter(row => row.id === selected?.id);
 	const row = matches.length === 1 ? matches[0] : null;
 	const target = row && selected && positive(row.id) && row.email === selected.email
+		&& (row.userId === null || positive(row.userId))
 		&& row.userId === selected.userId && input.allowed
 		? Object.freeze({ id: row.id, email: row.email, userId: row.userId }) : null;
 	const valid = choice.kind === 'import'
@@ -187,7 +192,7 @@ export function mailboxTransfer(input: Readonly<{
 	const current = target && valid && reply && reply.kind === choice.kind
 		&& sameMailbox({ mailboxId: target.id, request }, reply) ? reply : null;
 	const receipt = current?.outcome === 'confirmed' && current.kind === 'import'
-		&& Number.isSafeInteger(current.imported) && current.imported >= 0 ? current : null;
+		&& Number.isSafeInteger(current.imported) && current.imported >= 0 && !hasMissingEntry(current.failed) ? current : null;
 	const failures = receipt ? Object.freeze(receipt.failed.map(({ index, error }, ordinal) => Object.freeze({
 		ordinal: ordinal + 1, index: index ?? null,
 		reason: error === 'Not imported: administrative authority was revoked during the import.'
@@ -249,7 +254,7 @@ export function batchStart(
 	const matches = sameSource(current, reply);
 	const ids = matches && reply.outcome === 'confirmed' && reply.status === 'pending' && Array.isArray(reply.ids)
 		? Array.from(reply.ids, jobId) : undefined;
-	const accepted = ids && ids.length > 0 && ids.length <= current.expected
+	const accepted = ids && positive(current.expected) && ids.length > 0 && ids.length <= current.expected
 		&& ids.every((id): id is string => id !== null) && new SvelteSet(ids).size === ids.length
 		? Object.freeze(ids) : null;
 	const status = !matches ? 'superseded' : reply.outcome !== 'confirmed' ? reply.outcome
@@ -265,13 +270,16 @@ export function batchStart(
 type AdminJob = Readonly<{ id: number; userId: number; source: CsvSourceKey; status: Job['status'] }>;
 type JobsRead = Readonly<{ sequence: number; at: string; rows: readonly AdminJob[] }>;
 
-export function jobsStatus(sequence: number, read: JobsRead | null, lastGood?: JobsRead) {
-	const validSequence = positive(sequence);
-	const fresh = read?.sequence === sequence && validSequence
-		&& [...read.rows].every(row => row && positive(row.id) && positive(row.userId))
+function validJobs(read: JobsRead) {
+	return positive(read.sequence) && Number.isFinite(instant(read.at))
+		&& !hasMissingEntry(read.rows) && read.rows.every(row => positive(row.id) && positive(row.userId))
 		&& new SvelteSet(read.rows.map(row => row.id)).size === read.rows.length;
-	const snapshot = fresh ? read : validSequence && lastGood && positive(lastGood.sequence)
-		&& lastGood.sequence < sequence ? lastGood : null;
+}
+
+export function jobsStatus(sequence: number, read: JobsRead | null, lastGood?: JobsRead) {
+	const fresh = read?.sequence === sequence && validJobs(read);
+	const snapshot = fresh ? read : positive(sequence) && lastGood && lastGood.sequence < sequence
+		&& validJobs(lastGood) ? lastGood : null;
 	const rows = Object.freeze((snapshot?.rows ?? []).map(({ id, userId, source, status }) =>
 		Object.freeze({ id, userId, source, status })));
 	return Object.freeze({
@@ -350,7 +358,7 @@ export function cancellationStatus(
 	};
 	const outcomes = new Map<number, CancelResult['status']>();
 	for (const result of results) {
-		if (result.batchId !== batchId) continue;
+		if (!result || result.batchId !== batchId) continue;
 		const previous = outcomes.get(result.id);
 		outcomes.set(result.id, previous !== undefined && previous !== result.status
 			? 'unconfirmed' : result.status);

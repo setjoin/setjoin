@@ -155,6 +155,7 @@ describe('W14 T29 and T33 — reviewed versions and mailbox isolation', () => {
 		expect(Object.isFrozen(found.directory?.rows)).toBe(true);
 		expect(Object.isFrozen(bea)).toBe(false);
 		expect(finishSearch(retry, retry, [{ ...bea, id: '0' }]).directory?.status).toBe('failed');
+		expect(finishSearch(retry, retry, new Array<typeof bea>(1)).directory?.status).toBe('failed');
 	});
 
 	it('requires valid local minutes and a positive delegation interval', () => {

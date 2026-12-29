@@ -1,6 +1,7 @@
 /** W12 (#902). Pure Stage-0 transitions over synthetic snapshots and normalized receipts. */
 import { SvelteSet } from 'svelte/reactivity';
 import { LOCATION_ROLES, type LocationRole } from '../stores/tagHelpers';
+import { canIncrement, hasMissingEntry } from './evidenceBounds';
 
 export const webmail12 = Object.freeze({
 	enabled: false,
@@ -57,11 +58,11 @@ export function updateDraft(draft: Draft, event: DraftEvent): Draft {
 			return next({ view: 'open' });
 		case 'save':
 		case 'retry':
-			return draft.save === (event === 'save' ? 'dirty' : 'failed')
+			return canIncrement(draft.attempt) && draft.save === (event === 'save' ? 'dirty' : 'failed')
 				? next({ save: 'pending', attempt: draft.attempt + 1 }) : next({});
 	}
 	if (event.kind === 'edit') {
-		if (draft.view !== 'open' || draft[event.field] === event.value) return next({});
+		if (draft.view !== 'open' || draft[event.field] === event.value || !canIncrement(draft.revision)) return next({});
 		return next({ [event.field]: event.value, revision: draft.revision + 1, save: 'dirty' });
 	}
 	if (draft.save !== 'pending' || event.accountId !== draft.accountId ||
@@ -101,7 +102,7 @@ export function updateSearch(
 	if (typeof event === 'string') {
 		if (event === 'cancel' || event === 'escape') return next({ status: 'cancelled' });
 		if (dialog.status !== (event === 'retry' ? 'failed' : 'editing') ||
-			!dialog.name.trim() || !dialog.query.trim()) return next({});
+			!dialog.name.trim() || !dialog.query.trim() || !canIncrement(dialog.attempt)) return next({});
 		return next({ status: 'saving', attempt: dialog.attempt + 1 });
 	}
 	if (dialog.status !== 'saving' || event.accountId !== dialog.accountId ||
@@ -162,7 +163,7 @@ function separate(a: Rect, b: Rect): boolean {
 
 /** Synthetic CSS-pixel measurements for Skip and the visible quick filters. */
 export function usableTouchTargets(width: number, skip: Rect, filters: readonly Rect[]): boolean {
-	if (!nonNegative(width) || filters.length === 0) return false;
+	if (!nonNegative(width) || filters.length === 0 || hasMissingEntry(filters)) return false;
 	const targets = [skip, ...filters];
 	return targets.every((a, i) =>
 		validRect(a) && a.width >= 44 && a.height >= 44 && a.x + a.width <= width &&

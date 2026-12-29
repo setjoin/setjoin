@@ -62,6 +62,7 @@ describe('W13 T23 · files, folders and receipts', () => {
 		const a = startDriveRead({ ...folder, kind: 'versions' });
 		const b = startDriveRead({ ...folder, kind: 'versions', nodeId: '13' });
 		const old = { ...node, kind: 'versions', versionIds: [1, 2] } as const;
+		expect(finishDriveRead(a, a.target, { ...old, versionIds: new Array<number>(1) }).status).toBe('error');
 		expect(finishDriveRead(b, a.target, old)).toBe(b);
 		const error = finishDriveRead(b, b.target, failed);
 		expect(error).toMatchObject({ status: 'error', data: null, target: b.target });
@@ -174,6 +175,7 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		});
 		expect(projection.grants).toEqual([{ ...direct, canRevoke: true }, { ...inherited, canRevoke: false }]);
 		expect(nodeAccessDrawer(drawer({ grants: [inherited], capabilities: [] }))?.self).toBeNull();
+		expect(drawer({ grants: new Array<typeof direct>(1) }).status).toBe('error');
 		expect(Object.isFrozen(projection)).toBe(true);
 		expect(Object.isFrozen(projection.grants)).toBe(true);
 		expect(Object.isFrozen(projection.grants[0])).toBe(true);
@@ -223,6 +225,7 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		expect(grantPicker(view, request).status).toBe('loading');
 		expect(grantPicker(view, request, { request, candidates: [] }).status).toBe('empty');
 		expect(grantPicker(view, request, { request, candidates: null }).status).toBe('failed');
+		expect(grantPicker(view, request, { request, candidates: new Array<never>(1) }).status).toBe('failed');
 		const alex = { kind: 'user', id: '44', label: 'Alex' } as const;
 		const reply = { request, candidates: [alex] };
 		expect(grantPicker(view, startGrantSearch(view, 'Alex'), reply).candidates).toEqual([]);
@@ -339,7 +342,7 @@ describe('W13 T38 · space locks and sharing administration', () => {
 		expect(verifiedLock(current, fresh, true, Date.parse(lock.expiresAt))).toBeNull();
 		for (const change of [
 			{ acquiredAt: '2024-02-30T09:00:00Z' }, { expiresAt: '2025-02-29T11:00:00Z' },
-			{ acquiredAt: '2024-06-15T10:00:00.000001Z' }
+			{ acquiredAt: '2024-06-15T10:00:00.000001Z' }, { holderId: Number.MAX_SAFE_INTEGER + 1 }
 		]) {
 			const invalid = read(a.target, { ...reply, rows: [{ ...lock, ...change }] });
 			if (invalid.data?.kind !== 'locks') throw new Error('Expected lock observations');
@@ -372,6 +375,7 @@ describe('W13 T38 · space locks and sharing administration', () => {
 		expect(read(second.target, records).data).toBeNull();
 		expect(auditStatus(read(second.target, { kind: 'audit', rows: [] }))).toBe('no-records');
 		expect(auditStatus(read(first.target, records))).toBe('records');
+		expect(auditStatus(read(first.target, { ...records, rows: new Array<typeof records.rows[number]>(1) }))).toBe('error');
 	});
 
 	it('reviews the exact audience and verifies the observed fallback separately for org and user removals', () => {

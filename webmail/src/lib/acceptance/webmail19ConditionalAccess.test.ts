@@ -26,6 +26,7 @@ describe('W19 T40 — risk reset receipts', () => {
 		expect(reviewRiskBatch(incomplete, true)).toBeNull();
 		expect(reviewRiskBatch(targets, false)).toBeNull();
 		expect(reviewRiskBatch([{ ...targets[0], user_id: 0 }], true)).toBeNull();
+		expect(reviewRiskBatch([{ ...targets[0], updated_at: '2024-02-30T12:00:00Z' }], true)).toBeNull();
 		expect(reviewRiskBatch([{ ...targets[0], level: 'none' }], true)).toBeNull();
 	});
 
@@ -45,7 +46,11 @@ describe('W19 T40 — risk reset receipts', () => {
 	});
 
 	it('requires fresh verification after a filter change and never reselects successes or missing users', () => {
+		expect(batch([409.5]).receipts[0].kind).toBe('unknown');
 		const run = batch([204, 409, 504, 404, 200]);
+		const incomplete = [checks[1]];
+		incomplete.length = 2;
+		expect(riskRetrySelection(run, incomplete)).toEqual([]);
 		expect(run.unconfirmed).toEqual([13, 15]);
 		expect(riskRetrySelection(run, null)).toEqual([]);
 		expect(riskRetrySelection(run, [
@@ -108,6 +113,8 @@ describe('T40 — device lookup and waiting queue', () => {
 		expect(deviceLookup('11', '11', 'loading')).toBe('loading');
 		expect(deviceLookup('11', '11', 'failed')).toBe('failed');
 		expect(deviceLookup('11', '11', [other])).toBe('failed');
+		expect(deviceLookup('11', '11', new Array<typeof device>(1))).toBe('failed');
+		expect(deviceLookup('11', '11', [{ ...device, id: Number.MAX_SAFE_INTEGER + 1 }])).toBe('failed');
 		const overflow = String(Number.MAX_SAFE_INTEGER + 1);
 		expect(deviceLookup(overflow, overflow, [])).toBe('failed');
 		expect(deviceLookup(overflow, overflow, [{ ...device, user_id: Number(overflow) }])).toBe('failed');
@@ -132,6 +139,9 @@ describe('T40 — device lookup and waiting queue', () => {
 
 	it('keeps the matching count separate from the queue total', () => {
 		expect(queueCount(8, 100, false).queueTotal).toBe(8);
+		for (const total of [7, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(queueCount(8, 100, false, total)).toMatchObject({ possiblyTruncated: true, queueTotal: null });
+		}
 		expect(queueCount(8, 100, true)).toEqual({ matches: 8, possiblyTruncated: false, queueTotal: null });
 		expect(queueCount(100, 100, false)).toEqual({ matches: 100, possiblyTruncated: true, queueTotal: null });
 		expect(queueCount(100, 100, true, 201).queueTotal).toBe(201);
@@ -231,12 +241,18 @@ describe('T41 — diagnostics, templates and recovery', () => {
 		});
 		expect(resourceReceipt('restore-location', trashed, reply, [{ ...target, id: 8 }]).phase).toBe('unconfirmed');
 		expect(resourceReceipt('delete-location', target, { status: 204 }, [trashed]).phase).toBe('deleted');
+		const malformed = [{ ...trashed, deleted_at: 'invalid' }];
+		expect(resourceReceipt('delete-location', target, { status: 204 }, malformed).phase).toBe('unconfirmed');
+		expect(resourceReceipt('restore-location', trashed, reply, [{ ...target, deleted_at: '' }]).phase)
+			.toBe('unconfirmed');
 	});
 
 	it('keeps delete failures in place and distinguishes a retained strength from a failed reload', () => {
 		const reply = { status: 204, confirmation: 'DELETE' };
 		expect(resourceReceipt('delete-strength', target, { status: 204 }, []).phase).toBe('confirm');
 		expect(resourceReceipt('delete-strength', target, reply, [target]).phase).toBe('retained');
+		expect(resourceReceipt('delete-strength', target, reply, new Array<typeof target>(1)).phase)
+			.toBe('refresh-failed');
 		expect(resourceReceipt('delete-strength', target, reply, null)).toMatchObject({
 			phase: 'refresh-failed', committed: true
 		});
@@ -277,6 +293,8 @@ describe('T42 — why-lookup and sign-in prefill', () => {
 		const query = { ...correlation, user: 'staff@example.test', since: '30d' };
 		const reply = { status: 200, body: { ...lookupReply.body, user_id: 11 } };
 		expect(whyLookup(query, reply)).toMatchObject({ phase: 'results', query, atLimit: true });
+		const rows = [{ ...event, occurred_at: '2024-06-15T12:00:00' }];
+		expect(whyLookup(query, { ...reply, body: { ...reply.body, rows } }).phase).toBe('error');
 		expect(whyLookup({ user: '11', since: '24h' }, reply).phase).toBe('results');
 		expect(whyLookup({ ...query, user: '12' }, reply).phase).toBe('error');
 		expect(whyLookup({ ...query, correlation_id: 'case-2' }, reply).phase).toBe('error');

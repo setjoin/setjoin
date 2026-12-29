@@ -1,4 +1,5 @@
 import { SvelteSet } from 'svelte/reactivity';
+import { canIncrement } from './evidenceBounds';
 
 // #905 Stage 0. All IDs, capabilities, snapshots and receipts are synthetic.
 export const webmail15 = Object.freeze({ enabled: false, mode: 'preview-only' } as const);
@@ -240,6 +241,7 @@ export function insertVariable(
 	if (!editor.writable) return blocked('permission');
 	if (locale !== editor.active) return blocked('inactive-locale');
 	if (!field) return blocked('unsupported-field');
+	if (!canIncrement(editor.revision)) return blocked('revision-limit');
 	const content = editor.locales[locale];
 	const source = content[field];
 	if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > source.length) {
@@ -269,6 +271,7 @@ export function welcomePreview(editor: WelcomeEditor, samples: Readonly<Record<T
 
 export function beginWelcome(editor: WelcomeEditor, operation: WelcomeOperation): WelcomeEditor {
 	if (!editor.writable || editor.pending || (operation === 'save' && !editor.dirty)) return snapshot(editor);
+	if (!canIncrement(editor.sequence) || (operation === 'load' && !canIncrement(editor.revision))) return snapshot(editor);
 	return snapshot({
 		...editor, sequence: editor.sequence + 1,
 		pending: { operation, revision: editor.revision, locale: editor.active }

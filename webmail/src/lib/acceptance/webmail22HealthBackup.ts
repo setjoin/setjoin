@@ -1,4 +1,5 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { canIncrement, hasMissingEntry } from './evidenceBounds';
 import { compareInstants, instant } from './evidenceTime';
 
 // W22 Stage 0. Synthetic observations only. No timers, transports or product enablement.
@@ -90,16 +91,23 @@ type Page = Readonly<{ offset: number; deviceIds: readonly number[] }>;
 export function fleetView(summary: Observation<Summary>, devices: Observation<Page>, context: DisplayContext) {
 	const stats = observation(summary, context);
 	const page = observation(devices, context);
-	const platforms = Object.freeze((stats.value?.by_platform ?? []).map(row =>
+	const byPlatform = stats.value?.by_platform ?? [];
+	const invalidSummary = hasMissingEntry(byPlatform);
+	const platforms = Object.freeze((invalidSummary ? [] : byPlatform).map(row =>
 		Object.freeze({ platform: row.platform, count: count(row.count) })));
-	const ids = Object.freeze([...(page.value?.deviceIds ?? [])]);
+	const deviceIds = page.value?.deviceIds ?? [];
+	const invalidPage = hasMissingEntry(deviceIds) || deviceIds.some(id => !validId(id));
+	const ids = Object.freeze(invalidPage ? [] : [...deviceIds]);
 	const offset = count(page.value?.offset);
 	const end = offset === null ? null : count(offset + ids.length);
 	return Object.freeze({
 		scope: 'organization-read-only',
-		summary: Object.freeze({ ...stats.meta, platforms, total: count(stats.value?.total_devices) }),
+		summary: Object.freeze({
+			...stats.meta, ...(invalidSummary && { state: 'failed' as const, retry: true }),
+			platforms, total: count(stats.value?.total_devices)
+		}),
 		devices: Object.freeze({
-			...page.meta, ids, limit: 50, offset,
+			...page.meta, ...(invalidPage && { state: 'failed' as const, retry: true }), ids, limit: 50, offset,
 			first: offset !== null && end !== null && ids.length ? offset + 1 : null,
 			last: ids.length ? end : null, nextOffset: ids.length === 50 ? end : null
 		})
@@ -123,7 +131,8 @@ export function versionView(read: Observation<Version>, context: DisplayContext)
 	const expires = displayTime(advisory?.expiresAt ?? null, context);
 	const expired = expires && compareInstants(expires.dateTime, read.checkedAt) <= 0;
 	// The release contract supplies no evidence of an unconfigured source.
-	const invalidTime = (advisory?.expiresAt && !expires) || (advisory?.publishedAt && !published);
+	const invalidTime = advisory && ((advisory.expiresAt !== null && !expires)
+		|| (advisory.publishedAt !== null && !published));
 	const status = !advisory || invalidTime || advisory.status === 'unknown' ? 'unknown'
 		: meta.stale || expired ? 'stale' : advisory.status;
 	return Object.freeze({
@@ -329,17 +338,20 @@ export function deploymentView(
 	const { value, meta } = observation(read, context);
 	const phase = deploymentPhase(value?.status);
 	const activeJob = phase === 'deploying' || phase === 'verifying';
-	const mayStart = options.mounted && options.canUpgrade && !meta.stale && meta.state === 'ready'
+	const reported = value?.steps ?? [];
+	const incomplete = hasMissingEntry(reported);
+	const mayStart = options.mounted && options.canUpgrade && !incomplete && !meta.stale && meta.state === 'ready'
 		&& (phase === 'empty' || phase === 'done' || phase === 'failed');
-	const steps = Object.freeze((value?.steps ?? []).map(step => Object.freeze({
+	const steps = Object.freeze((incomplete ? [] : reported).map(step => Object.freeze({
 		name: step.name, status: step.status, error: step.error ?? null
 	})));
 	const next = meta.state === 'restricted' ? 'restricted' : meta.state === 'loading' ? 'wait'
-		: meta.retry || phase === 'unknown' ? 'retry' : activeJob ? 'monitor'
+		: meta.retry || incomplete || phase === 'unknown' ? 'retry' : activeJob ? 'monitor'
 		: phase === 'resumed' || phase === 'failed' ? 'recovery'
 		: mayStart ? 'review' : 'view-only';
 	return Object.freeze({
-		...meta, phase, next, mayStart, steps, failedStep: steps.find(step => step.status === 'failed') ?? null,
+		...meta, retry: meta.retry || (incomplete && next === 'retry'), phase, next, mayStart, steps,
+		failedStep: steps.find(step => step.status === 'failed') ?? null,
 		poll: options.mounted && activeJob, cancel: activeJob ? options.cancel : 'none'
 	});
 }
@@ -361,9 +373,10 @@ export function reviewSelection(selection: Selection, permitted: boolean) {
 	if (!permitted) return Object.freeze({ kind: 'restricted' } as const);
 	switch (selection.kind) {
 		case 'deploy': {
+			if (hasMissingEntry(selection.hosts)) return Object.freeze({ kind: 'missing-host' } as const);
 			const hosts = selection.hosts.map(host => host.trim().toLowerCase());
 			if (hosts.length !== 3 || hosts.includes('')) return Object.freeze({ kind: 'missing-host' } as const);
-			if (new Set(hosts).size !== 3) return Object.freeze({ kind: 'duplicate-host' } as const);
+			if (new SvelteSet(hosts).size !== 3) return Object.freeze({ kind: 'duplicate-host' } as const);
 			const nodes = Object.freeze(hosts.map((host, i) =>
 				Object.freeze({ host, role: i === 0 ? 'primary' : 'standby' })));
 			return Object.freeze({ kind: 'deploy', nodes } as const);
@@ -406,6 +419,7 @@ export function decide(previous: Confirmation, event: Decision | MockReceipt): C
 		if (state !== 'review' && state !== 'failed') return previous;
 		if (event === 'cancel') return Object.freeze({ ...previous, state: 'cancelled' });
 		if (review.kind !== 'deploy' && review.kind !== 'import' && review.kind !== 'delete') return previous;
+		if (!canIncrement(previous.mockSubmissions)) return previous;
 		return Object.freeze({ ...previous, state: 'pending', mockSubmissions: previous.mockSubmissions + 1 });
 	}
 	if (state !== 'pending') return previous;

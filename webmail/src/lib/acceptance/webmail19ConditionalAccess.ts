@@ -2,6 +2,8 @@ import { SvelteSet } from 'svelte/reactivity';
 import {
 	isRecord, readSimulateEvidence, readTraceRows, safePositiveInt
 } from '../components/ca/trace-evidence';
+import { hasMissingEntry } from './evidenceBounds';
+import { instant } from './evidenceTime';
 
 /** Synthetic observations only. Nothing here grants permission or sends a command. */
 export const webmail19 = Object.freeze({
@@ -17,7 +19,7 @@ type Receipt = RiskTarget & Readonly<{ kind: ResetKind; status: number | null }>
 /** Snapshot the reviewed selection before the first request. Never expand a filter to new IDs. */
 export function reviewRiskBatch(selection: readonly RiskTarget[], canWrite: boolean) {
 	if (canWrite !== true || !selection.length ||
-		[...selection].some(row => !row || !safePositiveInt(row.user_id) || !row.updated_at.trim() ||
+		[...selection].some(row => !row || !safePositiveInt(row.user_id) || !Number.isFinite(instant(row.updated_at)) ||
 			!['low', 'medium', 'high'].includes(row.level)) ||
 		new SvelteSet(selection.map(row => row.user_id)).size !== selection.length) return null;
 	const targets = selection.map(({ user_id, updated_at, level }) =>
@@ -29,7 +31,7 @@ function resetKind(status: number | null): ResetKind {
 	if (status === 204) return 'success';
 	if (status === 401 || status === 403) return 'denied';
 	if (status === 404) return 'not_found';
-	if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 425) {
+	if (status !== null && Number.isInteger(status) && status >= 400 && status < 500 && status !== 408 && status !== 425) {
 		return 'failed';
 	}
 	return 'unknown';
@@ -69,7 +71,7 @@ export function riskRetrySelection(
 	run: ReturnType<typeof riskDisposition>,
 	refreshed: readonly RiskCheck[] | null
 ): readonly number[] {
-	if (run.accessLost !== false || !refreshed) return Object.freeze([]);
+	if (run.accessLost !== false || !refreshed || hasMissingEntry(refreshed)) return Object.freeze([]);
 	return Object.freeze(run.receipts.flatMap(receipt => {
 		if (receipt.kind !== 'failed' && receipt.kind !== 'unknown' && receipt.kind !== 'skipped') return [];
 		const matches = refreshed.filter(row => row.user_id === receipt.user_id);
@@ -90,16 +92,16 @@ export function deviceLookup(
 	if (!query || query !== submitted) return 'unsubmitted';
 	if (typeof result === 'string') return result;
 	if (!/^[1-9]\d*$/.test(query) || !safePositiveInt(Number(query)) ||
-		result.some(row => String(row.user_id) !== query)) return 'failed';
+		hasMissingEntry(result) || result.some(row => !safePositiveInt(row.id) || String(row.user_id) !== query)) return 'failed';
 	return result.length ? 'results' : 'empty';
 }
 
 export function queueCount(matches: number, limit: number, filtered: boolean, total?: number) {
 	const validMatches = isCount(matches);
-	if (!validMatches || !isCount(limit)) {
+	if (!validMatches || !isCount(limit) || (total !== undefined && (!isCount(total) || total < matches))) {
 		return Object.freeze({ matches: validMatches ? matches : null, possiblyTruncated: true, queueTotal: null });
 	}
-	const known = isCount(total) && total >= matches;
+	const known = total !== undefined;
 	const truncated = matches >= limit && (!known || total > matches);
 	return Object.freeze({
 		matches, possiblyTruncated: truncated,
@@ -229,9 +231,14 @@ export function resourceReceipt(
 	if (!committed) return Object.freeze({
 		...identity, phase: 'failed', dialogOpen: true, reason: reply.reason, status: reply.status
 	} as const);
-	if (!refreshed) return Object.freeze({ ...identity, phase: 'refresh-failed', committed } as const);
+	if (!refreshed || hasMissingEntry(refreshed)) {
+		return Object.freeze({ ...identity, phase: 'refresh-failed', committed } as const);
+	}
 	const rows = refreshed.filter(row => row.id === target.id);
 	const [row] = rows;
+	if (row?.deleted_at != null && !Number.isFinite(instant(row.deleted_at))) {
+		return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);
+	}
 	if (action === 'restore-policy' || action === 'restore-location') {
 		if (rows.length === 1 && !row.deleted_at && (action !== 'restore-policy' || row.state)) {
 			return Object.freeze({ ...identity, phase: 'restored', name: row.name, state: row.state } as const);
@@ -285,7 +292,7 @@ function traceSnapshot(rows: readonly TraceStep[]) {
 }
 
 function signIn(raw: unknown) {
-	if (!isRecord(raw) || typeof raw.occurred_at !== 'string' || !raw.occurred_at ||
+	if (!isRecord(raw) || typeof raw.occurred_at !== 'string' || !Number.isFinite(instant(raw.occurred_at)) ||
 		typeof raw.decision !== 'string' || !raw.decision.trim() || !Array.isArray(raw.evaluated)) return null;
 	const id = safePositiveInt(raw.id);
 	const user_id = safePositiveInt(raw.user_id);

@@ -2,6 +2,7 @@ import { SvelteDate } from 'svelte/reactivity';
 
 /** Require an explicit offset and reject calendar days normalized by Date.parse. */
 export function instant(iso: string): number {
+	if (typeof iso !== 'string') return NaN;
 	const match = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(iso);
 	if (!match) return NaN;
 	const day = new SvelteDate(match[1] + 'T00:00:00Z');

@@ -17,6 +17,7 @@ describe('T28 and T64 – independent status and version observations', () => {
 	it('keeps exact time for assistive tools and displays the requested local day', () => {
 		const iso = '2024-06-15T19:00:00.123456+02:00';
 		const local = displayTime(iso, context);
+		expect(displayTime([iso] as unknown as string, context)).toBeNull();
 		expect(local?.dateTime).toBe(iso);
 		expect(local?.text).toContain('16');
 		const pacific = { locale: 'en-US', timeZone: 'America/Los_Angeles' };
@@ -70,7 +71,14 @@ describe('T28 and T64 – independent status and version observations', () => {
 		const firstPage = fleetView(read(summary), read(page), context);
 		expect(firstPage.summary.platforms.map(row => row.count)).toEqual([43, 10, null]);
 		expect(firstPage.summary).toMatchObject({ total: 53, dataAt: { dateTime: first } });
+		const by_platform = new Array<typeof summary.by_platform[number]>(1);
+		expect(fleetView(read({ ...summary, by_platform }), read(page), context).summary)
+			.toMatchObject({ state: 'failed', retry: true, platforms: [] });
 		expect(firstPage.devices).toMatchObject({ first: 1, last: 50, nextOffset: 50 });
+		for (const deviceIds of [new Array<number>(50), [Number.MAX_SAFE_INTEGER + 1]]) {
+			expect(fleetView(read(summary), read({ ...page, deviceIds }), context).devices)
+				.toMatchObject({ state: 'failed', retry: true, ids: [], first: null, last: null, nextOffset: null });
+		}
 		const overflow = { ...page, offset: Number.MAX_SAFE_INTEGER - 49 };
 		expect(fleetView(read(summary), read(overflow), context).devices)
 			.toMatchObject({ first: null, last: null, nextOffset: null });
@@ -89,6 +97,10 @@ describe('T28 and T64 – independent status and version observations', () => {
 	it('keeps an old version during retry and never infers missing configuration', () => {
 		const advisory = { status: 'current', publishedAt: first, expiresAt: later, latestVersion: '2.0' } as const;
 		const version = { version: '2.0', advisory };
+		for (const invalid of [{ expiresAt: '' }, { publishedAt: '' }]) {
+			expect(versionView(read({ ...version, advisory: { ...advisory, ...invalid } }), context).status)
+				.toBe('unknown');
+		}
 		expect(versionView(read(version), context)).toMatchObject({
 			status: 'stale', published: { dateTime: first }, expires: { dateTime: later }, readOnly: true
 		});
@@ -283,6 +295,8 @@ describe('T61 – hosting history and deployment receipts', () => {
 			}
 		}
 		const step = { name: 'verify', status: 'failed', error: 'fixture failure' };
+		expect(deploymentView(read({ status: 'done', steps: new Array<typeof step>(1) }), context, options))
+			.toMatchObject({ next: 'retry', retry: true, mayStart: false, steps: [] });
 		expect(deploymentView(read({ status: 'failed', steps: [step] }), context, options))
 			.toMatchObject({ next: 'recovery', poll: false, failedStep: step });
 		expect(deploymentView(read({ status: 'failed', steps: null }), context, options).failedStep).toBeNull();
@@ -292,6 +306,10 @@ describe('T61 – hosting history and deployment receipts', () => {
 	it('rejects missing and duplicate hosts and reviews three explicit roles before confirmation', () => {
 		const review = (hosts: readonly string[]) => reviewSelection({ kind: 'deploy', hosts }, true);
 		expect(review(['a', ' ', 'c']).kind).toBe('missing-host');
+		const hosts = ['a', 'b'];
+		hosts.length = 3;
+		expect(review(hosts).kind).toBe('missing-host');
+		expect(decide(preview(review(hosts)), 'confirm').mockSubmissions).toBe(0);
 		expect(review(['a', ' A ', 'c']).kind).toBe('duplicate-host');
 		const selection = review(['a', 'b', 'c']);
 		if (selection.kind !== 'deploy') throw new Error('Expected deployment review');
@@ -299,6 +317,8 @@ describe('T61 – hosting history and deployment receipts', () => {
 			{ host: 'a', role: 'primary' }, { host: 'b', role: 'standby' }, { host: 'c', role: 'standby' }
 		]);
 		const initial = preview(selection);
+		const exhausted = { ...initial, mockSubmissions: Number.MAX_SAFE_INTEGER };
+		expect(decide(exhausted, 'confirm')).toBe(exhausted);
 		expect(decide(initial, 'cancel').mockSubmissions).toBe(0);
 		expect(decide(decide(initial, 'confirm'), 'accepted'))
 			.toMatchObject({ state: 'accepted', mockSubmissions: 1 });

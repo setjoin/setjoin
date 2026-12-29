@@ -39,6 +39,9 @@ describe('W23 T62 registry and preset review', () => {
 	it('defaults OFF and gates mode and preset until a permitted retry succeeds', () => {
 		expect(posture).toEqual({ enabledByDefault: false, liveVerification: 'pending' });
 		const failed = registry('failed', admin.permissions);
+		expect(registry(new Array<Feature>(1), admin.permissions))
+			.toMatchObject({ status: 'failed', canEdit: false, canEnforce: false, rows: [] });
+		expect(previewPreset(view, [...new Array<typeof targets[number]>(1)], 'button')).toBeNull();
 		expect(failed.canRetry).toBe(true);
 		for (const blocked of [failed, registry('loading', admin.permissions), registry(rows),
 			registry(rows, manager.permissions), registry([imap, imap], admin.permissions)]) {
@@ -226,6 +229,11 @@ describe('W23 T66 synthetic webhook operations', () => {
 			expect(reviewWebhook(state, create).review).toBeNull();
 		}
 		expect(subscriptions([]).status).toBe('empty');
+		expect(subscriptions(new Array<typeof a>(1)).status).toBe('failed');
+		expect(subscriptions([...new Array<typeof a>(1)]).status).toBe('failed');
+		const incomplete = new Array<string>(1);
+		expect(subscriptions([{ ...a, eventTypes: incomplete }]).status).toBe('failed');
+		expect(reviewWebhook(list, { ...create, eventTypes: incomplete }).review).toBeNull();
 		const one = eventChoices(events, [], 'mail.sent');
 		const both = eventChoices(events, one.eventTypes, 'user.created');
 		expect(both.count).toBe(2);
@@ -283,6 +291,8 @@ describe('W23 T66 synthetic webhook operations', () => {
 		const second = openLog(first, b.id, true);
 		expect(second.log).toEqual({ id: b.id, url: b.url, status: 'loading', rows: [] });
 		const loaded = receiveLog(second, required(second.log), [delivery]);
+		expect(receiveLog(second, required(second.log), new Array<typeof delivery>(1)).log?.status).toBe('failed');
+		expect(receiveLog(second, required(second.log), [{ ...delivery, createdAt: '2024-06-15' }]).log?.status).toBe('failed');
 		expect(receiveLog(loaded, required(first.log), 'failed')).toBe(loaded);
 		expect(loaded.log).toMatchObject({ url: b.url, rows: [delivery], status: 'ready' });
 		const back = openLog(loaded, a.id, true);

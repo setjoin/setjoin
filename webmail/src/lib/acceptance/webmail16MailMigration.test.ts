@@ -20,6 +20,8 @@ describe('W16 T32 personal migration', () => {
 		});
 		const reply = { ...scope, step: 'test', outcome: 'confirmed' } as const;
 		expect(sourceStatus(scope, false, reply).testPassed).toBe(true);
+		const revision = Number.MAX_SAFE_INTEGER + 1;
+		expect(sourceStatus({ ...scope, revision }, false, { ...reply, revision }).testPassed).toBe(false);
 		for (const change of [{ revision: 4 }, { revision: 5 }, { request: 3 }]) {
 			expect(sourceStatus({ ...scope, ...change }, false, reply).testPassed).toBe(false);
 		}
@@ -127,6 +129,10 @@ describe('W16 T52 assessment scope', () => {
 	} as const;
 
 	it('clears historical evidence and decisions across projects, runs, generations and late replies', () => {
+		const generation = Number.MAX_SAFE_INTEGER + 1;
+		const selected = { ...run, generation };
+		expect(assessmentStatus({ ...input, selected, read: selected, review: { ...review, generation } }))
+			.toMatchObject({ evidenceRunId: null, confirmation: null });
 		for (const change of [{ projectId: 6 }, { runId: 20 }, { generation: 3 }, { request: 5 }]) {
 			const selected = { ...run, ...change };
 			expect(assessmentStatus({ ...input, selected })).toMatchObject({ evidenceRunId: null, confirmation: null });
@@ -176,6 +182,11 @@ describe('W16 T53 mailbox transfers and folders', () => {
 			expect(mailboxTransfer({ ...input, selected: null }).canSubmit).toBe(false);
 			expect(mailboxTransfer({ ...input, allowed: false }).target).toBeNull();
 			expect(mailboxTransfer({ ...input, rows: [{ ...second, userId: 9 }] }).canSubmit).toBe(false);
+			const selected = { ...second, userId: Number.MAX_SAFE_INTEGER + 1 };
+			expect(mailboxTransfer({ ...input, selected, rows: [selected] }).canSubmit).toBe(false);
+			const rows = [second];
+			rows.length = 2;
+			expect(mailboxTransfer({ ...input, rows }).canSubmit).toBe(false);
 			expect(mailboxTransfer({ ...input, rows: [second, first] })).toMatchObject({
 				canSubmit: true, target: { id: 2, email: 'alex.second@example.test', userId: 4 }
 			});
@@ -210,6 +221,9 @@ describe('W16 T53 mailbox transfers and folders', () => {
 		expect(mailboxTransfer({ ...dialog, reply: { ...reply, imported: 0 } }).outcome).toBe('failed');
 		expect(mailboxTransfer({ ...dialog, reply: { ...reply, failed: [] } }).failed).toBe(0);
 		expect(mailboxTransfer({ ...dialog, reply: { ...reply, imported: -1 } }).outcome).toBe('unconfirmed');
+		const failed = new Array<typeof reply.failed[number]>(1);
+		expect(mailboxTransfer({ ...dialog, reply: { ...reply, failed } }))
+			.toMatchObject({ outcome: 'unconfirmed', failed: null, canSubmit: false });
 	});
 
 	it('checks whole-mailbox export samples without inferring completeness from a download', () => {
@@ -271,6 +285,11 @@ describe('W16 T54 source configuration and batch start', () => {
 		const rows = [jobs[0]];
 		rows.length = 2;
 		expect(jobsStatus(1, { ...read, rows })).toMatchObject({ status: 'unread', retry: true, rows: [] });
+		expect(jobsStatus(2, null, { ...read, rows }).status).toBe('unread');
+		for (const at of ['2024-02-30T12:00:00Z', '2024-06-15T12:00:00']) {
+			expect(jobsStatus(1, { ...read, at }).status).toBe('unread');
+			expect(jobsStatus(2, null, { ...read, at }).status).toBe('unread');
+		}
 	});
 
 	it('requires positive safe sequences for both the request and the stale snapshot', () => {
@@ -304,6 +323,8 @@ describe('W16 T54 source configuration and batch start', () => {
 	it('counts accepted IDs only and blocks replay of in-flight, partial, ambiguous and stale starts', () => {
 		const current = { ...scope, expected: 2 };
 		const reply = { ...scope, outcome: 'confirmed', status: 'pending', ids: ['73', 74] } as const;
+		expect(batchStart({ ...current, expected: Number.MAX_SAFE_INTEGER + 1 }, reply))
+			.toMatchObject({ status: 'unconfirmed', accepted: null });
 		expect(batchStart(current, reply)).toMatchObject({
 			status: 'accepted', accepted: ['73', '74'], count: 2, retainTargets: false
 		});
@@ -379,6 +400,10 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 		const confirmed = { batchId: 42, id: 1, status: 'confirmed' } as const;
 		const rejected = { ...confirmed, status: 'rejected' } as const;
 		const duplicate = { ...confirmed, id: 2 } as const;
+		const incomplete = [confirmed];
+		incomplete.length = 2;
+		expect(cancellationStatus(batch, 'finished', list, true, incomplete))
+			.toMatchObject({ confirmed: [1], remaining: [2, 3] });
 		for (const replies of [[confirmed, rejected], [rejected, confirmed], [confirmed, rejected, confirmed]] as const) {
 			const result = cancellationStatus(batch, 'finished', list, true, [
 				...replies, duplicate, duplicate, { ...rejected, batchId: 41, id: 2 }

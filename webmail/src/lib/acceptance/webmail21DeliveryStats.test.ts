@@ -27,6 +27,8 @@ describe('W21 T50 · DNS and delivery policy', () => {
 		expect(pending).toMatchObject({ action: 'generate', status: 'busy', domain });
 		expect(startDns(pending, 'verify', true)).toBe(pending);
 		expect(finishDns(pending, pending, health)).toBe(pending);
+		expect(finishDns(pending, pending, { action: 'generate', domain, records: new Array<string>(1) }))
+			.toMatchObject({ status: 'failed', error: 'missing-records' });
 		const generated = finishDns(pending, pending, {
 			action: 'generate', domain, records: ['alpha.test IN MX 10 mail.alpha.test.']
 		});
@@ -54,7 +56,7 @@ describe('W21 T50 · DNS and delivery policy', () => {
 	it('requires scoped MX, SPF, DMARC and the active DKIM selector alongside allPass', () => {
 		const ticket = startDns(dnsInput(domain, null), 'verify', true);
 		for (const rows of [
-			null, [], checks.slice(1), [...checks, checks[0]],
+			null, [], new Array<typeof checks[number]>(1), checks.slice(1), [...checks, checks[0]],
 			[{ ...checks[0], name: 'beta.test' }, checks[1], checks[2]],
 			[checks[0], { ...checks[1], status: 'warn' }, checks[2]],
 			[checks[0], checks[1], { ...checks[2], status: 'fail' }]
@@ -81,10 +83,15 @@ describe('W21 T50 · DNS and delivery policy', () => {
 		});
 		expect(policyEntry(input, 'skip', read, false).state).toBe('restricted');
 		expect(policyEntry('new.test', 'skip', read, true).problem).toBeNull();
+		const incomplete = verified({ ...read.data, skip_domains: new Array<string>(1) });
+		expect(policyEntry('new.test', 'skip', incomplete, true))
+			.toMatchObject({ state: 'unverified', retry: true, problem: 'unavailable' });
 	});
 
 	it('keeps field errors local and confirms only the same domain, ID and exact byte count', () => {
 		const row = { id: 8, name: domain, maxMessageBytes: defaultMessageBytes };
+		const incomplete = domainForm(domain, '52428800', new Array<typeof row>(1), null);
+		expect(confirmedDomain(incomplete, row.id, verified(row))).toBe(false);
 		expect(domainForm(' ', '', [], null)).toMatchObject({
 			nameProblem: 'required', sizeProblem: 'required', bytes: null, sizeInput: ''
 		});
@@ -162,7 +169,9 @@ describe('W21 T51 · verified delivery statistics', () => {
 		const missing = finishReport(ticket, ticket, verified({ ...report, daily: [{ date: day.date }] }));
 		expect(missing.data?.daily.rows[0]?.cells.map((cell) => cell.value)).toEqual([null, null, null]);
 		expect(finishReport(ticket, ticket, verified({ ...report, daily: [] })).data?.daily.rows).toEqual([]);
-		for (const daily of [[day, day], [{ ...day, date: '2024-02-31' }]]) {
+		const topRecipients = new Array<typeof report.topRecipients[number]>(1);
+		expect(finishReport(ticket, ticket, verified({ ...report, topRecipients })).state).toBe('unverified');
+		for (const daily of [new Array<typeof day>(1), [day, day], [{ ...day, date: '2024-02-31' }]]) {
 			expect(finishReport(ticket, ticket, verified({ ...report, daily })).state).toBe('unverified');
 		}
 	});
@@ -209,6 +218,7 @@ describe('W21 T51 · verified delivery statistics', () => {
 		expect(dmarcSummary({ state: 'loading' }).data).toBeNull();
 		expect(dmarcTrend({ state: 'failed' })).toMatchObject({ data: null, retry: true });
 		expect(entryList(verified(null)).state).toBe('empty');
+		expect(entryList(verified(new Array<string>(1))).state).toBe('unverified');
 		expect(dmarcTrend(verified(null)).state).toBe('empty');
 		expect(dmarcPoll(true)).toEqual(['live', 'trend', 'failures']);
 		for (const fail of [0, 2]) {
