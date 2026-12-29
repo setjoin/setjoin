@@ -1,6 +1,39 @@
 import { describe, expect, it } from 'vitest';
 import { MAIL_SCHEMA_VERSION } from '$lib/offline/migrations';
-import { auditTransferLifecycle, createContractBridge } from './backgroundWorkHarness';
+import { auditE5TransferTerminals, auditTransferLifecycle, createContractBridge } from './backgroundWorkHarness';
+
+describe('transfer terminal audit', () => {
+	const valid = {
+		expiredKey: 'expired',
+		unavailableKey: 'unavailable',
+		verificationFailedKey: 'verificationFailed',
+		expiredOffersAuthorizedRestart: true,
+		unavailableOffersNoRetry: true,
+		verificationFailedOffersNoOpenSave: true,
+		pauseReasonKeyCount: 2,
+		pauseReasonKeyDistinct: true,
+	};
+
+	it('requires distinct nonblank labels even when the available actions are correct', () => {
+		expect(auditE5TransferTerminals(valid).ok).toBe(true);
+		for (const change of [
+			{ expiredKey: valid.unavailableKey },
+			{ verificationFailedKey: valid.expiredKey },
+			{ unavailableKey: valid.verificationFailedKey },
+			{ verificationFailedKey: ' ' },
+		]) {
+			expect(auditE5TransferTerminals({ ...valid, ...change })).toMatchObject({
+				ok: false, cause: expect.stringContaining('terminal-keys-invalid'),
+			});
+		}
+	});
+
+	it.each([-1, 0, 1.5, NaN, Infinity])('rejects an invalid pause reason count %s', (pauseReasonKeyCount) => {
+		expect(auditE5TransferTerminals({ ...valid, pauseReasonKeyCount })).toMatchObject({
+			ok: false, cause: expect.stringContaining('pause-reasons-collapsed'),
+		});
+	});
+});
 
 it.each(['HTTP', 'HtTpS'])('rejects a persisted transfer URL with scheme %s without copying it into the receipt', (scheme) => {
 	const url = scheme + '://mail.example.net/transfer';

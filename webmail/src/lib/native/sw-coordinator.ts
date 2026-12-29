@@ -65,8 +65,13 @@ export function installServiceWorkerGenerationCoordinator(
 	const canActivate = () => !disposed && safe && document.visibilityState === 'visible' && !focusedWorkIsUnsafe();
 	const reloadOnce = (buildId: string) => {
 		const key = `setjoin-sw-reload-v1:${buildId}`;
-		if (sessionStorage.getItem(key) === '1') return;
-		sessionStorage.setItem(key, '1');
+		try {
+			if (sessionStorage.getItem(key) === '1') return;
+			sessionStorage.setItem(key, '1');
+		} catch {
+			// Defer until a safe boundary where the reload guard can be persisted.
+			return;
+		}
 		location.reload();
 	};
 	const maybeActivate = async () => {
@@ -75,7 +80,11 @@ export function installServiceWorkerGenerationCoordinator(
 			reloadOnce(activating.buildId);
 			return;
 		}
-		registration ??= (await serviceWorker.getRegistration()) ?? null;
+		if (!registration) {
+			const found = await serviceWorker.getRegistration();
+			if (!canActivate()) return;
+			registration ??= found ?? null;
+		}
 		const waiting = registration?.waiting;
 		if (!waiting) return;
 		const buildId = await candidateBuildId();

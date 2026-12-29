@@ -28,6 +28,7 @@ function setupPage(
 	const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
 	return {
 		registration,
+		getRegistration: serviceWorker.getRegistration,
 		visibility,
 		claim(next: ReturnType<typeof worker>) {
 			serviceWorker.controller = next;
@@ -131,6 +132,30 @@ describe('service worker generation coordinator', () => {
 		coordinator.dispose();
 	});
 
+	it('keeps watching the ready registration when an earlier lookup returns empty', async () => {
+		const page = setupPage();
+		page.getRegistration.mockResolvedValueOnce(undefined);
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			coordinator.setSafeToActivate(true);
+			expect(page.getRegistration).toHaveBeenCalledOnce();
+			await Promise.resolve();
+
+			const installing = new EventTarget();
+			page.registration.installing = installing;
+			page.registration.dispatchEvent(new Event('updatefound'));
+			const waiting = worker();
+			page.registration.waiting = waiting;
+			installing.dispatchEvent(new Event('statechange'));
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledWith({
+				type: 'SETJOIN_ACTIVATE_CANDIDATE', protocolVersion: 1, buildId: 'build-2',
+			}));
+		} finally {
+			coordinator.dispose();
+		}
+	});
+
 	it('observes an installation already in progress and requests activation once across overlapping checks', async () => {
 		const installing = new EventTarget();
 		const page = setupPage(null, null, installing);
@@ -182,6 +207,29 @@ describe('service worker generation coordinator', () => {
 		expect(reload).toHaveBeenCalledOnce();
 		expect(waiting.postMessage).toHaveBeenCalledOnce();
 		coordinator.dispose();
+	});
+
+	it.each(['getItem', 'setItem'] as const)('defers reload when session storage %s fails', async (operation) => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		const storage = { getItem: vi.fn(() => null), setItem: vi.fn() };
+		storage[operation].mockImplementationOnce(() => { throw new Error('storage unavailable'); });
+		vi.stubGlobal('sessionStorage', storage);
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+			page.claim(waiting);
+			expect(storage[operation]).toHaveBeenCalledOnce();
+			expect(reload).not.toHaveBeenCalled();
+			coordinator.setSafeToActivate(true);
+			expect(storage.setItem).toHaveBeenCalledWith('setjoin-sw-reload-v1:build-2', '1');
+			expect(reload).toHaveBeenCalledOnce();
+		} finally {
+			coordinator.dispose();
+		}
 	});
 
 	it('defers reload while a shadow host contains the focused editor', async () => {
