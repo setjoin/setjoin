@@ -10,6 +10,7 @@ enum Scenario {
     Malformed,
     InvalidField(&'static str, &'static str),
     OverCapacity,
+    Pending,
     CommitFailed,
     Timeout,
 }
@@ -74,6 +75,10 @@ impl WebhookStore for ClaimStore {
     ) -> BoxFuture<'a, Result<Option<DurableClaim>, String>> {
         let claim = serde_json::json!({"id":1,"operation":"5e51ec42-9584-4241-a0d9-61c3b7b9e09c","subscription_id":2,"event_id":"event-3","event_type":"system.health_alert","request_body":{},"attempt":1,"url":"https://unused.invalid"});
         let raw = match self.scenario {
+            Scenario::Pending => {
+                self.calls.lock().unwrap().push("claim");
+                return Box::pin(std::future::pending());
+            }
             Scenario::Malformed => "{".into(),
             Scenario::InvalidField(field, raw) => {
                 let mut late = claim.clone();
@@ -82,7 +87,11 @@ impl WebhookStore for ClaimStore {
                 serde_json::json!([claim, late]).to_string()
             }
             Scenario::OverCapacity => {
-                serde_json::Value::Array(vec![claim; reserved as usize + 1]).to_string()
+                let mut claims = vec![claim; reserved as usize + 1];
+                for (index, row) in claims.iter_mut().enumerate() {
+                    row["id"] = serde_json::json!(index + 1);
+                }
+                serde_json::Value::Array(claims).to_string()
             }
             Scenario::CommitFailed | Scenario::Timeout => serde_json::json!([claim]).to_string(),
         };
@@ -139,7 +148,7 @@ impl WebhookStore for ClaimStore {
     }
 }
 
-async fn assert_no_dispatch(scenario: Scenario, expected: &str) {
+async fn assert_no_dispatch(scenario: Scenario, expected: &str, event_id: Option<&str>) {
     setjoin_tls::install_default_provider();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let store = Arc::new(ClaimStore {
@@ -147,21 +156,43 @@ async fn assert_no_dispatch(scenario: Scenario, expected: &str) {
         calls: calls.clone(),
     });
     let dispatcher = DispatcherRunner::with_client(store, reqwest::Client::new(), true);
-    assert_eq!(dispatcher.claim_durable(None).await, 0);
+    assert_eq!(dispatcher.claim_durable(event_id).await, 0);
     assert_eq!(*calls.lock().unwrap(), vec![expected]);
     dispatcher.shutdown().await;
 }
 
 #[tokio::test]
+async fn shutdown_refuses_a_waiting_claim_before_it_reaches_the_store() {
+    setjoin_tls::install_default_provider();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(ClaimStore {
+        scenario: Scenario::Pending,
+        calls: calls.clone(),
+    });
+    let dispatcher = DispatcherRunner::with_client(store, reqwest::Client::new(), true);
+    let mut active = Box::pin(dispatcher.claim_durable(None));
+    let mut waiting = Box::pin(dispatcher.claim_durable(None));
+    assert!(futures_util::poll!(&mut active).is_pending());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let mut shutdown = Box::pin(dispatcher.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    drop(active);
+    assert_eq!(waiting.await, 0);
+    shutdown.await;
+    assert_eq!(*calls.lock().unwrap(), ["claim"]);
+}
+
+#[tokio::test]
 async fn uncertain_webhook_commit_never_dispatches_or_loads_secrets() {
-    assert_no_dispatch(Scenario::CommitFailed, "commit").await;
-    assert_no_dispatch(Scenario::Timeout, "commit").await;
+    assert_no_dispatch(Scenario::CommitFailed, "commit", None).await;
+    assert_no_dispatch(Scenario::Timeout, "commit", None).await;
 }
 
 #[tokio::test]
 async fn malformed_or_over_capacity_webhook_claims_roll_back() {
-    assert_no_dispatch(Scenario::Malformed, "rollback").await;
+    assert_no_dispatch(Scenario::Malformed, "rollback", None).await;
     for (field, raw) in [
+        ("id", "1"),
         ("operation", r#""invalid""#),
         ("request_body", "[]"),
         ("request_body", "null"),
@@ -174,7 +205,13 @@ async fn malformed_or_over_capacity_webhook_claims_roll_back() {
         ("event_type", r#""  ""#),
         ("url", r#""  ""#),
     ] {
-        assert_no_dispatch(Scenario::InvalidField(field, raw), "rollback").await;
+        assert_no_dispatch(Scenario::InvalidField(field, raw), "rollback", None).await;
     }
-    assert_no_dispatch(Scenario::OverCapacity, "rollback").await;
+    assert_no_dispatch(Scenario::OverCapacity, "rollback", None).await;
+    assert_no_dispatch(
+        Scenario::InvalidField("event_id", r#""event-4""#),
+        "rollback",
+        Some("event-3"),
+    )
+    .await;
 }
