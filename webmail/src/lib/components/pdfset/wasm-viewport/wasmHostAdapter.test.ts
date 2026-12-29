@@ -53,6 +53,17 @@ describe('PdfSet WASM host startup', () => {
 		expect(() => createWasmHostAdapter({ ...options, rendererCsp })).toThrow('InvalidCsp');
 	});
 
+	it('rejects a policy getter without letting it disable the host during the final check', () => {
+		const config = { ...options, enabled: true };
+		const read = vi.fn(() => {
+			config.enabled = false;
+			return options.rendererCsp;
+		}).mockReturnValueOnce(options.rendererCsp);
+		Object.defineProperty(config, 'rendererCsp', { get: read });
+		expect(() => createWasmHostAdapter(config)).toThrow('InvalidCsp');
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it('accepts reordered deny directives and the maximum bridge limits', () => {
 		const host = createWasmHostAdapter({
 			...options, rendererCsp: " CONNECT-SRC\t'none'; object-src 'none'; default-src 'none'; ",
@@ -107,6 +118,18 @@ describe('PdfSet WASM host startup', () => {
 			}
 		};
 		expect(() => createWasmHostAdapter(config)).toThrow(error);
+	});
+
+	it('rejects a policy relaxed during the final document read', () => {
+		let reads = 0;
+		const config = {
+			...options,
+			get document() {
+				if (++reads === 2) this.rendererCsp = "default-src 'none'; connect-src 'self'";
+				return options.document;
+			}
+		};
+		expect(() => createWasmHostAdapter(config)).toThrow('InvalidCsp');
 	});
 
 	it('rejects missing, non-integral and out-of-range limits before dispatch', () => {
@@ -496,11 +519,12 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it('discards the tile if copying pixels reaches the deadline before the timer runs', async () => {
+	it.each(['returns', 'throws'])('discards the tile if the pixel copy %s at the deadline before the timer runs', async action => {
 		const host = createWasmHostAdapter(options);
 		const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
 		vi.spyOn(Uint8ClampedArray.prototype, 'slice').mockImplementationOnce(function (this: Uint8ClampedArray) {
 			clock.mockReturnValue(options.budget.timeoutMs);
+			if (action === 'throws') throw new RangeError('Copy failed');
 			return new Uint8ClampedArray(this);
 		});
 		const dispatch = vi.fn(success);
