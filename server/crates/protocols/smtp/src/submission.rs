@@ -392,7 +392,7 @@ impl Submission {
             return c.reply(501, "Syntax error").await;
         }
         match mech.to_ascii_uppercase().as_str() {
-            mechanism @ ("XOAUTH2" | "OAUTHBEARER") => {
+            mechanism @ ("XOAUTH2" | "OAUTHBEARER") if self.oauth.is_some() => {
                 let encoded = match response {
                     Some(text) => Some(text.to_owned()),
                     None => c.continuation("").await?,
@@ -1391,6 +1391,12 @@ impl State {
                 _ => return self.reply(501, "Invalid bearer acknowledgement").await,
             }
         }
+        // Policy diagnostics must fit one RFC 5321 reply line, including CRLF.
+        if reason.len() > 512 - b"535 \r\n".len()
+            || !reason.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
+        {
+            return self.reply(535, "Authentication failed").await;
+        }
         self.reply(535, reason).await
     }
 
@@ -1779,6 +1785,47 @@ mod tests {
         assert_eq!(line, "535 Authentication failed\r\n");
         assert!(matches!(framing::command(&mut state.io).await.unwrap(),
             framing::Line::Command(command) if command == "NOOP"));
+    }
+
+    #[tokio::test]
+    async fn auth_failure_keeps_policy_diagnostics_within_one_reply_line() {
+        let max = "x".repeat(506);
+        let oversized = "x".repeat(507);
+        for (reason, expected) in [
+            (max.as_str(), max.as_str()),
+            (oversized.as_str(), "Authentication failed"),
+            ("blocked\r\nextra", "Authentication failed"),
+            ("blocked\0", "Authentication failed"),
+        ] {
+            let (_, mut state, mut peer) = authenticated_stream();
+            state.reject_auth(None, reason).await.unwrap();
+            drop(state);
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            assert_eq!(replies, format!("535 {expected}\r\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_bearer_mechanisms_do_not_consume_the_next_command() {
+        for mechanism in ["XOAUTH2", "OAUTHBEARER"] {
+            for response in ["", " ="] {
+                let (server, mut state, mut peer) = authenticated_stream();
+                let commands = format!("AUTH {mechanism}{response}\r\nNOOP\r\nQUIT\r\n");
+                peer.write_all(commands.as_bytes()).await.unwrap();
+                peer.shutdown().await.unwrap();
+                server.commands(&mut state).await.unwrap();
+                assert!(!state.authed);
+                drop(state);
+                let mut replies = String::new();
+                peer.read_to_string(&mut replies).await.unwrap();
+                assert_eq!(
+                    replies,
+                    "220 mailserver ESMTP submission ready\r\n\
+                     504 Mechanism not supported\r\n250 OK\r\n221 Bye\r\n"
+                );
+            }
+        }
     }
 
     #[tokio::test]
