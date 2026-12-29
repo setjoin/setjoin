@@ -624,6 +624,47 @@ async fn stale_request_lookup_failure_does_not_skip_a_committed_recording_stop()
 }
 
 #[tokio::test]
+async fn invalid_staging_sizes_prevent_completion_and_ingest_until_retry() {
+    const ACTIVE: &str = "meet-egress/42-room.mp4";
+    const PENDING: &str = "meet-egress/7-room.mp4";
+    let (livekit, peer) = livekit_peer(true, false, |path, _| {
+        assert_eq!(path, "/twirp/livekit.Egress/ListEgress");
+        (200, r#"{"items":[]}"#)
+    })
+    .await;
+    let store = MockStore::new();
+    for key in [ACTIVE, PENDING] {
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .insert(key.into(), b"abc".to_vec());
+    }
+    let mut runner = MeetReconcileRunner::new(MockDb::new(false), livekit, Some(store));
+    for size in [0, i64::MAX as u64 + 1] {
+        runner.store.as_mut().unwrap().advertised_size = Some(size);
+        runner.tick().await;
+        assert!(runner.db.events.lock().unwrap().is_empty());
+        assert!(runner.db.ingested.lock().unwrap().is_empty());
+        let objects = runner.store.as_ref().unwrap().objects.lock().unwrap();
+        assert_eq!(objects[ACTIVE].as_slice(), b"abc");
+        assert_eq!(objects[PENDING].as_slice(), b"abc");
+    }
+    runner.store.as_mut().unwrap().advertised_size = None;
+    runner.tick().await;
+    peer.abort();
+    let events = runner.db.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&events[0]).unwrap(),
+        serde_json::json!({"status":"EGRESS_COMPLETE","fileResults":[{"size":"3"}]})
+    );
+    let ingested = runner.db.ingested.lock().unwrap();
+    assert_eq!(ingested.len(), 1);
+    assert_eq!(ingested[0].3, 3);
+}
+
+#[tokio::test]
 async fn vanished_egress_needs_confirmed_absence_before_recording_failure() {
     let (livekit, peer) = livekit_peer(true, false, |path, _| {
         assert_eq!(path, "/twirp/livekit.Egress/ListEgress");

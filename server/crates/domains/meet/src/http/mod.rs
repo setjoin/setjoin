@@ -611,9 +611,10 @@ fn new_meeting(fields: &Fields) -> Result<crate::NewMeeting, ()> {
             let b = text.as_bytes();
             let strict =
                 b.get(10) == Some(&b'T') && !text.contains(['t', 'z']) && !text.contains(":60");
-            if !strict || text.parse::<jiff::Timestamp>().is_err() {
+            if !strict {
                 return Err(());
             }
+            setjoin_contracts::rfc3339::parse_strict(text).map_or(Err(()), |_| Ok(()))?;
         }
         Ok(value)
     };
@@ -1552,6 +1553,27 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn meeting_schedule_rejects_temporal_extensions_and_preserves_rfc3339_offsets() {
+        let decode = |body: Value| {
+            let fields = super::decode_fields(body.to_string().as_bytes())?;
+            super::new_meeting(&fields)
+        };
+        for time in [
+            "2026-01-02T03:04:05Z[UTC]",
+            "2026-01-02T03:04:05+01",
+            "2026-01-02T03:04:05+01:30:15",
+        ] {
+            assert!(decode(json!({"scheduledStart": time})).is_err(), "{time}");
+            assert!(decode(json!({"scheduledEnd": time})).is_err(), "{time}");
+        }
+        let start = "2026-01-02T03:04:05.125+01:30";
+        let end = "2026-01-02T04:04:05Z";
+        let meeting = decode(json!({"scheduledStart": start, "scheduledEnd": end})).unwrap();
+        assert_eq!(meeting.start.as_deref(), Some(start));
+        assert_eq!(meeting.end.as_deref(), Some(end));
+    }
 
     #[test]
     fn breakout_count_preserves_int4_values_and_rejects_overflow_without_wrapping() {

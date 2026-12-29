@@ -199,7 +199,7 @@ impl<'a> BreakoutTimer<'a> {
             return Err(Denial::InvalidBroadcast);
         }
         let text = text.trim();
-        if text.is_empty() {
+        if !crate::has_visible_text(text) {
             return Err(Denial::InvalidBroadcast);
         }
         Ok(Broadcast {
@@ -446,6 +446,7 @@ mod tests {
         for bad in [
             "",
             " \u{3000}",
+            " \u{200b}\u{200d}\u{feff} ",
             "\nhi",
             "hi\r",
             "a\tb",
