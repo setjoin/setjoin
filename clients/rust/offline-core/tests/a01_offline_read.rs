@@ -986,6 +986,12 @@ fn search_distinguishes_a_complete_miss_from_a_missing_page_and_failed_sync() {
     assert_eq!(miss.state, A01SearchState::NoLocalMatch);
     assert!(!miss.incomplete && !miss.coverage.cache_incomplete);
     assert!(miss.uncached_notice.is_none());
+    for query in ["\0absent", "subject:\0absent", "sender subject:\0absent"] {
+        let invalid = session.search(query, 50, 0, now).unwrap();
+        assert_eq!(invalid.state, A01SearchState::Unsupported);
+        assert!(invalid.hits.is_empty());
+        assert_eq!(invalid.total, 0);
+    }
     let first = session.search("50%_off", 1, 0, now).unwrap();
     assert_eq!(first.hits[0].id, "c1");
     assert!(first.truncated);
@@ -1056,6 +1062,42 @@ fn search_distinguishes_a_complete_miss_from_a_missing_page_and_failed_sync() {
     let interrupted = session.coverage(now).unwrap();
     assert_eq!(interrupted.last_sync_at, Some(SYNC_AT));
     assert!(interrupted.incomplete);
+    let invalid = session
+        .search("\0absent", 50, 0, now + 30 * DAY_MS)
+        .unwrap();
+    assert_eq!(invalid.access, A01AccessState::LicenseExpired);
+    assert!(!session.is_unlocked());
+}
+
+#[test]
+fn tied_sync_replay_cannot_clear_an_interrupted_or_failed_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "sync-tie");
+    let now = SYNC_AT + 5_000;
+    let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", now);
+    let mut session = A01Session::open(core.clone(), &owner, "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    let mut clean = A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", Some(SYNC_AT));
+    clean.last_complete_at = Some(SYNC_AT);
+    clean.updated_at = SYNC_AT;
+    for (running, error) in [("syncing", ""), ("idle", "disconnected")] {
+        clean.updated_at += 1;
+        let mut interrupted = clean.clone();
+        interrupted.running = running.into();
+        interrupted.last_error = error.into();
+        core.a01_set_sync_status(&interrupted).unwrap();
+        core.a01_set_sync_status(&clean).unwrap();
+        assert_eq!(
+            session.search("absent", 1, 0, now).unwrap().state,
+            A01SearchState::NoLocalMatchWithUncached
+        );
+        clean.updated_at += 1;
+        core.a01_set_sync_status(&clean).unwrap();
+        assert_eq!(
+            session.search("absent", 1, 0, now).unwrap().state,
+            A01SearchState::NoLocalMatch
+        );
+    }
 }
 
 #[test]

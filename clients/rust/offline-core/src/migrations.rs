@@ -169,7 +169,14 @@ fn catalog(conn: &Connection) -> Result<Catalog, OfflineError> {
         "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'",
     )?;
     let entries = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(entries.collect::<rusqlite::Result<_>>()?)
+    let mut catalog = Catalog::new();
+    for entry in entries {
+        let (name, sql) = entry?;
+        if catalog.insert(name, sql).is_some() {
+            return Err(unexpected());
+        }
+    }
+    Ok(catalog)
 }
 
 fn unexpected() -> OfflineError {

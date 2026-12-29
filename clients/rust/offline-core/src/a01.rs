@@ -814,7 +814,9 @@ impl OfflineCore {
                      WHEN COALESCE(excluded.last_successful_sync_at, 0) < a01_sync_status.last_successful_sync_at
                      THEN 1
                      WHEN excluded.updated_at = a01_sync_status.updated_at
-                       AND a01_sync_status.incomplete = 1
+                       AND (a01_sync_status.incomplete <> 0
+                            OR a01_sync_status.running <> 'idle'
+                            OR a01_sync_status.last_error <> '')
                      THEN 1
                      ELSE excluded.incomplete
                    END,
@@ -1866,6 +1868,10 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
         has_attachment: None,
         unsupported: Vec::new(),
     };
+    if raw.contains('\0') {
+        parsed.unsupported.push("NUL".into());
+        return parsed;
+    }
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i < chars.len() {
