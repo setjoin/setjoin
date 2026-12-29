@@ -111,6 +111,14 @@ pub struct ConnectionMeta {
     pub user_agent: String,
     pub country: String,
 }
+impl ConnectionMeta {
+    fn counter_ip(&self) -> std::borrow::Cow<'_, str> {
+        match self.source_ip.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => ip.to_string().into(),
+            Err(_) => self.source_ip.as_str().into(),
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreatAction {
     Allow,
@@ -354,19 +362,23 @@ impl Gate {
             &meta.protocol
         }
     }
+    fn rate_key(&self, meta: &ConnectionMeta) -> String {
+        format!("auth:{}:{}", self.protocol(meta), meta.counter_ip())
+    }
     fn keys(&self, meta: &ConnectionMeta) -> Vec<String> {
         let lowered = setjoin_authz::address::lower(&meta.username);
         let name = bounded_name(&lowered);
+        let ip = meta.counter_ip();
         vec![
-            format!("ip:{}", meta.source_ip),
+            format!("ip:{ip}"),
             format!("user:{name}"),
-            format!("ip_user:{}:{name}", meta.source_ip),
+            format!("ip_user:{ip}:{name}"),
         ]
     }
     /// Keys `lockout_check` reads: all three, or only `ip:` without a username.
     fn check_keys(&self, meta: &ConnectionMeta) -> Vec<String> {
         if meta.username.is_empty() {
-            vec![format!("ip:{}", meta.source_ip)]
+            vec![format!("ip:{}", meta.counter_ip())]
         } else {
             self.keys(meta)
         }
@@ -524,7 +536,7 @@ impl Gate {
                         .run_autocommit_statement(
                             "SELECT lockout_arm($1,$2)",
                             &[
-                                (&format!("ip:{}", meta.source_ip), Type::TEXT),
+                                (&format!("ip:{}", meta.counter_ip()), Type::TEXT),
                                 (&self.config.spray_lockout_mins, Type::INT4),
                             ],
                         )
@@ -595,7 +607,7 @@ impl Gate {
             }
         }
         if self.enabled("feature.rate_limit") {
-            let key = format!("auth:{}:{}", self.protocol(meta), meta.source_ip);
+            let key = self.rate_key(meta);
             let count = self.pool.run_autocommit_query("INSERT INTO rate_limit_counters(key,count,window_start) VALUES($1,1,now()) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN 1 ELSE rate_limit_counters.count+1 END, window_start=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN now() ELSE rate_limit_counters.window_start END RETURNING count",&[(&key,Type::TEXT)]).await
                 .map_err(|e| sqlstate_of(&e).to_owned())
                 .and_then(|r| {
@@ -840,7 +852,7 @@ impl ThreatGate for Gate {
         Box::pin(async move {
             self.attempt(m, "failure").await;
             if !m.source_ip.is_empty() {
-                let ip_key = format!("ip:{}", m.source_ip);
+                let ip_key = format!("ip:{}", m.counter_ip());
                 if let Err(e) = self
                     .worker
                     .record
@@ -1131,6 +1143,28 @@ mod tests {
                 assert!(!parse(value).unwrap().overrides[key]);
             }
         }
+    }
+
+    #[test]
+    fn ipv6_spellings_share_rate_and_lockout_keys() {
+        let gate = gate();
+        let mut peer = meta("alice@example.test");
+        peer.source_ip = "2001:db8::7".into();
+        let keys = gate.keys(&peer);
+        let rate = gate.rate_key(&peer);
+        assert_eq!(rate, "auth:ldap:2001:db8::7");
+        assert_eq!(keys[0], "ip:2001:db8::7");
+        assert_eq!(keys[2], "ip_user:2001:db8::7:alice@example.test");
+
+        peer.source_ip = "2001:0DB8:0:0:0:0:0:0007".into();
+        assert_eq!(gate.rate_key(&peer), rate);
+        assert_eq!(gate.check_keys(&peer), keys);
+        peer.username.clear();
+        assert_eq!(gate.check_keys(&peer), keys[..1]);
+
+        peer.source_ip = "2001:db8::8".into();
+        assert_ne!(gate.rate_key(&peer), rate);
+        assert_ne!(gate.check_keys(&peer)[0], keys[0]);
     }
 
     #[test]
