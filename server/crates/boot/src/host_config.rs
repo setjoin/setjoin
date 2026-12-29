@@ -136,6 +136,23 @@ impl HostConfig {
                 file_keys.insert("worm.legal_hold_enabled".into());
             }
         }
+        // Installation folds case and replaces dots with underscores. Reserve
+        // compiled names even when unset so YAML cannot shadow a checked key
+        // (or publish an owner DSN that admission saw as absent).
+        let mut names = BTreeSet::new();
+        for (key, alias) in [("tls.cert", "TLS_CERT_FILE"), ("tls.key", "TLS_KEY_FILE")] {
+            if file_keys.contains(key) {
+                names.insert(alias.to_owned());
+            }
+        }
+        for (key, value) in &values {
+            if key.contains(['=', '\0']) || value.as_str().is_some_and(|s| s.contains('\0')) {
+                return Err("invalid startup environment name or value".into());
+            }
+            if !names.insert(key.replace('.', "_").to_ascii_uppercase()) {
+                return Err("ambiguous startup environment setting".into());
+            }
+        }
         Ok(Self {
             values,
             file_keys,
@@ -615,7 +632,7 @@ impl HostConfig {
     pub fn validate_credentials(&self, auth: bool) -> Result<usize, String> {
         let get = |key| self.string(key);
         let profile = get("crypto.algorithm_profile");
-        if get("db.dsn").is_empty() {
+        if get("db.dsn").trim().is_empty() {
             return Err("DB_DSN is required".into());
         }
         if !matches!(profile.as_str(), "" | "standard" | "smx" | "hybrid") {

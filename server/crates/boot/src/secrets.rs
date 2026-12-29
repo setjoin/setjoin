@@ -60,13 +60,10 @@ fn open(path: &Path) -> Result<File, String> {
                 safe(&info)?;
                 let file = OpenOptions::new()
                     .write(true)
-                    .truncate(true)
-                    .custom_flags(libc::O_NOFOLLOW)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .open(path)
                     .map_err(|e| e.to_string())?;
-                file.set_permissions(Permissions::from_mode(0o600))
-                    .map_err(|e| e.to_string())?;
-                return Ok(file);
+                return lock_empty(file);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match OpenOptions::new()
@@ -76,7 +73,7 @@ fn open(path: &Path) -> Result<File, String> {
                     .mode(0o600)
                     .open(path)
                 {
-                    Ok(file) => return Ok(file),
+                    Ok(file) => return lock_empty(file),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e.to_string()),
                 }
@@ -86,6 +83,21 @@ fn open(path: &Path) -> Result<File, String> {
     }
     Err("secret file changed state repeatedly during open; refusing".into())
 }
+
+// Another boot can populate the file between the path check and open.
+// Keep the lock through key generation and write_all, including on first create.
+fn lock_empty(file: File) -> Result<File, String> {
+    file.try_lock().map_err(|e| e.to_string())?;
+    let info = file.metadata().map_err(|e| e.to_string())?;
+    safe(&info)?;
+    if info.len() != 0 {
+        return Err("secret file populated during bootstrap; refusing".into());
+    }
+    file.set_permissions(Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 fn resolve_db_key(active_db: Option<String>) -> Result<String, String> {
     match active_db {
         Some(existing) => {
@@ -122,6 +134,23 @@ fn vapid() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::resolve_db_key;
+    use std::io::Write;
+
+    #[test]
+    fn concurrent_boot_cannot_replace_config_contents() {
+        let path = std::env::temp_dir().join(format!("boot-{}", super::hex(16).unwrap()));
+        let mut writer = super::open(&path).unwrap();
+        let busy = super::open(&path).is_err();
+        writer.write_all(b"preserved\n").unwrap();
+        drop(writer);
+        // A delayed writer that initially observed an empty file arrives now.
+        let stale = super::open(&path).is_err();
+        let content = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(busy);
+        assert!(stale);
+        assert_eq!(content, b"preserved\n");
+    }
 
     #[test]
     fn resolve_db_key_rejects_cr_lf_and_preserves_valid_active_key_297() {
