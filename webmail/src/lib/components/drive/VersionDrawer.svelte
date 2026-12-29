@@ -79,10 +79,13 @@
 	// A save belongs to the version controls. Other failures describe only
 	// the action that failed, even when several editors are offered.
 	let notice = $state<VersionStatus & { action?: string }>();
+	// Opening an editor cannot settle a save or dismiss its conflict warning.
+	let launchError = $state<{ action: string; message: string }>();
 	const message = $derived(notice ? t(notice.message) : '');
 	$effect(() => {
 		void fileId;
 		notice = versionStatus;
+		launchError = undefined;
 	});
 
 	// Overlay focus and Escape belong to the shared trap. Wide drawers are non-modal.
@@ -110,6 +113,7 @@
 			hint && uid + '-' + hint,
 			node.lock && uid + '-presence',
 			notice && (notice.action ?? 'save') === action && uid + '-notice',
+			launchError?.action === action && uid + '-launch-error',
 		].filter(Boolean).join(' ');
 	}
 	let officeRequestSeq = 0;
@@ -162,12 +166,14 @@
 			document.body.append(form);
 			try {
 				form.submit();
-				notice = undefined;
+				launchError = undefined;
 			} finally {
 				form.remove();
 			}
 		} catch (e) {
-			if (request === officeRequestSeq) reject('online-' + choice.providerId, e);
+			if (request === officeRequestSeq) {
+				launchError = { action: 'online-' + choice.providerId, message: editorErrorKey(e) };
+			}
 		} finally {
 			if (request === officeRequestSeq) officeLoading = false;
 		}
@@ -181,9 +187,11 @@
 			const mirror = getNative().driveMirror;
 			if (spaceId <= 0 || !mirror) throw new Error();
 			await mirror.openOffice(spaceId, node.id, appId);
-			if (request === officeRequestSeq) notice = undefined;
+			if (request === officeRequestSeq) launchError = undefined;
 		} catch (e) {
-			if (request === officeRequestSeq) reject('local-' + appId, e, 'drive.office.open_failed');
+			if (request === officeRequestSeq) {
+				launchError = { action: 'local-' + appId, message: editorErrorKey(e, 'drive.office.open_failed') };
+			}
 		} finally {
 			if (request === officeRequestSeq) officeLoading = false;
 		}
@@ -714,6 +722,9 @@
 				{family ? t('drive.office.upload') : t('drive.upload.drop')}
 			</Button>
 		</div>
+	{/if}
+	{#if launchError}
+		<div class="vd__error" id={uid + '-launch-error'} role="alert">{t(launchError.message)}</div>
 	{/if}
 	<div id={uid + '-notice'}>
 		<div role="status" aria-live="polite" aria-atomic="true">{!notice?.urgent && !notice?.saving ? message : ''}</div>

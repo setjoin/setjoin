@@ -50,8 +50,9 @@ function validDimension(value: number): boolean {
 }
 
 function fits(start: number, size: number, extent: number): boolean {
+	// Subtracting a fractional offset can round the remaining space below the run size.
 	return Number.isFinite(start) && start >= 0 && start < extent
-		&& Number.isFinite(size) && size > 0 && size <= extent - start;
+		&& Number.isFinite(size) && size > 0 && start + size <= extent;
 }
 
 function boundedTextLayer(runs: readonly TextRun[], tile: Tile): TextRun[] | null {

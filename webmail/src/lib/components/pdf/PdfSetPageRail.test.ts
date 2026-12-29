@@ -129,6 +129,29 @@ describe('PdfSet Phase A', () => {
 		expect(onSelect).not.toHaveBeenCalled();
 	});
 
+	it('leaves IME and canceled arrow keys out of thumbnail selection and history', async () => {
+		openShell();
+		const [first, second, third] = railButtons();
+		first.focus();
+		await fireEvent.keyDown(first, { key: 'ArrowRight' });
+		expect(second).toHaveFocus();
+
+		expect(await fireEvent.keyDown(second, { key: 'ArrowRight', isComposing: false, keyCode: 229 })).toBe(true);
+		const canceled = new KeyboardEvent('keydown', {
+			key: 'ArrowUp', shiftKey: true, bubbles: true, cancelable: true
+		});
+		canceled.preventDefault();
+		await fireEvent(second, canceled);
+		expect(action('Undo')).toBeDisabled();
+		expect(railButtons()[1]).toBe(second);
+		expect(second).toHaveFocus();
+		expect(second).toHaveAttribute('aria-current', 'page');
+
+		await fireEvent.keyDown(second, { key: 'ArrowRight' });
+		expect(third).toHaveFocus();
+		expect(third).toHaveAttribute('aria-current', 'page');
+	});
+
 	it('updates localized labels in place without losing the selected page', async () => {
 		openShell();
 		const second = railButtons()[1];

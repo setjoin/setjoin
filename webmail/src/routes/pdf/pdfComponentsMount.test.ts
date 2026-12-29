@@ -317,6 +317,44 @@ describe('PdfSet offline worker qualification (#1521, ARCH-048)', () => {
 		next.expectRetired();
 	});
 
+	it('keeps thumbnail order and keyboard selection when a pending page turn gives way to samples', async () => {
+		const { container, rerender } = render(Page, { data: enabled });
+		const first = screen.getByRole('button', { name: /Source page 1/ });
+		const second = screen.getByRole('button', { name: /Source page 2/ });
+		first.focus();
+		await fireEvent.keyDown(first, { key: 'ArrowDown' });
+		await fireEvent.keyDown(second, { key: 'ArrowUp', shiftKey: true });
+		expect(second).toHaveFocus();
+
+		const previous = heldWorker();
+		const next = heldWorker();
+		await rerender({ data: qualified(previous) });
+		expect(second).not.toBeInTheDocument();
+		const latePrevious = previous.queuedReply();
+		await rerender({ data: qualified(next, 2) });
+		previous.expectRetired();
+		expect(next.job.request.page).toBe(2);
+		const lateNext = next.queuedReply();
+		await rerender({ data: enabled });
+		next.expectRetired();
+		const restored = screen.getByRole('button', { name: /Source page 2/ });
+		expect(restored).toHaveAttribute('aria-current', 'page');
+		expect(restored).toHaveAttribute('tabindex', '0');
+		restored.focus();
+		await fireEvent.keyDown(restored, { key: 'ArrowRight' });
+		lateNext();
+		latePrevious();
+		await flushRender();
+
+		const selected = screen.getByRole('button', { name: /Source page 1/ });
+		expect(selected).toHaveFocus();
+		expect(selected).toHaveAttribute('aria-current', 'page');
+		expect(selected).toHaveAttribute('tabindex', '0');
+		expect(restored).toHaveAttribute('tabindex', '-1');
+		expect(screen.queryByText(/Preview page [12]/)).toBeNull();
+		expectNoExtras(container);
+	});
+
 	it.each(['revocation', 'unmount'])('ignores a queued callback after %s and reopening', async reason => {
 		const paint = capturePaint();
 		const old = heldWorker();

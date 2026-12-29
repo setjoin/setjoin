@@ -249,9 +249,9 @@ impl Projection<'_> {
         let categories = column_formula(&d.sheet, left - 1, &rows)?;
         let mut series = vec![];
         for (i, key) in cols {
-            for (j, (field, function)) in d.values.iter().enumerate() {
+            for j in 0..d.values.len() {
                 let col = left + (i * d.values.len() + j) as u32;
-                let mut name = format!("{} of {field}", function.as_xml());
+                let mut name = d.data_caption(j);
                 if !key.is_empty() {
                     name = format!("{} / {name}", self.path(key, AxisType::Category)?);
                 }

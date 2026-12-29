@@ -160,9 +160,17 @@ export function buildOfficeJsSignoffMatrix(cases: readonly OfficeJsSignoffCase[]
 		const gaps = reviewGaps(target, evidence);
 		// Known missing calls are findings themselves. Keep the corresponding task failures visible.
 		const comparable = gaps.every(gap => gap === 'missing-calls');
-		const checks = criteria.map(criterion => {
-			const result: Finding = comparable ? finding(evidence?.observations?.[criterion]) : 'pending';
-			return Object.freeze({ criterion, finding: result });
+		const findings = criteria.map(criterion => {
+			const observation = evidence?.observations?.[criterion];
+			const result: Finding = comparable ? finding(observation) : 'pending';
+			const decision = result === 'approved-difference' ? observation?.approvedDecisionRef?.trim() : undefined;
+			return { criterion, result, decision };
+		});
+		// A reused decision cannot establish which of the differences was approved.
+		const checks = findings.map(({ criterion, result, decision }) => {
+			const reused = decision && findings.some(other => other.criterion !== criterion && other.decision === decision);
+			const label: Finding = reused ? 'unexplained-difference' : result;
+			return Object.freeze({ criterion, finding: label });
 		});
 		return Object.freeze({ target, evidence, gaps, checks: Object.freeze(checks), status: 'pending' });
 	});

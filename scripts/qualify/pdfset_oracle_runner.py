@@ -604,6 +604,34 @@ Path("inner.pdf").write_bytes(data)
         check.assertFalse(leaked["fixtures"][0]["entries"][1]["zero_faux_redactions"])
 
         del case["tokens"]
+        case["category"] = "TextExtraction"
+        pin = freeze()
+        # A blank document still has an explicit text layer and packed RGBA pages.
+        odd_pages = """
+obs.update(page_count=3, pages=[[65, 65], [31, 33], [1, 1]], extracted_text="")
+pixels = bytearray([255]) * (4 * (65 * 65 + 31 * 33 + 1))
+if engine in ("pdf24", "stirling-pdf"):
+    pixels[3] = 0
+if engine == "pdf24":
+    pixels[-8:-4] = bytes(4)
+Path("pixels.rgba").write_bytes(pixels)
+"""
+        # One alpha change on page 1 is 237 ppm. All four channels changed in
+        # the last pixel of page 2 still count once, so ceil(1,000,000 / 1023) = 978.
+        for limit, status in ((978, "Pass"), (977, "Fail")):
+            report = run(odd_pages, tolerance=limit)
+            check.assertEqual(report["status"], status)
+            entries = report["fixtures"][0]["entries"]
+            check.assertEqual(
+                [entry["pixel_diff_ppm"] for entry in entries[1:]], [978, 237, 0]
+            )
+
+        # Identical bytes with a transposed page are not an exact rendering.
+        swapped = odd_pages + 'if engine == "acrobat-pro": obs["pages"][1] = [33, 31]'
+        mismatch = run(swapped, tolerance=978)
+        check.assertEqual(mismatch["status"], "Fail")
+        check.assertIsNone(mismatch["fixtures"][0]["entries"][3]["pixel_diff_ppm"])
+
         for category, mismatch in (
             ("PageGeometry", 'obs["geometry"][0][2] = 90'),
             ("FormFields", 'obs["form_fields"][0][1] = "other"'),

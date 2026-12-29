@@ -174,6 +174,33 @@ describe('OfficeWorkspaceShell', () => {
 		expect(editor()).toHaveValue('Local edits');
 	});
 
+	it('keeps desktop handoff unavailable through reconnect retries until the host confirms it is online', async () => {
+		const { rerender, onReconnect, onOpenDesktop, onSave } = openWorkspace({ offline: true });
+		const retry = button('Reconnect');
+		const desktop = button('Open in desktop app');
+		onReconnect.mockRejectedValueOnce(new Error('No connection')).mockResolvedValueOnce(undefined);
+		await activate(retry, 'Enter');
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not reconnect. Try again.');
+		expect(retry).toBeEnabled();
+		expect(desktop).toBeDisabled();
+
+		await activate(retry, ' ');
+		expect(await screen.findByText('Reconnect requested.')).toHaveAttribute('role', 'status');
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(onReconnect.mock.calls).toEqual([[], []]);
+		expect(desktop).toBeDisabled();
+		await fireEvent.click(desktop);
+		expect(onOpenDesktop).not.toHaveBeenCalled();
+
+		await rerender({ offline: false });
+		expect(retry).not.toBeInTheDocument();
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+		await activate(desktop, 'Enter');
+		expect(onOpenDesktop).toHaveBeenCalledExactlyOnceWith(21);
+		expect(screen.getByRole('status')).toHaveTextContent('Sent to the desktop app.');
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
 	it('unmounts the editor, metadata and pending confirmation on revocation', async () => {
 		const { rerender, container, onRelease } = openWorkspace({ checkout: mine });
 		const draft = editor();

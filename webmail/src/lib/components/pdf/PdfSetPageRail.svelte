@@ -19,7 +19,8 @@
 	let rail: HTMLOListElement;
 
 	function handleKey(event: KeyboardEvent, index: number) {
-		if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+		if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+			event.altKey || event.ctrlKey || event.metaKey) return;
 		const { key, shiftKey } = event;
 		const button = event.currentTarget;
 		if (!(button instanceof HTMLButtonElement)) return;

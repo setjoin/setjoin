@@ -165,6 +165,38 @@ describe('Office.js original add-in sign-off', () => {
 		expect(row.status).toBe('pending');
 	});
 
+	it.each(['decision-1', ' decision-1 '])('keeps conflicting offline and rollback decisions unresolved (%s)', ref => {
+		const rollback: OfficeJsObservation = {
+			...observations.rollback, actual: 'C1 = 0', conclusion: 'intentional',
+			difference: 'Undo writes zero', approvedDecisionRef: 'decision-1'
+		};
+		const offline: OfficeJsObservation = {
+			...observations.offline, actual: 'Retry queued', conclusion: 'intentional',
+			difference: 'Retry waits for reconnect', approvedDecisionRef: ref
+		};
+		const data: OfficeJsObservation = {
+			...observations.data, actual: 'C1 = 6', conclusion: 'failed', approvedDecisionRef: 'decision-1'
+		};
+		const [conflict, corrected] = buildOfficeJsSignoffMatrix([
+			{ target, evidence: { ...evidence, observations: { data, rollback, offline } } },
+			{ target, evidence: { ...evidence, observations: {
+				data, rollback, offline: { ...offline, approvedDecisionRef: 'decision-2' }
+			} } }
+		]).rows;
+		expect(conflict.checks.filter(check => check.finding !== 'pending')).toEqual([
+			{ criterion: 'data', finding: 'failed' },
+			{ criterion: 'rollback', finding: 'unexplained-difference' },
+			{ criterion: 'offline', finding: 'unexplained-difference' }
+		]);
+		expect(conflict.evidence?.observations?.offline?.approvedDecisionRef).toBe(ref);
+		expect(corrected.checks.filter(check => check.finding !== 'pending')).toEqual([
+			{ criterion: 'data', finding: 'failed' },
+			{ criterion: 'rollback', finding: 'approved-difference' },
+			{ criterion: 'offline', finding: 'approved-difference' }
+		]);
+		expect(corrected.status).toBe('pending');
+	});
+
 	it('freezes detached snapshots and excludes unrelated input fields', () => {
 		const missingCalls: string[] = [];
 		const data = { ...observations.data, extra: { debug: true } };

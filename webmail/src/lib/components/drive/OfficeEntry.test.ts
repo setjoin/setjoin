@@ -53,8 +53,8 @@ async function openFile(name: string, fileFamily: string, overlay: boolean, gxp 
 	return trigger;
 }
 
-async function open(name: string, fileFamily: string, family: string, overlay: boolean, gxp = false) {
-	const trigger = await openFile(name, fileFamily, overlay, gxp);
+async function open(name: string, fileFamily: string, family: string, overlay: boolean, gxp = false, localOpenAllowed = false) {
+	const trigger = await openFile(name, fileFamily, overlay, gxp, localOpenAllowed);
 	const pane = await screen.findByRole(overlay ? 'dialog' : 'complementary', { name: 'Version history · ' + family + ' · ' + name });
 	const controls = within(pane);
 	if (overlay) {
@@ -123,6 +123,41 @@ describe('Office entry in Drive', () => {
 		await fireEvent.keyDown(desktop, { key: 'Escape' });
 		expect(trigger).toHaveFocus();
 		expect(screen.getByText(closed)).toHaveAttribute('aria-live', 'polite');
+	});
+
+	it('keeps a save conflict visible through a failed desktop launch and a successful retry', async () => {
+		const openOffice = vi.fn().mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce(undefined);
+		vi.stubGlobal('setjoinNative', {
+			capabilities: ['driveMirror'],
+			driveMirror: { version: 3, officeChoices: async () => [{ id: 'libreoffice', label: 'Writer' }], openOffice },
+		});
+		const { launch, save, pick, controls, polite } = await open('Draft.docx', 'word', 'Word document (DOCX)', false, false, true);
+		const desktop = await controls.findByRole('button', { name: 'Open in Writer' });
+		api.uploadFile.mockRejectedValueOnce({ status: 409 });
+		await pick();
+		await vi.waitFor(() => expect(polite).toHaveTextContent('Version conflict'));
+		expect(uploadOrchestrator.uploads).toHaveLength(0);
+
+		api.officeLaunch.mockRejectedValueOnce({ status: 403 });
+		await activate(launch);
+		expect(launch).toHaveAccessibleDescription(/You do not have permission/);
+		expect(save).toHaveAccessibleDescription(/Version conflict/);
+
+		await activate(desktop, 'Enter');
+		expect(await controls.findByRole('alert')).toHaveTextContent('The desktop editor could not be opened.');
+		expect(desktop).toHaveAccessibleDescription(/desktop editor could not be opened/);
+		expect(launch).toHaveAccessibleDescription('Word document (DOCX) · Draft.docx Opens the editor in a new tab.');
+		expect(save).toHaveAccessibleDescription(/Version conflict/);
+		expect(polite).toHaveTextContent('Review the versions before saving again.');
+
+		await activate(desktop, ' ');
+		await vi.waitFor(() => expect(controls.queryByRole('alert')).toBeNull());
+		expect(desktop).toHaveFocus();
+		expect(desktop).not.toHaveAccessibleDescription(/could not be opened/);
+		expect(polite).toHaveTextContent('Version conflict');
+		expect(save).toHaveAccessibleDescription(/Review the versions before saving again/);
+		expect(openOffice.mock.calls).toEqual([[7, 12, 'libreoffice'], [7, 12, 'libreoffice']]);
+		expect(api.uploadFile).toHaveBeenCalledOnce();
 	});
 
 	it('DOCX · Word inline entry, denied launch, label keyboard handling, save and return', async () => {

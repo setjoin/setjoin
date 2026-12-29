@@ -742,6 +742,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn odd_tile_retry_after_a_blank_page_and_shape_mismatch() -> Result<(), Error> {
+        struct Pages {
+            calls: AtomicUsize,
+            marked: Bytes,
+            blank: Bytes,
+        }
+
+        impl Sidecar for Pages {
+            async fn render(&self, job: Invocation<'_>, tile: Tile) -> Option<Raster> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(job.input, PDF);
+                assert_eq!(job.argv[3], tile.page.to_string());
+                let rgba = match tile.page {
+                    1 => self.marked.clone(),
+                    2 => self.blank.clone(),
+                    _ => return None,
+                };
+                Some(Raster {
+                    width: 3,
+                    height: 5,
+                    rgba,
+                })
+            }
+
+            async fn audit(&self, _: Invocation<'_>) -> Option<CopyAudit> {
+                None
+            }
+        }
+
+        const FIRST: &str = r#"{"op":"render","page":1,"dpi":96,"width":3,"height":5}"#;
+        const BLANK: &str = r#"{"op":"render","page":2,"dpi":96,"width":3,"height":5}"#;
+        const SWAPPED: &str = r#"{"op":"render","page":1,"dpi":96,"width":5,"height":3}"#;
+        let (adapter, doc) = fixture()?;
+        let token = CancellationToken::new();
+        let mut marked = [255; 60];
+        marked[56..].copy_from_slice(&[17, 34, 51, 128]);
+        let runner = Pages {
+            calls: AtomicUsize::new(0),
+            marked: Bytes::copy_from_slice(&marked),
+            blank: Bytes::from_static(&[255; 60]),
+        };
+
+        // Phase A (#1533) requires the exact shape even for equal byte counts.
+        let requests = [
+            (FIRST, Some(&runner.marked)),
+            (BLANK, Some(&runner.blank)),
+            (SWAPPED, None),
+            (FIRST, Some(&runner.marked)),
+        ];
+        for (body, expected) in requests {
+            let result = adapter.handle(post(body), &doc, &runner, &token).await;
+            let Some(pixels) = expected else {
+                assert_eq!(result.err(), Some(Error::SidecarFailed));
+                continue;
+            };
+            let Output::Tile(response) = result? else {
+                return Err(Error::SidecarFailed);
+            };
+            assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
+            assert_eq!(response.body(), pixels);
+        }
+        assert_eq!(runner.calls.load(Ordering::Relaxed), requests.len());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn non_post_methods_advertise_post_before_body_validation() -> Result<(), Error> {
         let (adapter, doc) = fixture()?;
         let runner = Runner::default();

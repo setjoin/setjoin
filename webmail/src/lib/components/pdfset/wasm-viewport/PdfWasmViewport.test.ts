@@ -1,5 +1,7 @@
 import { cleanup, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setLocale } from '$lib/i18n';
 import PdfWasmViewport from './PdfWasmViewport.svelte';
 import { viewportModel, type ViewportProps } from './viewportModel';
 
@@ -100,6 +102,7 @@ describe('PdfWasmViewport', () => {
 
 	afterEach(() => {
 		cleanup();
+		setLocale('en');
 		vi.unstubAllGlobals();
 		expect(network).not.toHaveBeenCalled();
 	});
@@ -136,6 +139,36 @@ describe('PdfWasmViewport', () => {
 		expect(within(page).getByText(run.text)).toHaveStyle({
 			left: '10.5px', top: '20px', width: '189.5px', height: '80px'
 		});
+	});
+
+	it('keeps preview reading order across locale changes and clears the mirror for a blank page', async () => {
+		// The right column comes first. Two identical labels occupy separate boxes.
+		const textLayer = [
+			{ x: 110, y: 35, width: 90, height: 20, text: 'الخطة' },
+			{ x: 0, y: 0, width: 100, height: 20, text: '方案 \u{20000}' },
+			{ x: 0, y: 35, width: 100, height: 20, text: 'الخطة' }
+		];
+		const expected = textLayer.map(({ text, x }) => [text, `${x}px`]);
+		const { rerender } = render(PdfWasmViewport, { props: { ...ready, textLayer } });
+		const page = () => screen.getByRole('region');
+		expect(page()).toHaveAccessibleName('PDF page text');
+		const mirrored = () => Array.from(page().querySelectorAll('span'), span => {
+			expect(span.closest('[aria-hidden="true"]')).toBeNull();
+			expect(span).toHaveAttribute('dir', 'auto');
+			return [span.textContent, span.style.left];
+		});
+		expect(mirrored()).toEqual(expected);
+
+		setLocale('zh');
+		await tick();
+		expect(page()).toHaveAccessibleName('PDF 页面文本');
+		expect(mirrored()).toEqual(expected);
+
+		await rerender({ textLayer: [] });
+		expect(page().querySelector('canvas')).toHaveAttribute('aria-hidden', 'true');
+		expect(mirrored()).toEqual([]);
+		await rerender({ textLayer: [textLayer[1]] });
+		expect(mirrored()).toEqual([expected[1]]);
 	});
 
 	it('updates the live banner when evidence arrives, fails or is withdrawn', async () => {

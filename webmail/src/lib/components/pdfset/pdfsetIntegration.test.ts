@@ -63,6 +63,34 @@ describe('PdfSet Phase A admission and Phase B qualification', () => {
 		expect(envelopeModel({ evidence: opened })).toEqual({ status: 'disabled', canExport: false });
 	});
 
+	it('keeps selectable text at the edges of a rotated crop after fractional zoom', async () => {
+		// The host supplies the displayed extent in points and the text layer in tile pixels.
+		const crop = { width: 80, height: 125 };
+		const rotated = { x: crop.height, y: crop.width };
+		const request = { page: 1, zoom: 1.6, dpi: 72 };
+		const tile = { width: 200, height: 128 };
+		const run = {
+			x: 93 * request.zoom, y: 67 * request.zoom,
+			width: 32 * request.zoom, height: 13 * request.zoom, text: 'Edge'
+		};
+		const config = { ...options, enabled: true, tile, textLayer: [run] };
+		expect(viewportModel(config)).toMatchObject({
+			status: 'ready', textLayer: [{ x: 148.8, y: 107.2, width: 51.2, height: 20.8, text: 'Edge' }]
+		});
+		for (const change of [{ width: 51.21 }, { height: 20.81 }]) {
+			expect(viewportModel({ ...config, textLayer: [{ ...run, ...change }] }).status).toBe('invalid');
+		}
+
+		const host = createWasmHostAdapter(config);
+		onTestFinished(host.close);
+		const { sequence } = await host.render(request, rotated, renderTile);
+		const hit = { kind: 'selectionHitTest', sequence, point: rotated };
+		host.validate(hit);
+		for (const point of [{ x: 125.01, y: 80 }, { x: 125, y: 80.01 }]) {
+			expect(() => host.validate({ ...hit, point })).toThrow('InvalidGeometry');
+		}
+	});
+
 	it('requires the unwrapped PDF to match the signed SHA-256 even for an intact envelope', () => {
 		const check = (change: Partial<EnvelopeEvidence>) =>
 			envelopeModel({ featureEnabled: true, evidence: { ...opened, ...change } });
