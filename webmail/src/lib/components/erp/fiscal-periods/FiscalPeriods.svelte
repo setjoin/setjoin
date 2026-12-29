@@ -34,7 +34,9 @@
 	});
 
 	const scope = $derived({ activeCompanyId, actorId, membership });
+	let validationRevision = $state(0);
 	const { period, fx } = $derived.by(() => {
+		void validationRevision;
 		if (enabled !== true) return { period: undefined, fx: undefined };
 		const source = suppliedFx;
 		const period = scopedPeriod(scope, suppliedPeriod, source);
@@ -113,8 +115,13 @@
 	function advance(event?: MouseEvent) {
 		// The same button hosts the next action after a successful transition.
 		if (advancing || (event && event.detail > 1) || !authorized || !preview || !change || blocker) return;
-		const result = transitionPeriod({ ...change, fx: suppliedFx, at: new SvelteDate().toISOString() });
-		if (!result.ok) return;
+		const result = suppliedPeriod?.companyId === preview.period.companyId
+			? transitionPeriod({ ...change, fx: suppliedFx, at: new SvelteDate().toISOString() })
+			: null;
+		if (!result?.ok) {
+			validationRevision++;
+			return;
+		}
 		advancing = true;
 		preview = {
 			period: result.period,
