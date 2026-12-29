@@ -1,6 +1,6 @@
 <svelte:options runes={true} />
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { SvelteURL } from 'svelte/reactivity';
 	import { Table, Badge, Button, Dialog, Input, EmptyState } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import {
@@ -21,6 +21,7 @@
 	let newName = $state('');
 	let startError = $state('');
 	let startBusy = $state(false);
+	let generation = 0;
 
 	const COLUMNS: TableColumn[] = [
 		{ key: 'name', label: t('admin.access_reviews.col_name') },
@@ -30,23 +31,32 @@
 	];
 
 	async function load() {
+		const request = generation;
 		loading = true;
 		error = '';
 		try {
 			const all = await listAccessReviews();
+			if (request !== generation) return;
 			// Open first, then by createdAt desc
 			campaigns = [...all].sort((a, b) => {
 				if (a.status === b.status) return b.createdAt.localeCompare(a.createdAt);
 				return a.status === 'open' ? -1 : 1;
 			});
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (request === generation) loading = false;
 		}
 	}
 
-	onMount(load);
+	$effect(() => {
+		if (campaignId != null) return;
+		void load();
+		return () => {
+			generation++;
+			startOpen = false;
+		};
+	});
 
 	function openCampaign(id: number) {
 		campaignId = id;
@@ -56,27 +66,28 @@
 	function back() {
 		campaignId = null;
 		setParam(null);
-		load();
 	}
 
 	function setParam(id: number | null) {
-		const u = new URL(window.location.href);
+		const u = new SvelteURL(window.location.href);
 		if (id == null) u.searchParams.delete('campaign');
 		else u.searchParams.set('campaign', String(id));
 		history.replaceState(history.state, '', u);
 	}
 
 	async function doStart() {
-		if (!newName.trim()) return;
+		if (startBusy || !startOpen || campaignId != null || !newName.trim()) return;
+		const request = generation;
 		startBusy = true;
 		startError = '';
 		try {
 			const id = await startAccessReview(newName.trim());
+			if (request !== generation || campaignId != null) return;
 			startOpen = false;
 			newName = '';
 			openCampaign(id);
 		} catch (e) {
-			startError = parseError(e).message;
+			if (request === generation) startError = parseError(e).message;
 		} finally {
 			startBusy = false;
 		}
@@ -97,6 +108,7 @@
 		</div>
 		<Button
 			variant="primary"
+			disabled={startBusy}
 			onclick={() => {
 				startOpen = true;
 				startError = '';
@@ -142,13 +154,14 @@
 	<Dialog
 		open={startOpen}
 		title={t('admin.access_reviews.start_title')}
-		onClose={() => (startOpen = false)}
+		onClose={() => { if (!startBusy) startOpen = false; }}
 	>
 		{#snippet children()}
 			<p class="sj-arv-start-help">{t('admin.access_reviews.start_help')}</p>
 			{#if startError}<div class="sj-alert-danger" role="alert">{startError}</div>{/if}
 			<Input
 				bind:value={newName}
+				disabled={startBusy}
 				placeholder={t('admin.access_reviews.name_placeholder')}
 			/>
 		{/snippet}
@@ -158,7 +171,7 @@
 				onclick={doStart}
 				disabled={!newName.trim() || startBusy}>{t('admin.access_reviews.start')}</Button
 			>
-			<Button variant="ghost" onclick={() => (startOpen = false)}>{t('common.cancel')}</Button>
+			<Button variant="ghost" disabled={startBusy} onclick={() => (startOpen = false)}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 {/if}

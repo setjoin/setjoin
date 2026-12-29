@@ -6,7 +6,7 @@
 	D-C surface 4 + D-I.4 (dangerous action arc). D-G: Table desktop / stacked mobile.
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { SvelteDate } from 'svelte/reactivity';
 	import { t } from '$lib/i18n';
 	import { logger } from '$lib/logger';
 	import { Badge, Button, Dialog, EmptyState, Input, showToast } from '$lib/components/ui';
@@ -19,7 +19,7 @@
 	} from '$lib/admin/client';
 
 	// ponytail: prop injection so vitest renders each D-C state in isolation.
-	// Real use: userId drives onMount; props win when provided (injected in tests).
+	// Real use: userId drives loading; props win when provided (injected in tests).
 	interface Props {
 		userId?: number;
 		// Injection props (tests only)
@@ -53,22 +53,27 @@
 	const httpStatus = $derived(injectedStatus !== undefined ? injectedStatus : _status);
 
 	// Secure account dialog
-	let showSecure = $state(false);
+	const targetId = $derived(userId ?? injectedUser?.id);
+	let generation = 0;
+	let secureTarget = $state<number>();
 	let secureToken = $state('');
 	let secureCommitting = $state(false);
 	let secureError = $state(false);
+	const canSecure = $derived(targetId !== undefined && Number.isSafeInteger(targetId) &&
+		targetId > 0 && !loading && !error && httpStatus === 0 && !secureCommitting);
 
 	// Aria-live region (D-F)
 	let liveMessage = $state('');
 
 	function fmtTime(ts?: string): string {
 		if (!ts) return '';
-		try { return new Date(ts).toLocaleString(); } catch { return ts; }
+		try { return new SvelteDate(ts).toLocaleString(); } catch { return ts; }
 	}
 
 	async function load() {
-		const uid = userId ?? injectedUser?.id;
+		const uid = targetId;
 		if (!uid) return;
+		const request = generation;
 		_loading = true;
 		_error = false;
 		_status = 0;
@@ -77,44 +82,65 @@
 				adminGetSignIns(uid),
 				adminGetSessions(uid),
 			]);
+			if (request !== generation) return;
 			if (si.status === 403 || si.status === 404) { _status = si.status; return; }
-			if (!si.items && si.status !== 200) { _error = true; return; }
+			if (si.status !== 200 || !Array.isArray(si.items) || !Array.isArray(sess.sessions)) {
+				_error = true;
+				return;
+			}
 			_signIns = si.items;
 			_sessions = sess.sessions;
 		} catch (e) {
+			if (request !== generation) return;
 			_error = true;
 			logger.error('admin sign-in activity: load failed', e);
 		} finally {
-			_loading = false;
+			if (request === generation) _loading = false;
 		}
 	}
 
+	function closeSecure() {
+		secureTarget = undefined;
+		secureToken = '';
+		secureError = false;
+	}
+
 	async function doSecure() {
-		const uid = userId ?? injectedUser?.id;
-		if (!uid || secureToken !== 'SECURE') return;
+		const uid = secureTarget;
+		if (!canSecure || !uid || uid !== targetId || secureToken !== 'SECURE') return;
+		const request = generation;
 		secureCommitting = true;
 		secureError = false;
 		try {
 			await adminSecureAccount(uid);
+			if (request !== generation) return;
 			liveMessage = t('security.admin.secure.announce');
 			showToast(t('security.admin.secure.toast'));
-			showSecure = false;
-			secureToken = '';
+			closeSecure();
 			// Reload activity after securing
 			await load();
 		} catch (e) {
+			if (request !== generation) return;
 			secureError = true;
 			logger.error('admin secure-account failed', e);
 		} finally {
-			secureCommitting = false;
+			if (request === generation) secureCommitting = false;
 		}
 	}
 
-	onMount(() => {
-		// Skip if data was injected (test isolation)
-		if (injectedSignIns === undefined && !injectedError && !injectedLoading) {
-			load();
+	$effect(() => {
+		closeSecure();
+		secureCommitting = false;
+		liveMessage = '';
+		_signIns = [];
+		_sessions = [];
+		_loading = false;
+		_error = false;
+		_status = 0;
+		if (targetId && injectedSignIns === undefined && !injectedError && !injectedLoading) {
+			void load();
 		}
+		return () => { generation++; };
 	});
 </script>
 
@@ -241,7 +267,8 @@
 			data-testid="admin-secure-trigger"
 			variant="danger"
 			size="sm"
-			onclick={() => { showSecure = true; secureToken = ''; secureError = false; }}
+			disabled={!canSecure}
+			onclick={() => { if (canSecure) { secureTarget = targetId; secureError = false; } }}
 		>
 			{t('security.admin.secure')}
 		</Button>
@@ -250,9 +277,9 @@
 
 <!-- D-I.4: dangerous-action dialog — Tier-2 type-to-confirm, no self-logout -->
 <Dialog
-	open={showSecure}
+	open={secureTarget !== undefined && secureTarget === targetId}
 	title={t('security.admin.secure.title')}
-	onClose={() => { showSecure = false; secureToken = ''; secureError = false; }}
+	onClose={closeSecure}
 >
 	{#snippet children()}
 		<p class="asa-dialog-body">{t('security.admin.secure.body')}</p>
@@ -269,14 +296,14 @@
 		{/if}
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="secondary" size="sm" onclick={() => { showSecure = false; secureToken = ''; secureError = false; }}>
+		<Button variant="secondary" size="sm" onclick={closeSecure}>
 			{t('common.cancel')}
 		</Button>
 		<Button
 			data-testid="admin-secure-confirm"
 			variant="danger"
 			size="sm"
-			disabled={secureToken !== 'SECURE' || secureCommitting}
+			disabled={secureToken !== 'SECURE' || !canSecure}
 			aria-disabled={secureToken !== 'SECURE' || undefined}
 			onclick={doSecure}
 		>

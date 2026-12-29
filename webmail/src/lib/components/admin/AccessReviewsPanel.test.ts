@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
-import { render, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, waitFor, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 
 // ── fetch mock helpers ────────────────────────────────────────────────────────
 
@@ -104,6 +105,59 @@ describe('AccessReviewsPanel', () => {
 			await waitFor(() => expect(view.container.querySelector('.sj-arc-name')).toHaveTextContent(CAMPAIGNS[1].name));
 			expect(view.container.textContent).not.toContain(CAMPAIGNS[0].name);
 		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('starts a review once and keeps a later campaign selection when creation finishes', async () => {
+		const reviews = await import('$lib/admin/accessReviews');
+		const pending = Promise.withResolvers<number>();
+		const start = vi.spyOn(reviews, 'startAccessReview').mockReturnValue(pending.promise);
+		vi.stubGlobal('fetch', vi.fn()
+			.mockImplementationOnce(() => makeOkResponse(CAMPAIGNS))
+			.mockImplementationOnce(() => makeOkResponse({ campaign: CAMPAIGNS[1], items: [] })));
+		try {
+			const view = render(AccessReviewsPanel, { campaignId: null });
+			await view.findByText(CAMPAIGNS[0].name);
+			await fireEvent.click(view.getByRole('button', { name: 'Start review' }));
+			const dialog = within(view.getByRole('dialog'));
+			await fireEvent.input(dialog.getByRole('textbox'), { target: { value: ' Spring ' } });
+			const submit = dialog.getByRole('button', { name: 'Start review' });
+			submit.click();
+			submit.click();
+			expect(start.mock.calls).toEqual([['Spring']]);
+			await view.rerender({ campaignId: 2 });
+			await view.findByRole('heading', { name: CAMPAIGNS[1].name });
+			expect(view.queryByRole('dialog')).toBeNull();
+			pending.resolve(3);
+			await tick();
+			expect(view.getByRole('heading', { name: CAMPAIGNS[1].name })).toBeInTheDocument();
+		} finally {
+			start.mockRestore();
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('ignores an old list failure after returning from a campaign to a fresh list', async () => {
+		const reviews = await import('$lib/admin/accessReviews');
+		const pending = Promise.withResolvers<never>();
+		const list = vi.spyOn(reviews, 'listAccessReviews').mockReturnValueOnce(pending.promise);
+		vi.stubGlobal('fetch', vi.fn()
+			.mockImplementationOnce(() => makeOkResponse({ campaign: CAMPAIGNS[1], items: [] }))
+			.mockImplementationOnce(() => makeOkResponse([CAMPAIGNS[0]])));
+		try {
+			const view = render(AccessReviewsPanel, { campaignId: null });
+			expect(list).toHaveBeenCalledTimes(1);
+			await view.rerender({ campaignId: 2 });
+			await view.findByRole('heading', { name: CAMPAIGNS[1].name });
+			await view.rerender({ campaignId: null });
+			await view.findByText(CAMPAIGNS[0].name);
+			pending.reject(new Error('Old list failed'));
+			await tick();
+			expect(view.queryByRole('alert')).toBeNull();
+			expect(view.getByText(CAMPAIGNS[0].name)).toBeInTheDocument();
+		} finally {
+			list.mockRestore();
 			vi.unstubAllGlobals();
 		}
 	});
