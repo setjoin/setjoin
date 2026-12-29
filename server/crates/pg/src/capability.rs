@@ -616,16 +616,15 @@ async fn begin_read_only_mode_with_retry(
     let deadline = Instant::now() + pool.timeouts.statement * 2;
 
     for attempt in 0..2 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(StatementFailure::refused("read timed out"));
         }
-        let lease = pool
-            .get()
+        let lease = tokio::time::timeout_at(deadline.into(), pool.get())
             .await
+            .map_err(|_| StatementFailure::refused("read timed out"))?
             .map_err(|_| StatementFailure::refused("pool unavailable"))?;
         let client = lease.client();
-        let begun = tokio::time::timeout(remaining, async {
+        let begun = tokio::time::timeout_at(deadline.into(), async {
             tokio::join!(
                 biased;
                 client.batch_execute(&begin_sql),
@@ -2113,6 +2112,14 @@ impl WorkerTx {
         self.execute(contract.sql, &params).await
     }
 
+    fn require_effect_insert(&mut self, count: u64) -> Result<(), StatementFailure> {
+        if count != 1 {
+            self.incomplete = true;
+            return Err(StatementFailure::refused("missing operation receipt"));
+        }
+        Ok(())
+    }
+
     /// Record one accepted delivery or send in its live worker transaction.
     /// A rejected or suppressed insert must abort the enclosing operation.
     pub async fn record_effect(
@@ -2132,7 +2139,7 @@ impl WorkerTx {
                 ],
             )
             .await?;
-        require_effect_insert(count)
+        self.require_effect_insert(count)
     }
 
     /// Serialize a verified JMAP submission with its authorized lookup before
@@ -2158,10 +2165,10 @@ impl WorkerTx {
 
     /// Record a successful creation against the key locked by this transaction.
     pub async fn record_submission(&mut self) -> Result<(), StatementFailure> {
-        let key = self
-            .submission_key
-            .take()
-            .ok_or_else(|| StatementFailure::refused("submission lock required"))?;
+        let Some(key) = self.submission_key.take() else {
+            self.incomplete = true;
+            return Err(StatementFailure::refused("submission lock required"));
+        };
         let count = self
             .execute(
                 "INSERT INTO public.rust_operation_receipts (operation_id, family, command) \
@@ -2170,7 +2177,7 @@ impl WorkerTx {
                 &[(&key, Type::TEXT)],
             )
             .await?;
-        require_effect_insert(count)
+        self.require_effect_insert(count)
     }
 
     /// Withhold the decoded value unless COMMIT was acknowledged. Unknown
@@ -3504,15 +3511,6 @@ impl AppPool {
         principal: &VerifiedMailbox,
     ) -> Result<MailboxTx<ReadOnly>, StatementFailure> {
         self.begin_mailbox_read(principal).await
-    }
-}
-
-#[cfg(feature = "worker-pool")]
-fn require_effect_insert(count: u64) -> Result<(), StatementFailure> {
-    if count == 1 {
-        Ok(())
-    } else {
-        Err(StatementFailure::refused("missing operation receipt"))
     }
 }
 
@@ -5083,13 +5081,15 @@ impl WorkerPool {
                 CommandOutcome::Committed(value)
             }
             Ok(Err(e)) => {
-                let failure = StatementFailure::from_db(&e);
-                let obs = commit_failure_observation(failure.sqlstate.as_deref());
                 lease.quarantine();
-                if matches!(obs, CommitObservation::RolledBack) {
-                    CommandOutcome::RolledBack(Rejection::Statement(failure))
-                } else {
-                    CommandOutcome::Unknown { operation }
+                match e.code().map(|c| c.code()) {
+                    Some(code)
+                        if commit_failure_observation(Some(code))
+                            == CommitObservation::RolledBack =>
+                    {
+                        CommandOutcome::RolledBack(Rejection::CommitRefused(code.to_owned()))
+                    }
+                    _ => CommandOutcome::Unknown { operation },
                 }
             }
             Err(_) => {
@@ -5277,17 +5277,15 @@ impl WorkerPool {
         let deadline = Instant::now() + handshake_budget;
 
         for attempt in 0..2 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 return Err(StatementFailure::refused("worker transaction timed out"));
             }
-            let lease = self
-                .pool
-                .get()
+            let lease = tokio::time::timeout_at(deadline.into(), self.pool.get())
                 .await
+                .map_err(|_| StatementFailure::refused("worker transaction timed out"))?
                 .map_err(|_| StatementFailure::refused("worker pool unavailable"))?;
             let client = lease.client();
-            let begun = tokio::time::timeout(remaining, async {
+            let begun = tokio::time::timeout_at(deadline.into(), async {
                 tokio::join!(
                     biased;
                     client.batch_execute(&begin_sql),
@@ -5319,7 +5317,14 @@ impl WorkerPool {
                 Ok((Ok(()), Err(e))) => {
                     let failure = StatementFailure::from_db(&e);
                     if e.as_db_error().is_some()
-                        && matches!(lease.client().batch_execute("ROLLBACK").await, Ok(()))
+                        && matches!(
+                            tokio::time::timeout_at(
+                                deadline.into(),
+                                client.batch_execute("ROLLBACK")
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        )
                         && !lease.is_closed()
                     {
                         lease.keep();
@@ -5345,17 +5350,15 @@ impl WorkerPool {
         );
         let deadline = Instant::now() + self.pool.timeouts.statement * 2;
         for attempt in 0..2 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 return Err(StatementFailure::refused("worker snapshot timed out"));
             }
-            let lease = self
-                .pool
-                .get()
+            let lease = tokio::time::timeout_at(deadline.into(), self.pool.get())
                 .await
+                .map_err(|_| StatementFailure::refused("worker snapshot timed out"))?
                 .map_err(|_| StatementFailure::refused("worker pool unavailable"))?;
             let client = lease.client();
-            let begun = tokio::time::timeout(remaining, async {
+            let begun = tokio::time::timeout_at(deadline.into(), async {
                 tokio::join!(
                     biased;
                     client.batch_execute(&begin_sql),

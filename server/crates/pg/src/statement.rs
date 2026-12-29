@@ -117,17 +117,21 @@ fn strip_literals_and_comments(sql: &str, strip_double_quotes: bool) -> String {
                 }
                 out.push(' ');
             }
-            '"' if strip_double_quotes => {
+            '"' => {
+                out.push(' ');
                 for d in chars.by_ref() {
                     if d == '"' {
                         break;
+                    }
+                    if !strip_double_quotes {
+                        out.push(d);
                     }
                 }
                 out.push(' ');
             }
             '-' if chars.peek() == Some(&'-') => {
                 for d in chars.by_ref() {
-                    if d == '\n' {
+                    if matches!(d, '\r' | '\n') {
                         break;
                     }
                 }
@@ -135,12 +139,18 @@ fn strip_literals_and_comments(sql: &str, strip_double_quotes: bool) -> String {
             }
             '/' if chars.peek() == Some(&'*') => {
                 chars.next();
-                let mut prev = ' ';
-                for d in chars.by_ref() {
-                    if prev == '*' && d == '/' {
-                        break;
+                let mut depth = 1usize;
+                while let Some(d) = chars.next() {
+                    if d == '/' && chars.peek() == Some(&'*') {
+                        chars.next();
+                        depth += 1;
+                    } else if d == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
                     }
-                    prev = d;
                 }
                 out.push(' ');
             }
@@ -185,6 +195,25 @@ impl ProvenStatement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_respects_postgres_comment_boundaries() {
+        assert_eq!(
+            admit_select("/* outer /* inner */ text */ SELECT 1"),
+            Ok(())
+        );
+        for sql in [
+            "SELECT 1 -- note\r, pg_advisory_lock(1)",
+            "SELECT 1 AS \"--\", pg_advisory_lock(1)",
+            "SELECT 1 AS \"/*\", pg_advisory_lock(1)",
+            "SELECT 1 /* outer /* inner */ -- */ , pg_advisory_lock(1)",
+        ] {
+            assert_eq!(
+                admit_select(sql),
+                Err("session-level advisory locks are forbidden on pooled connections")
+            );
+        }
+    }
 
     #[test]
     fn proven_statement_bind_records_param() {

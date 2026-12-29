@@ -421,7 +421,10 @@ async fn foundation_receipt_tracks_submission_commit_and_rollback() {
             .is_err());
         tx.record_submission().await.unwrap();
         assert!(tx.record_submission().await.is_err());
-        tx.rollback().await.unwrap();
+        assert!(matches!(
+            tx.commit_outcome(failed_op, ()).await,
+            CommandOutcome::RolledBack(Rejection::Statement(_))
+        ));
         assert_eq!(
             env.pool.lookup_submission(&mb, failed_op).await.unwrap(),
             OperationLookup::Absent

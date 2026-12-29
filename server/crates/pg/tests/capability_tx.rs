@@ -1880,14 +1880,15 @@ async fn deadlines_cover_checkout_and_preparation_before_begin() {
         return;
     };
     let proxy = CountingProxy::start(parse_target_addr(&fx.app_dsn)).await;
+    let timeouts = Timeouts {
+        pool_wait: Duration::from_secs(5),
+        create: Duration::from_secs(5),
+        statement: Duration::from_millis(300),
+    };
     let pool = AppPool::from_dsn_configured(
         &replace_host_port(&fx.app_dsn, proxy.addr),
         1,
-        Timeouts {
-            pool_wait: Duration::from_secs(5),
-            create: Duration::from_secs(5),
-            statement: Duration::from_millis(300),
-        },
+        timeouts,
         PreparedStatementMode::OptIn(PgBouncerAttestation::new(200, false, 3).unwrap()),
         PlanCacheHint::Auto,
     )
@@ -1913,6 +1914,25 @@ async fn deadlines_cover_checkout_and_preparation_before_begin() {
         out,
         CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::DeadlineElapsed))
     ));
+    let worker = WorkerPool::from_dsn_with(&fx.worker_dsn, 1, timeouts).unwrap();
+    let snapshot = worker.begin_repeatable_read_only().await.unwrap();
+    let (blocked_read, blocked_snapshot) = tokio::time::timeout(bound, async {
+        tokio::join!(
+            pool.begin_mailbox_read(&mb),
+            worker.begin_repeatable_read_only()
+        )
+    })
+    .await
+    .expect("checkout exceeded the read deadline");
+    assert!(matches!(
+        blocked_read,
+        Err(failure) if failure.message == "refused by executor: read timed out"
+    ));
+    assert!(matches!(
+        blocked_snapshot,
+        Err(failure) if failure.message == "refused by executor: worker snapshot timed out"
+    ));
+    snapshot.rollback().await.unwrap();
     held.finish().await.unwrap();
 
     proxy.stall_next_parse.store(true, Ordering::SeqCst);
@@ -2970,6 +2990,22 @@ async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invari
 
     fx.assert_no_receipt(refused_op, &fx.user_a.to_string())
         .await;
+
+    let wrong_pool = auth_db
+        .run_user_proof_command_contract(
+            actor,
+            next_op(),
+            &WORKER_FOLLOWUP,
+            &[],
+            |_| Ok(setjoin_pg::ProvenContract::new(&USER_FOLLOWUP)),
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(
+        wrong_pool,
+        CommandOutcome::RolledBack(Rejection::Statement(ref failure))
+            if failure.sqlstate.is_none() && failure.message.contains("incompatible with parent scope")
+    ));
 
     static USER_CONTEXT: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
         sql: "SELECT current_setting('app.current_user_id', true), COALESCE(current_setting('app.audit_hmac_key', true), '')",
@@ -4297,6 +4333,22 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
         .await;
     assert!(matches!(second, CommandOutcome::Committed(2)));
     fx.assert_no_receipt(dup_op, "p4_dup").await;
+
+    w_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
+    let worker_refused = pw_worker
+        .run_user_write(
+            ActorId::new(fx.user_a).unwrap(),
+            next_op(),
+            deadline(),
+            PROTO_INT_P4.sql,
+            &[(&two, Type::INT4)],
+            |rows| Ok(rows[0].get::<_, i32>(0)),
+        )
+        .await;
+    assert!(matches!(
+        worker_refused,
+        CommandOutcome::RolledBack(Rejection::CommitRefused(code)) if code == "40001"
+    ));
 
     // 2. FAULT_COMMIT_REFUSED on run_user_command_contract
     let a_proxy = BeginFaultProxy::start(parse_target_addr(&fx.app_dsn)).await;
