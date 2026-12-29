@@ -79,6 +79,153 @@ def check_migration_jobs(binary, observe):
         )
 
 
+def check_policy_apply(binary, observe):
+    def apply(*args, reply=None):
+        return observe(
+            binary,
+            {"args": ["eap", "apply", *args], "responses": [{"body": json.dumps(reply)}]},
+        )
+
+    for args in (["7"], ["--id", "7", "8"]):
+        check(apply(*args), code=1, err="Error: usage: mailctl eap apply [--id <id>]\n")
+    for target in ("0", "-1"):
+        check(apply("--id", target), code=1, err="Error: --id must be positive\n")
+    path = "email-address-policies/apply"
+    check(
+        apply(reply={"jobId": 7}),
+        calls=[admin("POST", path, {"policyId": None})],
+        out="Apply job enqueued: jobId=7\n",
+    )
+    for reply in ({}, {"jobId": 0}, {"jobId": "7"}):
+        check(
+            apply("--id", "7", reply=reply),
+            calls=[admin("POST", path, {"policyId": 7})],
+            code=1,
+            err="Error: invalid job ID in policy apply response\n",
+        )
+
+
+def check_policy_responses(binary, observe):
+    for status, code, detail, exit_code in (
+        (500, "FAILED", "HTTP 403", 1),
+        (400, "FAILED", "BZ087", 1),
+        (409, "STALE", "HTTP 401", 4),
+        (422, "BZ087", "conflict", 4),
+        (403, "BZ087", "denied", 3),
+    ):
+        reply = {"status": status, "body": json.dumps({"code": code, "detail": detail})}
+        check(
+            observe(binary, {"args": ["ca", "migrate"], "responses": [reply]}),
+            calls=[admin("POST", "conditional-access/migrate")],
+            code=exit_code,
+            err=f"Error: HTTP {status} {code}: {detail}\n",
+        )
+    for body in ("{}", '{"would_block":-1}', '{"would_block":"2"}'):
+        case = {"args": ["ca", "promote", "--id", "7"], "responses": [{"body": body}]}
+        check(
+            observe(binary, case),
+            calls=[admin("GET", "conditional-access/policies/7/impact")],
+            code=1,
+            err="Error: invalid would_block count in policy impact response\n",
+        )
+    for op in ("diff", "plan"):
+        case = {
+            "args": ["ca", op, "-f", "-"],
+            "stdin": "{}",
+            "responses": [{"body": '{"drift":"true"}'}],
+        }
+        check(
+            observe(binary, case),
+            calls=[admin("POST", "conditional-access/diff", {})],
+            code=1,
+            err="Error: invalid drift flag in policy diff response\n",
+        )
+
+
+def check_approval_documents(binary, observe):
+    policy = {"name": "Review", "consumerType": "mail.external_send"}
+    for op in ("apply", "diff"):
+        args = ["approval", op, "-f", "-"]
+        for doc, error in (
+            (None, "expected an approval policy array"),
+            ([policy, None], "approval policy requires consumerType and name"),
+            ([policy, policy], "duplicate approval policy"),
+        ):
+            check(
+                observe(binary, {"args": args, "stdin": json.dumps(doc)}),
+                code=1,
+                err=f"Error: {error}\n",
+            )
+        case = {"args": args, "stdin": json.dumps([policy]), "responses": [{"body": "{}"}]}
+        check(
+            observe(binary, case),
+            calls=[admin("GET", "approval-policies")],
+            code=1,
+            err="Error: expected an approval policy array\n",
+        )
+
+
+def check_role_reconciliation(binary, observe):
+    args = ["role", "apply", "-f", "-", "--reason", "operator request", "--prune"]
+    headers = {"x-audit-reason": "operator request"}
+    role = {"name": "Reader", "description": "", "permissions": ["mail.read"]}
+    entry = dict(role, members=[])
+
+    def run(doc, *responses):
+        return observe(
+            binary,
+            {
+                "args": args,
+                "stdin": json.dumps(doc),
+                "responses": [{"body": json.dumps(r)} for r in responses],
+            },
+        )
+
+    for doc, error in (
+        ({}, "role document must contain a roles array"),
+        ({"roles": None}, "role document must contain a roles array"),
+        ({"roles": [entry, entry]}, "role names must be nonempty and unique"),
+        ({"roles": [role]}, "role members must be an array"),
+        ({"roles": [dict(entry, members=[None])]}, "role member emails must be nonempty and unique"),
+        (
+            {"roles": [dict(entry, members=["a@example.test"] * 2)]},
+            "role member emails must be nonempty and unique",
+        ),
+        ({"roles": [dict(entry, domainScope="7")]}, "invalid role domainScope"),
+    ):
+        check(run(doc), code=1, err=f"Error: {error}\n")
+
+    reads = [admin("GET", path, headers=headers) for path in ("roles", "users")]
+    check(
+        run({"roles": [entry]}, [], [], {}),
+        calls=[*reads, admin("POST", "roles", role, headers=headers)],
+        code=1,
+        err="Error: invalid role ID in creation response\n",
+    )
+    detail = admin("GET", "roles/7", headers=headers)
+    scoped = {"domainScope": 9007199254740993}
+    for live, error in (
+        ({}, "invalid role list response"),
+        ([dict(role, id=7), dict(role, id=8)], "invalid or ambiguous role in list response"),
+        ([dict(role, id=7) | scoped], 'role "Reader": set domainScope to 0 to clear domain scope'),
+    ):
+        check(run({"roles": [entry]}, live), calls=reads[:1], code=1, err=f"Error: {error}\n")
+    for current, target in (({}, scoped), (scoped, {})):
+        desired = {"domainScope": target.get("domainScope", 0)}
+        doc = {"roles": [entry | desired]}
+        update = role | desired
+        check(
+            run(doc, [dict(role, id=7) | current], [], {}, {"members": []}),
+            calls=[*reads, admin("PUT", "roles/7", update, headers=headers), detail],
+            out='~ updated role "Reader"\nApply complete.\n',
+        )
+        check(
+            run(doc, [dict(role, id=7) | target], [], {"members": []}),
+            calls=[*reads, detail],
+            out="No changes; roles already match the document.\n",
+        )
+
+
 def check_identity_responses(binary, observe, cases):
     import identity
     from group_contract import Contract
@@ -575,6 +722,10 @@ def check_user_lookup(binary, observe):
 def check_wire(binary, observe, cases):
     check_query_targets(binary, observe)
     check_migration_jobs(binary, observe)
+    check_policy_apply(binary, observe)
+    check_policy_responses(binary, observe)
+    check_approval_documents(binary, observe)
+    check_role_reconciliation(binary, observe)
     check_identity_responses(binary, observe, cases)
     check_identity_transitions(binary, observe, cases)
     check_confirmation(binary, observe)
