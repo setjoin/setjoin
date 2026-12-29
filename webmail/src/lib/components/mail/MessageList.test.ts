@@ -1230,6 +1230,49 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		).toBe('-1');
 	});
 
+	it('preserves a scroll made during resize even before the scroll event arrives', async () => {
+		const observed = installResizeObserverStub();
+		const { container, component } = render(MessageList, {
+			...baseProps, threads: makeLargeList(30), overscan: 2,
+		});
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await resizeListViewport(grid, observed, 5 * 84);
+		component.scrollToIndex(20, 'center');
+		await tick();
+		expect(grid.scrollTop).toBe(18 * 84);
+
+		// The browser has moved to a partial row, but has not dispatched scroll.
+		Object.defineProperty(grid, 'clientHeight', { value: 3 * 84, configurable: true });
+		observed.get(grid)!([], {} as ResizeObserver);
+		grid.scrollTop = 9 * 84 + 8;
+		flushSync();
+		expect(grid.scrollTop).toBe(9 * 84 + 8);
+		expect(rowAt(grid, 10).querySelector('.sj-mailrow__subject')?.getAttribute('tabindex')).toBe('0');
+
+		await fireEvent.scroll(grid);
+		await resizeListViewport(grid, observed, 2 * 84);
+		expect(grid.scrollTop).toBe(9 * 84 + 8);
+		expect(grid.querySelector('[data-vindex="20"]')).toBeNull();
+	});
+
+	it('keeps the centered destination when a taller viewport clamps the previous offset', async () => {
+		const observed = installResizeObserverStub();
+		const { container, component } = render(MessageList, {
+			...baseProps, threads: makeLargeList(30),
+		});
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await resizeListViewport(grid, observed, 3 * 84);
+		component.scrollToIndex(24, 'center');
+		await tick();
+		expect(grid.scrollTop).toBe(23 * 84);
+
+		Object.defineProperty(grid, 'clientHeight', { value: 9 * 84, configurable: true });
+		observed.get(grid)!([], {} as ResizeObserver);
+		grid.scrollTop = (30 - 9) * 84;
+		flushSync();
+		expect(grid.scrollTop).toBe(20 * 84);
+	});
+
 	it('keeps overscan PersonCard triggers and hover actions out of the Tab order while exposing fully visible mail controls', async () => {
 		const observed = installResizeObserverStub();
 		const threads = makeLargeList(20);

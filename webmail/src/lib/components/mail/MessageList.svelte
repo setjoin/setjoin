@@ -464,6 +464,16 @@
 		if (jumpTarget && virtualItems[jumpTarget.index]?.key !== jumpTarget.key) jumpTarget = null;
 		const resolved = resolvedScrollTop;
 		const stateChanged = Math.abs(resolved - scrollTop) >= 1;
+		if (el && !elChanged && jumpTarget && stateChanged) {
+			// A scroll can move the grid before its event runs. Preserve that
+			// move unless the browser just clamped the old offset on resize.
+			const actual = el.scrollTop;
+			const clamped = Math.min(scrollTop, Math.max(0, layout.totalHeight - viewportHeight));
+			if (Math.abs(actual - scrollTop) >= 1 && Math.abs(actual - clamped) >= 1 && Math.abs(actual - resolved) >= 1) {
+				handleScroll();
+				return;
+			}
+		}
 		if (stateChanged) {
 			scrollTop = resolved;
 		}
