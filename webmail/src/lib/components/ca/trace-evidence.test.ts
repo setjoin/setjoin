@@ -268,6 +268,21 @@ describe('trace-evidence', () => {
 		})).toBeNull();
 	});
 
+	it('rejects enforced and report-only hits that failed a scope or condition check', () => {
+		const row = { policy_id: 2, name: 'Policy', priority: 1 };
+		expect(readSimulateEvidence({
+			matched_policy: 2, decision: 'block',
+			evaluated: [{ ...row, outcome: 'applied', first_failed: 'scope:group' }]
+		})).toBeNull();
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [
+				{ ...row, outcome: 'would_block', first_failed_key: 'country_in' },
+				{ policy_id: 3, name: 'Later', priority: 2, outcome: 'would_notify' }
+			]
+		})).toBeNull();
+	});
+
 	it('rejects an enforced match that contradicts the evaluated outcome', () => {
 		const row = { policy_id: 2, name: 'Policy', priority: 1, outcome: 'applied' };
 		expect(readSimulateEvidence({
