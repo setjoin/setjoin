@@ -37,3 +37,9 @@ envelope. Successful cancellation must leave neither recipient with a copy.
 A repair could defer both routes until release or refuse cancellation once
 any recipient has received the message. Keep the original trace as evidence
 until the product behavior changes.
+
+## W129B Remediation (`cee7f7a6b`)
+
+- `fvh-p2-mail-undo-sql` updates `sql/reducers/send.sql:551,572-575,607-612` to set `submission_handed_off = true` whenever immediate local delivery occurs, and adds pgTAP regression test `sql/tests/send_undo.pg`.
+- Model `Submit` synced (`handedOff' = localCopy'`). Live OpenJDK 21 TLC (`MailSyncModseq.cfg`, `MaxAttempts = 2`): **`RC=0`**, 1,050 generated / 532 distinct states, 0 errors.
+- Scratch mutation reverting `handedOff' = FALSE` caught **`RC=12`** (`NoUndoAndDeliver`, 55 generated / 44 distinct states).

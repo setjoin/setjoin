@@ -5,7 +5,7 @@ description: Check Exchange ActiveSync PolicyKey admission and remote wipe fenci
 
 # Verify Exchange ActiveSync remote wipe
 
-Last confirmed sync commit: `4bb53b4d7`
+Last confirmed sync commit: `cee7f7a6b`
 
 Use the pstack `/statechart` skill with `model/ExchangeEasWipe.tla`, `model/ExchangeEasWipe.cfg` and `model/ExchangeEasWipe.view.mjs`. Check all four invariants. The same-enrollment remount in [FINDINGS.md](model/FINDINGS.md) is expected to expose a retry opportunity. Require the actual trace before recording a result.
 

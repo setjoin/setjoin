@@ -36,3 +36,12 @@ The person lock orders writes but does not order transaction starts. Replacing e
 - `server/crates/authz/src/policy_gate.rs:2775-2817` checks both sources. Other authorization checks may independently deny a request.
 
 A regression should use two distinct transaction start times spanning an issue instant, reverse the order of the revocation statements, deliver both notices and perform a quiet reload. Check coverage before and after the reload in both mirrors and in the durable read. The existing notification test at `server/crates/authz/src/session_denylist.rs:562-618` does not exercise database replacement.
+
+## W129B Remediation (`cee7f7a6b`)
+
+- `fvh-p1-auth-denylist` updates `DenylistState::merge_snapshot` (`server/crates/authz/src/session_denylist.rs:59-70`) to unconditionally merge incoming DB rows with live process-local rows via `compact_rows`.
+- Model `Reload` synced (`tokens' = Insert(tokens, r)`). Live OpenJDK 21 TLC:
+  - Remediated invariants (`NoRevokedTokenAccepted`, `NoInvertedDenylistSuppression`): **`RC=0`**, 366 generated / 188 distinct states.
+  - Full `AuthSessionRevocation.cfg` (retaining unweakened `NoRefreshReplayAccepted`): **`RC=12`** (299 generated / 171 distinct states) due to the open 30-second refresh-grace policy question.
+  - Scratch mutation reverting `tokens' = Live(durable)` caught **`RC=12`** (`NoInvertedDenylistSuppression`, 6 states).
+- Residual note: `sql/reducers/revoke_user_sessions.sql:85` still deletes prior `scope='all'` rows in PostgreSQL, so a cold-starting replica without prior `NOTIFY` can still miss an overwritten row.

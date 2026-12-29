@@ -58,6 +58,7 @@ Init ==
 JobActive == job \in {"pending", "leased"}
 VerifyActive == verify \in {"pending", "leased"}
 Needed == JobActive \/ VerifyActive
+StagingNeeded == Needed \/ job = "dead"
 Held == wormRecorded \/ Needed
 Present == gcState # "absent"
 
@@ -170,17 +171,18 @@ GcListStaging ==
                    THEN "listed" ELSE "excluded"
     /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
 
-\* gc.rs:766-792; blob_gc.rs:62-82,641-652. All observations old and
-\* positive, committed first intent read, budget still available.
+\* gc.rs:766-792; blob_gc.rs:45-54,641-652. All observations old and
+\* positive, committed first intent read covering both work_items and
+\* work_dead_letters (single MVCC snapshot), budget still available.
 GcCheckIntent ==
-    /\ gcPc = "listed" /\ ~Needed
+    /\ gcPc = "listed" /\ ~StagingNeeded
     /\ gcPc' = "screened"
     /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
 
-\* blob_gc.rs:51-82,660-665. The second read and lease check do not
-\* lock a missing work item. Replay may commit before the store call.
+\* blob_gc.rs:45-54,660-665. The second read checks both work_items and
+\* work_dead_letters in one snapshot, blocking deletion while a DLQ row exists.
 GcRecheckIntent ==
-    /\ gcPc = "screened" /\ ~Needed /\ gcPc' = "cleared"
+    /\ gcPc = "screened" /\ ~StagingNeeded /\ gcPc' = "cleared"
     /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
 
 \* blob_gc.rs:661-668; gc.rs:792-815. Reappearing intent, error or
@@ -252,7 +254,7 @@ WorkerComplete(w) ==
 \* created together. In the successful branch neither can reappear.
 WorkerDeleteStaging(w) ==
     /\ Pc(w) = "cleanup"
-    /\ IF ~Needed /\ staging
+    /\ IF ~StagingNeeded /\ staging
        THEN /\ RemoveStage
             /\ staleSettled' = (staleSettled \/ job # "complete" \/ gen # w)
        ELSE UNCHANGED <<stage, staleSettled>>
@@ -273,10 +275,10 @@ VerifyComplete ==
     /\ UNCHANGED <<gcState, liveRef, wormLocked, wormRecorded, gcPc,
                    queue, workers, stage, staleSettled>>
 
-\* promotion.rs:137-143; worm.rs:852-882. Recovery may still need this key.
+\* promotion.rs:137-143; worm.rs:852-882. Recovery or DLQ may still need this key.
 VerifyCleanup ==
     /\ verify = "cleanup" /\ verify' = "none"
-    /\ IF ~Needed /\ staging THEN RemoveStage ELSE UNCHANGED stage
+    /\ IF ~StagingNeeded /\ staging THEN RemoveStage ELSE UNCHANGED stage
     /\ UNCHANGED <<blob, gcPc, queue, workers, staleSettled>>
 
 \* blob_gc.sql:253-261; promotion.rs:119-130; worm.rs:749-769;

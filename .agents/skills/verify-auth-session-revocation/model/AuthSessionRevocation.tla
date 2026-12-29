@@ -95,13 +95,15 @@ Publish ==
     /\ UNCHANGED <<scenario, inverted, reloaded, clock, probe, accepted, rotation, eviction>>
 
 \* One successful read after both deliveries, no racing generation change.
-\* capability.rs:4518-4544, session_denylist.rs:166-201. The refresh mutex
-\* serializes reads. The token list is replaced, the protocol index is merged.
+\* capability.rs:4518-4544, session_denylist.rs:59-70,166-201. The refresh mutex
+\* serializes reads. DenylistState::merge_snapshot unconditionally merges both
+\* token and protocol indexes with existing live process-local rows.
 Reload ==
     /\ scenario = "mirror" /\ probe = 0 /\ history = Marks /\ ~reloaded
     /\ reloaded' = TRUE
-    /\ tokens' = Live(durable)
-    /\ \E r \in durable : protocols' = Insert(protocols,r)
+    /\ \E r \in durable :
+        /\ tokens' = Insert(tokens,r)
+        /\ protocols' = Insert(protocols,r)
     /\ UNCHANGED <<scenario, inverted, history, durable, clock, probe, accepted, rotation, eviction>>
 
 \* session_denylist.rs:107-113,593-603. Stale stored rows cease to match at equality.

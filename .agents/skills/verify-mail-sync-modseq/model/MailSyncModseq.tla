@@ -113,12 +113,12 @@ PurgeMarked ==
 \* Optional second recipient is local and receives a copy in this transaction.
 \* server/crates/domains/jmap/src/http/submission.rs:431-462
 \* sql/reducers/jmap_email_submission.sql:313-350
-\* sql/reducers/send.sql:402-432,552-570,580-607 (future mixed mail leaves flag false)
-\* sql/reducers/mail_deliver_attributed.sql:290-299,472-488
+\* sql/reducers/send.sql:551,572-575,607-612 (immediate local delivery sets
+\* submission_handed_off = true, preventing undo from claiming cancellation).
 Submit ==
     /\ queue = "draft"
     /\ queue' = "deferred" /\ localCopy' \in BOOLEAN
-    /\ handedOff' = FALSE
+    /\ handedOff' = localCopy'
     /\ UNCHANGED <<mailbox, due, attempts, undo, workers>>
 
 \* Time crosses next_attempt_at (including equality). A pre-existing undo

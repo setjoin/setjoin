@@ -36,6 +36,8 @@ const dialog = {
   running: "merge requested",
   returned: "host finished, page has yet to respond",
   gap: "queue unavailable",
+  gapRunning: "queue unavailable, merge in flight",
+  gapReturned: "queue unavailable, host finished",
 };
 
 function cacheEffect(v) {

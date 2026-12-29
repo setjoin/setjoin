@@ -16,3 +16,9 @@ The same window exists if the handler changes while sending. The old instance re
 A user can initiate another review without learning whether the first wipe succeeded. A second submission still requires confirmation. This trace establishes neither automatic retransmission nor two committed wipes. The server rejects another request once a wipe is pending (`eas_partnership_wipe_engine.rs:141-157`).
 
 Extend the existing unmount and timeout cases in `EasDevicesPanel.test.ts:295-321` with a second mount using the same enrollment and an outstanding first command. Require the wipe action to remain unavailable and the host call count to stay at one. Check the host's durable handling of unresolved submissions before attributing this to a deployed integration.
+
+## W129B Remediation (`cee7f7a6b`)
+
+- `fvh-p2-eas-remount` stores wipe/revocation fences in a browser-session `SvelteMap` (`sessionFences` in `partnership.ts:218-225`), so remounting preserves unresolved/confirmed fences across component lifetimes.
+- Model `Remount` synced (`fence' = IF Evidence > fence THEN Evidence ELSE fence`). Live OpenJDK 21 TLC (`ExchangeEasWipe.cfg`, `MaxKey = 4`): **`RC=0`**, 43,430 generated / 7,227 distinct states, 0 errors.
+- Scratch mutation reverting `fence' = 0` caught **`RC=12`** (`NoBlindRetryOnUncertainOutcome`, 4,961 generated / 1,540 distinct states).

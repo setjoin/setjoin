@@ -5,7 +5,7 @@ description: Check mail synchronization and delivery safety when changing IMAP M
 
 # Verify mail synchronization and delivery
 
-Last confirmed sync commit: `4bb53b4d7`
+Last confirmed sync commit: `cee7f7a6b`
 
 Use the pstack `/statechart` skill with [MailSyncModseq.tla](model/MailSyncModseq.tla),
 [MailSyncModseq.cfg](model/MailSyncModseq.cfg) and the [English view](model/MailSyncModseq.view.mjs).

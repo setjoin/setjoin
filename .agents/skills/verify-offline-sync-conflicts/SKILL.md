@@ -5,7 +5,7 @@ description: Check offline cache isolation, mail replay cancellation and Drive c
 
 # Verify offline sync and conflicts
 
-Last confirmed sync commit: `4bb53b4d7`
+Last confirmed sync commit: `cee7f7a6b`
 
 Use the pstack `/statechart` skill to inspect the graph and counterexamples.
 The model checks five independent client boundaries. A result for one

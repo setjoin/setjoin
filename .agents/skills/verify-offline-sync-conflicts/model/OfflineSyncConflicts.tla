@@ -56,7 +56,7 @@ TypeOK ==
     /\ replayAt \in Logins
     /\ choice \in {"absent", "pending", "local", "remote"}
     /\ tries \in 0..2
-    /\ review \in {"listed", "open", "running", "returned", "gap"}
+    /\ review \in {"listed", "open", "running", "returned", "gap", "gapRunning", "gapReturned"}
     /\ recorded \in BOOLEAN
     /\ applied \in 0..2
 
@@ -231,32 +231,40 @@ RequestMerge ==
     /\ review' = "running"
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, recorded, applied>>
 
-\* +page.svelte:8-15,146-150, DriveSyncConflictDialog.svelte:23-24.
-\* Environment step: the authorized host applies the requested merge
-\* before the awaiting page resumes. No durable host deduplication assumed.
+\* +page.svelte:142-154. Environment step: the authorized host applies the
+\* requested merge before the awaiting page resumes (even across a null outage).
 HostApplies ==
-    /\ lane = "page" /\ review = "running"
-    /\ review' = "returned" /\ applied' = applied + 1
+    /\ lane = "page" /\ review \in {"running", "gapRunning"}
+    /\ review' = IF review = "running" THEN "returned" ELSE "gapReturned"
+    /\ applied' = applied + 1
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, recorded>>
 
 \* +page.svelte:150-156 and DriveSyncConflictDialog.svelte:142-145.
+\* Page-owned AbortController survives transient null queue outages, so a
+\* returning merge still records completion even during an outage.
 RememberSuccess ==
-    /\ lane = "page" /\ review = "returned"
-    /\ recorded' = TRUE /\ review' = "listed"
+    /\ lane = "page" /\ review \in {"returned", "gapReturned"}
+    /\ recorded' = TRUE
+    /\ review' = IF review = "returned" THEN "listed" ELSE "gap"
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, applied>>
 
-\* +page.svelte:68-71,83-93,130-135,150-154. A null publication makes
-\* current undefined, closes review and prevents a pending completion
-\* from recording success. Only a confirmed empty head clears prior history.
+\* +page.svelte:68-71,83-93,130-135,150-154. A null publication hides the
+\* dialog (open -> gap) without cancelling an in-flight merge (running ->
+\* gapRunning, returned -> gapReturned).
 LosePublication ==
-    /\ lane = "page" /\ review \in {"listed", "open", "returned"}
-    /\ review' = "gap"
+    /\ lane = "page" /\ review \in {"listed", "open", "running", "returned"}
+    /\ review' = CASE review = "running" -> "gapRunning"
+                   [] review = "returned" -> "gapReturned"
+                   [] OTHER -> "gap"
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, recorded, applied>>
 
 \* +page.svelte:83-93,112-118,133-135. Same session and same object.
+\* Clearing the outage restores visibility of any in-flight/returning merge.
 RestorePublication ==
-    /\ lane = "page" /\ review = "gap"
-    /\ review' = "listed"
+    /\ lane = "page" /\ review \in {"gap", "gapRunning", "gapReturned"}
+    /\ review' = CASE review = "gapRunning" -> "running"
+                   [] review = "gapReturned" -> "returned"
+                   [] OTHER -> "listed"
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, recorded, applied>>
 
 \* Model-only stutter for quiescent paths. Logout and withdrawal can

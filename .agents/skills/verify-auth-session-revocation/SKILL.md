@@ -5,7 +5,7 @@ description: Verify Setjoin account revocation, refresh rotation and live sessio
 
 # Verify auth session revocation
 
-Last confirmed sync commit: `4bb53b4d7`
+Last confirmed sync commit: `cee7f7a6b`
 
 Use the pstack `/statechart` skill with `model/AuthSessionRevocation.tla`,
 `model/AuthSessionRevocation.cfg` and `model/AuthSessionRevocation.view.mjs`.

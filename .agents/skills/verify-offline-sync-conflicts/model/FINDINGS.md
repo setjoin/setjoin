@@ -56,3 +56,10 @@ without another decision write. Its adapter contract at
 appends. Verify that protection in the actual host before claiming duplicate
 versions. A durable per-head receipt would let the host reconcile uncertain
 success without losing a retry after an actual failure.
+
+## W129B Remediation (`cee7f7a6b`)
+
+- `fvh-p3-offline-merge` decouples the page-owned `pending` `AbortController` from dialog visibility and transient `null` queue outages in `webmail/src/routes/drive/conflicts/+page.svelte`.
+- Model synced (`gapRunning` and `gapReturned` states preserve in-flight merges across outages so `RememberSuccess` records completion). Live OpenJDK 21 TLC (`OfflineSyncConflicts.cfg`): **`RC=0`**, 320 generated / 138 distinct states, 0 errors.
+- `OfflineSyncConflicts.view.mjs` passed Node 26 import + strict `/statechart` color palette (`VIEW_MISSING=0`, `BAD_COLORS=0`).
+- Scratch mutation reverting `LosePublication` to drop `"returned" -> "gap"` caught **`RC=12`** (`NoDoubleConflictResolution`, 326 generated / 143 distinct states).

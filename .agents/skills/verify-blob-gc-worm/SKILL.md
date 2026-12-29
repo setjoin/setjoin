@@ -5,7 +5,7 @@ description: Check blob garbage collection, deferred promotion, object retention
 
 # Verify blob collection, promotion and retention
 
-Last confirmed sync commit: `4bb53b4d7`
+Last confirmed sync commit: `cee7f7a6b`
 
 This is a source sync. The seven files are identical at `c14fa3552`. Central verification is pending. Read [the suspected failures](model/FINDINGS.md) before interpreting a result.
 

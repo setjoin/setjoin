@@ -243,11 +243,13 @@ Timeout ==
     /\ UNCHANGED <<server, row, strongest, request>>
 
 \* Witness bound: reopen after an unresolved call, before a server change.
-\* A fresh, still-active row suffices. The new instance passes no prior map.
-\* partnership.ts:28-33,111-115,138-146 and EasDevicesPanel.svelte:22-23,44,102-110
+\* A fresh, still-active row suffices. openWipePanel() binds to the shared
+\* browser-session sessionFences SvelteMap, preserving fences across remounts.
+\* partnership.ts:218-225, EasDevicesPanel.svelte:22-23,44,102-110
 Remount ==
     /\ flow = "idle" /\ request = "waiting" /\ Snapshot = "current"
-    /\ row' = Snapshot /\ flow' = "idle" /\ fence' = 0
+    /\ row' = Snapshot /\ flow' = "idle"
+    /\ fence' = IF Evidence > fence THEN Evidence ELSE fence
     /\ UNCHANGED <<server, strongest, retired, request>>
 
 \* No more partnership work is required at either terminal stop.

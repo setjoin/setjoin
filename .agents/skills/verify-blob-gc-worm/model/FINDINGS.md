@@ -23,3 +23,10 @@ The live-reference check protects the canonical purge (`blob_gc.sql:436-501,938-
 **Open precondition.** Accounting is not a live link (`blob_upload_account.sql:106-108,139-150`). The covered functions do not establish whether callers can publish a reference before promotion. Confirm this at the publication boundary before classifying the trace as observed product data loss.
 
 **Regression scenario.** If publication is permitted, keep a real live link through retry exhaustion and the staging age threshold. Require at least one readable copy after collection. If publication is prohibited, identify and test the enforcing guard before refining the environment step.
+
+## W129A Remediation (`10f5fc0e9`)
+
+- `r14h-cr-wkadp` updates `STAGING_INTENT_SQL` (`server/crates/worker-adapters/src/blob_gc.rs:45-54`) and `supervisor/worm.rs` to check `work_items` and `work_dead_letters` in one MVCC snapshot (ignoring `replayed_at`).
+- Model synced (`StagingNeeded == Needed \/ job = "dead"`). Live OpenJDK 21 TLC (`BlobGcWorm.cfg`, `MaxGen = 2`): **`RC=0`**, 15,344 generated / 3,549 distinct states, 0 errors.
+- Scratch mutation reverting `StagingNeeded == Needed` caught **`RC=12`** (`NoLiveCanonicalLoss`, 1,476 generated / 498 distinct states).
+- Residual tradeoff: manual operator purge of an un-replayed DLQ row (`work_queue_dlq_purge(..., p_replayed_only => FALSE)`) still allows staging sweep; `blob_is_held_or_retained` still queries only `work_items`.
