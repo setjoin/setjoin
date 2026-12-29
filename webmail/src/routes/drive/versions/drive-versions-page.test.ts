@@ -226,6 +226,17 @@ describe('/drive/versions', () => {
 		expect(screen.queryByText('Minutes')).toBeNull();
 	});
 
+	it.each(['metadata', 'versions', 'branches'])('withholds the graph and protection for partial %s', async partial => {
+		request.mockResolvedValueOnce(Response.json([file], { status: partial === 'metadata' ? 206 : 200 }))
+			.mockResolvedValueOnce(Response.json(versions, { status: partial === 'versions' ? 206 : 200 }))
+			.mockResolvedValueOnce(Response.json(branches, { status: partial === 'branches' ? 206 : 200 }));
+		render(VersionsPage, { props: { data: { dpvEnabled: true } } });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load file history.');
+		expect(screen.queryByRole('group', { name: 'Version protection' })).toBeNull();
+		expect(screen.queryByText('Minutes')).toBeNull();
+		expect(request).toHaveBeenCalledTimes(partial === 'metadata' ? 1 : 3);
+	});
+
 	it('shows no partial data or raw errors and retries all reads', async () => {
 		request.mockResolvedValueOnce(Response.json([file]))
 			.mockResolvedValueOnce(Response.json(versions))

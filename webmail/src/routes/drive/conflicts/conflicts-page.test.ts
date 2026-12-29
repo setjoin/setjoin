@@ -174,6 +174,32 @@ describe('/drive/conflicts', () => {
 		expect(onResolve).not.toHaveBeenCalled();
 	});
 
+	it('keeps the same queue head locked through a pending and completed copy', async () => {
+		const { queue, current, onResolve } = mountQueue();
+		const pending = Promise.withResolvers<void>();
+		onResolve.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Review conflict'));
+		await fireEvent.click(button('Save a copy'));
+		const dialog = screen.getByRole('dialog');
+		queue.set({ ...scope, current });
+		await tick();
+		expect(screen.getByRole('dialog')).toBe(dialog);
+		expect(onResolve.mock.calls[0][1].aborted).toBe(false);
+
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		queue.set({ ...scope, current });
+		await tick();
+		expect(button('Review conflict')).toBeDisabled();
+		expect(onResolve).toHaveBeenCalledOnce();
+
+		queue.set({ ...scope, current: { ...current } });
+		await tick();
+		expect(button('Review conflict')).toBeEnabled();
+	});
+
 	it('keeps a pending merge when the same member profile is republished', async () => {
 		const { onResolve, subscribe } = mountQueue('ThreeWayMerge');
 		const pending = Promise.withResolvers<void>();
