@@ -4,6 +4,7 @@ use super::{
     unknown_outcome, Body, BoxFuture, RequestContext,
 };
 use crate::booking_mail::{self, BookingMailObjectStore, BookingMailQueue};
+use crate::worker::subscription_sync::validated_feed_url;
 pub use crate::worker::subscription_sync::SubscriptionKick;
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
@@ -815,13 +816,12 @@ async fn subscribe(
             Err(()) => return status_problem(400, "invalid request body", out.c.scheme, &out.id),
         };
     let trimmed = body.url.trim();
-    let feed = normalize_webcal(trimmed);
-    if feed.is_empty() {
+    if trimmed.is_empty() {
         return status_problem(400, "url is required", out.c.scheme, &out.id);
     }
-    if !setjoin_authz::ssrf::valid_url(&feed) {
+    let Some(feed) = validated_feed_url(trimmed) else {
         return status_problem(400, "couldn't reach that URL", out.c.scheme, &out.id);
-    }
+    };
     let mut name = body.name.trim().to_owned();
     if name.is_empty() {
         name = "Subscribed calendar".into();
