@@ -22,16 +22,18 @@ pub struct OtherRequest {
     pub args: OtherArgs,
 }
 
+pub(super) const METHODS: [&str; 7] = [
+    "Mailbox/get",
+    "Mailbox/query",
+    "Mailbox/changes",
+    "Mailbox/queryChanges",
+    "Thread/get",
+    "Thread/changes",
+    "SearchSnippet/get",
+];
+
 pub fn classify(body: &[u8]) -> Option<OtherRequest> {
-    for method in [
-        "Mailbox/get",
-        "Mailbox/query",
-        "Mailbox/changes",
-        "Mailbox/queryChanges",
-        "Thread/get",
-        "Thread/changes",
-        "SearchSnippet/get",
-    ] {
+    for method in METHODS {
         if let Some(call) = single_call(body, method) {
             return classify_call(method, &call.raw_args, &call.client_id);
         }
@@ -40,16 +42,7 @@ pub fn classify(body: &[u8]) -> Option<OtherRequest> {
 }
 
 pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<OtherRequest> {
-    let method: &'static str = match method {
-        "Mailbox/get" => "Mailbox/get",
-        "Mailbox/query" => "Mailbox/query",
-        "Mailbox/changes" => "Mailbox/changes",
-        "Mailbox/queryChanges" => "Mailbox/queryChanges",
-        "Thread/get" => "Thread/get",
-        "Thread/changes" => "Thread/changes",
-        "SearchSnippet/get" => "SearchSnippet/get",
-        _ => return None,
-    };
+    let method = METHODS.into_iter().find(|&name| name == method)?;
     let fields = struct_arguments(
         raw_args,
         &[
@@ -94,22 +87,19 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
             Some(raw) => string_array_field(raw.get()),
         }
     };
-    let get_i64 = |key: &str| -> Result<i64, String> {
-        match fields.get(key) {
-            None => Ok(0),
-            Some(raw) => Ok(i64_field(raw.get())?.unwrap_or(0)),
-        }
-    };
+    let get_i64 = |key: &str| fields.get(key).map_or(Ok(None), |raw| i64_field(raw.get()));
 
     let max_changes = match (method, fields.get("maxChanges")) {
-        ("Thread/changes" | "Mailbox/changes", Some(raw)) => match i64_field(raw.get()) {
-            Ok(None) => None,
-            Ok(Some(n)) => match usize::try_from(n) {
-                Ok(limit) if limit > 0 => Some(limit),
-                _ => return invalid(raw_account_id, "maxChanges must be positive".into()),
-            },
-            Err(msg) => return invalid(raw_account_id, msg),
-        },
+        ("Thread/changes" | "Mailbox/changes" | "Mailbox/queryChanges", Some(raw)) => {
+            match i64_field(raw.get()) {
+                Ok(None) => None,
+                Ok(Some(n)) => match usize::try_from(n) {
+                    Ok(limit) if limit > 0 => Some(limit),
+                    _ => return invalid(raw_account_id, "maxChanges must be positive".into()),
+                },
+                Err(msg) => return invalid(raw_account_id, msg),
+            }
+        }
         _ => None,
     };
     let (mut bad, mut too_many) = (Vec::new(), false);
@@ -171,12 +161,18 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
         }
         "Mailbox/query" => {
             let position = match get_i64("position") {
-                Ok(n) => i32::try_from(n).ok()?,
+                Ok(n) => match i32::try_from(n.unwrap_or(0)) {
+                    Ok(position) => position,
+                    Err(_) => return invalid(raw_account_id, "position out of range".into()),
+                },
                 Err(msg) => return invalid(raw_account_id, msg),
             };
             let limit = match get_i64("limit") {
-                Ok(n) if n <= 0 => None,
-                Ok(n) => Some(i32::try_from(n).unwrap_or(i32::MAX)),
+                Ok(None) => None,
+                Ok(Some(n)) if n < 0 => {
+                    return invalid(raw_account_id, "limit must be non-negative".into())
+                }
+                Ok(Some(n)) => Some(i32::try_from(n).unwrap_or(i32::MAX)),
                 Err(msg) => return invalid(raw_account_id, msg),
             };
             Read::Query {
@@ -215,14 +211,26 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
 
 /// The Thread and Mailbox reducers take only a mailbox and a cursor. Never
 /// truncate a complete delta and publish a state that skips the remaining IDs.
-pub(super) fn check_change_limit(raw: &str, max_changes: Option<usize>) -> Result<(), String> {
+pub(super) fn check_change_limit(
+    method: &str,
+    raw: &str,
+    max_changes: Option<usize>,
+) -> Result<(), String> {
     let Some(limit) = max_changes else {
         return Ok(());
     };
     let page: serde_json::Value = setjoin_contracts::json::parse_json(raw.as_bytes())
         .map_err(|_| super::ws_request::server_fail())?;
+    let (keys, kind): (&[&str], _) = if method == "Mailbox/queryChanges" {
+        (&["removed", "added"], "tooManyChanges")
+    } else {
+        (
+            &["created", "updated", "destroyed"],
+            "cannotCalculateChanges",
+        )
+    };
     let mut count = 0;
-    for key in ["created", "updated", "destroyed"] {
+    for &key in keys {
         count += page[key]
             .as_array()
             .ok_or_else(super::ws_request::server_fail)?
@@ -230,7 +238,7 @@ pub(super) fn check_change_limit(raw: &str, max_changes: Option<usize>) -> Resul
     }
     if count > limit {
         return Err(super::reply::jmap_error_json(
-            "cannotCalculateChanges",
+            kind,
             400,
             "change set exceeds maxChanges",
         ));
@@ -296,8 +304,9 @@ mod tests {
                 assert!(matches!(call(bad).args, OtherArgs::Invalid(_)));
             }
             assert_eq!(call(Value::Null).max_changes, None);
-            assert_eq!(check_change_limit(page, call(json!(3)).max_changes), Ok(()));
-            let error = check_change_limit(page, call(json!(2)).max_changes).unwrap_err();
+            let check = |n| check_change_limit(method, page, call(json!(n)).max_changes);
+            assert_eq!(check(3), Ok(()));
+            let error = check(2).unwrap_err();
             let error: Value = serde_json::from_str(&error).unwrap();
             assert_eq!(
                 error["type"],
@@ -306,9 +315,54 @@ mod tests {
             assert!(error.get("newState").is_none());
         }
         assert_eq!(
-            check_change_limit(r#"{"created":[],"updated":[]}"#, Some(1)),
+            check_change_limit("Mailbox/changes", r#"{"created":[],"updated":[]}"#, Some(1)),
             Err(super::super::ws_request::server_fail())
         );
+    }
+
+    #[test]
+    fn mailbox_query_preserves_zero_limit_and_rejects_invalid_bounds() {
+        let call = |args: Value| classify_call("Mailbox/query", &args.to_string(), "q").unwrap();
+        for args in [
+            json!({"limit":-1}),
+            json!({"position":i64::from(i32::MIN) - 1}),
+            json!({"position":i64::from(i32::MAX) + 1}),
+        ] {
+            assert!(matches!(call(args).args, OtherArgs::Invalid(_)));
+        }
+        for (value, expected) in [
+            (Value::Null, None),
+            (json!(0), Some(0)),
+            (json!(5), Some(5)),
+        ] {
+            let request = call(json!({"position":-1,"limit":value}));
+            assert!(matches!(
+                request.args,
+                OtherArgs::Valid {
+                    read: Read::Query { position: -1, limit, .. },
+                    ..
+                } if limit == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn mailbox_query_changes_limits_the_combined_delta() {
+        let method = "Mailbox/queryChanges";
+        let call = |limit: Value| {
+            let args = json!({"accountId":"12","sinceQueryState":"5","maxChanges":limit});
+            classify_call(method, &args.to_string(), "q").unwrap()
+        };
+        for bad in [json!(0), json!(-1), json!(1.5), json!("1")] {
+            assert!(matches!(call(bad).args, OtherArgs::Invalid(_)));
+        }
+        assert_eq!(call(Value::Null).max_changes, None);
+        let page = r#"{"newQueryState":"6","removed":["a"],"added":[{"id":"b","index":0}]}"#;
+        let check = |n| check_change_limit(method, page, call(json!(n)).max_changes);
+        assert_eq!(check(2), Ok(()));
+        let error: Value = serde_json::from_str(&check(1).unwrap_err()).unwrap();
+        assert_eq!(error["type"], "urn:ietf:params:jmap:error:tooManyChanges");
+        assert!(error.get("newQueryState").is_none());
     }
 
     #[test]

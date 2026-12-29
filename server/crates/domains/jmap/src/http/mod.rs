@@ -359,9 +359,10 @@ impl<'a> Batch<'a> {
 fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
     use serde_json::Value;
 
+    let other_read = other::METHODS.contains(&method);
     let args = match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(args)) => args,
-        Ok(Value::Null) => return Ok(()),
+        Ok(Value::Null) if !other_read => return Ok(()),
         _ => {
             return Err(ws_request::method_error(
                 "invalidArguments",
@@ -465,13 +466,7 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
         "Blob/get" | "Blob/copy" | "Blob/lookup" => {
             blob::classify_call(name, raw_args, client_id).map(Claimed::Blob)
         }
-        "Mailbox/get"
-        | "Mailbox/query"
-        | "Mailbox/changes"
-        | "Mailbox/queryChanges"
-        | "Thread/get"
-        | "Thread/changes"
-        | "SearchSnippet/get" => {
+        _ if other::METHODS.contains(&name) => {
             other::classify_call(name, raw_args, client_id).map(Claimed::Other)
         }
         _ => family::classify_call(name, raw_args, client_id).map(Claimed::Family),
@@ -912,7 +907,9 @@ impl JmapCommands {
                 let raw = crate::mailbox::read(tx, &read_cap, &read).await;
                 return match raw {
                     Ok(raw) => {
-                        if let Err(error) = other::check_change_limit(&raw, request.max_changes) {
+                        if let Err(error) =
+                            other::check_change_limit(request.method, &raw, request.max_changes)
+                        {
                             return ("error".into(), error);
                         }
                         match get::add_not_found(&raw, &bad) {
@@ -1544,6 +1541,26 @@ pub(super) async fn push_tokens(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn null_read_arguments_are_distinct_from_a_missing_account_and_null_echo() {
+        let invalid = Err(ws_request::method_error(
+            "invalidArguments",
+            "args must be a JSON object",
+        ));
+        for method in other::METHODS {
+            assert_eq!(validate_resolved_args(method, "null"), invalid, "{method}");
+            for raw in ["{}", r#"{"accountId":null}"#] {
+                assert_eq!(validate_resolved_args(method, raw), Ok(()));
+                let request = other::classify_call(method, raw, "0").unwrap();
+                assert!(request.raw_account_id.is_empty());
+                assert!(matches!(request.args, other::OtherArgs::Valid { .. }));
+            }
+            let request = other::classify_call(method, r#"{"accountId":12}"#, "0").unwrap();
+            assert!(matches!(request.args, other::OtherArgs::Invalid(_)));
+        }
+        assert_eq!(validate_resolved_args("Core/echo", "null"), Ok(()));
+    }
 
     #[test]
     fn resolved_set_limit_counts_all_phases_before_classification() {
