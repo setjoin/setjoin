@@ -145,7 +145,10 @@ fn name(mut input: &[u8]) -> Result<()> {
             let mut attribute = tagged(&mut set, Tag::Sequence)?.value();
             oid(&mut attribute)?;
             let value = take(&mut attribute)?;
-            if value.tag().class() != der::Class::Universal || value.tag().is_constructed() {
+            if !attribute.is_empty()
+                || value.tag().class() != der::Class::Universal
+                || value.tag().is_constructed()
+            {
                 return Err(());
             }
             string(value.tag().number().0, value.value())?;
@@ -386,6 +389,9 @@ fn extension(id: &str, critical: bool, mut input: &[u8]) -> Result<()> {
                     return Err(());
                 }
             }
+            if !value.is_empty() || !input.is_empty() {
+                return Err(());
+            }
         }
         "2.5.29.17" => alternatives(input)?,
         "2.5.29.30" => constraints(input)?,
@@ -465,6 +471,9 @@ fn profile(der: &[u8]) -> Result<()> {
     let mut tbs = tagged(&mut certificate, Tag::Sequence)?.value();
     let outer_algorithm = tagged(&mut certificate, Tag::Sequence)?;
     bits(tagged(&mut certificate, Tag::BitString)?)?;
+    if !certificate.is_empty() {
+        return Err(());
+    }
     let version = if has(tbs, context(0, true)) {
         let mut explicit = tagged(&mut tbs, context(0, true))?.value();
         let version = signed(tagged(&mut explicit, Tag::Integer)?)?;
@@ -512,6 +521,9 @@ fn profile(der: &[u8]) -> Result<()> {
         if version == 2 && has(tbs, context(3, true)) {
             let mut explicit = tagged(&mut tbs, context(3, true))?.value();
             let mut extensions = tagged(&mut explicit, Tag::Sequence)?.value();
+            if !explicit.is_empty() {
+                return Err(());
+            }
             let mut seen = HashSet::new();
             while !extensions.is_empty() {
                 let mut fields = tagged(&mut extensions, Tag::Sequence)?.value();
@@ -534,6 +546,9 @@ fn profile(der: &[u8]) -> Result<()> {
                 }
             }
         }
+    }
+    if !tbs.is_empty() {
+        return Err(());
     }
     Ok(())
 }

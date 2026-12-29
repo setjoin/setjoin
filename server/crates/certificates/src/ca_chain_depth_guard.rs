@@ -514,7 +514,41 @@ mod tests {
         ] {
             let mut chain = path(3);
             chain[1].extensions = extensions;
+            assert!(!crate::certificate::accepts_der(&chain[1].der()));
             assert_eq!(check(&chain, START), Err(Denial::InvalidCertificate));
+        }
+    }
+
+    #[test]
+    fn certificate_import_rejects_extra_fields_inside_der_wrappers() {
+        let leaf = &path(2)[0];
+        let cert = |cn_tail: &[u8], ext_tail: &[u8], tbs_tail: &[u8], cert_tail: &[u8]| {
+            let cn = seq(&[&id("2.5.4.3"), b"\x0c\x01a", cn_tail]);
+            let mut extensions = seq(&[&leaf.extensions]);
+            extensions.extend_from_slice(ext_tail);
+            let tbs = seq(&[
+                &explicit(0, &2u8.to_der().unwrap()),
+                &leaf.subject.to_der().unwrap(),
+                &leaf.signature,
+                &name(leaf.issuer),
+                &leaf.dates,
+                &seq(&[&tagged(Tag::Set, &cn)]),
+                &leaf.spki,
+                &explicit(3, &extensions),
+                tbs_tail,
+            ]);
+            let der = seq(&[&tbs, &leaf.signature, &bits(&[1]), cert_tail]);
+            crate::parse_chain(crate::encode_pem(&der).as_bytes())
+        };
+        assert!(cert(&[], &[], &[], &[]).is_ok());
+        let extra = b"\x05\x00";
+        for result in [
+            cert(extra, &[], &[], &[]),
+            cert(&[], extra, &[], &[]),
+            cert(&[], &[], extra, &[]),
+            cert(&[], &[], &[], extra),
+        ] {
+            assert_eq!(result, Err(crate::ChainError::Invalid));
         }
     }
 
