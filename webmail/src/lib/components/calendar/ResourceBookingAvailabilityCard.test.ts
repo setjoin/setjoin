@@ -145,6 +145,23 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(onSelect).toHaveBeenLastCalledWith(second);
 	});
 
+	it('requires both resource and slot identities and keeps valid neighbors selectable', async () => {
+		const { rerender, onSelect } = setup([
+			null, { ...first, id: '' }, { ...first, id: ' ' }, { ...first, id: 7 }, second
+		] as unknown as BookingSlot[]);
+		const invalid = screen.getAllByRole('radio', { name: /Unknown/ });
+		expect(invalid).toHaveLength(3);
+		for (const radio of invalid) {
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+		}
+		await fireEvent.click(screen.getByRole('radio', { name: /Available/ }));
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith(second);
+		await rerender({ resource: { ...resource, id: '' }, slots: [second] });
+		expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+		expect(screen.getByRole('radio', { name: /Unknown/ })).toBeDisabled();
+	});
+
 	it('withholds selection when the booking policy is unrecognized', async () => {
 		const { onSelect } = setup([first], { bookingPolicy: 'other' as BookingResource['bookingPolicy'] });
 		const radio = screen.getByRole('radio', { name: /Unknown/ });

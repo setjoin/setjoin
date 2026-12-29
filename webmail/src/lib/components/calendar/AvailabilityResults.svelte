@@ -28,9 +28,9 @@
 		void $locale;
 		return localeCode();
 	});
-	const windows = $derived(result.windows.every(window => availabilitySpan(window))
+	const windows = $derived(Array.isArray(result.windows) && result.windows.every(window => availabilitySpan(window))
 		? result.windows.map((window) => ({ ...window, people: orderedPeople(window) })) : []);
-	const hasUnknown = $derived(!windows.length || windows.some((window) =>
+	const hasUnknown = $derived(!windows.length || !Array.isArray(result.slots) || windows.some((window) =>
 		!window.people.length || window.people.length !== windows[0].people.length ||
 		window.people.some((person) => person.state === 'unknown')
 	) || result.slots.some((slot) => {
@@ -40,11 +40,11 @@
 			time.end - time.start !== BigInt(result.durationMinutes) * MINUTE) return true;
 		const window = windows[slot.windowIndex];
 		return !window || compareInstants(window.start, slot.start) > 0 || compareInstants(slot.end, window.end) > 0 ||
-			window.people.some(person => person.state === 'known' && person.busy.some(span =>
+			windows.some(checked => checked.people.some(person => person.state === 'known' && person.busy.some(span =>
 				compareInstants(span.start, slot.end) < 0 && compareInstants(slot.start, span.end) < 0
-			));
+			)));
 	}));
-	const knownWithoutSlots = $derived(result.slots.length === 0 && !hasUnknown);
+	const knownWithoutSlots = $derived(!hasUnknown && result.slots.length === 0);
 
 	function zonedParts(date: Date): { year: string; month: string; day: string; hour: string; minute: string } {
 		const parts = new Intl.DateTimeFormat('en-US', {

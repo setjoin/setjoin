@@ -162,7 +162,7 @@ impl<'a> OofEngine<'a> {
 // The SMTP layer parses paths. Bound each stored key to the 256-octet SMTP
 // path limit minus angle brackets and reject null or malformed envelope input.
 fn sender_address(path: &str) -> Option<&str> {
-    let path = path.trim();
+    let path = path.trim_matches(' ');
     let address = match path.strip_prefix('<') {
         Some(inner) => inner.strip_suffix('>')?,
         None => path,
@@ -311,6 +311,8 @@ mod tests {
             "< >",
             "bad",
             "a@b\r\nBcc: c@d",
+            "other@example.org\r\n",
+            "\n<other@example.org>",
             &oversized,
         ] {
             assert_eq!(

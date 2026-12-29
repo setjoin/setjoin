@@ -109,6 +109,7 @@
 			const saved = ov.myDefaults[0];
 			if (ov.myDefaults.length && (saved?.ownerScope !== 'user' ||
 				!['everyone', 'ou', 'group'].includes(saved.audience) ||
+				(saved.audience === 'ou' && (!Number.isSafeInteger(saved.audienceRef) || saved.audienceRef <= 0)) ||
 				!['none', 'freebusy', 'read'].includes(saved.level))) return;
 			defaultsEnabled = true;
 			inherited = ov.inheritedDefaults;

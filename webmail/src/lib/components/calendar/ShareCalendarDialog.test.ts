@@ -233,7 +233,8 @@ describe('ShareCalendarDialog', () => {
 	});
 
 	it.each([
-		{ audience: null }, { audience: 'other' }, { level: null }, { ownerScope: 'org' }
+		{ audience: null }, { audience: 'other' }, { level: null }, { ownerScope: 'org' },
+		{ audienceRef: [5] }, { audienceRef: '5' }, { audienceRef: 0 }, { audienceRef: 9_007_199_254_740_992 }
 	])('withholds malformed saved visibility rules instead of defaulting to everyone %#', async invalid => {
 		getSharingOverview.mockResolvedValueOnce({
 			...OVERVIEW_OFF, defaultsEnabled: true,

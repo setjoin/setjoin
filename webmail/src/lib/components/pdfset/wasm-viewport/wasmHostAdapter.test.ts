@@ -120,6 +120,21 @@ describe('PdfSet WASM host startup', () => {
 		expect(() => createWasmHostAdapter(config)).toThrow(error);
 	});
 
+	it.each([{ pageCount: 1 }, { authorized: false }])(
+		'rejects an in-place change to %j during the final document read', change => {
+			const document = { ...options.document };
+			let reads = 0;
+			const config = {
+				...options,
+				get document() {
+					if (++reads === 2) Object.assign(document, change);
+					return document;
+				}
+			};
+			expect(() => createWasmHostAdapter(config)).toThrow('Rejected');
+		}
+	);
+
 	it('rejects a policy relaxed during the final document read', () => {
 		let reads = 0;
 		const config = {

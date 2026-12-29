@@ -89,14 +89,14 @@
 
 	// Parent updates to entries, including during onSave, belong to the same session.
 	let session: { open: boolean; calendarName: string; canManage: boolean } | undefined;
-	let deferred: CalendarAclEntry[] | undefined;
+	let deferred: { baseline: CalendarAclEntry[]; entries: CalendarAclEntry[] } | undefined;
 	$effect(() => {
 		const starting = !session || session.open !== open
 			|| session.calendarName !== calendarName || session.canManage !== canManage;
 		const incoming = open ? entries.map(entry => ({ ...entry })) : [];
 		// Refresh clean rows without replaying parent data when a save finishes.
 		if (!starting && untrack(() => dirty || saving || discarding)) {
-			deferred = incoming;
+			deferred = { baseline: untrack(() => baseline), entries: incoming };
 			return;
 		}
 		deferred = undefined;
@@ -120,6 +120,17 @@
 		addForm?.querySelector('input')?.focus();
 	}
 
+	function finishEdit() {
+		failed = false;
+		// Undoing the last edit releases a refresh, but a successful save supersedes its old baseline.
+		if (deferred?.baseline === baseline && !dirty) {
+			baseline = deferred.entries;
+			draft = deferred.entries;
+			deferred = undefined;
+			announcement = '';
+		}
+	}
+
 	function add(event: SubmitEvent) {
 		event.preventDefault();
 		if (!editable) return;
@@ -134,7 +145,7 @@
 			email = '';
 			newRole = 'free_busy';
 			issue = null;
-			failed = false;
+			finishEdit();
 		}
 		focusEmail();
 	}
@@ -147,7 +158,7 @@
 		if (!editable || !isRole(role)) return;
 		draft = draft.map(row => row === entry ? { ...row, role } : row);
 		announcement = `${entry.email} — ${labels[role]}`;
-		failed = false;
+		finishEdit();
 	}
 
 	async function confirmRemoval() {
@@ -156,7 +167,7 @@
 		announcement = `${copy.removed} — ${removal}`;
 		removal = null;
 		issue = null;
-		failed = false;
+		finishEdit();
 		await tick();
 		focusEmail();
 	}
@@ -177,8 +188,8 @@
 		if (!editable || !dirty) return;
 		// A full-list write would replay grants revoked while the draft was open.
 		if (deferred) {
-			const latest = new SvelteMap(deferred.map(entry => [entry.email, entry.role] as const));
-			if (latest.size !== deferred.length || latest.size !== baseline.length ||
+			const latest = new SvelteMap(deferred.entries.map(entry => [entry.email, entry.role] as const));
+			if (latest.size !== deferred.entries.length || latest.size !== baseline.length ||
 				baseline.some(entry => latest.get(entry.email) !== entry.role)) {
 				failed = 'conflict';
 				feedback.focus();

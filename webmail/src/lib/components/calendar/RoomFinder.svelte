@@ -7,6 +7,7 @@
 	import { locale, t } from '$lib/i18n';
 	import { listResources } from '$lib/stores/calendar';
 	import type { CalendarResource, EventAttendee } from '$lib/types/jmap';
+	import { validId } from './room-booking/roomBooking';
 
 	let {
 		open = false,
@@ -49,21 +50,32 @@
 			.finally(() => { if (lookup === current) loading = false; });
 	});
 
-	const roomCounts = $derived.by(() => {
-		const counts = new SvelteMap<string, number>();
-		for (const room of rooms) counts.set(room.id, (counts.get(room.id) ?? 0) + 1);
-		return counts;
+	function address(room: CalendarResource) {
+		return room.email || `calendar-${room.id}@resources`;
+	}
+
+	const uniqueRooms = $derived.by(() => {
+		const ids = new SvelteMap<string, number>();
+		const addresses = new SvelteMap<string, number>();
+		for (const room of rooms) {
+			if (!validId(room?.id)) continue;
+			ids.set(room.id, (ids.get(room.id) ?? 0) + 1);
+			const email = address(room);
+			if (validId(email)) addresses.set(email.toLowerCase(), (addresses.get(email.toLowerCase()) ?? 0) + 1);
+		}
+		return rooms.filter(room => room?.resourceType === 'room' && ids.get(room.id) === 1 &&
+			validId(address(room)) && addresses.get(address(room).toLowerCase()) === 1);
 	});
 	const visibleRooms = $derived(
 		Number.isSafeInteger(capacityFilter) && capacityFilter >= 0
-			? rooms.filter((r) => r.resourceType === 'room' && roomCounts.get(r.id) === 1 &&
-				(!capacityFilter || (Number.isSafeInteger(r.capacity) && (r.capacity ?? 0) >= capacityFilter)))
+			? uniqueRooms.filter((r) => !capacityFilter ||
+				(Number.isSafeInteger(r.capacity) && (r.capacity ?? 0) >= capacityFilter))
 			: []
 	);
 
 	function pick(room: CalendarResource) {
 		onPick({
-			email: room.email || `calendar-${room.id}@resources`,
+			email: address(room),
 			name: room.name,
 			role: 'resource'
 		});

@@ -95,6 +95,21 @@ describe('RoomFinder', () => {
 		expect(onPick).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'Elm' }));
 	});
 
+	it('withholds missing IDs and ambiguous attendee addresses before filtering by capacity', async () => {
+		const room = { id: 'oak', name: 'Oak', email: '', resourceType: 'room', capacity: 8, bookingPolicy: 'manual' } as const;
+		vi.mocked(listResources).mockResolvedValueOnce([
+			room, { ...room, id: 'alias', email: 'calendar-oak@resources', capacity: 4 },
+			{ ...room, id: '', name: 'Missing' }, { ...room, id: 'elm', name: 'Elm' }
+		]);
+		const onPick = vi.fn();
+		render(RoomFinder, { open: true, requiredCapacity: 8, onPick, onClose: vi.fn() });
+		await screen.findByText('Elm');
+		await fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+		expect(onPick).toHaveBeenCalledExactlyOnceWith({
+			email: 'calendar-elm@resources', name: 'Elm', role: 'resource'
+		});
+	});
+
 	it('uses the full numeric minimum and withholds choices for fractional seats', async () => {
 		render(RoomFinder, { open: true, onPick: vi.fn(), onClose: vi.fn() });
 		await screen.findByText('Small Room');

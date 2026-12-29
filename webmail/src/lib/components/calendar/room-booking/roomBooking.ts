@@ -59,7 +59,7 @@ export const MAX_QUANTITY = 2_147_483_647;
 const MAX_INTERVALS = 4096;
 const MAX_COVERAGE_MS = 366 * 86_400_000;
 
-function validId(value: string): boolean {
+export function validId(value: string): boolean {
 	return typeof value === 'string' && value.length > 0 && value === value.trim() &&
 		!/[\p{Cc}\p{Cf}]/u.test(value);
 }

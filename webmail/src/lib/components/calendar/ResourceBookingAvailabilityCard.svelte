@@ -49,6 +49,7 @@
 <script lang="ts">
 	import { Badge, Card } from '$lib/components/ui';
 	import { formatNumber, locale, localeCode, t } from '$lib/i18n';
+	import { validId } from './room-booking/roomBooking';
 
 	let { resource, slots, nowMs, onSelect }: {
 		resource: BookingResource;
@@ -135,10 +136,11 @@
 			return `${startDay} · ${startTime} – ${startDay === endDay ? '' : endDay + ' '}${clock.format(end)}`;
 		}
 
+		const candidates: readonly BookingSlot[] = Array.isArray(slots) ? slots.filter(slot => slot != null) : [];
 		const counts = new SvelteMap<string, number>();
-		for (const slot of slots) counts.set(slot.id, (counts.get(slot.id) ?? 0) + 1);
-		return slots.map((slot, index) => {
-			const unique = counts.get(slot.id) === 1;
+		for (const slot of candidates) counts.set(slot.id, (counts.get(slot.id) ?? 0) + 1);
+		return candidates.map((slot, index) => {
+			const unique = validId(resource.id) && validId(slot.id) && counts.get(slot.id) === 1;
 			const start = parseInstant(slot.start);
 			const time = timeRange(start, parseInstant(slot.end));
 			const amount = slot.conflictPercentage;

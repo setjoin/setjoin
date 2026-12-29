@@ -437,6 +437,7 @@ struct MockTlsRptStore {
     queue_full: bool,
     domains: Vec<(String, String)>,
     rows: HashMap<String, Vec<TlsRptSessionRow>>,
+    session_reads: Mutex<Vec<String>>,
     enqueued: Mutex<Vec<MailReport>>,
     deleted: Mutex<Vec<(String, String)>>,
 }
@@ -456,6 +457,7 @@ impl TlsRptStore for MockTlsRptStore {
         domain: &'a str,
         _date: &'a str,
     ) -> BoxFuture<'a, Result<Vec<TlsRptSessionRow>, String>> {
+        self.session_reads.lock().unwrap().push(domain.to_owned());
         let rows = self.rows.get(domain).cloned().unwrap_or_default();
         Box::pin(async { Ok(rows) })
     }
@@ -490,11 +492,10 @@ impl TlsRptStore for MockTlsRptStore {
     }
 }
 
-#[tokio::test]
-async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
+fn tls_rpt_store(domain: &str) -> MockTlsRptStore {
     let mut rows = HashMap::new();
     rows.insert(
-        "partner.example".into(),
+        domain.into(),
         vec![TlsRptSessionRow {
             mx_host: "mx.partner.example".into(),
             mx_ip: "203.0.113.5".into(),
@@ -503,20 +504,70 @@ async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
             session_count: 3,
         }],
     );
-    let store = MockTlsRptStore {
+    MockTlsRptStore {
         queue_full: false,
-        domains: vec![(
-            "partner.example".into(),
-            "mailto:tlsrpt@partner.example".into(),
-        )],
+        domains: vec![(domain.into(), "mailto:tlsrpt@partner.example".into())],
         rows,
+        session_reads: Mutex::new(Vec::new()),
         enqueued: Mutex::new(Vec::new()),
         deleted: Mutex::new(Vec::new()),
-    };
+    }
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_keeps_sessions_for_invalid_submitter_or_policy_domain() {
+    setjoin_tls::install_default_provider();
+    let client = reqwest::Client::new();
+    for (hostname, domain) in [
+        ("", "partner.example"),
+        ("mail", "partner.example"),
+        ("mx..test", "partner.example"),
+        ("192.0.2.1", "partner.example"),
+        ("mx.self.test", "-bad.example"),
+    ] {
+        let store = tls_rpt_store(domain);
+        let runner = TlsRptRunner::with_client(store, hostname.into(), client.clone(), true);
+        runner.tick().await;
+        assert!(runner.store().session_reads.lock().unwrap().is_empty());
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_keeps_the_whole_batch_on_invalid_counts() {
+    setjoin_tls::install_default_provider();
+    let client = reqwest::Client::new();
+    for (result, session_count) in [
+        ("success", -1),
+        ("certificate-expired", -1),
+        ("certificate-expired", 0),
+    ] {
+        let mut store = tls_rpt_store("partner.example");
+        let rows = store.rows.get_mut("partner.example").unwrap();
+        rows.push(TlsRptSessionRow {
+            result: result.into(),
+            session_count,
+            ..rows[0].clone()
+        });
+        let runner = TlsRptRunner::with_client(store, "mx.self.test".into(), client.clone(), true);
+        runner.tick().await;
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
+    let store = tls_rpt_store("partner.example");
     setjoin_tls::install_default_provider();
     let runner =
         TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
     runner.tick().await;
+    assert_eq!(
+        *runner.store().session_reads.lock().unwrap(),
+        ["partner.example"]
+    );
     assert_report(
         &runner.store().enqueued.lock().unwrap(),
         "tls-rpt@mx.self.test",
@@ -575,6 +626,43 @@ impl SpamTrainerObjectStore for EmptyObjectStore {
     fn fetch_blob(&self, _raw_ref: &str) -> BoxFuture<'_, Result<Vec<u8>, String>> {
         Box::pin(async { Err("unexpected blob fetch".into()) })
     }
+}
+
+#[tokio::test]
+async fn spam_training_requires_an_explicit_label_and_named_fields() {
+    let store = MockSpamStore {
+        models: Mutex::new(HashMap::new()),
+        raw_refs: HashMap::from([((7, 101), "Subject: Sample\r\n\r\nBody".into())]),
+    };
+    let mut runner = SpamTrainerRunner::new(store, Some(EmptyObjectStore));
+    for payload in [r#"{"user_id":7,"message_id":101}"#, "[7,101,false]"] {
+        runner.on_notification(payload);
+        runner.tick().await;
+        assert!(runner.store().models.lock().unwrap().is_empty());
+    }
+    runner.on_notification(r#"{"user_id":7,"message_id":101,"is_spam":false}"#);
+    runner.tick().await;
+    assert!(runner.store().models.lock().unwrap().contains_key(&7));
+}
+
+#[tokio::test]
+async fn spam_training_cancels_opposite_labels_only_for_the_same_user() {
+    let store = MockSpamStore {
+        models: Mutex::new(HashMap::new()),
+        raw_refs: HashMap::from([((7, 101), "Subject: Sample\r\n\r\nBody".into())]),
+    };
+    let mut runner = SpamTrainerRunner::new(store, Some(EmptyObjectStore));
+    let event = |user_id, is_spam| SpamTrainItem {
+        user_id,
+        message_id: 101,
+        is_spam,
+    };
+    runner.train(vec![event(7, true), event(7, false)]).await;
+    assert!(runner.store().models.lock().unwrap().is_empty());
+    runner.train(vec![event(7, true), event(8, false)]).await;
+    let models = runner.store().models.lock().unwrap();
+    assert!(models.contains_key(&7));
+    assert!(!models.contains_key(&8));
 }
 
 #[tokio::test]
@@ -664,6 +752,7 @@ async fn tls_report_keeps_rows_when_size_cap_and_queue_refuse_delivery() {
                 session_count: 1,
             }],
         )]),
+        session_reads: Mutex::new(Vec::new()),
         enqueued: Mutex::new(Vec::new()),
         deleted: Mutex::new(Vec::new()),
     };
