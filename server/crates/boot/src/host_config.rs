@@ -157,7 +157,7 @@ impl HostConfig {
         if worm_mode_non_empty
             && matches!(
                 values.get("worm.retention_days"),
-                Some(Value::Object(_) | Value::Array(_))
+                Some(Value::Object(_) | Value::Array(_) | Value::Null)
             )
         {
             return Err("WORM_RETENTION_DAYS must be a scalar".into());

@@ -37,7 +37,7 @@ pub(crate) fn bootstrap(path: &Path) -> Result<Option<Zeroizing<String>>, String
     let access = Zeroizing::new(hex(20)?);
     let secret = Zeroizing::new(hex(40)?);
     let contents = Zeroizing::new(format!("# Auto-generated on first boot.\n# Change these in the Admin Portal under Settings > System.\n\nJWT_SECRET={}\nDB_ENCRYPTION_KEY={}\nINTERNAL_API_KEY={}\nVAPID_PRIVATE_KEY={}\nMINIO_ACCESS_KEY={}\nMINIO_SECRET_KEY={}\n",*jwt,*db,*api,*vapid,*access,*secret));
-    populate(file, |file| file.write_all(contents.as_bytes())).map_err(|e| e.to_string())?;
+    populate(path, file, |file| file.write_all(contents.as_bytes())).map_err(|e| e.to_string())?;
     Ok(Some(db))
 }
 
@@ -58,6 +58,7 @@ fn tighten_permissions(path: &Path, original: &fs::Metadata) -> std::io::Result<
 }
 
 fn populate(
+    path: &Path,
     mut file: File,
     write: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -65,6 +66,13 @@ fn populate(
         // Roll back on the locked inode before a retry can mistake a prefix for a config.
         file.set_len(0)?;
         return Err(error);
+    }
+    let written = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if current.dev() != written.dev() || current.ino() != written.ino() {
+        return Err(std::io::Error::other(
+            "secret file replaced during bootstrap",
+        ));
     }
     Ok(())
 }
@@ -184,9 +192,26 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_refuses_a_config_replaced_during_write() {
+        let path = std::env::temp_dir().join(format!("boot-{}", super::hex(16).unwrap()));
+        let result = super::populate(&path, super::open(&path).unwrap(), |file| {
+            file.write_all(b"generated\n")?;
+            fs::remove_file(&path)?;
+            fs::File::create_new(&path)?.write_all(b"replacement\n")
+        });
+        let content = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "secret file replaced during bootstrap"
+        );
+        assert_eq!(content, b"replacement\n");
+    }
+
+    #[test]
     fn failed_partial_write_leaves_config_empty_for_retry() {
         let path = std::env::temp_dir().join(format!("boot-{}", super::hex(16).unwrap()));
-        let result = super::populate(super::open(&path).unwrap(), |file| {
+        let result = super::populate(&path, super::open(&path).unwrap(), |file| {
             file.write_all(b"partial")?;
             Err(std::io::Error::other("write failed"))
         });
