@@ -8,10 +8,10 @@ use setjoin_spreadsheet::{
     },
     pivot::{PivotDefinition, PivotSource},
     CellAddr,
-    CellValue::{Number, Text},
+    CellValue::{Empty, Number, Text},
     Error, Result, TotalsRowFunction, Workbook,
 };
-use support::a1;
+use support::{a1, xlsx_entries, zip_bytes};
 
 fn orders() -> Result<Workbook> {
     let mut book = Workbook::with_sheet_name("Orders")?;
@@ -81,6 +81,62 @@ fn assert_stale(book: &Workbook) {
         assert!(book.chart(name).unwrap().current().is_none());
     }
     assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
+}
+
+#[test]
+fn incremental_reopen_replaces_poisoned_formula_pivot_and_chart_caches() -> Result<()> {
+    let mut clean = orders()?;
+    clean.set_cell_value(0, a1("B2"), Number(6.25))?;
+    clean.recalculate()?;
+    // The first West order contributes 12.5 to the regional total of 22.5.
+    let caches = [
+        ("xl/worksheets/sheet1.xml", "<v>12.5</v>"),
+        (
+            "xl/pivotCache/pivotCacheDefinition1.xml",
+            r#"<n v="12.5"/>"#,
+        ),
+        ("xl/worksheets/sheet2.xml", "<v>22.5</v>"),
+        ("xl/charts/chart1.xml", "<c:v>12.5</c:v>"),
+        ("xl/charts/chart2.xml", "<c:v>22.5</c:v>"),
+    ];
+    let mut entries = xlsx_entries(&clean.to_bytes()?);
+    for (path, token) in caches {
+        let part = entries.get_mut(path).unwrap();
+        let xml = std::str::from_utf8(part).unwrap();
+        assert_eq!(xml.matches(token).count(), 1, "{path}");
+        let poisoned = token
+            .replace("12.5", "98765.25")
+            .replace("22.5", "98765.25");
+        assert_ne!(token, poisoned, "{path}");
+        *part = xml.replace(token, &poisoned).into_bytes();
+    }
+
+    let mut book = Workbook::from_bytes(&zip_bytes(&entries, false))?;
+    assert_stale(&book);
+    assert_eq!(book.effective_value(0, a1("C2")), Some(&Number(98765.25)));
+    let imported = book.pivot("Totals").unwrap();
+    assert_eq!(imported.imported_display()[&a1("B4")], Number(98765.25));
+    assert!(imported.previous().is_none());
+    assert_eq!(book.evaluate_cell(1, a1("B4"))?, Empty);
+
+    book.recalculate_incremental()?;
+    assert_eq!(book.effective_value(0, a1("C2")), Some(&Number(12.5)));
+    let pivot = book.pivot("Totals").unwrap();
+    assert!(pivot.imported_display().is_empty());
+    let fresh = pivot.current().unwrap();
+    assert_eq!(fresh.version, 2);
+    assert_eq!(fresh.records[0][2], Number(12.5));
+    assert_eq!(fresh.display[&a1("B4")], Number(22.5));
+    for name in ["By order", "By region"] {
+        assert_eq!(series(&book, name, fresh.version), series(&clean, name, 1));
+    }
+    let saved = xlsx_entries(&book.to_bytes()?);
+    for (path, token) in caches {
+        let xml = std::str::from_utf8(&saved[path]).unwrap();
+        assert!(xml.contains(token), "{path}");
+        assert!(!xml.contains("98765.25"), "{path}");
+    }
+    Ok(())
 }
 
 #[test]
