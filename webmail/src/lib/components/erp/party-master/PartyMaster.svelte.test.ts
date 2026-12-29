@@ -156,6 +156,33 @@ describe('PartyMaster', () => {
 		expect(vendor).not.toBeChecked();
 	});
 
+	it('keeps the current draft when a different series rolls back', async () => {
+		const { rerender } = render(PartyMaster, props);
+		const orders = { ...props, sequence: { ...sequence, series: 'PO', lastNumber: 5 } };
+		const stale = { ...props, sequence: { ...sequence, lastNumber: 40 } };
+		await rerender(orders);
+		const name = screen.getByLabelText('Partner name');
+		const vendor = screen.getByRole('checkbox', { name: 'Vendor' });
+		await fireEvent.input(name, { target: { value: 'Edited' } });
+		await fireEvent.click(vendor);
+
+		await rerender(stale);
+		expect(screen.getByRole('status')).toHaveTextContent('The sequence has changed.');
+		expect(screen.getByRole('button')).toBeDisabled();
+		expect(name).toHaveValue('Edited');
+		expect(vendor).toBeChecked();
+
+		await rerender(orders);
+		expect(name).toHaveValue('Edited');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('PO-6');
+		await rerender(stale);
+		expect(name).toHaveValue('Edited');
+		await rerender(props);
+		expect(name).toHaveValue(party.name);
+		expect(vendor).not.toBeChecked();
+	});
+
 	it('discards edits on an identity change even while the series is invalid', async () => {
 		const invalid = { ...props, sequence: { ...sequence, series: '' } };
 		const { rerender } = render(PartyMaster, invalid);

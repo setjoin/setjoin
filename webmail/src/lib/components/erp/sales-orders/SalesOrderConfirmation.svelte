@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
@@ -66,15 +67,18 @@
 	const canSubmit = $derived(!!view.request && (phase === null || phase === 'failed'));
 	const message = $derived(view.state === 'off' ? '' : labels[phase ?? view.state]);
 	let revision = 0;
+	let prevKey: string | null = null;
 	$effect.pre(() => {
 		// A restored grant or draft must not accept a completion from its previous lifetime.
-		void confirmationKey;
-		phase = null;
-		return () => { revision++; };
-	});
-	$effect.pre(() => {
+		const key = confirmationKey;
+		if (prevKey !== key) {
+			prevKey = key;
+			revision++;
+			phase = null;
+		}
 		if (onConfirm ? phase === 'checked' : phase === 'failed') phase = null;
 	});
+	onDestroy(() => { revision++; });
 
 	async function submit() {
 		const request = view.request;
@@ -88,7 +92,7 @@
 		const submittedRevision = revision;
 		phase = 'pending';
 		try {
-			await send(request);
+			await send({ ...request });
 			if (submittedRevision === revision) phase = 'requested';
 		} catch {
 			if (submittedRevision === revision) phase = 'failed';

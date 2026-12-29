@@ -82,8 +82,13 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	}
 
 	const roles = new SvelteMap<string, boolean>();
-	for (let index = 0; index < bindings.length; index++) {
-		if (!Object.hasOwn(bindings, index)) continue;
+	// A getter can remove a later revocation or add a grant, even in a sparse array.
+	const length = bindings.length;
+	const keys = Object.getOwnPropertyNames(bindings);
+	for (const key of keys) {
+		const index = Number(key);
+		if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
+		if (!Object.hasOwn(bindings, index)) return { state: 'unavailable' };
 		const binding: unknown = bindings[index];
 		if (
 			ownField(binding, 'tenantId') === tenantId &&
@@ -98,6 +103,10 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 		}
 	}
 
+	const currentKeys = Object.getOwnPropertyNames(bindings);
+	if (keys.length !== currentKeys.length || keys.some((key, i) => key !== currentKeys[i])) {
+		return { state: 'unavailable' };
+	}
 	const modules = navigation
 		.filter(([, allowed]) => allowed.some((role: ErpRole) => roles.get(role) === true))
 		.map(([id]) => id);

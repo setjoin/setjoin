@@ -107,6 +107,43 @@ describe('ERP shell visibility', () => {
 		}
 	});
 
+	it('withholds a grant if reading it deletes a later revocation', () => {
+		const bindings = [
+			{
+				...sales,
+				get active(): boolean {
+					Reflect.deleteProperty(bindings, 1);
+					return true;
+				}
+			},
+			{ ...sales, active: false }
+		];
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('rejects a grant appended while reading an inactive binding', () => {
+		const bindings = [{
+			...sales,
+			get active(): boolean {
+				bindings.push({ ...sales, role: 'cfo' });
+				return false;
+			}
+		}];
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('withholds a grant if a revocation fills an initially empty slot', () => {
+		const bindings = new Array<unknown>(2);
+		bindings[0] = {
+			...sales,
+			get active() {
+				bindings[1] = { ...sales, active: false };
+				return true;
+			}
+		};
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
 	it('checks revocation against the same role it records even if the role getter changes', () => {
 		let reads = 0;
 		const grant = {

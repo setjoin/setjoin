@@ -29,10 +29,12 @@ interface LineIssue {
 	fields: (keyof VoucherLine)[];
 }
 
+export function isNonblank(value: unknown): boolean {
+	return typeof value === 'string' && /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(value);
+}
+
 export function validateVoucherHeader({ companyId, reference, currency, date }: Voucher) {
-	if ([companyId, reference, currency].some(value => typeof value !== 'string' || !value.trim())) {
-		return null;
-	}
+	if (![companyId, reference, currency].every(isNonblank)) return null;
 	if (typeof date !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) || date.startsWith('0000')) {
 		return null;
 	}
@@ -74,7 +76,7 @@ export function validateVoucher(lines: readonly VoucherLine[]) {
 		}
 		debit += left;
 		credit += right;
-		if (!account.trim()) return { code: 'missing', fields: ['account'] };
+		if (!isNonblank(account)) return { code: 'missing', fields: ['account'] };
 		if (left > 0n && right > 0n) return { code: 'both', fields: ['debit', 'credit'] };
 		if (left === 0n && right === 0n) return { code: 'empty', fields: ['debit', 'credit'] };
 		return null;

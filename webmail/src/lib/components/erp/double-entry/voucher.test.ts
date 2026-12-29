@@ -52,6 +52,14 @@ describe('double-entry validation', () => {
 		}
 	});
 
+	it('requires account content beyond whitespace and invisible formatting for balanced entries', () => {
+		const lines = [{ ...debit, account: ' \u200b\u0085 ' }, credit];
+		expect(validateVoucher(lines)).toMatchObject({
+			valid: false, issues: [{ code: 'missing', fields: ['account'] }, null]
+		});
+		expect(previewReversal({ ...posted, lines }, 'credit-note')).toBeNull();
+	});
+
 	it('rejects empty, zero, two-sided, and unassigned lines even if the totals match', () => {
 		expect(validateVoucher([]).valid).toBe(false);
 		expect(validateVoucher([{ ...debit, credit: amount }]).valid).toBe(false);
@@ -72,7 +80,7 @@ describe('posted voucher reversals', () => {
 	it.each([
 		{ date: '2026-02-29' }, { date: '2026-04-31' }, { date: '2026-13-01' },
 		{ date: '2026-01' }, { date: '0000-01-01' }, { companyId: ' ' },
-		{ reference: '' }, { currency: ' ' }
+		{ reference: '' }, { currency: ' ' }, { reference: '\u200b' }, { currency: '\u0085' }
 	])('rejects an invalid posting header %j', header => {
 		expect(previewReversal({ ...posted, ...header }, 'credit-note')).toBeNull();
 	});

@@ -57,6 +57,18 @@ describe('document sequence preview', () => {
 		expect(sequence.lastNumber).toBe(0);
 	});
 
+	it('rejects a failed preview even if it retains the last successful number', () => {
+		const first = previewDocument('north', party, sequence);
+		if (!first.ok) throw new Error(first.error);
+		const retained = { ...first };
+		Object.assign(retained, previewDocument('north', { ...party, name: '' }, sequence, first));
+		expect(retained).toMatchObject({ ok: false, error: 'missingName', documentId: 'INV-1' });
+		expect(previewDocument('north', party, sequence, retained))
+			.toEqual({ ok: false, error: 'stale' });
+		expect(previewDocument('north', party, sequence, first))
+			.toMatchObject({ ok: true, documentId: 'INV-2' });
+	});
+
 	it('rejects a rolled-back preview counter that would repeat the previous document ID', () => {
 		const first = previewDocument('north', party, sequence);
 		if (!first.ok) throw new Error(first.error);

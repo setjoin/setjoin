@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import { access, discounted, draft, fulfillment, order } from './fixtures';
+import type { ConfirmationRequest } from './salesOrder';
 import SalesOrderConfirmation from './SalesOrderConfirmation.svelte';
 
 const network = vi.fn();
@@ -285,6 +286,23 @@ describe('SalesOrderConfirmation', () => {
 		await tick();
 		expect(status).toHaveTextContent('Confirmation blocked');
 		expect(button).toBeDisabled();
+	});
+
+	it('retries with only the reviewed references after a failed callback mutates its argument', async () => {
+		const onConfirm = vi.fn<(request: ConfirmationRequest) => void>()
+			.mockImplementationOnce(request => {
+				Object.assign(request, { deliveryId: 'DL-99', companyId: 'company-b' });
+				throw new Error();
+			});
+		render(SalesOrderConfirmation, { ...draft, onConfirm });
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		expect(screen.getByRole('status')).toHaveTextContent('The request failed');
+		await fireEvent.click(button);
+		expect(onConfirm).toHaveBeenCalledTimes(2);
+		expect(onConfirm.mock.calls[1][0]).toStrictEqual({
+			orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5'
+		});
 	});
 
 	it('allows a retry after a failed handoff without showing private error details', async () => {
