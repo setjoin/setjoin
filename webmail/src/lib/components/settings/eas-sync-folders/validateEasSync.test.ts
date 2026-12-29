@@ -30,6 +30,31 @@ describe('validateEasSync', () => {
 		expect(read).not.toHaveBeenCalled();
 	});
 
+	it('stops at revocation before a later getter can restore access', () => {
+		for (const [field, next] of [
+			['mail', 'deviceToServer'],
+			['deviceToServer', 'serverToDevice'],
+			['serverToDevice', 'calendar']
+		] as const) {
+			const mail = { ...snapshot.mail };
+			const report = { ...snapshot, revoked: false, mail };
+			Object.defineProperty(field === 'mail' ? report : mail, field, {
+				get() {
+					report.revoked = true;
+					return field === 'mail' ? mail : snapshot.mail[field];
+				}
+			});
+			const restore = vi.fn(() => {
+				report.revoked = false;
+				return next === 'calendar' ? snapshot.calendar : snapshot.mail[next];
+			});
+			Object.defineProperty(next === 'calendar' ? report : mail, next, { get: restore });
+
+			expect(validateEasSync(report)).toEqual({ state: 'revoked' });
+			expect(restore).not.toHaveBeenCalled();
+		}
+	});
+
 	it('withholds all checkpoints if revocation changes during the last read', () => {
 		const report = {
 			...snapshot,
