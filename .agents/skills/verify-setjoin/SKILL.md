@@ -71,12 +71,15 @@ Read [features/README.md](features/README.md) first, then open the target featur
 Standard invocation (from `webmail/`):
 
 ```bash
+env -u DISPLAY -u WAYLAND_DISPLAY \
 E2E_SERVER="http://localhost:${E2E_GATEWAY_PORT}" \
 E2E_DB_DSN="postgres://mail:mail@127.0.0.1:5432/${E2E_DB_NAME}" \
 PLAYWRIGHT_JSON_OUTPUT_FILE="$EVIDENCE_DIR/playwright-report.json" \
 npx playwright test e2e/admin-crud.spec.ts --project=admin-chromium \
   --output="$EVIDENCE_DIR/playwright-artifacts"
 ```
+
+> **WSL2 note:** Always unset `DISPLAY` and `WAYLAND_DISPLAY` for headless Playwright. WSL2 SSH shells that inherit WSLg display variables can stall Chromium `requestAnimationFrame` and hang actionability checks (`waiting for element to be visible, enabled and stable`).
 
 ## Evidence
 
