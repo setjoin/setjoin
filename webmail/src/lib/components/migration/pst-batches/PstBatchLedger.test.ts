@@ -169,6 +169,32 @@ describe('PST import batch ledger', () => {
 		expect(onBatch).toHaveBeenCalledTimes(3);
 	});
 
+	it.each(['requested', 'uncertain'] as const)('keeps a %s snapshot locked after previewing another job', async phase => {
+		// Keep the same snapshot identity across prop updates without deep proxying.
+		const original = Object.assign(Object.create(null) as object, ledger);
+		const pending = Promise.withResolvers<void>();
+		const onBatch = vi.fn().mockResolvedValueOnce(preview).mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(preview);
+		const { rerender } = render(PstBatchLedger, { ...props, ledger: original, onBatch });
+		await fireEvent.click(button(en.preview));
+		await fireEvent.click(await screen.findByRole('button', { name: en.resume }));
+		if (phase === 'requested') await act(pending.resolve);
+
+		await rerender({ ledger: { ...ledger, jobId: 6 } });
+		await fireEvent.click(button(en.preview));
+		expect(await screen.findByText(en.review)).toBeVisible();
+		if (phase === 'uncertain') await act(() => pending.reject(new Error('unconfirmed')));
+		expect(button(en.resume)).toBeEnabled();
+
+		await rerender({ ledger: original });
+		expect(screen.getByText(en[phase])).toBeVisible();
+		expect(button(en.preview)).toBeDisabled();
+		expect(screen.queryByRole('button', { name: en.resume })).toBeNull();
+		await rerender({ ledger: { ...ledger } });
+		expect(button(en.preview)).toBeEnabled();
+		expect(onBatch).toHaveBeenCalledTimes(3);
+	});
+
 	it('ignores a late write failure after another job has been previewed', async () => {
 		const pending = Promise.withResolvers<void>();
 		const onBatch = vi.fn().mockResolvedValueOnce(preview).mockReturnValueOnce(pending.promise)
