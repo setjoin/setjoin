@@ -21,7 +21,7 @@ use setjoin_http_adapters::{
 };
 use setjoin_http_wire::{
     eas_policy::{DevicePolicy, DeviceState, Disposition},
-    eas_provision::{self as wire, PartnershipState, PolicyKey},
+    eas_provision::{self as wire, PartnershipState, PolicyKey, PolicyStatus},
     eas_smart_reply_mime::Owner,
     eas_wbxml_vectors::{request_version, ProtocolVersion},
     input, query, response,
@@ -67,7 +67,12 @@ pub struct Reply {
 }
 
 impl Enrollment<'_> {
-    fn recheck(&self, source: &dyn Enrollments, fingerprint: &str) -> Result<()> {
+    fn recheck(
+        &self,
+        source: &dyn Enrollments,
+        fingerprint: &str,
+        publication: &Publication,
+    ) -> Result<()> {
         let live = source
             .current(self.binding.owner, fingerprint)
             .ok_or(DENIED)?;
@@ -79,6 +84,8 @@ impl Enrollment<'_> {
             || live.offered_version != self.offered_version
             || live.delivered_generation != self.delivered_generation
             || live.policy.provision != self.policy.provision
+            // An invalid allowlist and a valid policy violation both evaluate to Block.
+            || (matches!(publication, Publication::Denied) && live.policy.validate().is_err())
             || live.policy.evaluate(&live.evidence).disposition
                 != self.policy.evaluate(&self.evidence).disposition
         {
@@ -372,9 +379,24 @@ fn plan(
         return Err(DENIED);
     }
     let disposition = grant.policy.evaluate(&grant.evidence).disposition;
-    // Only the administrator reducer can create a pending wipe. The owner
-    // command has no operation for a telemetry-triggered or administrative wipe.
-    if previous.state != WipePending && disposition != Disposition::Allow {
+    // Applied can also produce Denied under Block. Only a negative ACK of
+    // the current WBXML offer may consume it after compliance deteriorates.
+    let negative_ack = previous.state == ProvisionPending
+        && matches!(
+            request,
+            wire::Request::AckPolicy(
+                key,
+                PolicyStatus::NotApplied | PolicyStatus::PartiallyApplied | PolicyStatus::ExternallyManaged
+            ) if key == previous.key
+        );
+    // InvalidPolicy also evaluates to Block. Only an existing administrative
+    // wipe may deliver a directive, regardless of current compliance.
+    if previous.state != WipePending
+        && disposition != Disposition::Allow
+        && (grant.policy.validate().is_err()
+            || !matches!(disposition, Disposition::Block | Disposition::Quarantine)
+            || !negative_ack)
+    {
         return Err(DENIED);
     }
     let live = Live {
@@ -416,17 +438,17 @@ fn plan(
         .map_err(|_| DENIED)?;
     let policy = Some(i64::from(previous.key.0));
     let (operation, key, response) = match result.outcome {
-        Outcome::PolicyOffer(key) => (
+        Outcome::PolicyOffer(key) if disposition == Disposition::Allow => (
             "offer",
             policy,
             encode(wire::Response::PolicyOffer(key, grant.policy.provision))?,
         ),
-        Outcome::Provisioned(key) => (
+        Outcome::Provisioned(key) if disposition == Disposition::Allow => (
             "ack_policy",
             policy,
             encode(wire::Response::Provisioned(key))?,
         ),
-        Outcome::Denied if result.next.state == Blocked => {
+        Outcome::Denied if negative_ack && result.next.state == Blocked => {
             ("block_policy", policy, Publication::Denied)
         }
         Outcome::RemoteWipe if previous.state == WipePending => {
@@ -536,7 +558,7 @@ async fn transition(
     if tokens.len() != 1 || snapshot(host, enrollment, Some(tx)).await? != step.next {
         return Err(DENIED);
     }
-    enrollment.recheck(source, auth.device_id())?;
+    enrollment.recheck(source, auth.device_id(), &step.response)?;
     Ok((step.next, step.response))
 }
 
@@ -631,7 +653,7 @@ pub async fn provision(
     if snapshot(host, enrollment, None).await? != next {
         return Err(DENIED);
     }
-    enrollment.recheck(source, admission.device_id())?;
+    enrollment.recheck(source, admission.device_id(), &publication)?;
     match publication {
         Publication::Denied => Err(DENIED),
         Publication::Wbxml(wbxml) => Ok(Reply {

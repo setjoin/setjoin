@@ -941,6 +941,7 @@ mod owner_provision {
         http_gate::{HttpPolicyGate, PolicyGateHttpAdapter},
         ClientIdentity, RequestContext,
     };
+    use setjoin_http_wire::eas_policy::Disposition;
     use setjoin_http_wire::eas_provision::{
         PolicyStatus, Request as Action, Response as ActionReply,
     };
@@ -988,6 +989,7 @@ mod owner_provision {
         lookups: AtomicUsize,
         admitted: tokio::sync::Notify,
         revoke_on: usize,
+        invalidate_policy_on: usize,
     }
 
     impl Source {
@@ -997,6 +999,7 @@ mod owner_provision {
                 admitted: tokio::sync::Notify::new(),
                 lookups: AtomicUsize::new(0),
                 revoke_on: usize::MAX,
+                invalidate_policy_on: usize::MAX,
             }
         }
     }
@@ -1005,8 +1008,12 @@ mod owner_provision {
         fn current(&self, _: Owner, _: &str) -> Option<Enrollment<'_>> {
             self.admitted.notify_one();
             let mut grant = self.grant;
-            if self.lookups.fetch_add(1, Ordering::SeqCst) + 1 >= self.revoke_on {
+            let lookup = self.lookups.fetch_add(1, Ordering::SeqCst) + 1;
+            if lookup >= self.revoke_on {
                 grant.binding.revocation_generation.0 += 1;
+            }
+            if lookup >= self.invalidate_policy_on {
+                grant.policy.applications = &[];
             }
             Some(grant)
         }
@@ -1479,6 +1486,218 @@ mod owner_provision {
             })
             .await;
         }
+    }
+
+    const BLOCKED_EVIDENCE: DeviceState<'static> = DeviceState {
+        encrypted: Some(false),
+        ..EVIDENCE
+    };
+    const QUARANTINED_EVIDENCE: DeviceState<'static> = DeviceState {
+        pin: None,
+        ..EVIDENCE
+    };
+
+    #[tokio::test]
+    async fn restricted_negative_ack_consumes_only_the_matching_offer_once() {
+        for (case, evidence, expected) in [
+            ("ex13_nack_block", BLOCKED_EVIDENCE, Disposition::Block),
+            (
+                "ex13_nack_quarantine",
+                QUARANTINED_EVIDENCE,
+                Disposition::Quarantine,
+            ),
+        ] {
+            assert_eq!(POLICY.evaluate(&evidence).disposition, expected);
+            for status in [
+                PolicyStatus::NotApplied,
+                PolicyStatus::PartiallyApplied,
+                PolicyStatus::ExternallyManaged,
+            ] {
+                with_enrollment(case, async |db, owner, p| {
+                    let mut s = Session::issue(db, owner, p).await;
+                    check(
+                        &s.send(enrollment(p, 0), OFFER).await.unwrap(),
+                        1,
+                        ActionReply::PolicyOffer(PolicyKey(1), POLICY.provision),
+                    );
+                    let mut events = db
+                        .listen(&format!("eas:{}", p.account.mailbox))
+                        .await
+                        .unwrap();
+                    let pending = Enrollment {
+                        evidence,
+                        ..enrollment(p, 1)
+                    };
+                    let refused = Action::AckPolicy(PolicyKey(1), status);
+                    // A matching header cannot redeem the wrong key in WBXML.
+                    for action in [OFFER, ack(1), Action::AckPolicy(PolicyKey(2), status)] {
+                        let mut request = s.request(action);
+                        request
+                            .headers_mut()
+                            .insert("x-ms-policykey", "1".parse().unwrap());
+                        assert!(matches!(
+                            s.execute(&Source::new(pending), request).await,
+                            Err(StatusCode::FORBIDDEN)
+                        ));
+                    }
+                    assert_eq!(
+                        saved(owner, p).await,
+                        Some((1, 1, "offered".into(), "none".into(), None))
+                    );
+                    audit(owner, p, &["eas_offer"]).await;
+                    assert!(events.drain(owner).await.unwrap().is_empty());
+
+                    let source = Source::new(pending);
+                    assert!(matches!(
+                        s.execute(&source, s.request(refused)).await,
+                        Err(StatusCode::FORBIDDEN)
+                    ));
+                    assert_eq!(source.lookups.load(Ordering::SeqCst), 3);
+                    check_block(owner, p).await;
+                    assert_eq!(events.drain(owner).await.unwrap(), [EVENT]);
+
+                    // A fresh connection and restored compliance cannot reopen the offer.
+                    s.factory = factory(db.app_dsn(), 1);
+                    assert_eq!(POLICY.evaluate(&EVIDENCE).disposition, Disposition::Allow);
+                    for generation in [1, 2] {
+                        for replay in [refused, ack(1), OFFER] {
+                            assert!(matches!(
+                                s.send(enrollment(p, generation), replay).await,
+                                Err(StatusCode::FORBIDDEN)
+                            ));
+                        }
+                    }
+                    check_block(owner, p).await;
+                    assert!(events.drain(owner).await.unwrap().is_empty());
+                })
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_negative_ack_requires_live_grant_and_valid_policy() {
+        with_enrollment("ex13_nack_authority", async |db, owner, p| {
+            let s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            let mut events = db
+                .listen(&format!("eas:{}", p.account.mailbox))
+                .await
+                .unwrap();
+            let pending = Enrollment {
+                evidence: BLOCKED_EVIDENCE,
+                ..enrollment(p, 1)
+            };
+            for index in 0..9 {
+                let mut invalid = pending;
+                match index {
+                    0 => invalid.policy.provision.min_pin_length = 0,
+                    1 => invalid.policy.applications = &[],
+                    2 => invalid.grant_generation = 0,
+                    3 => invalid.offered_version = None,
+                    4 => {
+                        invalid.policy_version += 1;
+                        invalid.offered_version = Some(invalid.policy_version);
+                    }
+                    5 => invalid.binding.owner.user_id += 1,
+                    6 => invalid.binding.enrollment_generation.0 += 1,
+                    7 => invalid.binding.revocation_generation.0 += 1,
+                    _ => {
+                        invalid.evidence.failed_attempts =
+                            Some(POLICY.provision.max_failed_attempts)
+                    }
+                }
+                assert!(matches!(
+                    s.send(invalid, REFUSED).await,
+                    Err(StatusCode::FORBIDDEN)
+                ));
+            }
+            // An invalid policy and valid noncompliance both evaluate to Block.
+            // A change between admission and the locked recheck must roll back.
+            let mut drift = Source::new(pending);
+            drift.invalidate_policy_on = 2;
+            assert!(matches!(
+                s.execute(&drift, s.request(REFUSED)).await,
+                Err(StatusCode::FORBIDDEN)
+            ));
+            assert_eq!(drift.lookups.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                saved(owner, p).await,
+                Some((1, 1, "offered".into(), "none".into(), None))
+            );
+            audit(owner, p, &["eas_offer"]).await;
+            assert!(events.drain(owner).await.unwrap().is_empty());
+            check(
+                &s.send(enrollment(p, 1), ack(1)).await.unwrap(),
+                2,
+                ActionReply::Provisioned(ACTIVE),
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn restricted_negative_ack_preserves_activation_and_pending_wipe() {
+        with_enrollment("ex13_nack_renewal", async |db, owner, p| {
+            let s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            s.send(enrollment(p, 1), ack(1)).await.unwrap();
+            s.send(enrollment(p, 2), OFFER).await.unwrap();
+            let pending = Enrollment {
+                evidence: QUARANTINED_EVIDENCE,
+                ..enrollment(p, 3)
+            };
+            let refused = Action::AckPolicy(PolicyKey(3), PolicyStatus::NotApplied);
+            assert!(matches!(
+                s.send(pending, refused).await,
+                Err(StatusCode::FORBIDDEN)
+            ));
+            assert_eq!(
+                saved(owner, p).await,
+                Some((4, 3, "blocked".into(), "none".into(), None))
+            );
+            p.grant_wipe(owner).await;
+            let mut app = db.connect_command().await.unwrap();
+            let reset = replace_policy(&mut app, p, 4, 3, 43).await.unwrap();
+            assert!(reset.get::<_, bool>("has_been_active"));
+            assert_eq!(reset.get::<_, i64>("policy_key"), 3);
+            Partnership {
+                generation: 5,
+                ..p.clone()
+            }
+            .revoke(&mut app)
+            .await;
+            let wiping = Enrollment {
+                grant_generation: 6,
+                policy_version: 43,
+                offered_version: None,
+                ..pending
+            };
+            check(
+                &s.send(wiping, refused).await.unwrap(),
+                7,
+                ActionReply::RemoteWipe,
+            );
+            assert_eq!(
+                saved(owner, p).await,
+                Some((7, 3, "revoked".into(), "pending".into(), Some(7)))
+            );
+            audit(
+                owner,
+                p,
+                &[
+                    "eas_offer",
+                    "eas_ack_policy",
+                    "eas_offer",
+                    "eas_block_policy",
+                    "eas_replace_policy",
+                    "eas_request_wipe",
+                    "eas_deliver_wipe",
+                ],
+            )
+            .await;
+        })
+        .await;
     }
 
     #[tokio::test]
