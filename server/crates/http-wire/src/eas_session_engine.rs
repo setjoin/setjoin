@@ -271,6 +271,8 @@ impl<'a> Session<'a> {
     }
 
     /// Compute the full Add list or net delta from the authorized snapshot.
+    /// Removed or retyped folders lose their item cursors. Renames and moves
+    /// preserve them when the ServerId and Type stay the same.
     /// Publish the new cursor and membership only after WBXML encoding succeeds.
     pub fn folder_sync(
         &mut self,
@@ -299,7 +301,12 @@ impl<'a> Session<'a> {
             };
             match self.folders.get(id) {
                 None => changes.push(Change::Add(id)),
-                Some(old) if old != &info => changes.push(Change::Update(id)),
+                Some(old) if old != &info => {
+                    changes.push(Change::Update(id));
+                    if old.folder_type != info.folder_type {
+                        staged.reset_sync_key(Some(id));
+                    }
+                }
                 Some(_) => {}
             }
             folders.insert(id.to_owned(), info);
@@ -440,6 +447,12 @@ mod tests {
         parent_id: "0",
         display_name: "Inbox",
         folder_type: 2,
+    };
+    const PROJECTS: Folder<'static> = Folder {
+        server_id: "p",
+        parent_id: "0",
+        display_name: "Projects",
+        folder_type: 12,
     };
     const VIEWER: GalScope = GalScope {
         tenant_id: 3,
@@ -819,6 +832,92 @@ mod tests {
             Err(Error::Sync(sync::Error::InvalidSyncKey))
         );
         assert!(session.sync(active, "inbox", ZERO, 1).is_ok());
+    }
+
+    #[test]
+    fn retyped_folder_restarts_only_its_own_item_sync() {
+        let (mut session, active) = provisioned();
+        let (first, _) = session
+            .folder_sync(active, ZERO, &[INBOX, PROJECTS])
+            .unwrap();
+        let old = session.sync(active, "p", ZERO, 1).unwrap().sync_key;
+        let inbox = session.sync(active, "inbox", ZERO, 1).unwrap().sync_key;
+        let calendar = Folder {
+            folder_type: 13,
+            ..PROJECTS
+        };
+
+        // #1560: FolderHierarchy reports one Update, but the new collection
+        // cannot resume the previous class's AirSync cursor.
+        let (next, delta) = session
+            .folder_sync(active, first, &[INBOX, calendar])
+            .unwrap();
+        assert_eq!(next, SyncKey(4));
+        assert_eq!(
+            delta,
+            b"\x03\x01\x6a\0\0\x07\x56\x4c\x031\0\x01\x52\x034\0\x01\
+              \x4e\x57\x031\0\x01\x51\x48\x03p\0\x01\x49\x030\0\x01\
+              \x47\x03Projects\0\x01\x4a\x0313\0\x01\x01\x01\x01"
+        );
+        let stale = Err(Error::Sync(sync::Error::InvalidSyncKey));
+        assert_eq!(session.sync(active, "p", old, 1), stale);
+        assert_eq!(
+            session.sync(active, "inbox", inbox, 1).unwrap().sync_key,
+            SyncKey(5)
+        );
+        let fresh = session.sync(active, "p", ZERO, 1).unwrap().sync_key;
+        assert_eq!(fresh, SyncKey(6));
+        assert_eq!(session.sync(active, "p", old, 1), stale);
+        assert_eq!(session.sync(active, "p", ZERO, 1), stale);
+
+        // Neither a delayed hierarchy request nor an unchanged snapshot
+        // invalidates the restarted cursor.
+        assert_eq!(
+            session.folder_sync(active, first, &[INBOX, PROJECTS]),
+            Err(Error::Folder(folder::Error::InvalidSyncKey))
+        );
+        session
+            .folder_sync(active, next, &[INBOX, calendar])
+            .unwrap();
+        assert_eq!(
+            session.sync(active, "p", fresh, 1).unwrap().sync_key,
+            SyncKey(8)
+        );
+    }
+
+    #[test]
+    fn rejected_retype_rename_and_move_preserve_item_sync() {
+        let (mut session, active) = provisioned();
+        let (mut hierarchy, _) = session
+            .folder_sync(active, ZERO, &[INBOX, PROJECTS])
+            .unwrap();
+        let mut item = session.sync(active, "p", ZERO, 1).unwrap().sync_key;
+        let retyped = Folder {
+            folder_type: 13,
+            ..PROJECTS
+        };
+        assert_eq!(
+            session.folder_sync(active, hierarchy, &[retyped, INBOX, INBOX]),
+            Err(Error::Folder(folder::Error::DuplicateId))
+        );
+        item = session.sync(active, "p", item, 1).unwrap().sync_key;
+        assert_eq!(item, SyncKey(3));
+
+        let renamed = Folder {
+            display_name: "Work",
+            ..PROJECTS
+        };
+        let moved = Folder {
+            parent_id: "inbox",
+            ..renamed
+        };
+        for folder in [renamed, moved] {
+            (hierarchy, _) = session
+                .folder_sync(active, hierarchy, &[INBOX, folder])
+                .unwrap();
+            item = session.sync(active, "p", item, 1).unwrap().sync_key;
+        }
+        assert_eq!(item, SyncKey(7));
     }
 
     #[test]
