@@ -577,7 +577,6 @@ pub fn verify_bundle(
                 issues.push(EvidenceError::InvalidProtocolProbe);
             }
             Ok((cell, refs)) => {
-                seen_probe_refs.extend(refs);
                 let build = provenance.client_build.as_str();
                 let first_build = client_builds
                     .entry(client_name(record.client))
@@ -585,6 +584,7 @@ pub fn verify_bundle(
                 if *first_build != build {
                     issues.push(EvidenceError::ClientBuildMismatch);
                 } else {
+                    seen_probe_refs.extend(refs);
                     cells.push(cell);
                 }
             }
@@ -1123,6 +1123,73 @@ mod tests {
             {"protocol": "Ews", "status": 200, "probe_ref": "probe-ews"}
         ]);
         (probe, json)
+    }
+
+    // Both capture validators check the build before registering probe references.
+    // See scripts/qualify/exchange_4client_evidence.py:320–327 and
+    // server/tests/conformance/src/exchange_4client_conformance.rs:443–466.
+    #[test]
+    fn rejected_client_build_does_not_reserve_revocation_probe_refs() {
+        let sign_in = fixture(required(AutodiscoverSignIn));
+        let retry = fixture(required(AdDisableCrossProtocolRevocation));
+        let mut changed = retry.0.clone();
+        changed.provenance.client_build = "synthetic-client-2".into();
+        let rejected = fixture(changed);
+        let source = payload(&retry.0);
+        assert_eq!(
+            payload(&rejected.0)["protocol_probes"],
+            source["protocol_probes"]
+        );
+        assert_ne!(
+            rejected.0.provenance.artifact_sha256,
+            retry.0.provenance.artifact_sha256
+        );
+        assert!(verify_bundle(&[pair(&sign_in), pair(&retry)], &RELEASE).is_ok());
+
+        let check = |records: &[(&EvidenceRecord, &[u8])], errors: Vec<EvidenceError>| {
+            assert_eq!(verify_bundle(records, &RELEASE), Err(errors.clone()));
+            assert_eq!(
+                evaluate_verified_release_readiness(records, &RELEASE),
+                Err(ReleaseGateError::Evidence(errors))
+            );
+        };
+        let records = [pair(&sign_in), pair(&rejected), pair(&retry)];
+        let mismatch = AtRecord {
+            index: 1,
+            errors: vec![ClientBuildMismatch],
+        };
+        check(&records, vec![mismatch.clone()]);
+
+        // The accepted retry owns its references, including when a later
+        // unsuccessful iOS Mail observation shares a trimmed reference.
+        let reference = source["protocol_probes"][1]["probe_ref"].as_str().unwrap();
+        let android = record(AndroidOutlook, AdDisableCrossProtocolRevocation);
+        let mut android_json = payload(&android);
+        let (probe, mut probe_json) = partial_revocation_probe();
+        for json in [&mut android_json, &mut probe_json] {
+            json["protocol_probes"][1]["probe_ref"] = json!(format!(" \t{reference}\u{2003}"));
+        }
+        let android = with_bytes(android, android_json.to_string().into_bytes());
+        let probe = with_bytes(probe, probe_json.to_string().into_bytes());
+        for (extra, error) in [
+            (&android, InvalidProtocolProbe),
+            (&probe, InvalidProtocolProbe),
+            (&rejected, DuplicateArtifact),
+        ] {
+            assert!(verify_artifact_and_build_cell(&extra.0, &extra.1).is_ok());
+            let mut extended = records.to_vec();
+            extended.push(pair(extra));
+            check(
+                &extended,
+                vec![
+                    mismatch.clone(),
+                    AtRecord {
+                        index: 3,
+                        errors: vec![error],
+                    },
+                ],
+            );
+        }
     }
 
     #[test]
