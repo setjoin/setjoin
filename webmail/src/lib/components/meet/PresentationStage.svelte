@@ -59,13 +59,22 @@
 	// In-progress local ink draft (normalized flat x,y pairs) — committed to
 	// the store's ephemeral plane on pointerup, never persisted anywhere.
 	let draftPoints = $state<number[]>([]);
-	let drawing = $state(false);
+	let drawingPointer: number | null = null;
 
 	const isPresenter = $derived(presentation.amPresenter);
 	const cp = $derived(presentation.checkpoint);
 	const presenterKey = $derived(!controller && isPresenter && cp ? `${cp.presentationId}/${cp.presenterGeneration}` : null);
 	const page = $derived(presentation.currentPage);
 	const controlsDisabled = $derived(presentation.pageState === 'stale' || presentation.resyncing);
+	const inkKey = $derived(presenterKey && presentation.inkTool && page && !controlsDisabled
+		&& presentation.pageState === 'current' ? `${presenterKey}/${cp?.checkpointSeq}/${page.index}` : null);
+	let prevKey: string | null = null;
+	$effect.pre(() => {
+		if (inkKey === prevKey) return;
+		prevKey = inkKey;
+		drawingPointer = null;
+		draftPoints = [];
+	});
 	const presenterName = $derived(
 		presenterLabel !== '' ? presenterLabel : String(cp?.presenterParticipantId ?? ''),
 	);
@@ -89,6 +98,7 @@
 			}
 			return;
 		}
+		if (controlsDisabled) return;
 		if (e.key === 'ArrowLeft' && isPresenter) {
 			e.preventDefault();
 			presentation.navigate(-1);
@@ -110,34 +120,32 @@
 	}
 
 	function handlePointerMove(e: PointerEvent): void {
-		if (!isPresenter) return;
+		if (!isPresenter || controlsDisabled) return;
 		const p = normalizedPoint(e);
 		if (!p) return;
 		if (presentation.pointerTool) presentation.sendPointer(p.x, p.y);
-		if (drawing && presentation.inkTool && draftPoints.length < 1024) draftPoints.push(p.x, p.y);
+		if (inkKey && drawingPointer === e.pointerId && draftPoints.length < 1024) draftPoints.push(p.x, p.y);
 	}
 
 	function handlePointerDown(e: PointerEvent): void {
-		if (!isPresenter || !presentation.inkTool) return;
+		if (!inkKey || drawingPointer !== null) return;
 		const p = normalizedPoint(e);
 		if (!p) return;
-		drawing = true;
+		drawingPointer = e.pointerId;
 		draftPoints = [p.x, p.y];
 	}
 
-	function handlePointerUp(): void {
-		if (!drawing) return;
-		drawing = false;
+	function handlePointerUp(e: PointerEvent): void {
+		if (drawingPointer !== e.pointerId) return;
+		drawingPointer = null;
 		const points = draftPoints;
 		draftPoints = [];
-		if (points.length >= 4) presentation.commitInk(points);
+		if (inkKey && e.type !== 'pointercancel' && points.length >= 4) presentation.commitInk(points);
 	}
 
 	function toggleInk(): void {
 		const next = !presentation.inkTool;
 		presentation.inkTool = next;
-		drawing = false;
-		draftPoints = [];
 		if (!next) presentation.clearInk(); // putting the pen away clears your ink
 	}
 
