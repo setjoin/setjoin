@@ -176,6 +176,9 @@ impl Guard {
     }
 
     fn check_live(&mut self, device: Device, now: i64) -> Result<(), Denial> {
+        if device.state != Some(State::Allowed) {
+            self.active.retain(|p| p.target.binding != device.binding);
+        }
         // Keep the shared clock usable for the longest legal next wait.
         if now < 0
             || now < self.last_seen
@@ -185,7 +188,6 @@ impl Guard {
         }
         if device.state != Some(State::Allowed) {
             self.last_seen = now;
-            self.active.retain(|p| p.target.binding != device.binding);
             return Err(Denial::DeviceNotAllowed);
         }
         Ok(())
@@ -761,6 +763,26 @@ mod tests {
             denied.device.state = state;
             assert_eq!(g.refresh(t, denied, 0), Err(Denial::DeviceNotAllowed));
             assert_eq!(g.finish(poll, access(t), 0), Err(Denial::StalePoll));
+        }
+    }
+
+    #[test]
+    fn clock_rollback_cancels_only_the_denied_enrollments_waits() {
+        for state in [None, Some(State::Blocked)] {
+            let mut g = Guard::new(1).unwrap();
+            let t = target(2, 3);
+            let peer = target(2, 4);
+            let poll = start(&mut g, t, 10).unwrap();
+            let other = start(&mut g, peer, 10).unwrap();
+            let mut denied = access(t);
+            denied.device.state = state;
+            assert_eq!(g.refresh(t, denied, 9), Err(Denial::InvalidClock));
+            assert_eq!(g.finish(poll, access(t), 10), Err(Denial::StalePoll));
+            assert_eq!(
+                g.finish(other, access(peer), 10),
+                Ok(Completion::BeforeDeadline)
+            );
+            assert!(start(&mut g, t, 10).is_ok());
         }
     }
 

@@ -156,12 +156,14 @@ impl Guard {
         if self.sealed {
             return Err(Denial::Capacity);
         }
+        if device.state != Some(State::Allowed) {
+            self.active.retain(|p| p.binding != target);
+        }
         if !valid_time {
             return Err(Denial::InvalidClock);
         }
         if device.state != Some(State::Allowed) {
             self.last_seen = now;
-            self.active.retain(|p| p.binding != target);
             return Err(Denial::DeviceNotAllowed);
         }
         Ok(())
@@ -565,6 +567,26 @@ mod tests {
             );
             assert_eq!(guard.finish(b, d, 1), Err(Denial::StalePoll));
             assert!(start(&mut guard, d, 1).is_ok());
+        }
+    }
+
+    #[test]
+    fn clock_rollback_cancels_only_the_denied_enrollments_waits() {
+        for state in [None, Some(State::Blocked), Some(State::Quarantined)] {
+            let (mut guard, d) = fixture();
+            let peer = device(1, 7, 43, 1);
+            let poll = start(&mut guard, d, 10).unwrap();
+            let other = start(&mut guard, peer, 10).unwrap();
+            assert_eq!(
+                guard.refresh(d.binding, Device { state, ..d }, 9),
+                Err(Denial::InvalidClock)
+            );
+            assert_eq!(guard.finish(poll, d, 10), Err(Denial::StalePoll));
+            assert_eq!(
+                guard.finish(other, peer, 10),
+                Ok(Completion::BeforeDeadline)
+            );
+            assert!(start(&mut guard, d, 10).is_ok());
         }
     }
 

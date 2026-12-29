@@ -193,13 +193,13 @@ impl Guard {
         if let Some(Phase::Closed(reason)) = current {
             return Err(reason);
         }
+        if device.state != Some(State::Allowed) && matches!(current, Some(Phase::Polling { .. })) {
+            self.entries.retain(|(b, _)| *b != target);
+        }
         if !valid_time {
             return Err(Denial::InvalidClock);
         }
         if device.state != Some(State::Allowed) {
-            if matches!(current, Some(Phase::Polling { .. })) {
-                self.entries.retain(|(b, _)| *b != target);
-            }
             return Err(Denial::DeviceNotAllowed);
         }
         if self.sealed && current.is_none() {
@@ -471,6 +471,26 @@ mod tests {
                 Err(Denial::StalePoll)
             );
             assert!(start(&mut guard, d, 2).is_ok());
+        }
+    }
+
+    #[test]
+    fn clock_rollback_cannot_preserve_a_poll_across_access_loss() {
+        for state in [None, Some(State::Blocked), Some(State::Quarantined)] {
+            let (mut guard, d) = fixture();
+            let poll = start(&mut guard, d, 10).unwrap();
+            let peer = device(1, 7, 43, 1);
+            drop_early(&mut guard, peer, 10);
+            assert_eq!(
+                guard.refresh(d.binding, Device { state, ..d }, 9),
+                Err(Denial::InvalidClock)
+            );
+            assert_eq!(
+                guard.finish(poll, d, End::Response, 10),
+                Err(Denial::StalePoll)
+            );
+            assert_eq!(start(&mut guard, peer, 10).err(), backoff(1));
+            assert!(start(&mut guard, d, 10).is_ok());
         }
     }
 
