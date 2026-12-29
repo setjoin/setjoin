@@ -13,6 +13,10 @@ pub mod compliance {
     pub mod interop_evidence_guard;
 }
 
+// As in the G03/G04 fixtures, exercise the standalone gate without a domain dependency.
+#[path = "../../conditional-access/src/collab_pilot_gate.rs"]
+mod pilot;
+
 mod principals {
     use super::{ActorId, Generation};
 
@@ -96,6 +100,200 @@ fn snapshots(user: &UserPrincipal, action: EvidenceAction) -> (EvidencePolicy, A
         state: ApprovalState::Approved,
     };
     (policy, approval)
+}
+
+const FLAGS: &str = "chat=on";
+
+fn pilot_request(user: &UserPrincipal, stage: pilot::Stage) -> pilot::Access<'static> {
+    let tenant_id = user.domain_id().expect("synthetic tenant");
+    let (surface, operation) = match stage {
+        pilot::Stage::Sp0 => (
+            pilot::Surface::EvidenceService,
+            pilot::Operation::ReviewEvidence,
+        ),
+        pilot::Stage::SpA => (
+            pilot::Surface::SyntheticInternalWeb,
+            pilot::Operation::ReadText,
+        ),
+    };
+    pilot::Access {
+        scope: pilot::Scope {
+            pilot: pilot::Pilot {
+                tenant_id,
+                pilot_id: 42,
+                stage,
+            },
+            site: "site-1",
+            version: "build-4",
+            flag_snapshot: Digest(Sha256::digest(FLAGS.as_bytes()).into()),
+        },
+        requested: pilot::Grant {
+            tenant_id,
+            account: user.user(),
+            role: "member",
+            operation,
+        },
+        surface,
+        server_enforced: true,
+    }
+}
+
+// Reconstruct the target from the live request, independently of the policy and grant.
+fn review_target(request: &pilot::Access<'_>) -> Evidence {
+    let stage = match request.scope.pilot.stage {
+        pilot::Stage::Sp0 => "SP-0",
+        pilot::Stage::SpA => "SP-A",
+    };
+    let snapshot = format!(
+        "{stage}|C-03|{}|{}|{}|{FLAGS}|pending",
+        request.scope.site, request.requested.role, request.scope.version,
+    );
+    Evidence {
+        scope: Scope {
+            tenant_id: request.scope.pilot.tenant_id,
+            owner_id: actor(11),
+            object_id: 1043,
+            generation: Generation(5),
+        },
+        context_digest: Digest(Sha256::digest(snapshot.as_bytes()).into()),
+        validity: Validity {
+            valid_from: 10,
+            expires_at: 40,
+        },
+    }
+}
+
+fn sign_offs(pilot: pilot::Pilot, manifest: Digest) -> [pilot::SignOff; 5] {
+    use pilot::Responsibility::{
+        DataHandling, IndependentReview, Licensing, Organization, Retention,
+    };
+    [
+        (Organization, 21),
+        (DataHandling, 22),
+        (Retention, 23),
+        (IndependentReview, 24),
+        (Licensing, 25),
+    ]
+    .map(|(responsibility, id)| pilot::SignOff {
+        pilot,
+        responsibility,
+        signer: actor(id),
+        decision: pilot::Decision::Approve,
+        manifest,
+    })
+}
+
+#[test]
+fn sp0_review_requires_current_organization_and_evidence_approvals_on_each_attempt() {
+    use pilot::Verdict::{RetainExistingSystem, WithinApprovedScope};
+
+    let reviewer = UserPrincipal(actor(12));
+    let (policy, approval) = snapshots(&reviewer, Review);
+    let review = pilot_request(&reviewer, pilot::Stage::Sp0);
+    let read = pilot_request(&reviewer, pilot::Stage::SpA);
+    // Distinct opaque manifest digests supplied by the synthetic host.
+    let evidence_manifest = Digest([1; 32]);
+    let web_manifest = Digest([2; 32]);
+    let signatures = sign_offs(review.scope.pilot, evidence_manifest);
+    let sp0 = pilot::PilotRecord {
+        scope: review.scope,
+        allowed: std::slice::from_ref(&review.requested),
+        forbidden: &[
+            pilot::Operation::UseRealPhoneNumber,
+            pilot::Operation::TakeOverEmergencyRouting,
+        ],
+        retention_days: Some(30),
+        manifest: evidence_manifest,
+        sign_offs: &signatures,
+    };
+    let spa = pilot::PilotRecord {
+        scope: read.scope,
+        allowed: std::slice::from_ref(&read.requested),
+        manifest: web_manifest,
+        sign_offs: &sign_offs(read.scope.pilot, web_manifest),
+        ..sp0
+    };
+
+    // #1043 requires both decisions. Observe each verdict independently so a
+    // denial from one gate cannot mask a mistaken approval from the other.
+    let attempt = |record: Option<&pilot::PilotRecord<'_>>, grant: Option<&Approval>, now| {
+        (
+            pilot::verify(record, &review),
+            check_evidence_access(
+                &reviewer,
+                review_target(&review),
+                Review,
+                Some(&policy),
+                grant,
+                now,
+            ),
+        )
+    };
+    assert_eq!(
+        attempt(Some(&sp0), Some(&approval), 20),
+        (WithinApprovedScope, Ok(()))
+    );
+    assert_eq!(pilot::verify(Some(&spa), &read), WithinApprovedScope);
+    assert_eq!(pilot::verify(Some(&sp0), &read), RetainExistingSystem);
+
+    let [org, data, retention, independent, license] = signatures;
+    assert_eq!(license.responsibility, pilot::Responsibility::Licensing);
+    let missing_license = pilot::PilotRecord {
+        sign_offs: &[org, data, retention, independent],
+        ..sp0
+    };
+    for record in [None, Some(&spa), Some(&missing_license)] {
+        assert_eq!(
+            attempt(record, Some(&approval), 21),
+            (RetainExistingSystem, Ok(()))
+        );
+    }
+    for changed in [
+        pilot::SignOff {
+            decision: pilot::Decision::Deny,
+            ..license
+        },
+        pilot::SignOff {
+            manifest: web_manifest,
+            ..license
+        },
+        pilot::SignOff {
+            pilot: read.scope.pilot,
+            ..license
+        },
+    ] {
+        let revised = pilot::PilotRecord {
+            sign_offs: &[org, data, retention, independent, changed],
+            ..sp0
+        };
+        assert_eq!(
+            attempt(Some(&revised), Some(&approval), 22),
+            (RetainExistingSystem, Ok(()))
+        );
+    }
+
+    // Separate retries with unchanged organizational approval. Only the
+    // live evidence decision varies, including a grant for another stage.
+    let web_grant = Approval {
+        evidence: review_target(&read),
+        ..approval
+    };
+    assert_eq!(
+        attempt(Some(&sp0), Some(&web_grant), 23),
+        (WithinApprovedScope, Err(NotApproved))
+    );
+    assert_eq!(
+        attempt(Some(&sp0), None, 24),
+        (WithinApprovedScope, Err(NotApproved))
+    );
+    assert_eq!(
+        attempt(Some(&sp0), Some(&approval), 29),
+        (WithinApprovedScope, Ok(()))
+    );
+    assert_eq!(
+        attempt(Some(&sp0), Some(&approval), 30),
+        (WithinApprovedScope, Err(NotCurrent))
+    );
 }
 
 #[test]
