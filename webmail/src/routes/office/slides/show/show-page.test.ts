@@ -6,8 +6,9 @@ import { impersonating } from '$lib/stores/auth';
 import { sessionResolved } from '$lib/stores/session';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import Page from './+page.svelte';
-import { copy } from './copy';
+import * as slides from './copy';
 
+const { copy } = slides;
 const en = copy.en;
 const open = (drive = true) => renderAsUser(Page, {}, { accountType: 'member' }, {
 	effectiveCapabilities: { apps: { drive }, features: {} }
@@ -15,6 +16,18 @@ const open = (drive = true) => renderAsUser(Page, {}, { accountType: 'member' },
 const button = (name: string) => screen.getByRole('button', { name });
 const field = (name: string) => screen.getByRole('spinbutton', { name });
 let output: HTMLIFrameElement | undefined;
+
+async function openAudience() {
+	output = document.createElement('iframe');
+	document.body.append(output);
+	const audience = output.contentWindow;
+	if (!audience) throw new Error('iframe');
+	const close = vi.spyOn(audience, 'close').mockImplementation(() => {});
+	vi.spyOn(window, 'open').mockReturnValue(audience);
+	await open();
+	await fireEvent.click(button(en.open));
+	return { audience, close };
+}
 
 beforeEach(() => {
 	resetStores();
@@ -82,15 +95,36 @@ describe('/office/slides/show', () => {
 		expect(document.body).not.toHaveTextContent(en.routeNote);
 	});
 
+	it('keeps the playhead on same-slide zooms and returns after Previous skips a hidden slide', async () => {
+		const deck = slides.sampleDeck(en);
+		deck[1].hidden = true;
+		vi.spyOn(slides, 'sampleDeck').mockReturnValue(deck);
+		const { audience } = await openAudience();
+		const stage = audience.document.body;
+		const slider = screen.getByRole('slider', { name: en.timeline });
+		expect(slider).toHaveAttribute('max', '15100');
+		const chart = button('2 · ' + en.chart);
+		await fireEvent.click(chart);
+		expect(slider).toHaveValue('7200');
+		await fireEvent.input(slider, { target: { value: '7500' } });
+		await fireEvent.click(chart);
+		expect(slider).toHaveValue('7500');
+		expect(stage.textContent).toContain(en.chart);
+		expect(stage.querySelector('article')?.style.opacity).toBe('0.5');
+
+		await fireEvent.keyDown(stage, { key: 'ArrowLeft' });
+		expect(slider).toHaveValue('0');
+		expect(stage.textContent).toContain(en.route);
+		await fireEvent.input(slider, { target: { value: '2000' } });
+		expect(button(en.back)).toBeEnabled();
+		await fireEvent.click(button(en.back));
+		expect(button(en.back)).toBeDisabled();
+		expect(slider).toHaveValue('2000');
+		expect(screen.getByText(en.source + ' · 00:01.800')).toBeVisible();
+	});
+
 	it('mounts only public content in a separate document and ends the show on access loss', async () => {
-		output = document.createElement('iframe');
-		document.body.append(output);
-		const audience = output.contentWindow;
-		if (!audience) throw new Error('iframe');
-		const close = vi.spyOn(audience, 'close').mockImplementation(() => {});
-		vi.spyOn(window, 'open').mockReturnValue(audience);
-		await open();
-		await fireEvent.click(button(en.open));
+		const { audience, close } = await openAudience();
 		expect(audience.opener).toBeNull();
 		expect(document.body).not.toHaveTextContent(en.routeNote);
 		await fireEvent.click(screen.getByRole('checkbox', { name: en.privateScreen }));

@@ -281,6 +281,84 @@ fn embedded_parts_and_metadata_survive_inspection_and_read_only_open() {
     assert_eq!(original.original_bytes(), bytes);
 }
 
+fn fixture_with_poster() -> Fixture {
+    let mut f = fixture();
+    f.video();
+    // The audio and video shapes share a poster with an ordinary picture.
+    let fill = r#"<p:blipFill><a:blip r:embed="poster"/></p:blipFill><p:spPr/>"#;
+    f.shapes = f.shapes.replace("</p:pic>", &format!("{fill}</p:pic>"));
+    f.shapes.push_str(&format!(
+        r#"<p:pic><p:nvPicPr><p:cNvPr id="4" name="Still"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        {fill}</p:pic>"#
+    ));
+    f.rels.push_str(&format!(
+        r#"<Relationship Id="poster" Type="{R}/image" Target="../media/poster.gif"/>"#
+    ));
+    f.types
+        .push_str(r#"<Default Extension="gif" ContentType="image/gif"/>"#);
+    // One black pixel, with a two-entry palette.
+    let gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\
+                ,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;";
+    f.parts.push(("ppt/media/poster.gif", gif.to_vec()));
+    f
+}
+
+#[test]
+fn shared_poster_keeps_playback_bound_to_the_inserted_clips() {
+    let bytes = fixture_with_poster().bytes();
+    let deck = inspect(&bytes);
+    assert_eq!(deck.diagnostics(), &[]);
+    assert_eq!(deck.clips().len(), 2);
+    assert_eq!(deck.payload(AUDIO), Some(wav().as_slice()));
+    assert_eq!(deck.payload(VIDEO), Some(mp4(true, true, 1000).as_slice()));
+    let mut player = deck.controller();
+    player.enter_slide(AUDIO.slide).unwrap();
+    player.advance(25);
+    player.click(Some(ObjectId(4)));
+    assert_eq!(player.positions().len(), 1);
+    assert_eq!(player.positions()[&AUDIO], 125);
+
+    // The video is triggered by the audio shape. Replay starts at the trim
+    // point while the looping audio keeps its own position.
+    for _ in 0..2 {
+        player.click(Some(AUDIO.object));
+        assert_eq!(player.positions()[&VIDEO], 100);
+        player.advance(799);
+        assert_eq!(player.positions()[&VIDEO], 899);
+        player.advance(1);
+        assert!(!player.positions().contains_key(&VIDEO));
+        assert_eq!(player.positions()[&AUDIO], 125);
+    }
+    assert_eq!(deck.original_bytes(), bytes);
+}
+
+#[test]
+fn missing_movie_leaves_the_poster_in_the_original_and_audio_playable() {
+    let mut f = fixture_with_poster();
+    f.parts.retain(|(name, _)| *name != "ppt/media/v.mp4");
+    let bytes = f.bytes();
+    let original = open(bytes.clone()).into_read_only().unwrap();
+    assert_eq!(original.original_bytes(), bytes);
+    let deck = inspect(original.original_bytes());
+    assert_eq!(
+        deck.diagnostics(),
+        &[MediaDiagnostic {
+            id: Some(VIDEO),
+            error: MediaError::MissingPart("ppt/media/v.mp4".into()),
+        }]
+    );
+    assert_eq!(deck.payload(VIDEO), None);
+    assert_eq!(deck.payload(AUDIO), Some(wav().as_slice()));
+    let mut player = deck.controller();
+    player.enter_slide(AUDIO.slide).unwrap();
+    player.click(Some(AUDIO.object));
+    player.advance(25);
+    assert_eq!(player.positions().len(), 1);
+    assert_eq!(player.positions()[&AUDIO], 125);
+    assert_eq!(player.seek(VIDEO, 100), Err(PlaybackError::Inactive));
+    assert_eq!(deck.original_bytes(), bytes);
+}
+
 #[test]
 fn narration_stays_separate_from_read_only_embedded_audio() {
     use setjoin_presentation_format::{

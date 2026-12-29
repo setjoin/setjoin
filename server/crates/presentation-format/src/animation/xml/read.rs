@@ -357,32 +357,31 @@ struct Group {
     origin: Start,
     sequential: bool,
     interactive: bool,
-    previous: Option<Span>,
+    previous: Option<(u32, Span)>,
+    emitted: bool,
 }
 
 impl Group {
-    // The first leaf consumes the shape trigger. Further leaves must explicitly
-    // follow it, even across sibling wrappers. Keep any intervening group delay.
+    // A bare wrapper defers its dependency to the first leaf. Keep any
+    // intervening group delay and reject additional clicks in this sequence.
     fn interactive_start(
         &self,
         last: Span,
         explicit: Option<Mode>,
         preset: bool,
     ) -> Result<(Mode, u64), AnimationError> {
-        if matches!(explicit, Some(Mode::OnShapeClick(_))) {
+        if matches!(explicit, Some(Mode::OnShapeClick(_) | Mode::OnClick))
+            || (preset && explicit.is_none())
+        {
             return Err(UnsupportedTiming);
         }
-        let head = self.previous.is_none();
-        if head && matches!(self.origin.mode, Mode::OnShapeClick(_)) {
-            return Ok((self.origin.mode, self.origin.at));
+        if self.emitted {
+            return Ok((Mode::WithPrevious, last.start));
         }
-        if explicit == Some(Mode::OnClick) || (preset && explicit.is_none()) {
-            return Err(UnsupportedTiming);
-        }
-        if head && self.origin.mode == Mode::AfterPrevious {
+        if self.origin.mode == Mode::AfterPrevious {
             return Ok((Mode::AfterPrevious, self.origin.at));
         }
-        let base = if head { self.origin.at } else { last.start };
+        let base = self.origin.at;
         if explicit == Some(Mode::AfterPrevious) {
             let at = base
                 .checked_add(last.end - last.start)
@@ -400,16 +399,31 @@ impl Group {
         preset: bool,
     ) -> Result<Start, AnimationError> {
         use Mode::*;
-        let (mode, base) = if self.interactive {
+        // Resolve the named sibling's own boundaries, including empty wrappers
+        // and parallel groups whose final leaf finishes before another branch.
+        let relative = match (explicit, self.previous) {
+            (Some(WithPrevious), Some((_, span))) => Some((WithPrevious, span.start)),
+            (Some(AfterPrevious), Some((_, span))) => Some((AfterPrevious, span.end)),
+            _ => None,
+        };
+        // An empty sibling can be referenced, but only a leaf consumes a click.
+        let (mode, base) = if !self.emitted
+            && matches!(self.origin.mode, OnClick | OnShapeClick(_))
+            && !matches!(explicit, Some(OnShapeClick(_)))
+        {
+            let at = relative.map_or(self.origin.at, |(_, at)| at);
+            (self.origin.mode, at)
+        } else if let Some(relative) = relative {
+            relative
+        } else if self.interactive {
             self.interactive_start(decoder.last, explicit, preset)?
         } else if let Some(mode @ (OnClick | OnShapeClick(_))) = explicit {
             (mode, decoder.end.max(self.origin.at))
-        } else if let Some(previous) = self.previous {
-            match explicit {
-                Some(WithPrevious) => (WithPrevious, previous.start),
-                Some(AfterPrevious) => (AfterPrevious, previous.end),
-                _ if self.sequential => (AfterPrevious, previous.end),
-                _ => (WithPrevious, self.origin.at),
+        } else if let Some((_, previous)) = self.previous {
+            if self.sequential {
+                (AfterPrevious, previous.end)
+            } else {
+                (WithPrevious, self.origin.at)
             }
         } else {
             // Carry a parent's gate or sequential dependency to its first leaf.
@@ -494,8 +508,8 @@ impl Decoder {
             sequential,
             interactive: in_interactive,
             previous: None,
+            emitted: false,
         };
-        let mut previous_id = None;
         let mut end = origin.at;
         for node in timing_children(list) {
             let seq = is_el(node, PM_NS, "seq");
@@ -508,8 +522,7 @@ impl Decoder {
             TimingXml::require_forward(ct)?;
             let before = self.steps.len();
             let preset = ct.has_attribute("presetClass");
-            let (explicit, delay) = condition(ct, previous_id)?;
-            previous_id = Some(id);
+            let (explicit, delay) = condition(ct, group.previous.map(|(id, _)| id))?;
             let interactive = ct.attribute("nodeType") == Some("interactiveSeq")
                 || node.attribute("nodeType") == Some("interactiveSeq");
             let shape = matches!(explicit, Some(Mode::OnShapeClick(_)));
@@ -540,12 +553,12 @@ impl Decoder {
                 }
                 until
             };
-            if before != self.steps.len() {
-                group.previous = Some(Span {
-                    start: at,
-                    end: until,
-                });
-            }
+            let span = Span {
+                start: at,
+                end: until,
+            };
+            group.previous = Some((id, span));
+            group.emitted |= before != self.steps.len();
             end = end.max(until);
         }
         Ok(end)
@@ -684,6 +697,100 @@ mod tests {
             TimingXml::parse(&imported).unwrap().timeline.steps(),
             [main, head, follower]
         );
+    }
+
+    #[test]
+    fn shape_trigger_follower_uses_the_referenced_parallel_group_boundaries() {
+        let long = leaf(3, 100).replace("dur=", r#"repeatCount="3000" dur="#);
+        let short = leaf(6, 20)
+            .replace("presetClass", r#"nodeType="withEffect" presetClass"#)
+            .replace(
+                "<childTnLst>",
+                r#"<stCondLst><cond delay="40"/></stCondLst><childTnLst>"#,
+            );
+        // The group runs from 7 to 307 ms. Its last leaf runs from 47 to 67 ms.
+        // A referenced empty sibling can have a different start and end.
+        let empty = r#"<par><cTn id="8">
+          <stCondLst><cond evt="onBegin" delay="40"><tn val="2"/></cond></stCondLst>
+          <childTnLst/></cTn></par>"#;
+        let later = empty.replace(r#"delay="40""#, r#"delay="80""#);
+        for (event, sibling, reference, expected) in [
+            ("onBegin", "", 2, 57),
+            ("onEnd", "", 2, 357),
+            ("onBegin", empty, 8, 97),
+            ("onEnd", later.as_str(), 8, 137),
+        ] {
+            let follower = leaf(5, 30).replace(
+                "<childTnLst>",
+                &format!(
+                    r#"<stCondLst><cond evt="{event}" delay="50"><tn val="{reference}"/></cond></stCondLst><childTnLst>"#
+                ),
+            );
+            let xml = triggered(&format!(
+                r#"<par><cTn id="2"><stCondLst><cond delay="7"/></stCondLst>
+                  <childTnLst>{long}{short}</childTnLst></cTn></par>{sibling}{follower}"#
+            ));
+            let timeline = TimingXml::parse(&xml).unwrap().timeline;
+            let plan = TimelinePlan::from_xml(&xml).unwrap();
+            let visible = |ms| {
+                plan.frame_after_shape_click(0, ObjectId(4), ms)
+                    .unwrap()
+                    .is_visible(ObjectId(5))
+            };
+            assert!(!visible(expected - 1));
+            assert!(visible(expected));
+            let reopened = TimingXml::parse(&timeline.to_xml()).unwrap().timeline;
+            assert_eq!(reopened, timeline);
+            let mut player = AnimationPlayer::new(vec![(SlideId(256), reopened)]);
+            assert!(player.fire_trigger(ObjectId(4)));
+            assert!(!player.fire_trigger(ObjectId(4)));
+            player.tick(expected - 1);
+            assert!(player.awaiting_entrance(ObjectId(5)));
+            player.tick(1);
+            assert!(!player.awaiting_entrance(ObjectId(5)));
+            let starts: Vec<_> = player
+                .starts()
+                .iter()
+                .map(|event| (event.target.0, event.started_ms))
+                .collect();
+            assert_eq!(starts, [(3, 7), (6, 47), (5, expected)]);
+        }
+    }
+
+    #[test]
+    fn referenced_empty_sibling_does_not_consume_the_first_click() {
+        let first = leaf(5, 30).replace(
+            "<childTnLst>",
+            r#"<stCondLst><cond evt="onBegin" delay="50"><tn val="8"/></cond></stCondLst><childTnLst>"#,
+        );
+        let effects = format!(
+            r#"<par><cTn id="8"><stCondLst><cond delay="47"/></stCondLst>
+              <childTnLst/></cTn></par>{first}"#
+        );
+        let main = main_sequence(&format!(
+            r#"<par><cTn id="9" nodeType="clickPar"><childTnLst>{effects}</childTnLst></cTn></par>"#
+        ));
+        for (xml, trigger) in [
+            (main, Mode::OnClick),
+            (triggered(&effects), Mode::OnShapeClick(ObjectId(4))),
+        ] {
+            let timeline = TimingXml::parse(&xml).unwrap().timeline;
+            assert_eq!(timeline.steps().len(), 1);
+            assert_eq!(timeline.steps()[0].start, trigger);
+            assert_eq!(timeline.steps()[0].delay_ms, 97);
+            let mut player = AnimationPlayer::new(vec![(SlideId(256), timeline)]);
+            player.tick(200);
+            assert!(player.starts().is_empty());
+            if trigger == Mode::OnClick {
+                assert!(player.advance_click());
+            } else {
+                assert!(player.fire_trigger(ObjectId(4)));
+            }
+            player.tick(96);
+            assert!(player.starts().is_empty());
+            player.tick(1);
+            assert_eq!(player.starts()[0].started_ms, 297);
+        }
     }
 
     #[test]

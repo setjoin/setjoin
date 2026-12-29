@@ -941,7 +941,15 @@ impl BoundStyles<'_> {
     }
 }
 
-fn east_asian_script(lang: &str) -> Option<&'static str> {
+// Extraction and unbinding both project the first run. A later run's
+// language must never replace the paragraph default for that run.
+fn first_run_east_asian_script(
+    run: Option<Node<'_, '_>>,
+    defaults: Option<Node<'_, '_>>,
+) -> Option<&'static str> {
+    let lang = run
+        .and_then(|r| r.attribute("lang"))
+        .or_else(|| defaults.and_then(|r| r.attribute("lang")))?;
     let tag = lang.to_ascii_lowercase();
     let mut parts = tag.split('-');
     match parts.next()? {
@@ -976,11 +984,7 @@ fn paragraph_style(
     if level != 0 {
         inherit(&mut style, &bound.inherited(level));
     }
-    let script = [run, default]
-        .into_iter()
-        .flatten()
-        .find_map(|rpr| rpr.attribute("lang"))
-        .and_then(east_asian_script);
+    let script = first_run_east_asian_script(run, default);
     if let (Some(theme), Some(script)) = (map.theme, script) {
         let inherited = bound.inherited(level);
         let role = style
@@ -2091,11 +2095,8 @@ fn materialize_defaults(
             color.to_hex_rgb()
         ),
     ));
-    let script = paragraph
-        .children()
-        .find_map(|run| child(run, A_NS, "rPr").and_then(|r| r.attribute("lang")))
-        .or_else(|| defaults.and_then(|r| r.attribute("lang")))
-        .and_then(east_asian_script);
+    let run = child(paragraph, A_NS, "r").and_then(|r| child(r, A_NS, "rPr"));
+    let script = first_run_east_asian_script(run, defaults);
     for (position, tag, font_script) in [
         (3, "latin", FontScript::Latin),
         (4, "ea", FontScript::EastAsian),
@@ -2952,6 +2953,59 @@ mod tests {
                 .expect("font");
             assert_eq!(body.fonts.east_asian, family);
             assert_eq!(body.fonts.latin, "Aptos");
+        }
+    }
+
+    #[test]
+    fn unbinding_keeps_first_run_theme_font_in_mixed_language_captions() {
+        let mut deck = deck_with_blank_layout();
+        deck.replace(
+            THEME_PART,
+            r#"<a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/></a:minorFont>"#,
+            r#"<a:ea typeface=""/><a:cs typeface=""/>
+            <a:font script="Hant" typeface="明體"/><a:font script="Hans" typeface="黑体"/>
+            </a:minorFont>"#,
+        );
+        let master = slide_shape(2, r#"<p:ph type="body" idx="1"/>"#).replace(
+            "<p:spPr/>",
+            r#"<p:spPr><a:xfrm><a:off x="11" y="22"/>
+            <a:ext cx="3330000" cy="444000"/></a:xfrm></p:spPr>"#,
+        );
+        add_shape(&mut deck, MASTER_PART, &master);
+        add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, BODY));
+        let tail = r#"<a:r><a:rPr lang="zh-CN"><a:ea typeface="K"/></a:rPr><a:t>简体</a:t></a:r>"#;
+        let traditional = r#"<a:pPr><a:defRPr lang="zh-TW"/></a:pPr>"#;
+        for (defaults, first, expected) in [
+            (traditional, "", "明體"),
+            ("", r#"<a:rPr b="1"/>"#, "Aptos"),
+            (traditional, r#"<a:rPr lang="zh-CN"/>"#, "黑体"),
+        ] {
+            let caption = format!("<a:p>{defaults}<a:r>{first}<a:t>報告</a:t></a:r>{tail}</a:p>");
+            deck.set(SLIDE, one_shape(r#"<p:ph idx="7"/>"#, &caption));
+            let mut doc = editable(deck.bytes());
+            let before = doc.resolve_slide_element(FIRST, ObjectId(2)).expect("body");
+            assert_eq!(before.placeholder, Some(PlaceholderId(7)));
+            assert_eq!(before.geometry_source, ResolutionSource::MasterPlaceholder);
+            assert_eq!(before.geometry, Geometry::new(11, 22, 3_330_000, 444_000));
+            assert_eq!(before.fonts.east_asian, expected);
+
+            doc.reapply_layout(FIRST, BLANK).expect("unbind");
+            doc.reapply_layout(FIRST, BLANK).expect("repeat");
+            assert_eq!(doc.revision(), 1);
+            let bytes = doc.to_bytes().expect("save");
+            let entries = crate::tests::unzip(&bytes);
+            assert!(part_text(&entries, SLIDE).expect("slide").contains(tail));
+            let reopened = editable(bytes);
+            let after = reopened
+                .resolve_slide_element(FIRST, ObjectId(2))
+                .expect("caption");
+            assert_eq!(after.placeholder, None);
+            assert_eq!(after.geometry, before.geometry);
+            assert_eq!(after.fonts, before.fonts);
+            assert_eq!(
+                reopened.snapshot().slides[0].shapes[0].paragraphs[0].run_texts,
+                ["報告", "简体"]
+            );
         }
     }
 

@@ -12,7 +12,7 @@ use crate::master_theme::{
     SlideMaster, Theme,
 };
 use crate::model::ro;
-use crate::ooxml::{child, children_named, is_el, parse_xml, A_NS, MC_NS, PM_NS};
+use crate::ooxml::{child, is_el, parse_xml, A_NS, MC_NS, PM_NS};
 use crate::{ReadOnlyCode, ReadOnlyReason, SlideId, SpeakerNotes};
 
 /// Slide, layout and master, counting the starting slide. The master owns
@@ -172,23 +172,41 @@ fn note_branch<'a, 'input>(wrapper: Node<'a, 'input>) -> Option<Node<'a, 'input>
     child(wrapper, MC_NS, "Fallback")
 }
 
+// A compatibility branch can wrap a whole shape or paragraph as well as a run.
+// Resume at the wrapper's next sibling, keeping unrelated subtrees opaque.
+fn note_children<'a, 'i>(parent: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    let mut children = parent.children();
+    let mut pending = Vec::new();
+    std::iter::from_fn(move || loop {
+        let Some(node) = children.next() else {
+            children = pending.pop()?;
+            continue;
+        };
+        if !is_el(node, MC_NS, "AlternateContent") {
+            return Some(node);
+        }
+        if let Some(branch) = note_branch(node) {
+            pending.push(std::mem::replace(&mut children, branch.children()));
+        }
+    })
+}
+
+fn note_child<'a, 'i>(parent: Node<'a, 'i>, ns: &str, name: &str) -> Option<Node<'a, 'i>> {
+    note_children(parent).find(|node| is_el(*node, ns, name))
+}
+
 fn append_note_runs(
     parent: Node<'_, '_>,
     append: &mut impl FnMut(&str) -> Result<(), ReadOnlyReason>,
 ) -> Result<(), ReadOnlyReason> {
-    for run in parent.children() {
+    for run in note_children(parent) {
         if is_el(run, A_NS, "br") {
             append("\n")?;
         } else if is_el(run, A_NS, "tab") {
             append("\t")?;
         } else if is_el(run, A_NS, "r") || is_el(run, A_NS, "fld") {
-            if let Some(value) = child(run, A_NS, "t").and_then(|node| node.text()) {
+            if let Some(value) = note_child(run, A_NS, "t").and_then(|node| node.text()) {
                 append(value)?;
-            }
-        } else if is_el(run, MC_NS, "AlternateContent") {
-            // parse_xml bounds nesting. Only the selected branch is inline.
-            if let Some(branch) = note_branch(run) {
-                append_note_runs(branch, append)?;
             }
         }
     }
@@ -198,6 +216,7 @@ fn append_note_runs(
 /// Extract plain text from one `p:notes` XML part. Only body placeholders
 /// contribute text. Skip slide images, headers, dates, page numbers, unrelated
 /// shapes and extension data. A page without a body has empty notes.
+/// At each compatibility wrapper, read the first supported choice or its fallback.
 pub fn extract_speaker_notes(xml: &str) -> Result<SpeakerNotes, ReadOnlyReason> {
     if xml.len() > MAX_NOTES_XML_BYTES {
         return Err(ro(
@@ -207,9 +226,9 @@ pub fn extract_speaker_notes(xml: &str) -> Result<SpeakerNotes, ReadOnlyReason> 
     }
     let doc = parse_xml("speaker notes", xml)?;
     let root = doc.root_element();
-    let tree = child(root, PM_NS, "cSld")
+    let tree = note_child(root, PM_NS, "cSld")
         .filter(|_| is_el(root, PM_NS, "notes"))
-        .and_then(|slide| child(slide, PM_NS, "spTree"))
+        .and_then(|slide| note_child(slide, PM_NS, "spTree"))
         .ok_or_else(|| ro(ReadOnlyCode::UnsupportedPart, "expected a notes shape tree"))?;
 
     let mut text = String::new();
@@ -225,18 +244,18 @@ pub fn extract_speaker_notes(xml: &str) -> Result<SpeakerNotes, ReadOnlyReason> 
         Ok(())
     };
     let mut first = true;
-    for shape in children_named(tree, PM_NS, "sp") {
-        let role = child(shape, PM_NS, "nvSpPr")
-            .and_then(|node| child(node, PM_NS, "nvPr"))
-            .and_then(|node| child(node, PM_NS, "ph"))
+    for shape in note_children(tree).filter(|node| is_el(*node, PM_NS, "sp")) {
+        let role = note_child(shape, PM_NS, "nvSpPr")
+            .and_then(|node| note_child(node, PM_NS, "nvPr"))
+            .and_then(|node| note_child(node, PM_NS, "ph"))
             .and_then(|node| node.attribute("type"));
         if role != Some("body") {
             continue;
         }
-        let Some(body) = child(shape, PM_NS, "txBody") else {
+        let Some(body) = note_child(shape, PM_NS, "txBody") else {
             continue;
         };
-        for paragraph in children_named(body, A_NS, "p") {
+        for paragraph in note_children(body).filter(|node| is_el(*node, A_NS, "p")) {
             if !first {
                 append("\n")?;
             }
@@ -523,6 +542,104 @@ mod tests {
         assert_eq!(
             deck.presenter_notes(SlideId(256)).unwrap().as_str(),
             "Private cue"
+        );
+    }
+
+    #[test]
+    fn playback_reopens_wrapped_notes_on_their_hidden_slide() {
+        use crate::deck_playback_facade::DeckPlayback;
+        use crate::ooxml::R_NS;
+        use crate::slide_diff::{Change, Target};
+        use crate::tests::fixture::Fixture;
+
+        let mut fixture = Fixture::standard();
+        let hidden = SlideId(257);
+        let page = "ppt/notesSlides/notesSlide7.xml";
+        fixture.replace(
+            "ppt/slides/_rels/slide2.xml.rels",
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="n7" Type="{R_NS}/notesSlide"
+                Target="../notesSlides/notesSlide7.xml"/></Relationships>"#
+            ),
+        );
+        fixture.set(
+            page,
+            format!(
+                r#"<p:notes xmlns:p="{PM_NS}" xmlns:a="{A_NS}" xmlns:mc="{MC_NS}"
+                    xmlns:extra="urn:extra"><p:cSld><p:spTree>
+                <mc:AlternateContent>
+                    <mc:Choice Requires="extra"><extra:shape/></mc:Choice>
+                    <mc:Fallback>
+                        <p:sp><p:nvSpPr><p:nvPr>
+                            <mc:AlternateContent>
+                                <mc:Choice Requires="p"><p:ph type="body"/></mc:Choice>
+                                <mc:Fallback><p:ph type="ftr"/></mc:Fallback>
+                            </mc:AlternateContent>
+                        </p:nvPr></p:nvSpPr>
+                            <p:txBody>
+                                <a:p><a:r><a:t>Pause</a:t></a:r></a:p>
+                                <mc:AlternateContent>
+                                    <mc:Choice Requires="a">
+                                        <a:p/><a:p><a:r><a:t>问题 &amp; 答案</a:t></a:r></a:p>
+                                    </mc:Choice>
+                                    <mc:Fallback>
+                                        <a:p><a:r><a:t>unused</a:t></a:r></a:p>
+                                    </mc:Fallback>
+                                </mc:AlternateContent>
+                                <a:p><a:r><a:t>End</a:t></a:r></a:p>
+                            </p:txBody>
+                        </p:sp>
+                    </mc:Fallback>
+                </mc:AlternateContent>
+                </p:spTree></p:cSld></p:notes>"#
+            ),
+        );
+        let original = fixture.bytes();
+        let read_only = crate::open(original.clone()).into_read_only().unwrap();
+        assert_eq!(read_only.original_bytes(), original.as_slice());
+        let deck = DeckPlayback::from_pptx(read_only.original_bytes()).unwrap();
+        assert!(!deck.visible_slides().contains(&hidden));
+        assert!(deck.presenter_notes(SlideId(256)).unwrap().is_empty());
+        assert_eq!(
+            deck.presenter_notes(hidden).unwrap().as_str(),
+            "Pause\n\n问题 & 答案\nEnd"
+        );
+
+        // Supply a later package revision. Native notes edits stay outside the editor.
+        fixture.replace(page, "问题", "提问");
+        let updated = DeckPlayback::from_pptx(&fixture.bytes()).unwrap();
+        assert_eq!(
+            updated.presenter_notes(hidden).unwrap().as_str(),
+            "Pause\n\n提问 & 答案\nEnd"
+        );
+        let diff = updated.review(Some(&original), &[]).unwrap().diff.unwrap();
+        assert_eq!(
+            diff.changes,
+            BTreeMap::from([(Target::SpeakerNotes(hidden), Change::Modified)])
+        );
+    }
+
+    #[test]
+    fn only_selected_paragraphs_count_toward_the_notes_limit() {
+        let page = |fallback: &str| {
+            notes_xml(&format!(
+                r#"<mc:AlternateContent xmlns:mc="{MC_NS}" xmlns:extra="urn:extra">
+                    <mc:Choice Requires="extra"><a:p><a:r><a:t>ignored</a:t></a:r></a:p></mc:Choice>
+                    {fallback}
+                </mc:AlternateContent>"#
+            ))
+        };
+        assert!(extract_speaker_notes(&page("")).unwrap().is_empty());
+        let cue = "🎤".repeat(MAX_NOTES_BYTES / 4);
+        let xml = page(&format!(
+            "<mc:Fallback><a:p><a:r><a:t>{cue}</a:t></a:r></a:p></mc:Fallback>"
+        ));
+        assert_eq!(extract_speaker_notes(&xml).unwrap().as_str(), cue);
+        let over = xml.replace("</mc:Fallback>", "<a:p/></mc:Fallback>");
+        assert_eq!(
+            extract_speaker_notes(&over).unwrap_err().code,
+            ReadOnlyCode::LimitExceeded
         );
     }
 
