@@ -1,5 +1,7 @@
 // G05 static design. Replay one synthetic team's complete timeline from creation.
 // IDs stand for internal users. No session, entitlement or live content is consulted.
+import { SvelteMap } from 'svelte/reactivity';
+
 export type MembershipChange = { readonly actorId: number } & (
 	| { readonly kind: 'create-standard'; readonly channelId: number; readonly discoverable?: boolean }
 	| { readonly kind: 'create-private'; readonly channelId: number }
@@ -52,7 +54,7 @@ function validId(id: number): boolean {
 }
 
 function newRoster(ownerId: number): Roster {
-	return new Map<number, Seat>([[ownerId, { role: 'owner', history: 'authorized-retained' }]]);
+	return new SvelteMap<number, Seat>([[ownerId, { role: 'owner', history: 'authorized-retained' }]]);
 }
 
 function active(roster: Roster, userId: number) {
@@ -137,9 +139,9 @@ export function modelTeamMembership(scenario: TeamScenario, viewerId: number): M
 	if (!validId(scenario.creatorId) || !validId(viewerId)) return blocked;
 
 	const team = newRoster(scenario.creatorId);
-	const channels = new Map<number, Channel>();
+	const channels = new SvelteMap<number, Channel>();
 	for (const change of scenario.changes) {
-		if (!applyChange(team, channels, change)) return blocked;
+		if (!change || !applyChange(team, channels, change)) return blocked;
 	}
 
 	const member = active(team, viewerId);

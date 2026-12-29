@@ -1,5 +1,7 @@
 // G10 static model. Only synthetic schedules and their successor snapshots are inputs.
 // The caller supplies the internal directory and actor identity separately from link data.
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 type InviteRole = 'presenter' | 'attendee' | 'observer';
 export type ChannelMeetingRole = 'organizer' | InviteRole;
 
@@ -45,11 +47,11 @@ function validId(id: number): boolean {
 export function scheduleChannelMeeting(input: Schedule): ChannelMeeting | null {
 	const { meetingId, channelId, organizerId, startsAtMs, internalUserIds, channelMemberIds } = input;
 	if (!validId(meetingId) || !validId(channelId) || !validId(organizerId)
-		|| !Number.isSafeInteger(startsAtMs) || !Number.isFinite(new Date(startsAtMs).getTime())
+		|| !Number.isSafeInteger(startsAtMs) || !Number.isFinite(new SvelteDate(startsAtMs).getTime())
 		|| !Array.isArray(internalUserIds) || !Array.isArray(channelMemberIds)) return null;
 
-	const users = new Set<number>(internalUserIds);
-	const members = new Set<number>(channelMemberIds);
+	const users = new SvelteSet<number>(internalUserIds);
+	const members = new SvelteSet<number>(channelMemberIds);
 	if (users.size !== internalUserIds.length || members.size !== channelMemberIds.length
 		|| !members.has(organizerId)) return null;
 	for (const id of users) if (!validId(id)) return null;

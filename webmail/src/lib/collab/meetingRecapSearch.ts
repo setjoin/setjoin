@@ -1,4 +1,6 @@
 // G24 Stage 0. All inputs are synthetic snapshots. No persistent index or model calls.
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 type Processor = Readonly<{
 	location: 'on-premises' | 'external';
 	processorId: string;
@@ -67,7 +69,7 @@ function currentApproval(context: MeetingRecapContext): OrganizationApproval | n
 	if (
 		context.syntheticEnabled !== true || context.consent.ai !== true ||
 		!validId(organizationId) || !validId(meetingId) || !validId(memberId) ||
-		!context.approvedMemberIds.includes(memberId) ||
+		!Array.isArray(context.approvedMemberIds) || !context.approvedMemberIds.includes(memberId) ||
 		!Number.isSafeInteger(context.nowMs) || context.nowMs < 0
 	) return null;
 
@@ -88,9 +90,13 @@ function sourceKey(source: MeetingRecapCitation): string {
 // Both stages check the same current facts before touching excerpts. Conflicting
 // versions or ACLs for one source make its citation ambiguous, so omit it entirely.
 function eligibleSources(context: MeetingRecapContext, sources: readonly MeetingRecapSource[]) {
-	const seen = new Set<string>();
-	const eligible = new Map<string, MeetingRecapSource>();
+	const seen = new SvelteSet<string>();
+	const eligible = new SvelteMap<string, MeetingRecapSource>();
 	for (const source of sources) {
+		if (!source) {
+			eligible.clear();
+			return eligible;
+		}
 		if (source.organizationId !== context.organizationId || source.meetingId !== context.meetingId ||
 			(source.kind !== 'recording' && source.kind !== 'transcript') ||
 			!validId(source.sourceId)) continue;
@@ -101,7 +107,8 @@ function eligibleSources(context: MeetingRecapContext, sources: readonly Meeting
 			continue;
 		}
 		seen.add(key);
-		if (context.consent[source.kind] === true && source.readableBy.includes(context.memberId) &&
+		if (context.consent[source.kind] === true &&
+			Array.isArray(source.readableBy) && source.readableBy.includes(context.memberId) &&
 			validId(source.versionId) && Number.isSafeInteger(source.retainUntilMs) &&
 			context.nowMs < source.retainUntilMs) {
 			eligible.set(key, source);
@@ -143,6 +150,7 @@ export function readMeetingRecap(
 	const current = eligibleSources(context, sources);
 	const recap: RecapItem[] = [];
 	for (const candidate of index.sources) {
+		if (!candidate) return null;
 		const key = sourceKey(candidate);
 		const source = current.get(key);
 		if (!source || source.versionId !== candidate.versionId) continue;

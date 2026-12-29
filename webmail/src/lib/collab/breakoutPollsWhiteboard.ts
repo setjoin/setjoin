@@ -1,5 +1,6 @@
 // G15 Stage 0. Synthetic observations only. A server would have to recheck
 // each operation and enforce eviction, publication and export atomically.
+import { SvelteSet } from 'svelte/reactivity';
 import type { MeetingRole } from '../meet/api';
 
 export interface RoomScope {
@@ -103,6 +104,7 @@ const minimumCellSize = 3;
 function publishedResults(poll: RoomPoll) {
 	if (poll.phase !== 'published') return null;
 	if (poll.identity === 'anonymous') {
+		if (!Array.isArray(poll.counts)) return null;
 		const counts = [...poll.counts];
 		let total = 0;
 		let populated = 0;
@@ -114,10 +116,11 @@ function publishedResults(poll: RoomPoll) {
 		if (populated < 2 || !Number.isSafeInteger(total)) return null;
 		return Object.freeze({ identity: 'anonymous' as const, counts: Object.freeze(counts) });
 	}
-	if (poll.identity !== 'named' || poll.votersByOption.length < 2) return null;
-	const seen = new Set<number>();
+	if (poll.identity !== 'named' || !Array.isArray(poll.votersByOption) || poll.votersByOption.length < 2) return null;
+	const seen = new SvelteSet<number>();
 	const options: (readonly number[])[] = [];
 	for (const ids of poll.votersByOption) {
+		if (!Array.isArray(ids)) return null;
 		for (const id of ids) {
 			if (!positive(id) || seen.has(id)) return null;
 			seen.add(id);

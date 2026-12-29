@@ -1,5 +1,7 @@
 // G07 Stage 0. Synthetic snapshots stand in for fresh, authoritative observations.
 // Each transition returns a new model. Only project() exposes message content.
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 type Conversation = Readonly<{
 	organizationId: number;
 	channelId: number;
@@ -79,7 +81,7 @@ export function reviewChatAudience(current: ChatSnapshot): Audience | null {
 		|| !Array.isArray(participants) || (kind !== 'dm' && kind !== 'group_dm')
 		|| (kind === 'dm' ? participants.length !== 2 : participants.length < 3)) return null;
 
-	const seen = new Set<number>();
+	const seen = new SvelteSet<number>();
 	const members: Member[] = [];
 	for (const row of participants) {
 		if (!row || row.organizationId !== organizationId || row.external !== false || row.removed !== false
@@ -143,7 +145,18 @@ function model(scope: Conversation, messages: readonly Message[], history: reado
 		if (!sameConversation(scope, current)) return null;
 		const last = history.at(-1)?.command.audience;
 		if (last && current.membershipVersion < last.membershipVersion) return null;
-		return reviewChatAudience(current);
+		const audience = reviewChatAudience(current);
+		if (!last || !audience) return audience;
+		// A newer snapshot cannot backdate a join or restore a superseded one.
+		if (audience.membershipVersion === last.membershipVersion && audience.members.length !== last.members.length) {
+			return null;
+		}
+		const priorJoins = new SvelteMap(last.members.map(m => [m.userId, m.joinedVersion] as const));
+		for (const member of audience.members) {
+			if (member.joinedVersion <= last.membershipVersion
+				&& priorJoins.get(member.userId) !== member.joinedVersion) return null;
+		}
+		return audience;
 	}
 
 	function visibleMessage(audience: Audience, messageId: number) {

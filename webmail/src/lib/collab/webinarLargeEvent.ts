@@ -1,4 +1,6 @@
 // G19 Stage 0. Synthetic observations only. No link here is a credential.
+import { SvelteSet } from 'svelte/reactivity';
+
 export interface WebinarLink {
 	readonly eventId: number;
 	readonly participantId: number;
@@ -78,12 +80,12 @@ export function previewWebinar(event: WebinarSnapshot, viewer: WebinarViewer) {
 	if (!positive(event.eventId) || !positive(event.organizerId)) return blocked('invalid-snapshot');
 
 	const organizer = viewer.participantId === event.organizerId && viewer.link === null;
-	const seen = new Set([event.organizerId]);
+	const seen = new SvelteSet([event.organizerId]);
 	const roster: RosterEntry[] = [];
 	let occupied = 1;
 	let own: RosterEntry | undefined;
 	for (const row of event.registrations) {
-		if (!positive(row.participantId) || !positive(row.generation) || seen.has(row.participantId)
+		if (!row || !positive(row.participantId) || !positive(row.generation) || seen.has(row.participantId)
 			|| (row.role !== 'speaker' && row.role !== 'attendee')
 			|| (row.status !== 'registered' && row.status !== 'cancelled')) {
 			return blocked('invalid-snapshot');
@@ -110,11 +112,11 @@ export function previewWebinar(event: WebinarSnapshot, viewer: WebinarViewer) {
 		role = own.role;
 	}
 
-	const questionIds = new Set<number>();
+	const questionIds = new SvelteSet<number>();
 	const approved: number[] = [];
 	const pending: number[] = [];
 	for (const question of event.questions) {
-		if (!positive(question.id) || questionIds.has(question.id)) return blocked('invalid-snapshot');
+		if (!question || !positive(question.id) || questionIds.has(question.id)) return blocked('invalid-snapshot');
 		questionIds.add(question.id);
 		if (question.status === 'approved') approved.push(question.id);
 		if (organizer && question.status === 'pending') pending.push(question.id);

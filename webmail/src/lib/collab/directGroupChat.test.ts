@@ -148,6 +148,33 @@ describe('G07 synthetic transitions', () => {
 		}, 'online')).toEqual({ status: 'unavailable' });
 	});
 
+	it('cannot restore a previous join by pairing it with a current roster version', () => {
+		const first = applied(createDirectGroupChat(dm), dm, send(dm));
+		const rejoined = { ...dm, membershipVersion: 3, participants: [{ ...me, joinedVersion: 3 }, alex] };
+		const { chat } = applied(first.chat, rejoined, { ...send(rejoined), requestId: 'after' });
+		for (const membershipVersion of [3, 4]) {
+			const stale = { ...dm, membershipVersion };
+			expect(chat.project(stale, 1)).toStrictEqual(hidden);
+			expect(chat.submit(stale, { ...send(stale), requestId: 'late' }, 'online'))
+				.toStrictEqual({ status: 'halted' });
+		}
+		expect(chat.project(rejoined, 1)).toStrictEqual(hidden);
+		expect(chat.project(rejoined, 2).link?.messageId).toBe(2);
+		expect(chat.project({ ...rejoined, actorId: alex.userId }, 1).link?.messageId).toBe(1);
+	});
+
+	it('rejects an unversioned departure or a backdated return after an applied roster change', () => {
+		const first = applied(createDirectGroupChat(group), group, send(group));
+		const fourth = { ...me, userId: 44, joinedVersion: 2 };
+		const expanded = { ...group, membershipVersion: 2, participants: [...group.participants, fourth] };
+		const next = applied(first.chat, expanded, { ...send(expanded), requestId: 'expanded' });
+		expect(next.chat.project({ ...group, membershipVersion: 2 }, 1)).toStrictEqual(hidden);
+		const reduced = { ...group, membershipVersion: 3 };
+		const { chat } = applied(next.chat, reduced, { ...send(reduced), requestId: 'reduced' });
+		const stale = { ...expanded, actorId: fourth.userId, membershipVersion: 4 };
+		expect(chat.project(stale, 2)).toStrictEqual(hidden);
+	});
+
 	it('enforces author and revision checks and never revives deleted content on retry', () => {
 		const initial = createDirectGroupChat(dm);
 		const { chat } = applied(initial, dm, send(dm));

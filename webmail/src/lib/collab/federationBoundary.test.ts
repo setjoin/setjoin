@@ -77,7 +77,9 @@ describe('G18 synthetic federation boundary', () => {
 	});
 
 	it('rejects malformed domains even when both allowlists agree', () => {
-		for (const domain of ['*.south.example', 'south..example', '127.0.0.1', 'south.example\n']) {
+		for (const domain of [
+			'*.south.example', 'south..example', '192.0.2.1', '0xC0.0.2.1', '192.0X201', 'south.example\n',
+		]) {
 			const request = { ...message, recipient: { ...recipient, domain } };
 			const policy = { ...source, partners: [{ ...south, domain }] };
 			expect(evaluateFederationBoundary(request, policy, { ...target, domain }).reason)
