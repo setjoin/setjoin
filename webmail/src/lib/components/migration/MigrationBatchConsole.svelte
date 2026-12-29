@@ -69,8 +69,8 @@
 	let acknowledged = $state(false);
 	let invalid = $state(false);
 	let acknowledgement = $state<HTMLInputElement>();
-	let activeRequest = $state.raw<BatchCommand | null>(null);
-	const busy = $derived(activeRequest !== null);
+	const pending = new SvelteSet<Review>();
+	const busy = $derived(review !== null && pending.has(review));
 	let failed = $state(false);
 	let notice = $state.raw<{ message: string; target?: Review } | null>(null);
 
@@ -96,6 +96,13 @@
 		return canManage && severity(batch) !== 'Blockers' && !!batch.revision.trim() && !!batch.batchId.trim();
 	}
 
+	function canBegin(batch: MigrationBatch) {
+		return allowed(batch) && !busy && ![...pending].some(request =>
+			request.batchId === batch.batchId && request.revision === batch.revision &&
+			request.action === statuses[batch.status].action
+		);
+	}
+
 	function moveTab(event: KeyboardEvent, index: number) {
 		let next: number;
 		switch (event.key) {
@@ -118,7 +125,7 @@
 
 	function begin(batch: MigrationBatch) {
 		const action = statuses[batch.status].action;
-		if (!action || !allowed(batch) || busy || review) return;
+		if (!action || !canBegin(batch) || review) return;
 		notice = null;
 		invalid = false;
 		failed = false;
@@ -140,7 +147,6 @@
 		const target = notice?.target;
 		if (!canManage || (target && !batches.some(batch => matches(batch, target)))) notice = null;
 		if (review && !valid) {
-			activeRequest = null;
 			review = null;
 			if (canManage) notice = { message: 'Batch changed. Review the latest details before trying again.' };
 		}
@@ -155,17 +161,17 @@
 		}
 		const request = review;
 		const { batchId, revision, action } = request;
-		activeRequest = request;
+		pending.add(request);
 		failed = false;
 		try {
 			await onAction({ batchId, revision, action });
-			if (activeRequest !== request || !valid) return;
+			if (review !== request || !valid) return;
 			notice = { message: `${actions[action].label} requested for ${request.name}.`, target: request };
 			review = null;
 		} catch {
-			if (activeRequest === request) failed = true;
+			if (review === request) failed = true;
 		} finally {
-			if (activeRequest === request) activeRequest = null;
+			pending.delete(request);
 		}
 	}
 </script>
@@ -242,7 +248,7 @@
 						{:else if meta.action}
 							<Button
 								size="sm" variant="secondary" aria-label="{actions[meta.action].label} {batch.name}"
-								aria-haspopup="dialog" disabled={!allowed(batch) || busy} onclick={() => begin(batch)}
+								aria-haspopup="dialog" disabled={!canBegin(batch)} onclick={() => begin(batch)}
 							>{actions[meta.action].label}</Button>
 						{:else}
 							—
