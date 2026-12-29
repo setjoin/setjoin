@@ -41,8 +41,10 @@
 		if (!day) return null;
 		const items = new SvelteMap<string, { title: string; reasons: string[] }>();
 		for (const task of tasks) {
+			if (!task) return null;
 			if (task.accountId !== accountId) continue;
-			if (!task.id.trim() || items.has(task.id)) return null;
+			if (typeof task.id !== 'string' || !task.id.trim() || items.has(task.id)
+				|| typeof task.title !== 'string') return null;
 			const due = myDayDue(task.dueAt, planner.timeZone)?.day;
 			const reasons: string[] = [];
 			if (due && due < day) reasons.push('Overdue');
@@ -59,8 +61,10 @@
 		// Start fresh removes the displayed members. Never roll over a partially joined plan.
 		const unmatched = new SvelteSet<string>();
 		if (readOnly && details.size !== current.sourceTasks.length) return null;
-		for (const { id, status } of current.sourceTasks) {
-			if (!id.trim() || unmatched.has(id)) return null;
+		for (const source of current.sourceTasks) {
+			if (!source) return null;
+			const { id, status } = source;
+			if (typeof id !== 'string' || !id.trim() || unmatched.has(id)) return null;
 			if (readOnly && !details.has(id)) return null;
 			if (!['needs-action', 'in-progress', 'completed', 'cancelled'].includes(status)) return null;
 			unmatched.add(id);

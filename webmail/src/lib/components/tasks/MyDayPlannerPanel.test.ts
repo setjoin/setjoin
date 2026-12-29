@@ -289,6 +289,34 @@ describe('My Day planner', () => {
 		}
 	});
 
+	it('withholds actions on incomplete task rows and recovers with a complete snapshot', async () => {
+		const planner = plan(atMs, 'a');
+		const onChange = vi.fn();
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks, atMs, onChange });
+		const details = tasks.slice();
+		const sources = planner.sourceTasks.slice();
+		details.length += 1;
+		sources.length += 1;
+		const missingId = { ...tasks[0] };
+		const missingTitle = { ...tasks[0] };
+		Reflect.deleteProperty(missingId, 'id');
+		Reflect.deleteProperty(missingTitle, 'title');
+		for (const props of [
+			{ planner, tasks: details },
+			{ planner: { ...planner, sourceTasks: sources }, tasks },
+			{ planner, tasks: [missingId, ...tasks.slice(1)] },
+			{ planner, tasks: [missingTitle, ...tasks.slice(1)] },
+		]) {
+			await rerender(props);
+			expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+			expect(screen.queryByRole('checkbox')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		await rerender({ planner, tasks });
+		expect(checkbox('Complete — Review brief')).toBeEnabled();
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
 	it('blocks writes in read-only mode and clears content and announcements on revocation', async () => {
 		const onChange = vi.fn();
 		const { rerender, container } = render(MyDayPlannerPanel, { planner: plan(atMs, 'b'), tasks, atMs, onChange });
