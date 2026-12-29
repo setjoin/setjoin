@@ -196,6 +196,32 @@ describe('Monthly report PDF draft', () => {
 		expect(onGenerate).not.toHaveBeenCalled();
 	});
 
+	it('keeps verification and a missing-draft retry bound to the original folder', async () => {
+		const { rerender, onGenerate, onVerify } = mount();
+		const original = { id: request.folderId, name: 'Finance drafts' };
+		const other = { id: 'other-drafts', name: 'Other drafts' };
+		onGenerate.mockRejectedValueOnce(new Error('interrupted'));
+		onVerify.mockResolvedValueOnce(missing);
+		await fireEvent.click(generate());
+		await rerender({ draftFolder: other });
+		expect(verify()).toBeDisabled();
+		await fireEvent.click(verify());
+		expect(onVerify).not.toHaveBeenCalled();
+
+		await rerender({ draftFolder: original });
+		await fireEvent.click(verify());
+		expect(onVerify).toHaveBeenCalledExactlyOnceWith(request);
+		expect(generate()).toBeEnabled();
+		await rerender({ draftFolder: other });
+		expect(announcement()).toHaveTextContent('Restore the original draft folder');
+		expect(generate()).toBeDisabled();
+		await fireEvent.click(generate());
+		expect(onGenerate).toHaveBeenCalledExactlyOnceWith(request);
+
+		await rerender({ draftFolder: other, runId: 'other-run' });
+		expect(generate()).toBeEnabled();
+	});
+
 	it('requires a fresh verification when the folder disappears before a missing reply', async () => {
 		const { rerender, onGenerate, onVerify } = mount({ interrupted: true });
 		const pending = Promise.withResolvers<Verification>();

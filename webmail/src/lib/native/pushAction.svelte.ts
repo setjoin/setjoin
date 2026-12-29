@@ -11,6 +11,8 @@ interface PendingPushAction {
 	messageId: string;
 }
 
+type PushActionHandler = (actionId: string, messageId: string) => void;
+let activeHandler: PushActionHandler | undefined;
 let pending = $state.raw<PendingPushAction | null>(null);
 
 /**
@@ -41,15 +43,17 @@ async function openMessage(actionId: string, messageId: string): Promise<void> {
 
 /** Registers the bridge callback. Returns an unsubscribe for onMount cleanup. */
 export function installPushActionHandler(): () => void {
-	const w = window as unknown as { __setjoinPushAction?: (actionId: string, messageId: string) => void };
+	const w = window as unknown as { __setjoinPushAction?: PushActionHandler };
 	pending = null;
 	const handler = (actionId: string, messageId: string) => {
-		if (w.__setjoinPushAction === handler) void openMessage(actionId, messageId);
+		if (activeHandler === handler && w.__setjoinPushAction === handler) void openMessage(actionId, messageId);
 	};
+	activeHandler = handler;
 	w.__setjoinPushAction = handler;
 	return () => {
-		if (w.__setjoinPushAction !== handler) return;
+		if (activeHandler !== handler) return;
+		activeHandler = undefined;
 		pending = null;
-		delete w.__setjoinPushAction;
+		if (w.__setjoinPushAction === handler) delete w.__setjoinPushAction;
 	};
 }

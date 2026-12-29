@@ -73,12 +73,18 @@ impl GuardCore {
         if self.state.lock().map(|s| s.wipe_requested).unwrap_or(true) {
             return Err(GuardError::Wiped);
         }
-        match Self::meta_text(&tx, "kek_check")? {
-            Some(ct) if matches!(db::store::dec_text(&self.key, &ct).as_deref(), Ok("ok")) => {}
-            None if Self::meta_text(&tx, "kek_tier")?.is_none() => {}
-            _ => return Err(GuardError::Crypto("keystore key mismatch".into())),
-        }
+        self.check_vault_key(&tx)?;
         Ok(tx)
+    }
+
+    fn check_vault_key(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), GuardError> {
+        match Self::meta_text(tx, "kek_check")? {
+            Some(ct) if matches!(db::store::dec_text(&self.key, &ct).as_deref(), Ok("ok")) => {
+                Ok(())
+            }
+            None if Self::meta_text(tx, "kek_tier")?.is_none() => Ok(()),
+            _ => Err(GuardError::Crypto("keystore key mismatch".into())),
+        }
     }
 
     fn meta_text(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -312,6 +318,10 @@ impl GuardCore {
         Ok(derive_subkey(&self.key, app_key.as_bytes()))
     }
 
+    fn valid_alias(alias: &str) -> bool {
+        alias.len() == 32 && alias.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
     /// Stable per-vault id (random, persisted in meta on first read) — the
     /// SecureStore alias. NOT hash(db_path): container paths move on restore.
     pub fn vault_alias(&self) -> Result<String, GuardError> {
@@ -321,7 +331,13 @@ impl GuardCore {
             .map_err(|_| GuardError::Database("lock".into()))?;
         let tx = self.active_transaction(&conn)?;
         if let Some(v) = Self::meta_text(&tx, "vault_id")? {
+            if !Self::valid_alias(&v) {
+                return Err(GuardError::Crypto("bad vault alias".into()));
+            }
             return Ok(v);
+        }
+        if Self::meta_text(&tx, "kek_check")?.is_some() {
+            return Err(GuardError::Crypto("missing vault alias".into()));
         }
         let id = hex::encode(rand::random::<[u8; 16]>());
         tx.execute(
@@ -391,7 +407,7 @@ impl GuardCore {
             if device_hex.is_some() || bio_hex.is_some() || domain_hex.is_some() {
                 let tier = KeyTier::from_tag(&tag)
                     .ok_or_else(|| GuardError::Crypto("bad kek_tier".into()))?;
-                if alias.len() != 32 || !alias.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if !Self::valid_alias(&alias) {
                     return Err(GuardError::Crypto("bad vault alias".into()));
                 }
                 let decode = |h: &str| {
@@ -402,10 +418,10 @@ impl GuardCore {
                 };
                 let mut fell_back = false;
                 let key = match tier {
-                    KeyTier::Biometric => match bio_hex {
+                    KeyTier::Biometric => match bio_hex.as_deref() {
                         // biometric wrap present: try it, fall back to the always-present device wrap
                         Some(bio) => {
-                            match store.unwrap(&alias, &decode(&bio)?, KeyTier::Biometric, reason) {
+                            match store.unwrap(&alias, &decode(bio)?, KeyTier::Biometric, reason) {
                                 Ok(k) => Zeroizing::new(k),
                                 Err(S::Invalidated) | Err(S::Unavailable) => {
                                     // design B: device-unlock fallback
@@ -472,6 +488,9 @@ impl GuardCore {
                     let tx = guard.active_transaction(&conn)?;
                     if Self::meta_text(&tx, "kek_tier")?.as_ref() != Some(&tag)
                         || Self::meta_text(&tx, "vault_id")?.as_ref() != Some(&alias)
+                        || Self::meta_text(&tx, "kek_wrapped")? != device_hex
+                        || Self::meta_text(&tx, "kek_bio_wrapped")? != bio_hex
+                        || Self::meta_text(&tx, "kek_domain_wrapped")? != domain_hex
                     {
                         return Err(GuardError::Crypto("vault metadata changed".into()));
                     }
@@ -539,7 +558,7 @@ impl GuardCore {
             let _ = store.clear(&alias);
             return Err(error);
         }
-        if let Some(old) = old_alias {
+        if let Some(old) = old_alias.filter(|alias| Self::valid_alias(alias)) {
             let _ = store.clear(&old);
         }
         Ok(Self::from_connection(conn, *key))
@@ -613,6 +632,7 @@ impl GuardCore {
                 .lock()
                 .map_err(|_| GuardError::Database("lock".into()))?;
             let tx = conn.unchecked_transaction()?;
+            self.check_vault_key(&tx)?;
             Self::purge(&tx)?;
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key,value) VALUES ('wiped','1')",
@@ -840,6 +860,12 @@ mod tests {
             reopened.provision_store_key("mail"),
             Err(GuardError::Crypto(_))
         ));
+        assert!(matches!(raw.mark_wiped(), Err(GuardError::Crypto(_))));
+        assert!(matches!(
+            reopened.mark_wiped_with_store(&store),
+            Err(GuardError::Crypto(_))
+        ));
+        assert!(!replacement.is_wiped());
         assert_eq!(
             replacement.meta_get("probe".into()).unwrap().as_deref(),
             Some("new")

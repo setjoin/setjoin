@@ -31,6 +31,7 @@
 
 	class Run {
 		phase = $state<Phase>('idle');
+		destination = $state<string>();
 		history = $state<string[]>([]);
 		expanded = $state(true);
 		readonly id: string;
@@ -49,7 +50,8 @@
 	const identity = $derived(runId);
 	const run = $derived(new Run(identity));
 	const folderId = $derived(draftFolder?.id ?? '');
-	const hasFolder = $derived(Boolean(folderId.trim() && draftFolder?.name.trim()));
+	const changedFolder = $derived(run.destination !== undefined && run.destination !== folderId);
+	const hasFolder = $derived(!changedFolder && Boolean(folderId.trim() && draftFolder?.name.trim()));
 	const hasSource = $derived(Boolean(runId.trim() && workbookName.trim()));
 	const checks = $derived([
 		{
@@ -71,6 +73,7 @@
 	const status = $derived.by(() => {
 		if (run.phase === 'idle') return interrupted ? 'Run interrupted. Verify the draft folder.' : guidance;
 		const latest = run.history[run.history.length - 1];
+		if (changedFolder && !recovering) return 'Restore the original draft folder for this run.';
 		if (run.phase === 'missing') return `${latest} ${guidance}`;
 		if (recovering && (!hasSource || !hasFolder)) return 'Restore the original workbook and draft folder to verify.';
 		return latest;
@@ -85,6 +88,7 @@
 		if (interrupted && run.phase === 'idle') {
 			run.record('interrupted', 'Run interrupted. Verify the draft folder before trying again.');
 		}
+		if (run.phase === 'interrupted' && hasFolder) run.destination ??= folderId;
 	});
 
 	function collapse(event: KeyboardEvent) {
@@ -99,6 +103,7 @@
 		const checking = action === 'verify';
 		if (checking ? !canVerify : !canGenerate) return;
 		const current = run;
+		current.destination ??= folderId;
 		const request = { runId, folderId };
 		if (document.activeElement === (checking ? verify : generate)) announcement?.focus();
 		if (checking) current.record('verifying', 'Checking for an existing PDF draft…');

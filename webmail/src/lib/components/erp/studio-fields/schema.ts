@@ -23,14 +23,26 @@ export type SchemaResult =
 	| { ok: true; fields: readonly StudioField[] }
 	| { ok: false; error: SchemaError };
 
-function exactRecord(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+function hasExactKeys(value: object, keys: readonly string[]): boolean {
+	const names = Reflect.ownKeys(value);
+	return names.length === keys.length && keys.every((key) => names.includes(key));
+}
+
+function readRecord(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
 	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== Object.prototype && prototype !== null) return false;
-	return Reflect.ownKeys(value).length === keys.length && keys.every((key) => {
+	if (prototype !== Object.prototype && prototype !== null) return undefined;
+	if (!hasExactKeys(value, keys)) return undefined;
+	const record: Record<string, unknown> = Object.create(null);
+	for (const key of keys) {
+		// A proxy read can change the next property. Check each descriptor immediately before use.
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
-		return descriptor !== undefined && 'value' in descriptor;
-	});
+		if (!descriptor || !Object.hasOwn(descriptor, 'value')) return undefined;
+		const item: unknown = Reflect.get(value, key);
+		if (item !== descriptor.value) return undefined;
+		record[key] = item;
+	}
+	return hasExactKeys(value, keys) ? record : undefined;
 }
 
 function member<T extends string>(values: readonly T[], value: unknown): value is T {
@@ -39,8 +51,14 @@ function member<T extends string>(values: readonly T[], value: unknown): value i
 
 // There is no executable payload, destination, expression or user-defined operation.
 function readWorkflow(value: unknown): Workflow | undefined {
-	if (!exactRecord(value, ['trigger', 'action'])) return undefined;
-	const { trigger, action } = value;
+	let record: Record<string, unknown> | undefined;
+	try {
+		record = readRecord(value, ['trigger', 'action']);
+	} catch {
+		return undefined;
+	}
+	if (!record) return undefined;
+	const { trigger, action } = record;
 	return member(triggers, trigger) && member(actions, action) ? { trigger, action } : undefined;
 }
 
@@ -59,6 +77,15 @@ const labelSyntax = /^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u;
 
 // Keys are opaque metadata, never SQL identifiers. Labels are display text only.
 export function validateSchema(input: unknown): SchemaResult {
+	try {
+		return validateFields(input);
+	} catch {
+		// A revoked proxy can throw even during array or descriptor inspection.
+		return { ok: false, error: 'invalidField' };
+	}
+}
+
+function validateFields(input: unknown): SchemaResult {
 	if (!Array.isArray(input)) return { ok: false, error: 'invalidField' };
 	const count = Reflect.ownKeys(input).length - 1;
 	if (input.length !== count) return { ok: false, error: 'invalidField' };
@@ -67,10 +94,10 @@ export function validateSchema(input: unknown): SchemaResult {
 	const seen: Partial<Record<string, true>> = Object.create(null);
 	// Read only dense data entries. Never invoke an input getter or a custom iterator.
 	for (let index = 0; index < count; index++) {
-		const row: unknown = Object.getOwnPropertyDescriptor(input, index)?.value;
-		if (!exactRecord(row, ['key', 'label', 'type', 'required', 'workflow'])) {
-			return { ok: false, error: 'invalidField' };
-		}
+		const descriptor = Object.getOwnPropertyDescriptor(input, index);
+		if (!descriptor || !Object.hasOwn(descriptor, 'value')) return { ok: false, error: 'invalidField' };
+		const row = readRecord(descriptor.value, ['key', 'label', 'type', 'required', 'workflow']);
+		if (!row) return { ok: false, error: 'invalidField' };
 		const { key, label, type, required, workflow: rawWorkflow } = row;
 		if (typeof key !== 'string' || !/^[a-z][a-z0-9_]{0,31}$/.test(key) || reserved.has(key)) {
 			return { ok: false, error: 'invalidKey' };
@@ -87,6 +114,9 @@ export function validateSchema(input: unknown): SchemaResult {
 
 		seen[key] = true;
 		fields.push({ key, label, type, required, workflow });
+	}
+	if (input.length !== count || Reflect.ownKeys(input).length !== count + 1) {
+		return { ok: false, error: 'invalidField' };
 	}
 	return { ok: true, fields };
 }

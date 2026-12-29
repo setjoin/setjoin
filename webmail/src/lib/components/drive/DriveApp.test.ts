@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { t } from '$lib/i18n';
 import DriveApp from './DriveApp.svelte';
 
 const h = vi.hoisted(() => ({
@@ -167,6 +168,19 @@ describe('DriveApp', () => {
 		expect(h.showToast).toHaveBeenCalledWith(expect.stringContaining('Plans'), expect.objectContaining({ actionLabel: 'Undo' }));
 	});
 
+	it('clears the listing and upload controls when rename reports an expired session', async () => {
+		h.renameNode.mockRejectedValueOnce({ status: 401 });
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getAllByLabelText('Rename')[1]);
+		const rename = screen.getByRole('textbox', { name: 'Rename' });
+		await fireEvent.input(rename, { target: { value: 'Revised.docx' } });
+		await fireEvent.keyDown(rename, { key: 'Enter' });
+		expect(await screen.findByRole('alert')).toHaveTextContent(/session has expired/);
+		expect(screen.queryByText(file.name)).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
+	});
+
 	it('retains a rejected space name and submits the corrected name once', async () => {
 		const { DriveError } = await import('$lib/drive/api');
 		const pending = Promise.withResolvers<{ id: number }>();
@@ -269,6 +283,45 @@ describe('DriveApp', () => {
 		await late.promise;
 		await tick();
 		expect(screen.queryByText('Old snapshot')).toBeNull();
+	});
+
+	async function applySnapshot(value: string) {
+		await fireEvent.click(await screen.findByRole('button', { name: 'View as of…' }));
+		await fireEvent.input(screen.getByLabelText('View as of…', { selector: 'input' }), { target: { value } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+	}
+
+	it('discards a restore receipt after reopening the same historical timestamp', async () => {
+		const timestamp = '2024-06-15T12:00';
+		const receipt = { versionId: 22, headVersionId: 22, conflict: false, wormPending: true };
+		const late = Promise.withResolvers<typeof receipt>();
+		h.restoreVersion.mockReturnValueOnce(late.promise);
+		h.spaceAsOf.mockResolvedValue({ items: [{ ...file, versionId: 18, liveNow: true }] });
+		render(DriveApp);
+		await applySnapshot(timestamp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore this version' }));
+		expect(h.restoreVersion).toHaveBeenCalledOnce();
+		await fireEvent.click(screen.getByRole('button', { name: 'Exit' }));
+		await applySnapshot(timestamp);
+		const current = await screen.findByRole('button', { name: 'Restore this version' });
+		late.resolve(receipt);
+		await late.promise;
+		await tick();
+		expect(current).toBeInTheDocument();
+		expect(current).toBeEnabled();
+		expect(screen.queryByText(/Restored as a new version/)).toBeNull();
+	});
+
+	it('removes the previous snapshot when a historical read reports session expiry', async () => {
+		h.spaceAsOf.mockResolvedValueOnce({ items: [{ ...file, versionId: 18, liveNow: true }] })
+			.mockRejectedValueOnce({ status: 401 });
+		render(DriveApp);
+		await applySnapshot('2024-06-15T12:00');
+		await screen.findByRole('button', { name: 'Restore this version' });
+		await applySnapshot('2024-06-16T12:00');
+		expect(await screen.findByRole('alert')).toHaveTextContent(/session has expired/);
+		expect(screen.queryByRole('button', { name: 'Restore this version' })).toBeNull();
+		expect(screen.queryByText(file.name)).toBeNull();
 	});
 
 	it('announces named and generic live watch events', async () => {
@@ -429,6 +482,19 @@ describe('DriveApp', () => {
 		expect(h.restoreVersion).toHaveBeenCalledWith(32, 25, expect.objectContaining({ baseVersionId: 21 }));
 		expect(await screen.findByText(/Not found/)).toBeTruthy();
 		expect(screen.queryByLabelText('Version 25')).toBeNull();
+	});
+
+	it('removes the trash action when a pending storage lock replaces the trash notice', async () => {
+		h.listVersions.mockResolvedValue([version, { ...version, id: 20 }]);
+		h.restoreVersion.mockResolvedValue({ versionId: 22, headVersionId: 22, conflict: false, wormPending: true });
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getAllByLabelText('Move to trash')[0]);
+		const action = await screen.findByRole('button', { name: t('drive.tree.viewTrash') });
+		await fireEvent.click(await screen.findByRole('button', { name: /Roadmap.docx/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore as new version' }));
+		await screen.findByText(t('drive.version.wormPendingBanner'));
+		expect(action).not.toBeInTheDocument();
 	});
 
 	it('uses the receipt head immediately and the refreshed head for the next restore', async () => {

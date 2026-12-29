@@ -301,6 +301,32 @@ describe('editor lifecycle', () => {
 		await vi.waitFor(() => expect(button('Add rule')).toHaveFocus());
 	});
 
+	it('releases the previous worksheet lock without letting its completion unlock a new save', async () => {
+		const { onChange, rerender } = setup();
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		onChange.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		await fireEvent.click(button('Delete rule B2:B12'));
+		await fireEvent.click(button('Delete rule'));
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([]);
+
+		await rerender({ rules: [{ ...original, range: 'D1' }] });
+		expect(button('Edit rule D1')).toBeEnabled();
+		await fireEvent.click(button('Edit rule D1'));
+		await input('Minimum', '4');
+		await save();
+		expect(onChange).toHaveBeenCalledTimes(2);
+		first.resolve();
+		await first.promise;
+		await tick();
+		expect(button('Saving…')).toBeDisabled();
+		expect(field('Minimum')).toHaveValue('4');
+		second.resolve();
+		await second.promise;
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
 	it('discards cancelled edits and confirms deletion without mutating the source', async () => {
 		const other = { ...original, key: 'other', range: 'D1' };
 		const { onChange } = setup({ rules: [original, other] });

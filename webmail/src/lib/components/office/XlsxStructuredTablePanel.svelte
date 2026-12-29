@@ -179,7 +179,8 @@
 	let editor = $state.raw<{ index: number; source: readonly XlsxEntry[] } | null>(null);
 	let draft = $state(draftFor());
 	let deleting = $state(false);
-	let pending = $state(false);
+	let submitted = $state<XlsxEntry[] | null>(null);
+	const pending = $derived(submitted !== null);
 	let attempted = $state(false);
 	let failure = $state('');
 	let notice = $state.raw<{ entries: readonly XlsxEntry[]; text: string }>();
@@ -190,9 +191,9 @@
 	$effect(() => {
 		if (notice && notice.entries !== entries) notice = undefined;
 		// A controlled parent may publish the submitted rows before onSave resolves.
-		if (locked || (editor && !pending && editor.source !== rows)) {
+		if (locked || (editor && editor.source !== rows && submitted !== rows)) {
 			editor = null;
-			pending = false;
+			submitted = null;
 			draft = draftFor();
 			notice = undefined;
 		}
@@ -308,21 +309,22 @@
 			if (creating) next.push(result);
 			else next[session.index] = result;
 		}
-		pending = true;
+		submitted = next;
+		const snapshot = submitted;
 		failure = '';
 		try {
-			await onSave(next);
+			await onSave(snapshot);
 		} catch {
 			if (session === editor) failure = 'Could not save changes. Check the workbook and try again.';
 			return;
 		} finally {
-			if (session === editor) pending = false;
+			if (session === editor) submitted = null;
 		}
-		if (editor !== session || locked) return;
+		if (editor !== session || locked || (rows !== session.source && rows !== snapshot)) return;
 		notice = { entries, text: deleting ? 'Deleted ' + title(session.source[session.index]) + '.' : 'Changes saved.' };
 		editor = null;
 		draft = draftFor();
-		if (rows === session.source) rows = next;
+		if (rows === session.source) rows = snapshot;
 		if (deleting) {
 			await tick();
 			document.getElementById(uid + '-add')?.focus();

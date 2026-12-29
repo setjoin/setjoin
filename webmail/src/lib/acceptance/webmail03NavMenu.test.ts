@@ -224,6 +224,16 @@ const phone = {
 describe('W03 synthetic layout and feedback', () => {
 	const nav = project(admin);
 
+	it('reports missing layout measurements even when the other entries pass', () => {
+		const headingLevels = [1];
+		headingLevels.length = 2;
+		const boxes = new Array<typeof assist.trigger>(1);
+		expect(assess(nav, { ...phone, headingLevels })).toEqual(['heading']);
+		expect(assess(nav, { ...phone, controls: boxes })).toEqual(['hit-area']);
+		expect(assess(nav, { ...phone, scrollRegions: new Array<typeof region>(1) })).toEqual(['scroll-region']);
+		expect(assess(nav, { ...phone, assist: { ...assist, protectedAreas: boxes } })).toEqual(['assist-obstruction']);
+	});
+
 	it('requires distinct reachable menu triggers and restores the right focus on Escape', () => {
 		expect(nav.globalMenuKey).toBe('shell.view_menu');
 		expect(nav.consoleMenuKey).toBe('admin.sidebar.open_menu');

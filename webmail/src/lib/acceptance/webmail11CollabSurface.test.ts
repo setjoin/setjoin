@@ -53,6 +53,8 @@ describe('T18 task controls', () => {
 		const assigned = { ...filter, list: 'assigned', status: 'completed' } as const;
 		expect(projectTasks(scope, tasks, assigned, text)?.message).toBe('no-results');
 		expect(projectTasks(scope, { ...tasks, rows: [] }, filter, text)?.message).toBe('first-task');
+		const rows = new Array<typeof tasks.rows[number]>(1);
+		expect(projectTasks(scope, { ...tasks, rows }, filter, text)).toMatchObject({ message: 'failed', rows: [] });
 		for (const read of ['failed', 'loading'] as const) {
 			expect(projectTasks(scope, { ...tasks, read }, filter, text)).toMatchObject({ message: read, rows: [] });
 		}
@@ -180,11 +182,19 @@ function submit(state: Inbox, decision: 'approve' | 'deny' | 'cancel') {
 }
 
 describe('T21 personal approvals', () => {
+	it('consumes the last representable poll without reusing its token', () => {
+		const last = refresh({ ...refresh(null), version: Number.MAX_SAFE_INTEGER - 1 });
+		expect(last).toMatchObject({ version: Number.MAX_SAFE_INTEGER, poll: null });
+		expect(approvalStep(scope, last, { scope, type: 'poll' })).toBe(last);
+		const selected = select(last, 'a');
+		expect(submit(selected, 'approve')).toBe(selected);
+	});
+
 	it('consumes a malformed poll once and preserves the selected draft until a fresh read', () => {
 		const selected = write(select(refresh(null), 'a'), 'keep');
 		const polling = required(approvalStep(scope, selected, { scope, type: 'poll' }));
 		const loaded = { scope, type: 'loaded', token: required(polling.poll), requests: [] } as const;
-		for (const malformed of [null, [a, a], [{ ...a, label: ' ' }]]) {
+		for (const malformed of [null, new Array<Approval>(1), [a, a], [{ ...a, label: ' ' }]]) {
 			const rejected = required(approvalStep(scope, polling, { ...loaded, requests: malformed }));
 			expect(rejected.poll).toBeNull();
 			expect(rejected.rows).toBe(selected.rows);
@@ -291,6 +301,13 @@ const local = { scope, action: 'local', entries: [' TEAM@EXAMPLE.TEST '] } as co
 const channels = [{ id: 10, name: 'General' }, { id: 11, name: 'Design' }];
 
 describe('T22 reviewed conversations', () => {
+	it('requires complete directory and participant lists before resolving an address', () => {
+		const people = [lee];
+		people.length = 2;
+		expect(reviewChat(access, { scope, people }, local)?.issues).toEqual(['unavailable']);
+		expect(reviewChat(access, directory, { ...local, entries: new Array<string>(1) })).toBeNull();
+	});
+
 	it('ignores foreign edits while still checking the active review and same-scope edits', () => {
 		const review = required(reviewChat(access, directory, local));
 		const active = required(chatStep(access, null, { scope, type: 'edit', review }));
@@ -423,7 +440,13 @@ describe('T22 channel browser', () => {
 	it('discards previous results on reopen, distinguishes error from empty and ignores late reads', () => {
 		const first = required(chatStep(access, null, { scope, type: 'browse' }));
 		const loaded = { scope, type: 'loaded', token: required(first.query), channels } as const;
+		const incomplete = new Array<typeof channels[number]>(1);
+		expect(chatStep(access, first, { ...loaded, channels: incomplete })?.browse).toBe('failed');
+		expect(chatStep(access, first, { ...loaded, channels: [...incomplete] })?.browse).toBe('failed');
 		const results = required(chatStep(access, first, loaded));
+		const last = { ...results, version: Number.MAX_SAFE_INTEGER };
+		expect(chatStep(access, last, { scope, type: 'browse' })).toBe(last);
+		expect(chatStep(access, last, { scope, type: 'join', id: channels[0].id })).toBe(last);
 		expect(results.browse).toBe('results');
 		const closed = chatStep(access, results, { scope, type: 'close' });
 		const next = required(chatStep(access, closed, { scope, type: 'browse' }));

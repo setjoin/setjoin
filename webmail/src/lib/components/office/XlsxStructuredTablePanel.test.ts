@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import Panel, { type XlsxEntry } from './XlsxStructuredTablePanel.svelte';
 
 afterEach(cleanup);
@@ -332,6 +333,29 @@ describe('Workbook structure', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(button('Edit Archive')).toBeEnabled();
 		expect(onSave).not.toHaveBeenCalled();
+	});
+
+	it('retires an in-flight deletion when a different worksheet replaces its snapshot', async () => {
+		const { rerender, onSave } = mount([rate]);
+		const status = screen.getByRole('status');
+		const pending = Promise.withResolvers<void>();
+		onSave.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(tab('Defined names'));
+		await fireEvent.click(button('Delete Rate · Workbook'));
+		await fireEvent.click(button('Delete'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([]);
+
+		await rerender({ entries: [{ ...rate, name: 'Budget' }] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(button('Edit Budget · Workbook')).toBeEnabled();
+		await fireEvent.click(button('Edit Budget · Workbook'));
+		await input('Name', 'NewBudget');
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(field('Name')).toHaveValue('NewBudget');
+		expect(status).toBeEmptyDOMElement();
+		expect(button('Save')).toBeEnabled();
 	});
 
 	it('keeps failed edits for retry and prevents duplicate saves or stale success after revocation', async () => {

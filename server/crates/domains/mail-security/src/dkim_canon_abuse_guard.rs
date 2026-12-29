@@ -90,7 +90,7 @@ impl Guard {
         {
             return Err(Denial::InvalidPolicy);
         }
-        if now < 0 || now.checked_add(policy.clock_skew_secs).is_none() {
+        if now < 0 || jiff::Timestamp::from_second(now).is_err() {
             return Err(Denial::InvalidClock);
         }
         if now < self.last_now {
@@ -613,6 +613,11 @@ mod tests {
         for now in [-1, i64::MAX] {
             assert_eq!(guard.check(p, now, &[], b""), Err(InvalidClock));
         }
+        let no_skew = Policy {
+            clock_skew_secs: 0,
+            ..p
+        };
+        assert_eq!(guard.check(no_skew, i64::MAX, &[], b""), Err(InvalidClock));
         let sig = signature("from", "x=1000");
         let fields = [FROM, (SIG, sig.as_str())];
         assert_eq!(

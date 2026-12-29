@@ -1,4 +1,6 @@
-import { compareInstants } from './evidenceTime';
+import { SvelteSet } from 'svelte/reactivity';
+import { hasMissingEntry } from './evidenceBounds';
+import { compareInstants, instant } from './evidenceTime';
 
 // W23 Stage 0. Only synthetic, public labels and audit references belong in fixtures.
 // No decision here grants access, persists an audit record or changes a live switch.
@@ -22,7 +24,8 @@ function approval(decision: Decision, permission: Permission) {
 }
 
 function unique(values: readonly string[]) {
-	return values.every(value => value.trim() !== '') && new Set(values).size === values.length;
+	return !hasMissingEntry(values) && values.every(value => value.trim() !== '')
+		&& new SvelteSet(values).size === values.length;
 }
 
 // Restrict fixture destinations to public test labels. Never echo credentials or signed URLs.
@@ -63,7 +66,7 @@ function featureRow(row: Feature) {
 export function registry(result: ReadResult<Feature>, permissions: readonly Permission[] = []) {
 	const features = typeof result === 'string' ? [] : result;
 	const status = typeof result === 'string' ? result
-		: unique(features.map(row => row.key)) ? 'ready' : 'failed';
+		: !hasMissingEntry(features) && unique(features.map(row => row.key)) ? 'ready' : 'failed';
 	const rows = Object.freeze(status === 'ready' ? features.map(featureRow) : []);
 	const canEdit = status === 'ready' && permissions.includes('system.config');
 	return Object.freeze({ status, rows, canEdit, canRetry: status === 'failed',
@@ -82,7 +85,7 @@ export function findFeatures(view: Registry, query = '', differencesOnly = false
 type Target = Readonly<{ key: string; enabled: boolean }>;
 
 export function previewPreset(view: Registry, targets: readonly Target[], trigger: string) {
-	if (!view.canEdit || !targets.length || !unique(targets.map(item => item.key))) return null;
+	if (!view.canEdit || !targets.length || hasMissingEntry(targets) || !unique(targets.map(item => item.key))) return null;
 	const byKey = new Map(view.rows.map(row => [row.key, row]));
 	const items = targets.flatMap(({ key, enabled }) => {
 		const row = byKey.get(key);
@@ -260,12 +263,12 @@ function subscription({ id, url, eventTypes, isActive }: Subscription) {
 }
 
 export function subscriptions(result: ReadResult<Subscription>): Hooks {
-	const rows = typeof result === 'string' ? [] : result.map(subscription);
-	const valid = rows.every(row => Number.isSafeInteger(row.id) && row.id > 0 &&
-		fixtureUrl(row.url) && unique(row.eventTypes)) && new Set(rows.map(row => row.id)).size === rows.length;
+	const rows = typeof result === 'string' ? [] : result;
+	const valid = !hasMissingEntry(rows) && rows.every(row => Number.isSafeInteger(row.id) && row.id > 0 &&
+		fixtureUrl(row.url) && unique(row.eventTypes)) && new SvelteSet(rows.map(row => row.id)).size === rows.length;
 	const status: Hooks['status'] = typeof result === 'string' ? result
 		: !valid ? 'failed' : rows.length ? 'ready' : 'empty';
-	return Object.freeze({ status, rows: Object.freeze(valid ? rows : []), log: null, review: null,
+	return Object.freeze({ status, rows: Object.freeze(valid ? rows.map(subscription) : []), log: null, review: null,
 		pending: null, result: null, created: null, oneTimeSecret: null, lastConfirmed: null });
 }
 
@@ -279,9 +282,11 @@ export function openLog(state: Hooks, id: number, systemConsole: boolean): Hooks
 
 export function receiveLog(state: Hooks, request: Log, result: readonly Delivery[] | 'failed'): Hooks {
 	if (state.log !== request || request.status !== 'loading') return state;
-	const rows = result === 'failed' ? [] : result.map(({ eventType, status, createdAt }) =>
+	const failed = result === 'failed' || hasMissingEntry(result)
+		|| result.some(row => !Number.isFinite(instant(row.createdAt)));
+	const rows = failed ? [] : result.map(({ eventType, status, createdAt }) =>
 		Object.freeze({ eventType, status, createdAt }));
-	const status: Log['status'] = result === 'failed' ? 'failed' : rows.length ? 'ready' : 'never-delivered';
+	const status: Log['status'] = failed ? 'failed' : rows.length ? 'ready' : 'never-delivered';
 	const log: Log = Object.freeze({ ...request, status, rows: Object.freeze(rows) });
 	return Object.freeze({ ...state, log });
 }

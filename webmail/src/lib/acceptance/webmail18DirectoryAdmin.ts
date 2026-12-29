@@ -1,4 +1,6 @@
 /** W18 #908. Synthetic acceptance fixtures only. No live authorization or writes. */
+import { hasMissingEntry } from './evidenceBounds';
+
 export const directoryAdminStage = Object.freeze({
 	stage: 0, enabled: false, liveVerification: 'pending'
 } as const);
@@ -98,7 +100,7 @@ export function assessDirectoryRead(
 	const { query, offset, surface, subjectId } = current;
 	const context = { query, offset, surface, subjectId };
 	if (!reply) return Object.freeze({ ...context, state: 'loading' } as const);
-	if (reply.state === 'failed' || !Number.isSafeInteger(offset + reply.rows.length)
+	if (reply.state === 'failed' || !Number.isSafeInteger(offset + reply.rows.length) || hasMissingEntry(reply.rows)
 		|| reply.rows.some(row => !inTenant(identity, row)
 		|| row.subjectId !== subjectId || row.surface !== surface)) {
 		return Object.freeze({ ...context, state: surface === 'scope-members' ? 'scope-unknown' : 'failed',

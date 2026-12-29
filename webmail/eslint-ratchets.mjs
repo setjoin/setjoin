@@ -458,20 +458,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/lib/components/admin/DepartmentTreePicker.svelte": {
-		"occurrences": [
-			"new Set<number>()",
-			"new Set<number>()",
-			"new Set(expanded)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/admin/RoleEditorDialog.svelte": {
-		"occurrences": [
-			"new Set(selected)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/lib/components/admin/ScopeSetEditor.svelte": {
 		"occurrences": [
 			"new Map<number, { name: string; userCount: number }>()"

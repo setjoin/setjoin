@@ -1,6 +1,13 @@
+import { EventEmitter } from 'node:events';
 import type { Session, WebContents } from 'electron';
 import { describe, it, expect, vi } from 'vitest';
 import { applySessionLockdown, shouldDenyNavigation, allowPermission, SESSION_CSP, shouldInjectSessionCsp } from './session-lockdown';
+
+const showMessageBox = vi.hoisted(() => vi.fn());
+vi.mock('electron', () => ({
+	BrowserWindow: { fromWebContents: () => ({ isDestroyed: () => false }) },
+	dialog: { showMessageBox },
+}));
 
 describe('session lockdown decisions', () => {
 	const fileOrigin = ['file:///app/build/index.html'];
@@ -48,6 +55,32 @@ describe('session lockdown decisions', () => {
 		const decision = vi.fn();
 		session.setPermissionRequestHandler.mock.lastCall![0]({}, 'media', decision);
 		expect(decision).toHaveBeenCalledExactlyOnceWith(false);
+	});
+
+	it.each([false, true])('binds a media prompt to its document (same-URL commit: %s)', async (commit) => {
+		const url = devOrigin[0] + '/inbox';
+		const contents = Object.assign(new EventEmitter(), {
+			setWindowOpenHandler: vi.fn(), isDestroyed: () => false, getURL: () => url,
+		});
+		const session = {
+			webRequest: { onHeadersReceived: vi.fn() },
+			setPermissionCheckHandler: vi.fn(),
+			setPermissionRequestHandler: vi.fn(),
+		};
+		applySessionLockdown(session as unknown as Session, contents as unknown as WebContents, devOrigin);
+		const request = session.setPermissionRequestHandler.mock.calls[0][0];
+		if (commit) contents.emit('did-start-navigation', { isMainFrame: true });
+		showMessageBox.mockReset().mockImplementationOnce(async () => {
+			if (commit) contents.emit('did-navigate');
+			return { response: 1 };
+		});
+		const allowed = await new Promise<boolean>(resolve => {
+			request(contents, 'media', resolve, {
+				isMainFrame: true, requestingUrl: url, securityOrigin: devOrigin[0], mediaTypes: ['audio'],
+			});
+		});
+		expect(showMessageBox).toHaveBeenCalledOnce();
+		expect(allowed).toBe(!commit);
 	});
 
 	it('permission handler is deny-by-default', () => {

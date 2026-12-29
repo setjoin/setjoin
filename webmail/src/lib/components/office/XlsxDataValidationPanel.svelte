@@ -247,7 +247,7 @@
 	const locked = $derived(!!problem || readOnly || typeof onChange !== 'function');
 	type Editor = { source: readonly Rule[]; index: number; deleting: boolean };
 	let editor = $state.raw<Editor | null>(null);
-	let request = $state.raw<Editor | null>(null);
+	let request = $state.raw<{ source: readonly Rule[]; submitted: Rule[] } | null>(null);
 	const pending = $derived(request !== null);
 	let failed = $state(false);
 	let attempted = $state(false);
@@ -292,7 +292,7 @@
 	}
 
 	$effect(() => {
-		if (locked) request = null;
+		if (locked || (request && request.source !== rules && request.submitted !== rules)) request = null;
 		if (editor && (locked || editor.source !== rules)) close();
 	});
 
@@ -330,15 +330,17 @@
 			failed = true;
 			return;
 		}
-		request = session;
+		const submitted = $state(next);
+		const change = { source: rules, submitted };
+		request = change;
 		try {
-			await onChange(next);
-			if (request !== session || locked) return;
+			await onChange(submitted);
+			if (request !== change || locked || (rules !== session.source && rules !== submitted)) return;
 		} catch {
 			if (editor === session) failed = true;
 			return;
 		} finally {
-			if (request === session) request = null;
+			if (request === change) request = null;
 		}
 		// Publishing the new rules can close the dialog before onChange resolves.
 		if (editor === session) close();

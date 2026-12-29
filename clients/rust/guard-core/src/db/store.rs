@@ -169,7 +169,8 @@ pub(crate) fn meta_retire(conn: &Connection, key: &str, namespace: &str) -> Resu
         return Err(GuardError::Database("missing secure namespace".into()));
     }
     conn.execute(
-        "DELETE FROM meta WHERE key=?1 OR (substr(key,1,length(?2))=?2 AND length(key)>length(?2))",
+        "DELETE FROM meta WHERE key=?1 OR
+         (key<>?2 AND instr(CAST(key AS BLOB), CAST(?2 AS BLOB))=1)",
         [meta_kv_key(key), meta_kv_key(namespace)],
     )?;
     Ok(())
@@ -189,6 +190,28 @@ mod namespace_tests {
         let conn = Connection::open_in_memory().unwrap();
         super::super::schema::apply_migrations(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn retire_matches_nonempty_suffixes_even_after_a_nul() {
+        let conn = test_conn();
+        let key = rand::random();
+        for name in [
+            "exact",
+            "scope:",
+            "scope:\0",
+            "scope:\0item",
+            "other:scope:",
+        ] {
+            meta_set(&conn, &key, name, "fixture").unwrap();
+        }
+        meta_retire(&conn, "exact", "scope:").unwrap();
+        for name in ["exact", "scope:\0", "scope:\0item"] {
+            assert!(meta_get(&conn, &key, name).unwrap().is_none());
+        }
+        for name in ["scope:", "other:scope:"] {
+            assert!(meta_get(&conn, &key, name).unwrap().is_some());
+        }
     }
 
     /// The secure-store API reaches ONLY the `ss:`-prefixed key space: a

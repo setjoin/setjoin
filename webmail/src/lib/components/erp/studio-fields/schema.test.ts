@@ -73,6 +73,56 @@ describe('Studio schema validation', () => {
 		expect(validateSchema(rows)).toStrictEqual({ ok: false, error: 'invalidField' });
 	});
 
+	it('rejects a duplicate appended while reading the last row', () => {
+		const rows: unknown[] = [];
+		rows.push(new Proxy(field, {
+			get(target, key) {
+				if (key === 'key') rows.push(field);
+				return Reflect.get(target, key);
+			}
+		}));
+		expect(validateSchema(rows)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
+	it('rejects a workflow action replaced by an accessor while reading the trigger', () => {
+		const get = vi.fn(() => 'requestApproval');
+		const workflow = new Proxy({ ...field.workflow }, {
+			get(target, key) {
+				if (key === 'trigger') Object.defineProperty(target, 'action', { get });
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema([{ ...field, workflow }])).toStrictEqual({ ok: false, error: 'invalidWorkflow' });
+		expect(get).not.toHaveBeenCalled();
+	});
+
+	it('rejects company metadata added to a null-prototype workflow during validation', () => {
+		const target: Record<string, unknown> = Object.assign(Object.create(null), field.workflow);
+		expect(isWorkflow(target)).toBe(true);
+		const workflow = new Proxy(target, {
+			get(record, key) {
+				if (key === 'action') record.companyId = 'other';
+				return Reflect.get(record, key);
+			}
+		});
+		expect(validateSchema([{ ...field, workflow }])).toStrictEqual({ ok: false, error: 'invalidWorkflow' });
+	});
+
+	it('returns validation errors for revoked inputs at each schema boundary', () => {
+		const rows = Proxy.revocable([field], {});
+		const row = Proxy.revocable(field, {});
+		const workflow = Proxy.revocable(field.workflow, {});
+		rows.revoke();
+		row.revoke();
+		workflow.revoke();
+		expect(validateSchema(rows.proxy)).toStrictEqual({ ok: false, error: 'invalidField' });
+		expect(validateSchema([row.proxy])).toStrictEqual({ ok: false, error: 'invalidField' });
+		expect(isWorkflow(workflow.proxy)).toBe(false);
+		expect(validateSchema([{ ...field, workflow: workflow.proxy }])).toStrictEqual({
+			ok: false, error: 'invalidWorkflow'
+		});
+	});
+
 	it('copies only the workflow values that passed validation', () => {
 		let actionReads = 0;
 		const workflow = new Proxy(field.workflow, {

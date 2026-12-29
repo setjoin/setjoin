@@ -167,6 +167,20 @@ describe('NodeAccessDrawer', () => {
 		expect(screen.queryByRole('option')).toBeNull();
 	});
 
+	it('removes old recipients while a replacement search is pending', async () => {
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Add people' }));
+		const input = screen.getByLabelText('Person or group');
+		await fireEvent.input(input, { target: { value: 'Bo' } });
+		await screen.findByRole('button', { name: /Bob/ });
+		const next = Promise.withResolvers<unknown[]>();
+		h.search.mockReturnValueOnce(next.promise);
+		await fireEvent.input(input, { target: { value: 'Ca' } });
+		expect(screen.queryByRole('option')).toBeNull();
+		next.resolve([{ kind: 'user', id: '24', label: 'Casey' }]);
+		expect(await screen.findByRole('button', { name: /Casey/ })).toBeEnabled();
+	});
+
 	it('requires typed confirmation, revokes a direct grant, and refreshes access', async () => {
 		const onChanged = vi.fn();
 		render(NodeAccessDrawer, { node, onClose: vi.fn(), onChanged });
@@ -206,6 +220,23 @@ describe('NodeAccessDrawer', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove access' }));
 		await vi.waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain('Permissions changed while you were editing'));
 		expect(h.get).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ canManage: false }, { writesEnabled: false }, { grants: [] },
+		{ grants: [{ ...detail().grants[0], subjectId: '24' }] },
+	])('retires revoke confirmation when the conflict refresh changes authority or target %o', async override => {
+		h.get.mockResolvedValueOnce(detail()).mockResolvedValueOnce(detail({ ...override, epoch: '9' }));
+		h.revoke.mockRejectedValueOnce(new DriveError({ status: 409, code: 'BZ254', detail: 'epoch conflict' }));
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Remove access' }));
+		const dialog = screen.getByRole('dialog', { name: 'Remove access' });
+		await fireEvent.input(within(dialog).getByLabelText(/type Alice to confirm/i), { target: { value: 'Alice' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove access' }));
+		await vi.waitFor(() => expect(dialog).not.toBeInTheDocument());
+		expect(h.get).toHaveBeenCalledTimes(2);
+		expect(h.revoke).toHaveBeenCalledOnce();
+		expect(screen.getByText(/Permissions changed while you were editing/)).toBeInTheDocument();
 	});
 
 	it('previews and confirms an inheritance break with the current epoch', async () => {
@@ -249,6 +280,34 @@ describe('NodeAccessDrawer', () => {
 		await vi.waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain('Permissions changed while you were editing'));
 		expect(h.get).toHaveBeenCalledTimes(2);
 		expect(h.previewInheritance).toHaveBeenCalledTimes(2);
+	});
+
+	it('drops inheritance confirmation when a conflict refresh disables writes', async () => {
+		h.get.mockResolvedValueOnce(detail()).mockResolvedValueOnce(detail({ writesEnabled: false, epoch: '9' }));
+		h.setInheritance.mockRejectedValueOnce(new DriveError({ status: 409, code: 'BZ254', detail: 'epoch conflict' }));
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Stop inheriting' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Stop inheriting' });
+		await fireEvent.input(within(dialog).getByLabelText(/type Roadmap\.docx to confirm/i), { target: { value: node.name } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Stop inheriting' }));
+		await vi.waitFor(() => expect(dialog).not.toBeInTheDocument());
+		expect(h.previewInheritance).toHaveBeenCalledOnce();
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+	});
+
+	it.each(['unmount', 'user change'])('does not submit a pending access preview after %s', async change => {
+		const pending = Promise.withResolvers<{ requestable: boolean }>();
+		h.previewRequest.mockReturnValueOnce(pending.promise);
+		const view = render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Request access' }));
+		await fireEvent.input(screen.getByLabelText('Business reason'), { target: { value: 'Quarterly review' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Submit request' }));
+		expect(h.previewRequest).toHaveBeenCalledOnce();
+		if (change === 'unmount') await view.unmount();
+		else user.set({ email: 'other@example.test', userId: 2, isAdmin: false, hasMailbox: true });
+		pending.resolve({ requestable: true });
+		await pending.promise;
+		expect(h.createRequest).not.toHaveBeenCalled();
 	});
 
 	it('previews and submits a bounded self download request', async () => {

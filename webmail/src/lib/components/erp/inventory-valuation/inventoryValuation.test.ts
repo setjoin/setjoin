@@ -175,6 +175,14 @@ describe('perpetual journal check', () => {
 		});
 	});
 
+	it('rejects an unknown account instead of reporting balanced totals with a missing inventory debit', () => {
+		const malformed = entry(5n, 5n);
+		Object.assign(malformed.lines[0], { account: 'other' });
+		expect(checkPostingBalance([entry(2n, 2n), malformed])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
 	it('rejects matching string amounts before they can concatenate into equal totals', () => {
 		const malformed = entry(5n, 5n);
 		for (const line of malformed.lines) Object.assign(line, { amountMinor: '5' });

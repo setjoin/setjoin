@@ -96,9 +96,14 @@
 	$effect.pre(() => {
 		if (sourceId && source?.id !== sourceId) sourceId = '';
 	});
+	function supported(item: MergeSource) {
+		return item.format === 'csv' ||
+			(item.format === 'xlsx' && typeof item.sheet === 'string' && !!item.sheet.trim());
+	}
 	const options = $derived(sources.map(item => ({
 		value: item.id,
-		label: item.format === 'xlsx' ? `${item.name} · XLSX · ${item.sheet}` : `${item.name} · CSV`
+		label: !supported(item) ? `${item.name} · Unsupported source`
+			: item.format === 'xlsx' ? `${item.name} · XLSX · ${item.sheet}` : `${item.name} · CSV`
 	})));
 	const columns = $derived([{ value: '', label: 'Choose a column' },
 		...(source?.headers ?? []).map(value => ({ value, label: value }))]);
@@ -113,7 +118,7 @@
 	let selection = $state.raw<{ schema: string; email: string; fields: string[] }>();
 	const recipientColumn = $derived(selection?.schema === schema ? selection.email : matchColumn('email'));
 	const mapping = $derived(selection?.schema === schema ? selection.fields : placeholders.map(field => matchColumn(field.name)));
-	const mapped = $derived(!!source?.rows.length && !!recipientColumn && mapping.every(Boolean));
+	const mapped = $derived(!!source?.rows.length && supported(source) && !!recipientColumn && mapping.every(Boolean));
 
 	function setColumn(value: string, index?: number) {
 		if (locked || step !== 0) return;
@@ -370,7 +375,8 @@
 							onchange={e => setColumn(e.currentTarget.value, i)} />
 					{/each}
 				</div>
-				{#if !source.rows.length}<p role="alert">This source has no recipients.</p>
+				{#if !supported(source)}<p role="alert">Choose a CSV file or an XLSX worksheet.</p>
+				{:else if !source.rows.length}<p role="alert">This source has no recipients.</p>
 				{:else if !mapped}<p>Choose a column for each field. Optional values may be blank.</p>{/if}
 			{/if}
 		</div>

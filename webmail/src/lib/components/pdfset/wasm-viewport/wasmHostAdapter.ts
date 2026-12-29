@@ -85,7 +85,10 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 		abortRender?.(error);
 	}
 
-	async function render(input: Render, extent: Point, dispatch: (job: WasmRenderContext) => Promise<unknown>) {
+	async function render(
+		input: Render, extent: Point, dispatch: (job: WasmRenderContext) => Promise<unknown>,
+		{ copyPixels = false } = {}
+	) {
 		const memory = channelMemory;
 		if (!memory) throw new Error('Closed');
 		if (abortRender) throw new Error('Busy');
@@ -95,6 +98,8 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 		const start = performance.now();
 		const timer = setTimeout(() => close('Timeout'), timeoutMs);
 		try {
+			const output = copyPixels ? new Uint8ClampedArray(memory.buffer, 0, size.width * size.height * 4) : undefined;
+			output?.fill(0);
 			// Settle even if the worker never replies or ignores cancellation.
 			const outcome = await new Promise<unknown>((resolve, reject) => {
 				abortRender = error => {
@@ -113,7 +118,8 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 			if (result.width !== size.width || result.height !== size.height) {
 				throw new Error('InvalidTile');
 			}
-			return { sequence: request.sequence, tile: result };
+			// Snapshot before releasing the channel to the next render.
+			return { sequence: request.sequence, tile: result, ...(output && { pixels: output.slice() }) };
 		} catch (error) {
 			// A failed dispatcher or an unidentifiable reply cannot consume its own token.
 			bridge.retire(request.sequence);

@@ -72,7 +72,7 @@ pub fn validate_arc_chain(
     }
     let latest = now
         .checked_add(policy.clock_skew_secs)
-        .filter(|_| now >= 0)
+        .filter(|_| now >= 0 && jiff::Timestamp::from_second(now).is_ok())
         .ok_or(Denial::InvalidClock)?;
     let limit = policy
         .max_depth
@@ -410,6 +410,10 @@ mod tests {
         for now in [i64::MIN, -1, i64::MAX] {
             assert_eq!(rejected(&fields, policy, now), Denial::InvalidClock);
         }
+        assert_eq!(
+            rejected(&fields, Policy::default(), i64::MAX),
+            Denial::InvalidClock
+        );
         for index in [0, 1, 3, 4] {
             let mut fields = chain(2);
             fields[index].1.push_str("; t \t= 101");

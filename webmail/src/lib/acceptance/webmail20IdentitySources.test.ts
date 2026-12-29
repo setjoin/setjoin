@@ -107,6 +107,11 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		const review = investigate(first);
 		const approval = { review, personId: alex.userId, approved: true };
 		expect(assessDisposition(review, 'link', true, directory, approval)).toBe('reviewed');
+		const people = [alex];
+		people.length = 2;
+		expect(assessDisposition(review, 'link', true, { complete: true, people }, approval))
+			.toBe('incomplete-directory');
+		expect(transitionInput(people, alex.userId, 'Move Alex')).toBeNull();
 		for (const invalid of [
 			undefined, { ...approval, approved: false }, { ...approval, personId: bo.userId },
 			{ ...approval, review: investigate(second) }, { ...approval, review: investigate(first) }
@@ -346,6 +351,13 @@ describe('W20 T44 transition preview and browser handoff', () => {
 	});
 
 	it('requires a valid UTC timestamp for both preview and handoff expiry', () => {
+		const expiresAt = '2024-06-15T10:00:00.000000001Z';
+		const current = { ...preview, previewExpiresAt: expiresAt };
+		expect(transitionReview(request, current, { ...handoff, preview: current, expiresAt }, true, now))
+			.toBe('reviewed');
+		for (const clock of [now + 0.5, Number.MIN_SAFE_INTEGER - 1]) {
+			expect(transitionReview(request, preview, handoff, true, clock)).toBe('preview-required');
+		}
 		for (const expiresAt of [
 			'2024-06-16', '2024-06-16T11:00:00', '2024-06-16T11:00:00+00:00',
 			'2024-06-16 11:00:00Z', '2024-06-16T11:00Z', '2024-06-16T24:00:00Z',

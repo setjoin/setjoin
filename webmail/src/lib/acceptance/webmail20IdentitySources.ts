@@ -3,6 +3,8 @@ import type {
 	IdentityConflictDetail, IdentitySourcePlan, IdentityTransitionDetail, IdentityTransitionPreview,
 	IdentityV2Event, IdentityV2Source
 } from '../admin/client';
+import { hasMissingEntry } from './evidenceBounds';
+import { compareInstants } from './evidenceTime';
 
 export const identityStage0 = Object.freeze({
 	masterEnabled: false, normalizedReadsEnabled: false, transitionsEnabled: false
@@ -126,7 +128,7 @@ export function assessDisposition(
 
 	const upn = normalized(conflict.upn);
 	const email = normalized(conflict.email);
-	if (!directory.complete || !upn || !email) return 'incomplete-directory';
+	if (!directory.complete || !upn || !email || hasMissingEntry(directory.people)) return 'incomplete-directory';
 	const target = decision === 'link' ? conflict.candidateId : null;
 	const candidates = directory.people.filter(person => person.userId === target);
 	if (decision === 'link' && (!target?.trim() || candidates.length !== 1)) return 'unknown-target';
@@ -241,6 +243,7 @@ export function transitionInput(
 	visible: readonly DirectoryPerson[], userId: string, reason: string,
 	target: Readonly<{ sourceKey: string; linkId: string }> | null = null
 ) {
+	if (hasMissingEntry(visible)) return null;
 	const matches = visible.filter(person => person.userId === userId);
 	const person = matches.length === 1 ? matches[0] : undefined;
 	const to = target?.sourceKey ?? 'local';
@@ -267,12 +270,7 @@ type Handoff = 'blocked' | 'pending' | Readonly<{
 }>;
 
 function isFutureUtc(value: string, now: number) {
-	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) {
-		return false;
-	}
-	const expiry = new Date(value);
-	// Round-trip through seconds to reject normalized dates and 24:00:00.
-	return expiry.getTime() > now && expiry.toISOString().slice(0, 19) === value.slice(0, 19);
+	return typeof value === 'string' && value.endsWith('Z') && compareInstants(value, now) > 0;
 }
 
 /** A return from the browser alone cannot authorize a transition request. */
@@ -281,7 +279,7 @@ export function transitionReview(
 ) {
 	if (!canWrite) return 'read-only';
 	if (!input || !preview || preview.request !== input || preview.state !== 'previewed' ||
-		preview.targetLinkId !== input.targetLinkId || !Number.isFinite(now) ||
+		preview.targetLinkId !== input.targetLinkId || !Number.isSafeInteger(now) ||
 		!isFutureUtc(preview.previewExpiresAt, now) ||
 		![preview.transitionId, preview.transitionGeneration, preview.previewDigest, preview.impact]
 			.every(nonblank)) return 'preview-required';

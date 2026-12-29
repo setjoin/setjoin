@@ -2205,8 +2205,17 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			name: 'cancels Office launch when the document retires during editor lookup', file: 'report.docx',
 			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', retireDuringLookup: true,
 		},
+		{
+			name: 'cancels Office launch when the file changes during editor lookup', file: 'report.docx',
+			localBytes: 'x', baseVersionId: 1, error: 'file changed during open', editDuringLookup: 'edited',
+		},
+		{
+			name: 'cancels Office launch when the indexed version changes during editor lookup', file: 'report.docx',
+			localBytes: 'x', baseVersionId: 1, error: 'mirror changed during open', syncDuringLookup: true,
+		},
 	])('$name', async (scenario) => {
 		const { file, localBytes, baseVersionId, error } = scenario;
+		const edit = 'editDuringLookup' in scenario ? scenario.editDuringLookup : undefined;
 		const native = sqliteBackedNative();
 		const sender = new AbortController();
 		const launch = vi.fn(async () => undefined);
@@ -2238,6 +2247,13 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			officeSenderSignal: () => sender.signal,
 			localOffice: createLocalOfficeLauncher('linux', async () => {
 				if ('retireDuringLookup' in scenario && scenario.retireDuringLookup) sender.abort();
+				if (typeof edit === 'string') await writeFile(path.join(rootOf(svc), file), edit);
+				if ('syncDuringLookup' in scenario && scenario.syncDuringLookup) {
+					const index = testMirrorIndex(native);
+					const row = await index.getMirror(23);
+					if (!row) throw new Error('Missing Office fixture');
+					await index.upsertMirror({ ...row, baseVersionId: 2 });
+				}
 				return true;
 			}, launch),
 			pollMs: 10_000_000,
@@ -2261,7 +2277,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			} else {
 				await expect(open).rejects.toThrow(error);
 				expect(launch).not.toHaveBeenCalled();
-				expect(await readFile(expected, 'utf8')).toBe(localBytes);
+				expect(await readFile(expected, 'utf8')).toBe(edit ?? localBytes);
 			}
 			expect(authorizations).toBe(file === 'drawing.dwg' ? 0 : 1);
 			if ('retireDuringLookup' in scenario && scenario.retireDuringLookup) {

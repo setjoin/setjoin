@@ -1,6 +1,7 @@
 import {
 	canonicalDomainName, domainNameProblem, formatByteSize, normalizePolicyDomain, parseMessageBytes
 } from '../admin/domainInput';
+import { hasMissingEntry } from './evidenceBounds';
 
 // W21 Stage 0. The caller supplies synthetic, permission-scoped evidence.
 // A verified read means the response belongs to the current request.
@@ -76,12 +77,13 @@ export function finishDns(current: DnsState, ticket: DnsState, reply: DnsReply):
 		return Object.freeze({ ...current, status: 'failed', error: 'domain-mismatch' });
 	}
 	if (reply.action === 'generate') {
-		if (!reply.records.length || reply.records.some((record) => !record.trim())) {
+		if (!reply.records.length || hasMissingEntry(reply.records) || reply.records.some((record) => !record.trim())) {
 			return Object.freeze({ ...current, status: 'failed', error: 'missing-records' });
 		}
 		return Object.freeze({ ...current, status: 'generated', records: Object.freeze([...reply.records]) });
 	}
-	const checks = reply.checks?.map(({ type, name, status }) => Object.freeze({ type, name, status }));
+	const checks = reply.checks && !hasMissingEntry(reply.checks)
+		? reply.checks.map(({ type, name, status }) => Object.freeze({ type, name, status })) : null;
 	const passed = reply.allPass === true && checks && passesDns(current, checks);
 	return Object.freeze({
 		...current, status: passed ? 'passed' : 'unverified', checks: checks ? Object.freeze(checks) : null
@@ -97,6 +99,9 @@ export function policyEntry(input: string, list: PolicyList, read: Read<Policy>,
 	const base = { input, domain, list, state, retry: state === 'failed' || state === 'unverified' };
 	if (read.state !== 'verified' || !canWrite) {
 		return Object.freeze({ ...base, problem: 'unavailable', location: null });
+	}
+	if (hasMissingEntry(read.data.enforce_domains) || hasMissingEntry(read.data.skip_domains)) {
+		return Object.freeze({ ...base, state: 'unverified', retry: true, problem: 'unavailable', location: null });
 	}
 	const problem = domainNameProblem(domain);
 	if (problem) return Object.freeze({ ...base, problem, location: null });
@@ -122,11 +127,13 @@ export function domainForm(
 	input: string, sizeInput: string, existing: readonly DomainRow[], editingId: number | null
 ) {
 	const name = canonicalDomainName(input);
-	const duplicate = existing.find((row) => row.id !== editingId && canonicalDomainName(row.name) === name);
+	const incomplete = hasMissingEntry(existing);
+	const duplicate = incomplete ? null : existing.find((row) =>
+		row.id !== editingId && canonicalDomainName(row.name) === name);
 	const { bytes, problem } = parseMessageBytes(sizeInput);
 	return Object.freeze({
 		input, sizeInput, name, editingId, bytes, sizeLabel: bytes === null ? null : formatByteSize(bytes),
-		nameProblem: domainNameProblem(input) || (duplicate ? 'duplicate' : null),
+		nameProblem: domainNameProblem(input) || (incomplete ? 'unverified' : duplicate ? 'duplicate' : null),
 		duplicateId: duplicate?.id ?? null, sizeProblem: problem || null
 	});
 }
@@ -167,6 +174,7 @@ function series<K extends string>(legend: readonly K[], days: readonly Day<K>[])
 	const dates = new Set<string>();
 	const rows: Readonly<{ date: string; cells: readonly Cell<K>[] }>[] = [];
 	for (const day of days) {
+		if (!day) return null;
 		const { date } = day;
 		if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date))
 			|| new Date(date).toISOString().slice(0, 10) !== date || dates.has(date)) return null;
@@ -218,7 +226,7 @@ function checkedTotal(days: readonly VolumeDay[], category: (typeof volume)[numb
 
 function reportData(report: Report) {
 	const daily = series(volume, report.daily);
-	if (!daily) return null;
+	if (!daily || [report.topSenders, report.topRecipients, report.ruleTriggers].some(hasMissingEntry)) return null;
 	const { totalReceived, totalSent, totalBounced, spamCount } = report;
 	return Object.freeze({
 		daily, topSenders: ranking(report.topSenders), topRecipients: ranking(report.topRecipients),
@@ -270,7 +278,7 @@ export function dmarcTrend(read: Read<readonly TrendDay[] | null>) {
 export function entryList(read: Read<readonly string[] | null>) {
 	if (read.state !== 'verified') return unavailable(read.state);
 	const rows = read.data === null ? [] : read.data;
-	if (rows.some((id) => !id.trim())) return unavailable('unverified');
+	if (hasMissingEntry(rows) || rows.some((id) => !id.trim())) return unavailable('unverified');
 	return section(Object.freeze([...rows]), rows.length === 0);
 }
 

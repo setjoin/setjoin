@@ -753,13 +753,14 @@ impl OfflineCore {
 
     pub fn a01_put_mailbox(&self, mailbox: &A01MailboxRecord) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, &mailbox.owner_id, &mailbox.account_id)?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, &mailbox.owner_id, &mailbox.account_id)?;
             if mailbox.id.is_empty() {
                 return Err(OfflineError::Database(
                     "mailbox id must not be empty".into(),
                 ));
             }
-            conn.execute(
+            tx.execute(
                 "INSERT INTO a01_mailboxes (owner_id, account_id, id, role, name, counts)
                  VALUES (?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(owner_id, account_id, id) DO UPDATE SET
@@ -775,13 +776,15 @@ impl OfflineCore {
                     mailbox.counts
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
 
     pub fn a01_set_sync_status(&self, status: &A01SyncStatusRecord) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, &status.owner_id, &status.account_id)?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, &status.owner_id, &status.account_id)?;
             if status.mailbox_id.is_empty() || status.folder.is_empty() {
                 return Err(OfflineError::Database(
                     "sync status requires mailbox and folder".into(),
@@ -789,7 +792,7 @@ impl OfflineCore {
             }
             // A later attempt can carry an older checkpoint. Keep the successful
             // timestamp, completeness and window together as one observation.
-            conn.execute(
+            tx.execute(
                 "INSERT INTO a01_sync_status
                    (owner_id, account_id, mailbox_id, folder, last_successful_sync_at,
                     last_complete_at, window_start_at, window_days, incomplete, running,
@@ -832,6 +835,7 @@ impl OfflineCore {
                     status.updated_at
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -2205,6 +2209,78 @@ fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_and_sync_writes_exclude_owner_wipe_after_admission() {
+        use guard_core::GuardCore;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let guard = GuardCore::new_with_key(path("guard.db"), [7; 32]).unwrap();
+        let writer = OfflineCore::for_shell(guard.clone());
+        let other = OfflineCore::for_shell(guard);
+        for core in [&writer, &other] {
+            core.open_store("mail".into(), path("mail.db"), "standard".into())
+                .unwrap();
+        }
+        let owner = writer
+            .a01_register_owner(&A01OwnerRecord::new(
+                "https://mail.example.test",
+                3,
+                "7",
+                "a@example.test",
+                1,
+                1,
+            ))
+            .unwrap();
+        other
+            .a01_with_conn(|conn| {
+                conn.busy_timeout(std::time::Duration::ZERO)?;
+                Ok(())
+            })
+            .unwrap();
+        // Race a second WAL writer exactly when SQLite prepares each upsert.
+        let (send, attempts) = std::sync::mpsc::channel();
+        let competing = other.clone();
+        let target = owner.clone();
+        writer
+            .a01_with_conn(|conn| {
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    if let AuthAction::Insert {
+                        table_name: "a01_mailboxes" | "a01_sync_status",
+                    } = ctx.action
+                    {
+                        let _ = send.send(competing.a01_wipe_owner(&target));
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+        let mailbox = A01MailboxRecord::new(&owner, "7", "folder", "inbox");
+        let status = A01SyncStatusRecord::new(&owner, "7", "folder", "inbox", Some(2));
+        writer.a01_put_mailbox(&mailbox).unwrap();
+        assert!(matches!(
+            attempts.try_recv(),
+            Ok(Err(OfflineError::Database(_)))
+        ));
+        writer.a01_set_sync_status(&status).unwrap();
+        assert!(matches!(
+            attempts.try_recv(),
+            Ok(Err(OfflineError::Database(_)))
+        ));
+
+        other.a01_wipe_owner(&owner).unwrap();
+        assert!(matches!(
+            writer.a01_put_mailbox(&mailbox),
+            Err(OfflineError::Integrity(_))
+        ));
+        assert!(matches!(
+            writer.a01_set_sync_status(&status),
+            Err(OfflineError::Integrity(_))
+        ));
+    }
 
     #[test]
     fn search_uses_one_snapshot_when_another_connection_evicts_a_hit_after_count() {

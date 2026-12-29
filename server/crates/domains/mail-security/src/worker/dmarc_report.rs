@@ -335,6 +335,15 @@ pub fn raw_message(
     date: &str,
     boundary: &str,
 ) -> std::io::Result<String> {
+    if [hostname, to, domain, message_id, date, boundary]
+        .iter()
+        .any(|value| value.chars().any(|c| c.is_control() && c != '\t'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid DMARC report header",
+        ));
+    }
     let encoded = gzip_base64(xml)?;
     Ok(format!(
         "From: DMARC Reporter <dmarc-reports@{hostname}>\r\n\
@@ -451,12 +460,27 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
         let mut max_end = i64::MIN;
         let mut records = Vec::new();
         for row in &data.rows {
-            total_all += row.total;
-            min_begin = min_begin.min(row.begin_epoch);
-            max_end = max_end.max(row.end_epoch);
-            if row.total <= 0 {
+            let outcomes = [
+                row.count_none,
+                row.count_pass,
+                row.count_fail,
+                row.count_temperror,
+                row.count_permerror,
+            ];
+            let accounted = outcomes.into_iter().try_fold(0i64, i64::checked_add)?;
+            if outcomes.iter().any(|&n| n < 0)
+                || !(0..=row.total).contains(&row.spf_pass)
+                || !(0..=row.total).contains(&row.dkim_pass)
+                || (accounted != 0 && accounted != row.total)
+            {
+                return None;
+            }
+            if row.total == 0 {
                 continue;
             }
+            total_all = total_all.checked_add(row.total)?;
+            min_begin = min_begin.min(row.begin_epoch);
+            max_end = max_end.max(row.end_epoch);
             records.extend(records_for_row(
                 &row.source_ip,
                 row.total,

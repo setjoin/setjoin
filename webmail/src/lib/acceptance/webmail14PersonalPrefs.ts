@@ -1,5 +1,6 @@
 /** W14 (#904). Synthetic Stage-0 observations and transitions only. */
 import type { OfflineWindow } from '../offline/window';
+import { hasMissingEntry } from './evidenceBounds';
 
 export const webmail14Enabled = false;
 
@@ -189,7 +190,7 @@ export function finishSearch(
 ): PreferenceForm {
 	const current = form.directory;
 	if (!current || current !== request.directory || current.status !== 'loading') return form;
-	const rows = results !== 'failed' && results.every(validDelegate)
+	const rows = results !== 'failed' && !hasMissingEntry(results) && results.every(validDelegate)
 		? results.map(row => Object.freeze({ ...row })) : null;
 	const directory: Lookup = Object.freeze({
 		query: current.query, status: !rows ? 'failed' : rows.length ? 'found' : 'empty',

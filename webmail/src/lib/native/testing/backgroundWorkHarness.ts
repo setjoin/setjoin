@@ -337,27 +337,33 @@ export function createContractBridge(options: {
 
 	function commitBatch(appKey: NativeDbAppKey, statements: readonly NativeBatchStatement[], budget?: NativeBatchBudget): number {
 		let bytes = 0;
+		const admitted: NativeBatchStatement[] = [];
 		for (const statement of statements) {
-			const refusal = engineRefusal(statement.sql, budget !== undefined);
+			const sql = statement.sql;
+			const refusal = engineRefusal(sql, budget !== undefined);
 			if (refusal !== null) {
 				if (budget) log.push({ entry: 'transactionBatch', appKey, disposition: 'refused', reason: refusal });
 				throw new Error(`native batch refused: ${refusal}`);
 			}
 			if (budget) {
-				bytes += Buffer.byteLength(statement.sql) + Buffer.byteLength(JSON.stringify(statement.params ?? []));
+				const serialized = JSON.stringify(statement.params ?? []);
+				bytes += Buffer.byteLength(sql) + Buffer.byteLength(serialized);
 				if (bytes > budget.maxParamBytes) refuse('transactionBatch', appKey, 'too-many-bytes');
-			}
+				const params: unknown = JSON.parse(serialized);
+				if (!Array.isArray(params)) refuse('transactionBatch', appKey, 'invalid-params');
+				admitted.push({ sql, params });
+			} else admitted.push(statement);
 		}
 		// Crash injection models a native rollback: the whole batch applies
 		// nothing. A crash before commit exposes neither page nor checkpoint.
-		if (fault.crashBatchAtStatement !== undefined && statements.length > fault.crashBatchAtStatement) {
-			if (budget) log.push({ entry: 'transactionBatch', appKey, disposition: 'crashed', statementCount: statements.length });
+		if (fault.crashBatchAtStatement !== undefined && admitted.length > fault.crashBatchAtStatement) {
+			if (budget) log.push({ entry: 'transactionBatch', appKey, disposition: 'crashed', statementCount: admitted.length });
 			throw new Error('native batch crashed before commit; nothing applied');
 		}
-		for (const statement of statements) {
+		for (const statement of admitted) {
 			applyStatement(appKey, statement);
 		}
-		return statements.length;
+		return admitted.length;
 	}
 
 	function refuse(entry: ContractBridgeLog['entry'], appKey: NativeDbAppKey, reason: string): never {
@@ -405,17 +411,19 @@ export function createContractBridge(options: {
 		async transactionBatch(appKey, statements, budget: NativeBatchBudget) {
 			if (!authorized.has(appKey)) refuse('transactionBatch', appKey, 'foreign-app-handle');
 			if (statements.length === 0) refuse('transactionBatch', appKey, 'empty-batch');
-			if (!budget || !Number.isSafeInteger(budget.maxStatements) || budget.maxStatements < 1 ||
-				!Number.isSafeInteger(budget.maxParamBytes) || budget.maxParamBytes < 1) {
+			const maxStatements = budget?.maxStatements;
+			const maxParamBytes = budget?.maxParamBytes;
+			if (!Number.isSafeInteger(maxStatements) || maxStatements < 1 ||
+				!Number.isSafeInteger(maxParamBytes) || maxParamBytes < 1) {
 				refuse('transactionBatch', appKey, 'invalid-budget');
 			}
-			if (statements.length > budget.maxStatements) refuse('transactionBatch', appKey, 'too-many-statements');
-			const changed = commitBatch(appKey, statements, budget);
+			if (statements.length > maxStatements) refuse('transactionBatch', appKey, 'too-many-statements');
+			const changed = commitBatch(appKey, statements.slice(), { maxStatements, maxParamBytes });
 			log.push({
 				entry: 'transactionBatch',
 				appKey,
 				disposition: 'admitted',
-				statementCount: statements.length,
+				statementCount: changed,
 			});
 			return changed;
 		},

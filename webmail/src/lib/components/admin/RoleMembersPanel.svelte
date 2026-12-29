@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Table, Dialog, Button, Select, Input, Badge, EmptyState, Spinner, showToast, Tooltip } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
@@ -26,6 +26,9 @@
 	let error = $state('');
 	let showAssign = $state(false);
 	let removeTarget = $state<RoleMember | null>(null);
+	let memberPending = $state(false);
+	let roleGeneration = 0;
+	let loadGeneration = 0;
 	let userQuery = $state('');
 	let userResults = $state<AdminUser[]>([]);
 	let userSearchGeneration = 0;
@@ -62,18 +65,22 @@
 	let showBulkAdd = $state(false);
 	let bulkQuery = $state('');
 	let bulkUserResults = $state<AdminUser[]>([]);
-	const bulkSelectedIds = new SvelteSet<number>();
+	let bulkSearchGeneration = 0;
+	const bulkSelected = new SvelteMap<number, AdminUser>();
 	let bulkExpiresAt = $state('');
 	let bulkReason = $state('');
 	// ── OU scope picker for bulk-assign (mirrors single-assign; null = whole domain) ──
 	let bulkScope = $state<{ scopeType: 'ou'; scopeId: number } | null>(null);
+	let bulkScopeMode = $state<'whole' | 'ou'>('whole');
 
 	// ── Bulk job polling ──
 	type BulkReport = { job: BulkRoleJob } | null;
 	let bulkReport = $state<BulkReport>(null);
 	let bulkPending = $state(false);
+	const pending = $derived(memberPending || bulkPending);
+	const bulkAddBlocked = $derived(!canEdit || pending || bulkSelected.size === 0 ||
+		(bulkScopeMode === 'ou' && (!bulkScope || !Number.isSafeInteger(bulkScope.scopeId) || bulkScope.scopeId <= 0)));
 	let _pollIv: ReturnType<typeof setInterval> | null = null;
-	onDestroy(() => { if (_pollIv !== null) clearInterval(_pollIv); });
 
 	const COLUMNS: TableColumn[] = [
 		{ key: 'select', label: '' },
@@ -83,7 +90,7 @@
 		{ key: 'actions', label: '' },
 	];
 
-	onMount(async () => {
+	onMount(() => {
 		// ponytail: fire all three in parallel; audit policy + dept tree failures are non-fatal
 		void getAuditPolicy().then((p) => {
 			rolesReasonRequired = p.reasonRequiredAreas.includes('roles');
@@ -101,20 +108,53 @@
 		void adminFeatureList().then((list) => {
 			jitEnabled = list.find((f) => f.key === 'rbac.jit')?.enabled ?? false;
 		}).catch(() => { /* non-fatal: JIT grant control stays hidden */ });
-		await load();
 	});
 
-	async function load() {
+	function clearActions() {
+		userSearchGeneration++;
+		bulkSearchGeneration++;
+		compositionGeneration++;
+		showAssign = false;
+		removeTarget = null;
+		showBulkAdd = false;
+		showBulkRevoke = false;
+		selectedIds.clear();
+	}
+
+	$effect(() => {
+		if (!canEdit) clearActions();
+	});
+
+	$effect(() => {
+		const id = roleId;
+		untrack(() => { void load(id); });
+		return () => {
+			roleGeneration++;
+			loadGeneration++;
+			clearActions();
+			if (_pollIv !== null) clearInterval(_pollIv);
+			bulkPending = false;
+			memberPending = false;
+			bulkReport = null;
+			members = [];
+			roleSodClass = null;
+		};
+	});
+
+	async function load(id = roleId) {
+		const request = ++loadGeneration;
 		loading = true;
 		error = '';
 		try {
-			const detail = await adminGetRole(roleId);
+			const detail = await adminGetRole(id);
+			if (request !== loadGeneration) return;
+			selectedIds.clear();
 			members = detail.members;
 			roleSodClass = detail.role.sodClass ?? null;
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === loadGeneration) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (request === loadGeneration) loading = false;
 		}
 	}
 
@@ -194,7 +234,7 @@
 
 	async function assign(reason?: string) {
 		const userId = pickedUserStr === '' ? null : Number(pickedUserStr);
-		if (!canEdit || !showAssign) return;
+		if (!canEdit || !showAssign || pending) return;
 		if (!userId || !userResults.some((user) => user.id === userId && user.manageable === true)) {
 			error = t('admin.roles.pick_user');
 			return;
@@ -216,6 +256,8 @@
 				: scopeMode === 'set' && setScopeIdStr !== ''
 					? { scopeType: 'set', scopeId: Number(setScopeIdStr) }
 					: null;
+		const generation = roleGeneration;
+		memberPending = true;
 		try {
 			await adminAssignMember(
 				roleId,
@@ -229,11 +271,14 @@
 				},
 				reason
 			);
+			if (generation !== roleGeneration) return;
 			showToast(t('admin.roles.member_added'));
 			showAssign = false;
 			await load();
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === roleGeneration) error = parseError(e).message;
+		} finally {
+			if (generation === roleGeneration) memberPending = false;
 		}
 	}
 
@@ -247,14 +292,19 @@
 	}
 
 	async function doRemove(reason?: string) {
-		if (!removeTarget) return;
+		if (!canEdit || !removeTarget || removeTarget.manageable === false || pending) return;
+		const generation = roleGeneration;
+		memberPending = true;
 		try {
 			await adminRemoveMember(roleId, removeTarget.userId, reason);
+			if (generation !== roleGeneration) return;
 			showToast(t('admin.roles.member_removed'));
 			removeTarget = null;
 			await load();
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === roleGeneration) error = parseError(e).message;
+		} finally {
+			if (generation === roleGeneration) memberPending = false;
 		}
 	}
 
@@ -279,31 +329,38 @@
 
 	// ── Bulk add ──
 
-	async function searchBulkUsers() {
+	async function searchBulkUsers(query = bulkQuery) {
+		const generation = ++bulkSearchGeneration;
+		bulkUserResults = [];
 		try {
-			const all = await adminUserList(bulkQuery || undefined);
-			// Exclude un-manageable users from the selectable set
-			// ponytail: manageable flag is the same gate the single-add path uses
-			bulkUserResults = all.filter((u) => u.manageable);
+			const all = await adminUserList(query || undefined);
+			if (generation !== bulkSearchGeneration || !showBulkAdd) return;
+			for (const user of all) {
+				if (!bulkSelected.has(user.id)) continue;
+				if (user.manageable === true) bulkSelected.set(user.id, user);
+				else bulkSelected.delete(user.id);
+			}
+			bulkUserResults = all.filter((u) => u.manageable === true);
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === bulkSearchGeneration && showBulkAdd) error = parseError(e).message;
 		}
 	}
 
 	function openBulkAdd() {
 		bulkQuery = '';
-		bulkSelectedIds.clear();
+		bulkSelected.clear();
 		bulkExpiresAt = '';
 		bulkReason = '';
+		bulkScopeMode = 'whole';
 		bulkScope = null;
 		bulkReport = null;
 		showBulkAdd = true;
 		void searchBulkUsers();
 	}
 
-	function toggleBulkUser(id: number) {
-		if (bulkSelectedIds.has(id)) bulkSelectedIds.delete(id);
-		else bulkSelectedIds.add(id);
+	function toggleBulkUser(user: AdminUser) {
+		if (bulkSelected.has(user.id)) bulkSelected.delete(user.id);
+		else if (user.manageable === true) bulkSelected.set(user.id, user);
 	}
 
 	async function pollJob(jobId: number): Promise<BulkRoleJob> {
@@ -314,12 +371,12 @@
 					const job = await getBulkRoleJob(jobId);
 					if (job.status === 'done' || job.status === 'error') {
 						clearInterval(iv);
-						_pollIv = null;
+						if (_pollIv === iv) _pollIv = null;
 						resolve(job);
 					}
 				} catch (e) {
 					clearInterval(iv);
-					_pollIv = null;
+					if (_pollIv === iv) _pollIv = null;
 					reject(e);
 				}
 			}, 1000);
@@ -328,32 +385,36 @@
 			getBulkRoleJob(jobId).then((job) => {
 				if (job.status === 'done' || job.status === 'error') {
 					clearInterval(iv);
-					_pollIv = null;
+					if (_pollIv === iv) _pollIv = null;
 					resolve(job);
 				}
-			}).catch((e) => { clearInterval(iv); _pollIv = null; reject(e); });
+			}).catch((e) => { clearInterval(iv); if (_pollIv === iv) _pollIv = null; reject(e); });
 		});
 	}
 
 	async function submitBulkAdd() {
-		if (bulkSelectedIds.size === 0) return;
+		if (!showBulkAdd || bulkAddBlocked) return;
+		const generation = roleGeneration;
 		bulkPending = true;
 		error = '';
 		try {
 			const { jobId } = await bulkAssignRole(
 				roleId,
-				Array.from(bulkSelectedIds),
+				Array.from(bulkSelected.keys()),
 				bulkExpiresAt ? new SvelteDate(bulkExpiresAt).toISOString() : undefined,
 				bulkReason.trim() || undefined,
-				bulkScope
+				bulkScopeMode === 'ou' ? bulkScope : null
 			);
+			if (generation !== roleGeneration) return;
+			showBulkAdd = false;
 			const job = await pollJob(jobId);
+			if (generation !== roleGeneration) return;
 			bulkReport = { job };
 			await load();
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === roleGeneration) error = parseError(e).message;
 		} finally {
-			bulkPending = false;
+			if (generation === roleGeneration) bulkPending = false;
 		}
 	}
 
@@ -368,7 +429,8 @@
 	let hasSelection = $derived(selectedIds.size > 0);
 
 	async function doRemoveSelected(reason?: string) {
-		if (selectedIds.size === 0) return;
+		if (!canEdit || pending || selectedIds.size === 0) return;
+		const generation = roleGeneration;
 		bulkPending = true;
 		error = '';
 		bulkReport = null;
@@ -378,14 +440,16 @@
 				Array.from(selectedIds),
 				reason
 			);
+			if (generation !== roleGeneration) return;
 			const job = await pollJob(jobId);
+			if (generation !== roleGeneration) return;
 			bulkReport = { job };
 			selectedIds.clear();
 			await load();
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === roleGeneration) error = parseError(e).message;
 		} finally {
-			bulkPending = false;
+			if (generation === roleGeneration) bulkPending = false;
 		}
 	}
 
@@ -432,22 +496,22 @@
 {#if jitEnabled && canEdit}
 	<!-- Per-role activation policy (§7F): only meaningful when JIT is on. -->
 	<div class="sj-members-policy">
-		<RoleActivationPolicyEditor {roleId} />
+		{#key roleId}<RoleActivationPolicyEditor {roleId} />{/key}
 	</div>
 {/if}
 
 {#if canEdit}
 	<div class="sj-members-toolbar">
-		<Button variant="primary" size="sm" onclick={openAssign}>{t('admin.roles.add_member')}</Button>
-		<Button variant="secondary" size="sm" onclick={openBulkAdd}>{t('admin.bulkRole.addMembers')}</Button>
+		<Button variant="primary" size="sm" disabled={pending} onclick={openAssign}>{t('admin.roles.add_member')}</Button>
+		<Button variant="secondary" size="sm" disabled={pending} onclick={openBulkAdd}>{t('admin.bulkRole.addMembers')}</Button>
 		{#if hasSelection}
 			{#if rolesReasonRequired}
 				<!-- ponytail: open reason dialog before submitting bulk revoke -->
-				<Button variant="danger" size="sm" disabled={bulkPending} onclick={() => { showBulkRevoke = true; }}>
+				<Button variant="danger" size="sm" disabled={pending} onclick={() => { showBulkRevoke = true; }}>
 					{t('admin.bulkRole.removeSelected')}
 				</Button>
 			{:else}
-				<Button variant="danger" size="sm" disabled={bulkPending} onclick={() => handleRemoveSelected()}>
+				<Button variant="danger" size="sm" disabled={pending} onclick={() => handleRemoveSelected()}>
 					{t('admin.bulkRole.removeSelected')}
 				</Button>
 			{/if}
@@ -504,7 +568,7 @@
 				{#if canEdit}
 					<input
 						type="checkbox"
-						disabled={m.manageable === false}
+						disabled={pending || m.manageable === false}
 						checked={selectedIds.has(m.userId)}
 						aria-label={m.displayName || m.userEmail}
 						onclick={() => toggleSelect(m)}
@@ -566,7 +630,7 @@
 					<Button
 						variant="danger"
 						size="sm"
-						disabled={m.manageable === false}
+						disabled={pending || m.manageable === false}
 						onclick={() => remove(m)}
 					>{t('common.remove')}</Button>
 				{/if}
@@ -712,12 +776,12 @@
 				<!-- ponytail: reason prompt only when policy requires it -->
 				<ReasonPrompt
 					area="roles"
-					disabled={previewBlocked}
+					disabled={previewBlocked || memberPending}
 					onSubmit={(r) => handleAssign(r)}
 					submitLabel={t('admin.roles.assign')}
 				/>
 			{:else}
-				<Button variant="primary" disabled={previewBlocked} onclick={() => handleAssign()}>{t('admin.roles.assign')}</Button>
+				<Button variant="primary" disabled={previewBlocked || memberPending} onclick={() => handleAssign()}>{t('admin.roles.assign')}</Button>
 			{/if}
 		</div>
 	{/snippet}
@@ -733,7 +797,7 @@
 			<Input
 				label={t('admin.roles.search_user')}
 				bind:value={bulkQuery}
-				oninput={() => void searchBulkUsers()}
+				oninput={(event) => void searchBulkUsers((event.target as HTMLInputElement).value)}
 			/>
 			{#if bulkUserResults.length > 0}
 				<div class="sj-bulk-picker-list" role="listbox" aria-label={t('admin.roles.search_user')}>
@@ -741,8 +805,8 @@
 						<label class="sj-bulk-picker-item">
 							<input
 								type="checkbox"
-								checked={bulkSelectedIds.has(u.id)}
-								onclick={() => toggleBulkUser(u.id)}
+								checked={bulkSelected.has(u.id)}
+								onclick={() => toggleBulkUser(u)}
 							/>
 							<span>{u.email}</span>
 							{#if u.displayName}
@@ -753,23 +817,23 @@
 				</div>
 			{/if}
 			<!-- Chips of selected users -->
-			{#if bulkSelectedIds.size > 0}
+			{#if bulkSelected.size > 0}
 				<div class="sj-bulk-chips" aria-live="polite">
-					{#each bulkUserResults.filter((u) => bulkSelectedIds.has(u.id)) as u (u.id)}
+					{#each bulkSelected.values() as u (u.id)}
 						<span class="sj-chip">
 							{u.email}
 							<button
 								type="button"
 								class="sj-chip-remove"
 								aria-label="Remove {u.email}"
-								onclick={() => toggleBulkUser(u.id)}
+								onclick={() => toggleBulkUser(u)}
 							>×</button>
 						</span>
 					{/each}
 				</div>
 			{/if}
 			<div class="sj-assign-scope-section">
-				<DepartmentTreePicker bind:value={bulkScope} />
+				<DepartmentTreePicker bind:value={bulkScope} bind:radio={bulkScopeMode} />
 			</div>
 			<Input
 				label={t('admin.roles.expires_optional')}
@@ -780,15 +844,16 @@
 				<!-- ponytail: ONE reason for the whole bulk batch, only when required -->
 				<ReasonPrompt
 					area="roles"
+					disabled={bulkAddBlocked}
 					onSubmit={(r) => { bulkReason = r; void submitBulkAdd(); }}
-					submitLabel="{t('admin.bulkRole.addMembers')} ({bulkSelectedIds.size})"
+					submitLabel="{t('admin.bulkRole.addMembers')} ({bulkSelected.size})"
 				/>
 			{:else}
 				<Button
 					variant="primary"
-					disabled={bulkSelectedIds.size === 0}
+					disabled={bulkAddBlocked}
 					onclick={() => void submitBulkAdd()}
-				>{t('admin.bulkRole.addMembers')} ({bulkSelectedIds.size})</Button>
+				>{t('admin.bulkRole.addMembers')} ({bulkSelected.size})</Button>
 			{/if}
 		</div>
 	{/snippet}
@@ -809,6 +874,7 @@
 				<div class="sj-assign-form" style="margin-top: var(--space-3)">
 					<ReasonPrompt
 						area="roles"
+						disabled={memberPending}
 						onSubmit={(r) => handleRemove(r)}
 						submitLabel={t('common.remove')}
 					/>
@@ -817,7 +883,7 @@
 		{/snippet}
 		{#snippet footer()}
 			{#if !rolesReasonRequired}
-				<Button variant="danger" onclick={() => handleRemove()}>{t('common.remove')}</Button>
+				<Button variant="danger" disabled={memberPending} onclick={() => handleRemove()}>{t('common.remove')}</Button>
 			{/if}
 			<Button variant="ghost" onclick={() => { removeTarget = null; }}>{t('common.cancel')}</Button>
 		{/snippet}

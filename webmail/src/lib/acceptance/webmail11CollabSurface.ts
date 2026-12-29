@@ -1,4 +1,5 @@
 import type { Task } from '../types/jmap';
+import { canIncrement, hasMissingEntry } from './evidenceBounds';
 
 /** #901. Synthetic observations only. No session, transport or storage access. */
 export const webmail11CollabSurface = Object.freeze({
@@ -55,7 +56,8 @@ export function projectTasks(
 	const { list, status, search } = filter;
 	const view = list === 'assigned' ? 'table' : filter.view;
 	if (list.startsWith('shared:') && !validId(list.slice(7))) return null;
-	const source = snapshot.read === 'ready' ? snapshot.rows.filter(row => row.list === list) : [];
+	const read = snapshot.read === 'ready' && hasMissingEntry(snapshot.rows) ? 'failed' : snapshot.read;
+	const source = read === 'ready' ? snapshot.rows.filter(row => row.list === list) : [];
 	const query = search.trim().toLowerCase();
 	const rows = source.filter(row => (status === 'all' || row.status === status)
 		&& row.title.toLowerCase().includes(query)).map(row => {
@@ -78,7 +80,7 @@ export function projectTasks(
 	const empty = source.length || query || status !== 'all' ? 'no-results' : 'first-task';
 	return Object.freeze({
 		list, view, status, search, title: text('title'), form: text('form'), statusLabel: text(status),
-		message: snapshot.read !== 'ready' ? text(snapshot.read) : rows.length ? null : text(empty),
+		message: read !== 'ready' ? text(read) : rows.length ? null : text(empty),
 		clear: Object.freeze({ list, view, status: 'all', search: '' } as const),
 		rows: Object.freeze(rows),
 		columns: Object.freeze(view === 'table' ? ['title', 'status', 'priority', 'actions'] : []),
@@ -186,6 +188,7 @@ function reconcile(rows: readonly ApprovalRow[], requests: readonly Approval[] |
 	if (!requests) return null;
 	const next: ApprovalRow[] = [];
 	for (const request of requests) {
+		if (!request) return null;
 		const { id, revision, queue, label } = request;
 		if (!validId(id) || !validId(revision) || !label.trim()
 			|| next.some(row => row.queue === queue && row.id === id)) return null;
@@ -219,7 +222,9 @@ export function approvalStep(
 		owner: key, version: 0, poll: null, rows: Object.freeze([]), queue: 'pendingForMe',
 		selected: null, focus: 'tab', listChanged: false, pendingCount: 0,
 	});
-	const version = state.version + 1;
+	const advance = canIncrement(state.version);
+	if (!advance && (event.type === 'poll' || event.type === 'submit')) return state;
+	const version = advance ? state.version + 1 : state.version;
 	if (event.type === 'poll') return Object.freeze({ ...state, version, poll: version });
 	if (event.type === 'queue' || event.type === 'back') {
 		return Object.freeze({
@@ -307,6 +312,7 @@ function address(raw: string) {
 function candidates(current: ChatAccess, directory: Directory) {
 	const key = owner(current);
 	if (!key || current.member !== true || current.directory !== true || key !== owner(directory.scope)) return [];
+	if (hasMissingEntry(directory.people) || directory.people.some(person => hasMissingEntry(person.aliases))) return [];
 	return directory.people.flatMap(person => {
 		const { id, name, primary, aliases, upn } = person;
 		const email = address(primary);
@@ -342,7 +348,7 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 		destination = action === 'external' ? address(draft.value) : draft.value.trim();
 		if (!destination) issues.push('invalid');
 	} else {
-		if (current.directory !== true) return null;
+		if (current.directory !== true || hasMissingEntry(draft.entries)) return null;
 		const people = candidates(current, directory);
 		const existing: readonly number[] = draft.action === 'add' ? draft.existing : [];
 		if (action === 'add' && !existing.length) issues.push('unavailable');
@@ -418,7 +424,9 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 		owner: key, version: 0, review: null, sending: null, check: null, alert: null, createdId: null,
 		browse: 'closed', query: null, channels: Object.freeze([]), joins: Object.freeze([]),
 	});
-	const version = state.version + 1;
+	const advance = canIncrement(state.version);
+	if (!advance && (event.type === 'send' || event.type === 'browse' || event.type === 'join')) return state;
+	const version = advance ? state.version + 1 : state.version;
 	switch (event.type) {
 		case 'edit':
 			return state.sending === null ? Object.freeze({
@@ -439,7 +447,7 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 			const alert = event.status === 403 ? 'forbidden' : refused(event.status) ? 'failed' : 'check-result';
 			if (alert === 'check-result') {
 				// Only a confirmed read started after this receipt can release the send lock.
-				return Object.freeze({ ...state, version, sending: null, alert, check: version });
+				return Object.freeze({ ...state, version, sending: null, alert, check: advance ? version : null });
 			}
 			return Object.freeze({ ...state, sending: null, alert });
 		}
@@ -453,14 +461,14 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 			});
 		case 'loaded': {
 			if (state.query !== event.token) return state;
-			const channels = event.channels?.map(({ id, name }) => Object.freeze({ id, name }));
-			if (!channels || channels.some((c, i) => !positive(c.id) || !c.name.trim()
+			const channels = event.channels;
+			if (!channels || hasMissingEntry(channels) || channels.some((c, i) => !positive(c.id) || !c.name.trim()
 				|| channels.findIndex(other => other.id === c.id) !== i)) {
 				return Object.freeze({ ...state, query: null, browse: 'failed' });
 			}
 			return Object.freeze({
 				...state, query: null, browse: channels.length ? 'results' : 'empty',
-				channels: Object.freeze(channels),
+				channels: Object.freeze(channels.map(({ id, name }) => Object.freeze({ id, name }))),
 			});
 		}
 		case 'join': {

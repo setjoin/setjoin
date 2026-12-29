@@ -153,6 +153,9 @@ export function applySessionLockdown(
 	webContents.on('did-start-navigation', ({ isMainFrame }) => {
 		if (isMainFrame) generation++;
 	});
+	webContents.on('did-navigate', () => {
+		generation++;
+	});
 	webContents.on('render-process-gone', () => {
 		generation++;
 	});

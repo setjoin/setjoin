@@ -272,6 +272,58 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		host.close();
 	});
 
+	it('clears failed worker output before a partial write on the next page', async () => {
+		const host = createWasmHostAdapter(options);
+		const first = Object.assign(new EventTarget(), {
+			postMessage({ memory }: WasmWorkerRequest) { new Uint8Array(memory.buffer).fill(255); },
+			terminate: vi.fn()
+		});
+		const failed = renderWorkerTile(host, { input, extent, createWorker: () => first });
+		first.dispatchEvent(new Event('error'));
+		await expect(failed).rejects.toThrow('Trap');
+
+		const second = Object.assign(new EventTarget(), {
+			postMessage({ memory }: WasmWorkerRequest) { new Uint8Array(memory.buffer)[0] = 42; },
+			terminate: vi.fn()
+		});
+		const pending = renderWorkerTile(host, { input: { ...input, page: 2 }, extent, createWorker: () => second });
+		second.dispatchEvent(new MessageEvent('message', { data: { kind: 'tile', sequence: 2, tile } }));
+		const pixels = await pending;
+		expect(pixels).toHaveLength(tile.width * tile.height * 4);
+		expect(pixels[0]).toBe(42);
+		expect(pixels.subarray(1).every(value => value === 0)).toBe(true);
+		expect(first.terminate).toHaveBeenCalledOnce();
+		expect(second.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		host.close();
+	});
+
+	it('keeps validated pixels when another render reuses memory before delivery', async () => {
+		const host = createWasmHostAdapter(options);
+		const overlappingHost = {
+			...host,
+			async render(...args: Parameters<typeof host.render>) {
+				const result = await host.render(...args);
+				await host.render({ ...input, page: 2 }, extent, job => {
+					new Uint8Array(job.memory.buffer).fill(2);
+					return success(job);
+				});
+				return result;
+			}
+		};
+		const worker = Object.assign(new EventTarget(), {
+			postMessage({ memory }: WasmWorkerRequest) { new Uint8Array(memory.buffer).fill(1); },
+			terminate: vi.fn()
+		});
+		const pending = renderWorkerTile(overlappingHost, { input, extent, createWorker: () => worker });
+		worker.dispatchEvent(new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } }));
+		const pixels = await pending;
+		expect(pixels.every(value => value === 1)).toBe(true);
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		host.close();
+	});
+
 	it('refuses to copy a validated tile when the channel closes before delivery', async () => {
 		const host = createWasmHostAdapter(options);
 		const closingHost = {

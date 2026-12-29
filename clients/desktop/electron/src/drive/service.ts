@@ -413,16 +413,18 @@ export class MirrorService {
 		if (!manifest || manifest.contentSha256 !== mirror.diskSha256 || manifest.size !== mirror.diskSize) {
 			throw new Error('office-local: local content differs from the synced version');
 		}
-		await assertUnchanged();
-		const current = await this.index.getMirror(nodeId);
 		assertActive();
-		if (!current || current.spaceId !== spaceId || current.relPath !== mirror.relPath ||
-			current.baseVersionId !== approval.baseVersionId || current.materializedOfVersion !== null ||
-			current.diskSha256 !== manifest.contentSha256 || current.diskSize !== manifest.size) {
-			throw new Error('office-local: mirror changed during open');
-		}
 		if (!this.deps.localOffice) throw new Error('office-local: launcher is unavailable');
-		await this.deps.localOffice.open(appId, absolute, assertActive);
+		await this.deps.localOffice.open(appId, absolute, assertActive, async () => {
+			assertActive();
+			await assertUnchanged();
+			const current = await this.index?.getMirror(nodeId);
+			if (!current || current.spaceId !== spaceId || current.relPath !== mirror.relPath ||
+				current.baseVersionId !== approval.baseVersionId || current.materializedOfVersion !== null ||
+				current.diskSha256 !== manifest.contentSha256 || current.diskSize !== manifest.size) {
+				throw new Error('office-local: mirror changed during open');
+			}
+		});
 	}
 
 	async status(): Promise<DriveMirrorStatus> {

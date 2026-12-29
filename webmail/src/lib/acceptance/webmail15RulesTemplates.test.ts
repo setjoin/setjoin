@@ -250,6 +250,13 @@ describe('T65 • inert welcome mail', () => {
 	};
 	const selection = { locale: 'de', field: 'body_html', start: 9, end: 13 } as const;
 
+	it('blocks operations that would reuse a welcome revision or sequence', () => {
+		const last = { ...welcome, revision: Number.MAX_SAFE_INTEGER };
+		expect(insertVariable(last, selection, 'Email').editor).toEqual(last);
+		expect(beginWelcome(last, 'load')).toEqual(last);
+		expect(beginWelcome({ ...welcome, sequence: Number.MAX_SAFE_INTEGER }, 'test').pending).toBeNull();
+	});
+
 	for (const field of ['subject', 'body_text', 'body_html'] as const) {
 		it(`returns focus to the current ${field} and preserves other fields and locales`, () => {
 			const start = field === 'body_html' ? 9 : 6;

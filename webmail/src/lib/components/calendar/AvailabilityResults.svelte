@@ -54,7 +54,7 @@
 		const time = Date.parse(iso);
 		if (!Number.isFinite(time)) return false;
 		const key = localKey(new SvelteDate(time));
-		return [30, 60, 90].some((minutes) => {
+		return [30, 60, 90, 120].some((minutes) => {
 			const delta = minutes * 60000;
 			return localKey(new SvelteDate(time - delta)) === key || localKey(new SvelteDate(time + delta)) === key;
 		});
@@ -72,13 +72,30 @@
 		}
 	}
 
+	function fraction(iso: string): string {
+		return (/\.(\d+)/.exec(iso)?.[1] ?? '').replace(/0+$/, '');
+	}
+
+	// Date.parse drops fractional digits beyond milliseconds.
+	function compareInstants(a: string, b: string): number {
+		const delta = Date.parse(a) - Date.parse(b);
+		if (delta !== 0) return delta;
+		const left = fraction(a);
+		const right = fraction(b);
+		return left === right ? 0 : left < right ? -1 : 1;
+	}
+
 	function formatClock(iso: string): string {
+		const instant = new SvelteDate(iso);
+		const digits = fraction(iso);
 		const time = new Intl.DateTimeFormat(dateLocale, {
 			timeZone: zone,
 			hour: '2-digit',
 			minute: '2-digit',
+			second: instant.getUTCSeconds() || digits ? '2-digit' : undefined,
+			fractionalSecondDigits: digits ? 3 : undefined,
 			hourCycle: 'h23'
-		}).format(new SvelteDate(iso));
+		}).formatToParts(instant).map(part => part.type === 'fractionalSecond' ? digits : part.value).join('');
 		if (!isAmbiguous(iso)) return time;
 		const offset = offsetLabel(iso);
 		return offset ? `${time} (${offset})` : time;
@@ -109,36 +126,29 @@
 
 	function freeGaps(window: AvailabilityWindow, busy: AvailabilityInterval[]): AvailabilityInterval[] {
 		const gaps: AvailabilityInterval[] = [];
-		let cursor = Date.parse(window.start);
-		const end = Date.parse(window.end);
+		let cursor = window.start;
 		for (const span of busy) {
-			const start = Date.parse(span.start);
-			const spanEnd = Date.parse(span.end);
-			if (start > cursor) gaps.push({ start: new SvelteDate(cursor).toISOString(), end: new SvelteDate(start).toISOString() });
-			if (spanEnd > cursor) cursor = spanEnd;
+			if (compareInstants(span.start, cursor) > 0) gaps.push({ start: cursor, end: span.start });
+			if (compareInstants(span.end, cursor) > 0) cursor = span.end;
 		}
-		if (cursor < end) gaps.push({ start: new SvelteDate(cursor).toISOString(), end: new SvelteDate(end).toISOString() });
+		if (compareInstants(cursor, window.end) < 0) gaps.push({ start: cursor, end: window.end });
 		return gaps;
 	}
 
 	// Status, conflicts and gaps must all describe the same checked window.
 	function orderedPeople(window: AvailabilityWindow): AvailabilityWindow['people'] {
-		const from = Date.parse(window.start);
-		const to = Date.parse(window.end);
 		return window.people.map((person) => {
 			if (person.state !== 'known') return person;
 			const busy: AvailabilityInterval[] = [];
 			for (const span of person.busy) {
-				const start = Date.parse(span.start);
-				const end = Date.parse(span.end);
-				if (!(start < end)) return { index: person.index, state: 'unknown' as const };
-				if (end <= from || start >= to) continue;
+				if (!(compareInstants(span.start, span.end) < 0)) return { index: person.index, state: 'unknown' as const };
+				if (compareInstants(span.end, window.start) <= 0 || compareInstants(span.start, window.end) >= 0) continue;
 				busy.push({
-					start: start < from ? window.start : span.start,
-					end: end > to ? window.end : span.end
+					start: compareInstants(span.start, window.start) < 0 ? window.start : span.start,
+					end: compareInstants(span.end, window.end) > 0 ? window.end : span.end
 				});
 			}
-			busy.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+			busy.sort((a, b) => compareInstants(a.start, b.start));
 			return { ...person, busy };
 		}).sort((a, b) => a.index - b.index);
 	}

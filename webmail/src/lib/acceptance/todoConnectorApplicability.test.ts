@@ -134,6 +134,9 @@ describe('Microsoft To Do connector applicability (#1059)', () => {
 	});
 
 	it('counts only surplus tasks mapped to the same source', () => {
+		const localTasks = [local];
+		localTasks.length = 2;
+		expect(evaluate(approved, { ...pull, localTasks })).toMatchObject({ pull: 'not-checked', duplicateCount: null });
 		const other = { ...local, source: { ...source, listId: 'list-b' } };
 		const result = evaluate(approved, { ...pull, localTasks: [local, other, { ...local }, { ...local }] });
 		expect(result).toMatchObject({ ...safeDefaults, pull: 'duplicate', duplicateCount: 2 });

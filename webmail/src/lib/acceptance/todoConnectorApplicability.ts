@@ -1,4 +1,5 @@
 import type { Task } from '$lib/types/jmap';
+import { hasMissingEntry } from './evidenceBounds';
 
 /** One isolated test account and build. Supply attestations, never credentials or task content. */
 export interface TodoConnectorEvidence {
@@ -48,7 +49,8 @@ export interface TodoConnectorApplicability {
 }
 
 function inspectPull(pull?: SyntheticTodoPull): Pick<TodoConnectorApplicability, 'pull' | 'duplicateCount'> {
-	if (!pull || !pull.source.accountId.trim() || !pull.source.listId.trim() || !pull.source.taskId.trim()) {
+	if (!pull || !pull.source.accountId.trim() || !pull.source.listId.trim() || !pull.source.taskId.trim()
+		|| hasMissingEntry(pull.localTasks)) {
 		return { pull: 'not-checked', duplicateCount: null };
 	}
 	const matches = pull.localTasks.filter(({ source }) =>

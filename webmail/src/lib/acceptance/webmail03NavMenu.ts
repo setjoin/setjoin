@@ -1,6 +1,7 @@
 import { CONSOLES, type ConsoleId } from '../admin/consoles';
 import { GUEST_APPS, RAIL_ADMIN, RAIL_APPS } from '../nav/navConfig';
 import type { AppId } from '../types/jmap';
+import { hasMissingEntry } from './evidenceBounds';
 
 type Locale = 'en' | 'zh' | 'de';
 type Capability = AppId | 'agentAccess' | 'assist';
@@ -225,7 +226,8 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 	const failures = new Set<string>();
 	const narrow = page.width < 768;
 	const touch = narrow || page.coarsePointer;
-	const controls = [...page.controls];
+	const controls = page.controls.filter(box => box != null);
+	if (controls.length !== page.controls.length) failures.add('hit-area');
 	if (!atLeast(page.width, 1) || !atLeast(page.height, 1)) failures.add('viewport');
 	if (!page.navigationEndReachable) failures.add('navigation-clipped');
 	for (const menu of ['global', 'console'] as const) {
@@ -244,7 +246,7 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 	if (Boolean(nav.assist) !== Boolean(assist)) failures.add('assist-visibility');
 	if (assist && nav.assist) {
 		controls.push(assist.trigger);
-		if (!assist.protectedAreas.length || assist.protectedAreas.some((box) =>
+		if (!assist.protectedAreas.length || hasMissingEntry(assist.protectedAreas) || assist.protectedAreas.some((box) =>
 			!validProtectedArea(box) || overlaps(box, assist.trigger)
 		)) {
 			failures.add('assist-obstruction');
@@ -270,7 +272,7 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 	}
 	if (page.mainCount !== 1 || !page.skipFocusedMain) failures.add('main-focus');
 	const levels = page.headingLevels;
-	if (levels[0] !== 1 || levels.some((level, i) =>
+	if (levels[0] !== 1 || hasMissingEntry(levels) || levels.some((level, i) =>
 		!Number.isInteger(level) || level < 1 || level > 6
 		|| (i > 0 && (level === 1 || level > (levels[i - 1] ?? 0) + 1))
 	)) failures.add('heading');
@@ -278,6 +280,10 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 	if (notice && (notice.visible !== 1 || notice.announcements !== 1
 		|| notice.undoTabStops !== (notice.undoOffered ? 1 : 0))) failures.add('notification');
 	for (const region of page.scrollRegions) {
+		if (!region) {
+			failures.add('scroll-region');
+			continue;
+		}
 		if (!region.name.trim() || region.tabStops !== 1 || !region.keyboardReachedEnd
 			|| !region.touchReachedEnd || !region.canExit) failures.add('scroll-region');
 		const table = region.table;

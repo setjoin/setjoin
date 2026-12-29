@@ -24,6 +24,7 @@ describe('critical shell manifest validation', () => {
 
 	it.each([
 		'/api/me', '/jmap', '/auth/me', '/downloads/desktop', '/mail-attachment/file',
+		'/%61pi/me', '/auth%2Fme', '/mail%2Dattachment/file', '/bad%', '/%73ervice-worker.js', '/critical-shell.v1.json',
 		'', '  ', '/index.html?', '/index.html#', 'https://mail.example.com//other.invalid/x.js',
 	])('rejects the entire manifest if a member is not a public same-origin asset: %s', (path) => {
 		expect(validateCriticalShellManifest({
@@ -48,6 +49,20 @@ describe('critical shell manifest validation', () => {
 });
 
 describe('shell generation state', () => {
+	it('requires an exact public member of the named retained generation', () => {
+		const state = reduceShellGenerationState(emptyShellGenerationState(), {
+			type: 'installed', buildId: 'b1', members: ['/index.html', '/api/me', '/service-worker.js'],
+		});
+		expect(retainedMemberBuilds(state, '/index.html')).toEqual(['b1']);
+		expect(retainedMemberBuilds(state, '/api/me')).toEqual([]);
+		expect(retainedMemberBuilds(state, '/service-worker.js')).toEqual([]);
+		state.generations.b1.buildId = 'other';
+		expect(retainedMemberBuilds(state, '/index.html')).toEqual([]);
+		state.generations.b1.buildId = 'b1';
+		state.generations.b1.members = '/index.html.map' as unknown as string[];
+		expect(retainedMemberBuilds(state, '/index.html')).toEqual([]);
+	});
+
 	it('promotes only the exact candidate and retains one acknowledged previous generation', () => {
 		let state = reduceShellGenerationState(emptyShellGenerationState(), { type: 'installed', buildId: 'b1', members: ['/index.html'] });
 		state = reduceShellGenerationState(state, { type: 'activated', buildId: 'b1', activatedAtMs: 10 });

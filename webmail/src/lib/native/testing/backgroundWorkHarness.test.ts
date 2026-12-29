@@ -19,6 +19,41 @@ describe('native contract bridge', () => {
 		expect(bridge.table('mail', 'meta_mail')).toEqual([{ key: 'page', value: 'é' }, { key: 'cursor', value: 'next' }]);
 	});
 
+	it('commits only the parameters counted against the byte budget', async () => {
+		const bridge = createContractBridge();
+		let reads = 0;
+		const batch: (typeof page)[] = [{
+			sql,
+			get params() {
+				batch.push(page);
+				return ++reads === 1 ? cursor.params : ['cursor', 'x'.repeat(budget.maxParamBytes)];
+			},
+		}];
+		await expect(bridge.transactionBatch!('mail', batch, { ...budget, maxStatements: 1 })).resolves.toBe(1);
+		expect(bridge.table('mail', 'meta_mail')).toEqual([{ key: 'cursor', value: 'next' }]);
+	});
+
+	it('keeps the original byte limit while reading parameters', async () => {
+		const bridge = createContractBridge();
+		const limits = { ...budget, maxParamBytes: 1 };
+		const statement = {
+			sql,
+			get params() {
+				limits.maxParamBytes = budget.maxParamBytes;
+				return page.params;
+			},
+		};
+		await expect(bridge.transactionBatch!('mail', [statement], limits)).rejects.toThrow('too-many-bytes');
+		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
+	});
+
+	it('refuses malformed parameters before applying any statement', async () => {
+		const bridge = createContractBridge();
+		const malformed = { sql: 'INSERT INTO other (value) VALUES (?)', params: {} as unknown[] };
+		await expect(bridge.transactionBatch!('mail', [page, malformed], budget)).rejects.toThrow('invalid-params');
+		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
+	});
+
 	it.each([NaN, Infinity, 1.5])('rejects invalid limits %s before mutation', async (limit) => {
 		const bridge = createContractBridge();
 		await expect(bridge.transactionBatch!('mail', [page], { ...budget, maxStatements: limit })).rejects.toThrow('invalid-budget');

@@ -471,12 +471,23 @@ fn registered_method_error(method: &Method, path: &str) -> Option<Response<Body>
     Some(response)
 }
 
-fn without_default_port<'a>(authority: &'a str, scheme: Option<&str>) -> &'a str {
-    match scheme {
-        Some("https") => authority.strip_suffix(":443").unwrap_or(authority),
-        Some("http") => authority.strip_suffix(":80").unwrap_or(authority),
-        _ => authority,
+fn http_host_port(uri: &Uri, default_port: Option<u16>) -> Option<(&str, Option<u16>)> {
+    let authority = uri.authority()?;
+    let host = authority.host();
+    if host.is_empty() || authority.as_str().contains('@') {
+        return None;
     }
+    let port = match authority.as_str().strip_prefix(host)? {
+        "" | ":" => default_port,
+        suffix => {
+            let digits = suffix.strip_prefix(':')?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(digits.parse().ok()?)
+        }
+    };
+    Some((host, port))
 }
 
 async fn handle(
@@ -495,16 +506,35 @@ async fn handle(
         if hosts.iter().nth(1).is_some() {
             return proxy::status(StatusCode::BAD_REQUEST, "duplicate host\n");
         }
-        if let Some(authority) = req.uri().authority() {
-            let scheme = req.uri().scheme_str();
-            if let Some(host) = hosts.iter().next() {
-                let target = without_default_port(authority.as_str(), scheme);
-                if !host.to_str().is_ok_and(|value| {
-                    without_default_port(value, scheme).eq_ignore_ascii_case(target)
-                }) {
-                    return proxy::status(StatusCode::BAD_REQUEST, "conflicting host\n");
-                }
+        let default_port = match req.uri().scheme_str() {
+            Some("https") => Some(443),
+            Some("http") => Some(80),
+            _ => None,
+        };
+        let target = http_host_port(req.uri(), default_port);
+        if req.uri().authority().is_some() && target.is_none() {
+            return proxy::status(StatusCode::BAD_REQUEST, "invalid authority\n");
+        }
+        if let Some(host) = hosts.iter().next() {
+            let parsed = host
+                .to_str()
+                .ok()
+                .and_then(|value| Uri::builder().authority(value).build().ok());
+            let Some((name, port)) = parsed
+                .as_ref()
+                .and_then(|uri| http_host_port(uri, default_port))
+            else {
+                return proxy::status(StatusCode::BAD_REQUEST, "invalid host\n");
+            };
+            if target.is_some_and(|(target_name, target_port)| {
+                !name.eq_ignore_ascii_case(target_name) || port != target_port
+            }) {
+                return proxy::status(StatusCode::BAD_REQUEST, "conflicting host\n");
             }
+        } else if target.is_none() {
+            return proxy::status(StatusCode::BAD_REQUEST, "missing host\n");
+        }
+        if let Some(authority) = req.uri().authority() {
             let Ok(authority) = hyper::header::HeaderValue::from_str(authority.as_str()) else {
                 return proxy::status(StatusCode::BAD_REQUEST, "invalid authority\n");
             };
@@ -1155,25 +1185,40 @@ mod authority_tests {
         )
         .unwrap();
         let peer = "192.0.2.10:443".parse().unwrap();
-        for (hosts, expected) in [
-            (&[][..], StatusCode::OK),
-            (&["MAIL.example"][..], StatusCode::OK),
-            (&["mail.example:443"][..], StatusCode::OK),
-            (&["other.example"][..], StatusCode::BAD_REQUEST),
-            (&["mail.example:80"][..], StatusCode::BAD_REQUEST),
+        let target = "https://mail.example:443/healthz";
+        let invalid = StatusCode::BAD_REQUEST;
+        let cases: &[(&str, &[&str], StatusCode)] = &[
+            (target, &[], StatusCode::OK),
+            (target, &["MAIL.example"], StatusCode::OK),
+            (target, &["mail.example:443"], StatusCode::OK),
+            (target, &["other.example"], invalid),
+            (target, &["mail.example:80"], invalid),
+            (target, &["mail.example", "mail.example"], invalid),
             (
-                &["mail.example", "mail.example"][..],
-                StatusCode::BAD_REQUEST,
+                "https://mail.example:8443/healthz",
+                &["mail.example:8443:443"],
+                invalid,
             ),
-        ] {
-            let mut request =
-                Request::get("https://mail.example:443/healthz").version(hyper::Version::HTTP_2);
+            ("https://user@mail.example/healthz", &[], invalid),
+            ("https://mail.example:65536/healthz", &[], invalid),
+            (
+                "https://[2001:db8::1]/healthz",
+                &["[2001:db8::1]:443"],
+                StatusCode::OK,
+            ),
+            ("/healthz", &["mail.example:8443"], StatusCode::OK),
+            ("/healthz", &["mail.example:abc"], invalid),
+            ("/healthz", &["user@mail.example"], invalid),
+            ("/healthz", &[], invalid),
+        ];
+        for &(uri, hosts, expected) in cases {
+            let mut request = Request::get(uri).version(hyper::Version::HTTP_2);
             for host in hosts {
                 request = request.header(hyper::header::HOST, *host);
             }
             let req = request.body(Body::default()).unwrap();
             let response = handle(&gateway.shared, peer, req, true).await;
-            assert_eq!(response.status(), expected, "{hosts:?}");
+            assert_eq!(response.status(), expected, "{uri} {hosts:?}");
         }
     }
 }

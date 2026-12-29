@@ -13,6 +13,7 @@ struct TestStore {
     root: OnceLock<Zeroizing<[u8; 32]>>,
     attempts: Mutex<Vec<KeyTier>>,
     next_error: Mutex<Option<SecureStoreError>>,
+    reenroll_during_unwrap: Mutex<Option<Arc<GuardCore>>>,
 }
 
 impl TestStore {
@@ -46,6 +47,9 @@ impl SecureStore for TestStore {
     ) -> Result<[u8; 32], SecureStoreError> {
         self.attempts.lock().unwrap().push(tier);
         assert!(blob == format!("{alias}:{}", tier.as_tag()).as_bytes());
+        if let Some(vault) = self.reenroll_during_unwrap.lock().unwrap().take() {
+            vault.set_unlock_tier(self, KeyTier::Biometric).unwrap();
+        }
         if let Some(error) = self.next_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -91,6 +95,30 @@ fn refused_open(db: &str, store: &dyn SecureStore) -> GuardError {
         .expect("vault must stay closed");
     assert!(metadata(db) == before, "failed open changed vault metadata");
     error
+}
+
+#[test]
+fn device_fallback_cannot_remove_a_concurrent_biometric_reenrollment() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
+    let original = metadata(&db);
+    Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM meta WHERE key='kek_bio_wrapped'", [])
+        .unwrap();
+    *store.reenroll_during_unwrap.lock().unwrap() = Some(vault);
+
+    assert!(matches!(
+        GuardCore::new_with_keystore(db.clone(), &store, "recover"),
+        Err(GuardError::Crypto(message)) if message == "vault metadata changed"
+    ));
+    assert_eq!(store.take_attempts(), [KeyTier::DeviceUnlock]);
+    assert!(metadata(&db) == original);
+    let reopened = GuardCore::new_with_keystore(db, &store, "retry").unwrap();
+    assert_eq!(store.take_attempts(), [KeyTier::Biometric]);
+    assert_probe(&reopened);
 }
 
 #[test]
@@ -164,6 +192,29 @@ fn domain_vault_refuses_unsupported_platform_provider_without_device_fallback() 
     assert_eq!(store.take_attempts(), [KeyTier::DomainSso]);
     assert!(!reopened.took_device_fallback());
     assert_probe(&reopened);
+}
+
+#[test]
+fn open_handle_cannot_rewrap_with_a_missing_or_invalid_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    let conn = Connection::open(&db).unwrap();
+    for mutation in [
+        "DELETE FROM meta WHERE key='vault_id'",
+        "INSERT INTO meta (key,value) VALUES ('vault_id','bad')",
+    ] {
+        assert_eq!(conn.execute(mutation, []).unwrap(), 1);
+        let before = metadata(&db);
+        assert!(matches!(
+            vault.set_unlock_tier(&store, KeyTier::DeviceUnlock),
+            Err(GuardError::Crypto(_))
+        ));
+        assert!(metadata(&db) == before);
+    }
+    let replacement = TestStore::default();
+    GuardCore::reprovision(db.clone(), &replacement).unwrap();
+    GuardCore::new_with_keystore(db, &replacement, "open").unwrap();
 }
 
 #[test]

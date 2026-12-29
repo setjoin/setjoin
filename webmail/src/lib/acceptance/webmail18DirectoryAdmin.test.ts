@@ -56,6 +56,13 @@ describe('W18 Stage 0 — scoped reads (T37, T39)', () => {
 		expect(page(Number.MAX_SAFE_INTEGER)).toMatchObject({ state: 'failed', next: 'retry-read' });
 	});
 
+	it('does not infer an empty scope from an incomplete page', () => {
+		const current = request('scope-members');
+		expect(assessDirectoryRead(identity, 'available', current, {
+			request: current, state: 'loaded', rows: new Array<never>(1)
+		})).toMatchObject({ state: 'scope-unknown', next: 'retry-read' });
+	});
+
 	it('distinguishes configured guest options from effective access for read-only viewers', () => {
 		const profile = { tenantId: 1, id: 3, apps: ['chat'], canPost: true, allowDownload: true,
 			allowMeetCreate: false, allowMeetHost: true, allowNativeShell: false } as const;

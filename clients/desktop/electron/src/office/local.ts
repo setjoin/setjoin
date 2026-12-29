@@ -54,7 +54,7 @@ const CANDIDATES: Candidate[] = [
 
 export interface LocalOfficeLauncher {
 	available(): Promise<LocalOfficeApp[]>;
-	open(appId: LocalOfficeAppId, filePath: string, assertActive?: () => void): Promise<void>;
+	open(appId: LocalOfficeAppId, filePath: string, assertActive?: () => void, revalidate?: () => Promise<void>): Promise<void>;
 }
 
 async function executable(pathname: string): Promise<boolean> {
@@ -125,13 +125,14 @@ export function createLocalOfficeLauncher(
 			}
 			return found;
 		},
-		async open(appId, filePath, assertActive) {
+		async open(appId, filePath, assertActive, revalidate) {
 			const candidate = CANDIDATES.find((item) => item.id === appId);
 			if (!candidate) throw new Error('office-local: unsupported application');
 			const family = officeFamily(filePath);
 			if (!family) throw new Error('office-local: unsupported Office file family');
 			const resolved = await target(candidate, family);
 			if (!resolved) throw new Error('office-local: application is not installed');
+			if (revalidate) await revalidate();
 			assertActive?.();
 			await run(resolved.command, [...resolved.prefix, filePath]);
 		},

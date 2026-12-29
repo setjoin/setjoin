@@ -61,6 +61,36 @@ describe('OfficeWorkspaceShell', () => {
 		},
 	);
 
+	it.each(['unknown', 'constructor'])('blocks an unsupported editor family %s at a valid pin', async family => {
+		const { rerender, onSave } = openWorkspace();
+		const pending = Promise.withResolvers<void>();
+		onSave.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Save new version'));
+		await rerender({ family: family as Props['family'] });
+		expect(screen.getByRole('alert')).toHaveTextContent('Unsupported document format');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ family: 'word' });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+		expect(button('Save new version')).toBeEnabled();
+	});
+
+	it('requires explicit ownership to write or release a checkout', async () => {
+		const { rerender, onRelease, onSave } = openWorkspace({ checkout: mine });
+		await fireEvent.click(button('Release checkout'));
+		await rerender({ checkout: { ownedByMe: 'false' as unknown as boolean, holderName: 'Jo' } });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Release checkout' })).toBeNull();
+		expect(button('Save new version')).toBeDisabled();
+		expect(button('Open in desktop app')).toBeDisabled();
+		await fireEvent.click(button('Save new version'));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(onRelease).not.toHaveBeenCalled();
+	});
+
 	it('roves through the toolbar and dispatches every action against the same pin', async () => {
 		const { onSave, onVersionHistory, onExport, onOpenDesktop } = openWorkspace();
 		const bar = screen.getByRole('toolbar', { name: 'Document actions' });

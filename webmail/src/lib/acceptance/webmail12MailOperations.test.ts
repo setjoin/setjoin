@@ -12,6 +12,13 @@ const saved = {
 } as const;
 
 describe('W12 T19 · draft exit before the first autosave tick', () => {
+	it('never reuses an exhausted draft revision or save attempt', () => {
+		const draft = { ...openDraft(editor), revision: Number.MAX_SAFE_INTEGER };
+		expect(updateDraft(draft, edit)).toEqual(draft);
+		const dirty = { ...updateDraft(openDraft(editor), edit), attempt: Number.MAX_SAFE_INTEGER };
+		expect(updateDraft(dirty, 'save')).toEqual(dirty);
+	});
+
 	for (const draftId of [null, 'existing']) {
 		for (const exit of ['escape', 'close'] as const) {
 			it(`protects ${draftId ?? 'new'} on ${exit} until explicit discard`, () => {
@@ -108,6 +115,14 @@ const created = { id: 's1', name: dialog.name, query } as const;
 const response = { accountId: '42', dialogId: 'dialog', attempt: 1, created } as const;
 
 describe('W12 T20 · personal saved searches and mail navigation', () => {
+	it('stops retrying after the last distinct attempt', () => {
+		const max = Number.MAX_SAFE_INTEGER;
+		const pending = updateSearch({ ...dialog, attempt: max - 1 }, 'save');
+		const failed = updateSearch(pending, { ...response, attempt: max, created: null });
+		expect(failed).toMatchObject({ status: 'failed', attempt: max });
+		expect(updateSearch(failed, 'retry')).toEqual(failed);
+	});
+
 	it('keeps the name and raw operators through rejection, retries the save once and reopens', () => {
 		const pending = updateSearch(dialog, 'enter');
 		expect(updateSearch(pending, 'save')).toEqual(pending);
@@ -169,6 +184,7 @@ describe('W12 T20 · personal saved searches and mail navigation', () => {
 		const skip = { x: 0, y: 0, width: 44, height: 44 };
 		const filter = { ...skip, x: 44 };
 		expect(usableTouchTargets(320, skip, [filter])).toBe(true);
+		expect(usableTouchTargets(320, skip, new Array<typeof filter>(1))).toBe(false);
 		expect(usableTouchTargets(88, skip, [filter])).toBe(true);
 		for (const width of [87, -1, NaN, Infinity, -Infinity]) {
 			expect(usableTouchTargets(width, skip, [filter])).toBe(false);

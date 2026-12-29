@@ -4,6 +4,7 @@ import type {
 	DriveLockRow, DriveNodeAccess, DrivePreset,
 } from '../drive/api';
 import { effectiveAudience, type ShareRef, type ShareSnapshot } from '../drive/shareAudience';
+import { hasMissingEntry } from './evidenceBounds';
 import { compareInstants } from './evidenceTime';
 
 export const webmail13 = Object.freeze({ enabled: false } as const);
@@ -77,9 +78,11 @@ function rows<T extends object>(items: readonly T[]) {
 
 function snapshot(target: DriveTarget, result: Result): Result | null {
 	if (target.kind !== result.kind || !target.accountId.trim()) return null;
+	if ('rows' in result && hasMissingEntry(result.rows)) return null;
 	switch (result.kind) {
 		case 'access': {
 			const a = result.access;
+			if ([a.grants, a.sources, a.capabilities, a.presets].some(hasMissingEntry)) return null;
 			if (target.kind !== 'access' || !sameNode(target, a) || !a.epoch.trim() || a.traverseOnly) return null;
 			const grants = a.grants.map(g => Object.freeze({
 				grantId: g.grantId, subjectKind: g.subjectKind, subjectId: g.subjectId, subjectLabel: g.subjectLabel,
@@ -100,7 +103,7 @@ function snapshot(target: DriveTarget, result: Result): Result | null {
 			}) });
 		}
 		case 'versions':
-			if (target.kind !== 'versions' || !sameNode(target, result)) return null;
+			if (target.kind !== 'versions' || !sameNode(target, result) || hasMissingEntry(result.versionIds)) return null;
 			return Object.freeze({ ...result, versionIds: Object.freeze([...result.versionIds]) });
 		case 'folder':
 			if (target.kind !== 'folder' || !sameNode(target, result) ||
@@ -169,7 +172,7 @@ export function grantPicker(
 	const expanded = search !== null && search.target === view.target && nodeAccessDrawer(view)?.canManage === true;
 	const current = reply?.request === search ? reply : null;
 	const status = !expanded ? 'closed' : [...search.query].length < 2 ? 'too-short' : !current ? 'loading'
-		: !current.candidates ? 'failed' : current.candidates.length ? 'matches' : 'empty';
+		: !current.candidates || hasMissingEntry(current.candidates) ? 'failed' : current.candidates.length ? 'matches' : 'empty';
 	return Object.freeze({
 		search: expanded ? search : null, expanded, focus: expanded ? 'input' : 'trigger', minimum: 2, status,
 		candidates: rows(status === 'matches' ? current?.candidates ?? [] : []),
@@ -291,6 +294,7 @@ export function removalStatus(
 export function verifiedLock(view: DriveView, selection: Lock, canBreak: boolean, now: number) {
 	if (!canBreak || !Number.isSafeInteger(now) || view.data?.kind !== 'locks' || !view.data.rows.includes(selection) ||
 		!Number.isSafeInteger(selection.nodeId) || selection.nodeId <= 0 ||
+		!Number.isSafeInteger(selection.holderId) || selection.holderId <= 0 ||
 		!(compareInstants(selection.acquiredAt, now) <= 0 && compareInstants(selection.expiresAt, now) > 0)) return null;
 	return Object.freeze({ spaceId: view.data.spaceId, nodeId: selection.nodeId, holderId: selection.holderId });
 }
