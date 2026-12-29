@@ -116,6 +116,30 @@ both `ASUrl` and `EwsUrl`. If neither EWS nor OAB is published, omit the
 EXCH and EXPR blocks. MAPI/HTTP has its own independent block. The complete
 escaped document must fit in 16 KiB.
 
+## Windows Classic Outlook
+
+The [A09 comparison](src/outlook_ltsc_interop/rehearsal.rs) (#980) checks
+supplied observations for distinct reference and candidate copies using the
+same sample, settings and operation sequence. The [preflight](src/outlook_ltsc_interop.rs)
+pins LTSC 2024 build `16.0.17932` and Exchange SE `15.2.1748.39`. Bind each
+copy to its own authenticated account, store and negotiated methods.
+
+For `matches_fresh_script`, both copies need a fresh profile, native MAPI/HTTP,
+Autodiscover, EMSMDB logon and NSPI lookup. Count exactly one submission and
+one self-delivery across retries. Fetch the delivered message on a verified
+cache miss and match its body digest and length. Bind every route to the
+active copy and profile. Source relay, proxy, EWS-only, IMAP or cached
+fallback fails that step. An unobserved route cannot pass.
+
+Grade an existing profile separately (#11, #1058). Record preservation,
+administrator adjustment or rebuild independently of OST reuse. Incremental
+reuse needs the same OST and completed delta sync. A full download takes
+precedence even if the OST ID survived. The [synthetic tests](tests/ext_a09_classic_autodiscover_e2e.rs)
+exercise neither a native client nor a live server. The customer build,
+channel, source CU, authentication and original profile and cache still need
+an authorized Windows run. This remains `needs-info` and supplies no
+[Mac evidence](../domains/mailboxes/DOX.md#outlook-for-mac-continuity-14).
+
 ## MAPI Execute
 
 [`RopChain`](src/mapi_rop_bounds.rs) binds the original RgbIn and MaxRopOut

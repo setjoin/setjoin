@@ -167,8 +167,13 @@ supersede an active cutover even during target freeze. A successor cannot
 lower either epoch. After rollback it must supply a strictly higher authority
 epoch. Freezing the source increments the fence epoch.
 
-The owner grant path accepts only `UserMailbox` and `LinkedMailbox`. Other
-valid recipient types return `SharedMailboxUnsupported` before grant planning.
+The [property verifier](../../admin-adapters/src/migration_cutover_verify.rs)
+accepts `UserMailbox`, `LinkedMailbox` and `SharedMailbox` sources. Even a
+shared source requires an independently resolved, owned target and live
+holder. Other valid recipient types return `SharedMailboxUnsupported` before
+grant planning. Use the decimal target mailbox ID as the mapped owner in
+both inventories. Resolve each delegate independently in the same tenant.
+
 V035 defaults both Sent-copy flags to false for new mailboxes and retains
 existing values. Provision the target settings to match the reviewed manifest
 before freeze. `SentCopyMismatch` reports the required Send As and Send On
@@ -176,12 +181,13 @@ Behalf values. The worker checks both
 before and after grants, at resume and at both signing steps. It cannot
 change those policies through the owner grant reducer.
 
-`Start::Resume` restores the freeze from an independently retained version.
-Replay trusted receipts locally through Freeze for the same batch and folder
-inventory, compare each engine checkpoint with the protected record, then
-replay any committed final pages before live polling. Supply each matching
-cursor through `ExchangeIo::cursor`. Missing records block resume. The job
-progress JSON contains no provider cursors or page history.
+Before sign-off, `Start::Resume` restores the freeze from an independently
+retained version. Replay trusted receipts locally through Freeze for the
+same batch and folder inventory. Compare each engine checkpoint with the
+protected record, then replay any committed final pages before live polling.
+Supply each matching cursor through `ExchangeIo::cursor`. Missing records
+block resume. The job progress JSON contains no provider cursors or page
+history.
 
 Each poll checks the frozen job in short worker transactions before and
 after synchronous I/O. The adapter must check the same version atomically
@@ -193,3 +199,34 @@ The v3 evidence digest orders messages by delivery ID, attachments by
 digest and size, and meetings by exact UID and original slot. It covers
 end instants and timezones. Regenerate unsigned evidence and collect fresh
 signatures for pending cutovers. Existing published fences stay protected.
+
+### Restart after signed cutover
+
+If `sign_off` committed before the runner could confirm MX, use
+[`Orchestrator::resume_ews_cutover`](../../admin-adapters/src/migration_runner/ews_cutover.rs).
+Replay trusted local page receipts through `Phase::Cutover` with the original
+final cursors. Supply the verified properties, original pre-switch source
+and target inventories, mapping and original `SignedCutover` with both
+approvers and signatures. The final engine digest must match
+`SignedCutover.evidence_sha256`. Keep subsequent deliveries out of both
+inventories.
+
+Independently pin the latest `FenceVersion` and complete ordered target write
+journal in `MailboxTarget`. Recovery and confirmation each lock the mailbox
+and job, compare the protected head and signed envelope, verify the signatures
+and journal, and recheck the live grants and Sent-copy settings. The source
+must remain frozen and the target active. A target freeze or rollback blocks
+confirmation.
+
+The recovered `SignedMigration` exposes only `confirm_mx_flip`. Call it on an
+independently observed switch. It completes the in-memory engine without
+polling EWS, changing DNS, writing mailbox data or signing again. The original
+`FrozenMigration` confirmation expects an empty journal. An append can change
+the version digest without advancing the epoch. If the journal changes before
+either confirmation, retain the original approval and resume with fresh
+version and journal evidence. A failed recheck leaves MX unconfirmed.
+
+The `resume_signed_cutover_` unit cases exercise these checks in memory.
+[Journey 7](../../admin-adapters/tests/exchange_ga_journey_7_e2e.rs) replays
+separate MX and delivery journals after repeated simulated crashes. Neither
+exercises a live restart or enables automatic recovery.

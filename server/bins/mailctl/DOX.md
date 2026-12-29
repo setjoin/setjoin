@@ -258,6 +258,76 @@ explicit nulls. V1 fact hashing retains its historical binary64 conversion.
 Receipts and reports retain their byte, HTML, digest, mode and create-only
 publication contracts. Validate the UUIDv4 header-only import key.
 
+### Exchange V1A inventory checks
+
+Keep Exchange replacement OFF by default. From a private working directory,
+convert an approved local V1 collector file and inspect the resulting bundle.
+Use a new output path for each command that writes files.
+
+```bash
+mailctl exchange assess collect --input collector.json --output collection
+mailctl exchange assess inspect collection/bundle.sja --json
+mailctl exchange assess diagnose collection/bundle.sja --output diagnostics.json
+```
+
+`collect` accepts up to 16 MiB of `setjoin.exchange.collector-output/v1`,
+writes and reopens `bundle.sja`, then renders the initial report. It has no
+live collector or resume path. The initial report, `inspect` state counts and
+`diagnose` diagnostic counts all use the bundle alone.
+
+For a separate local report, copy the verified `originDigest` from `inspect`
+into an [independent inventory](src/exchange/inventory.rs). Enter only
+successful, independently measured counts for this collection. Omit unknown
+counts. Save the file as `independent-counts.json`. This example uses a
+synthetic zero.
+
+```json
+{
+  "schemaVersion": "setjoin.exchange.inventory-check/v1",
+  "originDigest": "<replace with this bundle's originDigest>",
+  "counts": {"EX-PUBLIC-FOLDERS": 0}
+}
+```
+
+```bash
+mailctl exchange assess report collection/bundle.sja --output checked --inventory independent-counts.json
+```
+
+Only `report` accepts `--inventory`. Supply one strict JSON object up to
+16 KiB with a nonempty map from observed capability IDs to unsigned integer
+counts. A stale digest, unknown ID, malformed file or unsupported schema
+fails with `COLLECT-004` before output creation.
+
+| Collector observation | Local assessment |
+| --- | --- |
+| `complete_zero`, or `complete` with `safeFacts.count` zero | `complete_zero` only when both counts are numeric zero for that ID. Otherwise `unassessed` with `COLLECT-004`. |
+| Other `complete` | A missing or invalid count or a conflicting independent count yields `partial` with `COLLECT-003`. Otherwise keep `complete`. |
+| `partial`, `failed` or `unassessed` | Keep the original state and diagnostic. |
+
+With an inventory, `report.json`, `manifest.json`, `receipt.json` and
+`report.html` include its SHA-256 digest over the exact file bytes. The
+bundle, its origin digest and import eligibility stay unchanged. Even a
+complete report across all 31 capabilities keeps `replacementReady` false.
+See [the process checks](tests/exchange.py) in the `wire` group for repeat
+reports, missing proof and conflicting counts.
+
+### Customer facts questionnaire (#2)
+
+Use the [offline questionnaire](../../../scripts/exchange-assessment/README.md)
+separately for each proposed source, client and pilot combination. Its
+`template` starts with all facts unknown. Only the customer administrator
+can confirm the source CU and build, Windows and Mac builds and channels,
+AD topology, authentication, mailbox mix and capacity, dependencies and
+maintenance window. Cite a dated administrator record for each `confirmed`
+or `not_applicable` field and give a reason for each exclusion. Keep these
+references locally. Never enter credentials, identities or mail content.
+
+`check` reads the form from stdin. Unknowns list affected issues and return
+`needs_info` (2). Invalid input returns 1. Supplying a prior `input_sha256`
+detects byte changes as `STALE` (3). A complete form including documented
+exclusions returns `review_only` (0). It cannot verify customer facts, supply
+inventory counts or authorize access. Issue #2 remains `needs-info`.
+
 ### Exchange migration previews (#1563, #1564, #1569)
 
 [exchange_migration_ops](src/exchange_migration_ops.rs) provides a library

@@ -194,6 +194,48 @@ rollback window and a fresh source snapshot containing the full delta.
 The [unit tests](src/cutover_reconcile/tests.rs) use synthetic evidence.
 Stage A makes no writes and cannot qualify a live cutover.
 
+### Supplemental delivery fields (#19)
+
+[`compare_delivery_fields`](src/cutover_reconcile.rs) recomputes the source
+checkpoint from the frozen inventory and copy trace. Pin the scope, frozen
+epoch and checkpoint independently in `FrozenSample`. Each side may supply
+one observation per original delivery. Foreign samples, unknown deliveries,
+duplicates or malformed values reject the entire comparison.
+
+Read the result in delivery-ID order. Each row grades sent time, received
+time and categories separately, including rows absent from both captures.
+Compare RFC 3339 instants at nanosecond precision with a known offset.
+Categories are an unordered set of up to 128 unique, nonblank UTF-8 labels
+of at most 512 bytes each. Compare exact bytes and reject control characters.
+Only a measured empty list establishes no categories. Each measured pair
+yields `Equal` or `Different`. Missing fields yield `UnverifiedSource`,
+`UnverifiedDestination` or `UnverifiedBoth`.
+
+These observations are outside the v1 signature and cannot replace `verify`.
+Hold the affected sample until gaps and differences are resolved. The
+[synthetic T08 cases](tests/exchange_t08_mailbox_reconcile_e2e.rs) in
+`suite_misc` leave the controlled migration (#19) and
+[recovery drill](../../admin-adapters/tests/migration_cutover_e2e.rs) (#20)
+at `needs-info`.
+
+### Outlook for Mac continuity (#14)
+
+The [T05 fixtures](tests/exchange_t05_mac_evidence.rs) in
+`suite_misc` compare both captures with independent pins for the source,
+Mac client and build, channel, candidate, account, endpoint and authentication.
+Drift is stale. Require Mac discovery, an authenticated EWS session and the
+body of a new message absent from the original cache. An ID-only success
+cannot establish that read.
+
+A fresh setup leaves both continuity results untested. On reopen, compare
+profile and cache IDs separately. Open both original control messages offline
+before refill. With the original cache, two matching bodies show reuse of
+both samples, one match and one absence show partial reuse, and two absences
+show an empty sample. Missing or ID-only reads leave reuse unverified.
+A replaced cache or full download counts as rebuilt. Record unsupported
+cache access separately. The fixture performs no native Mac run. That check remains
+`needs-info` independently of [Windows](../../http-wire/DOX.md#windows-classic-outlook).
+
 ## Verification
 
 Use `cargo test --locked -p setjoind --test suite_calendar_mail` with the
