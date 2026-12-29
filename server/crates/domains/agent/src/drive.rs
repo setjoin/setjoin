@@ -535,16 +535,16 @@ async fn stream_and_frame_drive_text(
             break;
         }
         let mut rx = blobs.open_chunk_stream(&chunk.key, chunk.size).await?;
+        let mut bytes_left = chunk.size;
         while let Some(item) = rx.recv().await {
             let bytes =
                 item.map_err(|e| AgentError::Unavailable(format!("drive blob stream error: {e}")))?;
             if bytes.is_empty() {
                 continue;
             }
-            if buf.len() >= stream_cap {
-                stream_truncated = true;
-                break 'chunks;
-            }
+            bytes_left = bytes_left
+                .checked_sub(bytes.len() as u64)
+                .ok_or_else(|| AgentError::Unavailable("oversized drive chunk".into()))?;
             let remaining = stream_cap - buf.len();
             let take = bytes.len().min(remaining);
             if bytes[..take].contains(&0) {
@@ -553,10 +553,13 @@ async fn stream_and_frame_drive_text(
                 ));
             }
             buf.extend_from_slice(&bytes[..take]);
-            if bytes.len() > take {
+            if bytes.len() > take || (buf.len() == stream_cap && bytes_left > 0) {
                 stream_truncated = true;
                 break 'chunks;
             }
+        }
+        if bytes_left != 0 {
+            return Err(AgentError::Unavailable("incomplete drive chunk".into()));
         }
     }
 
@@ -1491,6 +1494,35 @@ mod tests {
             1,
             "must never open chunk1/chunk2 once stream_cap is hit in chunk0"
         );
+    }
+
+    #[tokio::test]
+    async fn drive_stream_rejects_incomplete_or_oversized_chunks_before_continuing() {
+        for size in [2, 3, 4] {
+            let reader = MockMultiChunkReader {
+                chunks_opened: Arc::new(AtomicUsize::new(0)),
+                chunk_bytes: b"abc".to_vec(),
+            };
+            let manifest = [
+                ChunkRef {
+                    key: "first".into(),
+                    size,
+                },
+                ChunkRef {
+                    key: "second".into(),
+                    size: 3,
+                },
+            ];
+            let result = stream_and_frame_drive_text(&reader, &manifest, "text/plain", 8, 8).await;
+            if size == 3 {
+                let env = result.unwrap();
+                assert_eq!(env.content, "abcabc");
+                assert!(!env.truncated);
+            } else {
+                assert!(matches!(result, Err(AgentError::Unavailable(_))));
+                assert_eq!(reader.chunks_opened.load(Ordering::SeqCst), 1);
+            }
+        }
     }
 
     #[tokio::test]
