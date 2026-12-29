@@ -7,7 +7,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { messages } from './messages';
 	import {
-		previewReversal, validateVoucher,
+		hasLineFields, previewReversal, validateVoucher, validateVoucherHeader,
 		type CompanyAccess, type ReversalMethod, type Voucher, type VoucherLine
 	} from './voucher';
 
@@ -27,7 +27,9 @@
 		if (typeof identityId !== 'string' || !identityId.trim()) return null;
 		if (!voucher || voucher.companyId !== companyId) return null;
 		if (voucher.status !== 'draft' && voucher.status !== 'posted') return null;
-		return { companyId, identityId, voucher };
+		const day = validateVoucherHeader(voucher);
+		if (day === null || !hasLineFields(voucher.lines)) return null;
+		return { companyId, identityId, voucher, day };
 	});
 
 	const uid = $props.id();
@@ -111,23 +113,20 @@
 				<p role="status">{copy.revoked}</p>
 			{:else if session}
 				{#key session}
-					{@render content(session.voucher)}
+					{@render content(session.voucher, session.day)}
 				{/key}
 			{/if}
 		</Card>
 	</section>
 {/if}
 
-{#snippet content(source: Voucher)}
-	{@const day = Date.parse(source.date + 'T00:00:00Z')}
+{#snippet content(source: Voucher, day: number)}
 	<div class="sheet">
 		<header>
 			<h2 id={uid}>{copy.title} <bdi>{source.reference}</bdi></h2>
 			<Badge dot variant={sheet.draft ? 'info' : 'success'}
 				label={sheet.draft ? copy.draft : copy.posted} />
-			{#if Number.isFinite(day)}
-				<time datetime={source.date}>{copy.date.format(day)}</time>
-			{/if}
+			<time datetime={source.date}>{copy.date.format(day)}</time>
 		</header>
 		<p id="{uid}-units">{copy.units} · <bdi>{source.currency}</bdi></p>
 		<p>{editing ? copy.instructions : sheet.draft ? copy.local : copy.locked}</p>
