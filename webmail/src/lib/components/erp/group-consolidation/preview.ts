@@ -47,8 +47,8 @@ export type ConsolidationPreview =
 	};
 
 function validId(value: string): boolean {
-	return typeof value === 'string' && value === value.trim() &&
-		/[^\s\u2800]/u.test(value) && !/[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u.test(value);
+	return typeof value === 'string' && value.length > 0 && value === value.trim() &&
+		!/[\u2800\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
 
 function validDay(value: string): boolean {

@@ -39,7 +39,7 @@ describe('validateConsolidationPreview', () => {
 		}
 	});
 
-	it.each(['\u034f', '\u2800'])('rejects an invisible debtor ID shared by the grant and balance (%#)', debtorId => {
+	it.each(['\u034f', '\u2800', 'No\u2800rth'])('rejects a granted debtor ID containing an invisible character (%#)', debtorId => {
 		expect(validateConsolidationPreview(true, { ...scope, companyIds: ['North', debtorId] }, {
 			...snapshot, balances: [{ ...balance, debtorId }]
 		})).toEqual({ status: 'unavailable' });
@@ -90,6 +90,7 @@ describe('validateConsolidationPreview', () => {
 		{ reference: ' ' },
 		{ reference: '\ufe0f' },
 		{ reference: '\u2800 \u034f' },
+		{ reference: 'IC-\u2800101' },
 		{ reference: 'IC-\u202e23' },
 		{ reference: 'IC-\ud800' },
 		{ reference: 'IC-\udc00' },
