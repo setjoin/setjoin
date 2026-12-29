@@ -357,6 +357,9 @@ impl Guard {
                 return Err(reason);
             }
         }
+        if device.state != Some(State::Allowed) {
+            self.offer = None;
+        }
         Ok(())
     }
 
@@ -915,6 +918,28 @@ mod tests {
             g.apply(live(), owner(), offer(1), 2),
             Err(Denial::InvalidKey)
         );
+    }
+
+    #[test]
+    fn temporary_access_loss_requires_a_fresh_offer_even_under_the_same_policy() {
+        for (state, denial) in [
+            (Some(State::Blocked), Denial::DeviceNotAllowed),
+            (Some(State::Quarantined), Denial::Quarantined),
+            (None, Denial::DeviceNotAllowed),
+        ] {
+            let mut g = guard();
+            g.apply(live(), owner(), offer(1), 10).unwrap();
+            let mut denied = live();
+            denied.device.state = state;
+            assert_eq!(g.apply(denied, owner(), ack(1, 2), 11), Err(denial));
+            assert_eq!(g.apply(live(), owner(), ack(1, 2), 12), Err(Denial::Replay));
+            assert_eq!(
+                g.apply(live(), owner(), offer(1), 12),
+                Err(Denial::InvalidKey)
+            );
+            assert_eq!(g.apply(live(), owner(), offer(2), 12), Ok(()));
+            assert_eq!(g.apply(live(), owner(), ack(2, 3), 13), Ok(()));
+        }
     }
 
     #[test]
