@@ -14,6 +14,8 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
+#[path = "submission_cleanup.rs"]
+mod cleanup;
 #[path = "submission_state.rs"]
 mod state;
 use state::{Expected, Hooks};
