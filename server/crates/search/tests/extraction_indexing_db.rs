@@ -952,6 +952,41 @@ async fn ac3_full_domain_mail_chat_revisions_scheduled_and_drive_monotonic_water
     assert!(summary.outbox_rows_processed >= 4);
     assert!(summary.scheduled_actions_indexed >= 2);
 
+    for (corpus, scope, entity, sub_id, deletes) in [
+        (DocCorpus::Chat, channel_id, chat_msg_id, 0, 2),
+        (DocCorpus::Drive, space_id, drive_node_id, 0, 1),
+        (
+            DocCorpus::DriveFile,
+            space_id,
+            drive_node_id,
+            drive_ver_id,
+            1,
+        ),
+    ] {
+        let stale_scope = if scope == 1 { 2 } else { 1 };
+        enqueue_outbox(
+            worker.as_ref(),
+            corpus,
+            "upsert",
+            stale_scope,
+            entity,
+            sub_id,
+            None,
+            None,
+        )
+        .await
+        .expect("enqueue stale scope");
+        let stale = pipeline
+            .run_batch(&SearchIndexBatchPayload {
+                corpus: Some(corpus),
+                batch_limit: Some(1),
+            })
+            .await
+            .expect("retire stale scope");
+        assert_eq!(stale.upserted_docs, 0, "{corpus:?}");
+        assert_eq!(stale.deleted_docs, deletes, "{corpus:?}");
+    }
+
     // Mail assertions (including S/MIME boundary).
     let plain_hits = engine
         .candidates(&CandidateQuery {
@@ -1458,6 +1493,14 @@ async fn per_key_chronological_upsert_then_delete_and_empty_index_delete_only_ba
     )
     .await
     .expect("enqueue delete");
+    worker
+        .execute(
+            "INSERT INTO public.search_dirty_keys (corpus, scope_id, doc_id, received_at_us, sub_id, op, generation) \
+             VALUES ('mail', $1, $2, $3, 0, 'delete', 1) ON CONFLICT DO NOTHING",
+            &[&mailbox_id, &msg_id, &ts.as_microsecond()],
+        )
+        .await
+        .expect("seed dirty tombstone");
     let del_summary = empty_pipeline
         .run_batch(&SearchIndexBatchPayload {
             corpus: Some(DocCorpus::Mail),
@@ -1466,6 +1509,7 @@ async fn per_key_chronological_upsert_then_delete_and_empty_index_delete_only_ba
         .await
         .expect("delete-only batch on fresh uninitialized index must succeed");
     assert_eq!(del_summary.outbox_rows_processed, 1);
+    assert_eq!(del_summary.remaining_dirty.get(&DocCorpus::Mail), Some(&0));
     assert_eq!(
         del_summary.watermarks.get(&DocCorpus::Mail).copied(),
         Some(del_seq)
@@ -2162,7 +2206,7 @@ async fn attachment_delete_reindexes_parent_mail_and_message_cascade_evicts_atta
     let att2_bytes = format!("CascadeAttachmentSecret_{tag}").into_bytes();
     let att2_sha = sha256_hex(&att2_bytes);
     reader.insert(&att2_sha, att2_bytes.clone());
-    let _att2_id = seed_blob_and_attachment(
+    let att2_id = seed_blob_and_attachment(
         &owner,
         m2,
         ts2,
@@ -2209,6 +2253,31 @@ async fn attachment_delete_reindexes_parent_mail_and_message_cascade_evicts_atta
         .await
         .expect("cascade before");
     assert_eq!(cascade_att_before.keys.len(), 1);
+
+    enqueue_outbox(
+        worker.as_ref(),
+        DocCorpus::MailAttachment,
+        "upsert",
+        mailbox_id,
+        m1,
+        att2_id,
+        Some(ts1),
+        None,
+    )
+    .await
+    .expect("enqueue mismatched attachment parent");
+    let stale = pipeline
+        .run_batch(&SearchIndexBatchPayload {
+            corpus: Some(DocCorpus::MailAttachment),
+            batch_limit: Some(1),
+        })
+        .await
+        .expect("retire stale attachment key");
+    assert_eq!(stale.upserted_docs, 0);
+    assert_eq!(stale.deleted_docs, 1);
+    assert!(engine
+        .contains_doc_key(&cascade_att_before.keys[0])
+        .expect("actual attachment preserved"));
 
     // Direct delete att1 AND cascade-delete m2!
     owner

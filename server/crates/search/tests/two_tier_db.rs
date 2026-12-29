@@ -565,6 +565,25 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
         .expect("node_a_live")
         .try_get(0)
         .expect("id");
+    owner
+        .execute(
+            "INSERT INTO public.drive_files (node_id, space_id, size_bytes, content_type) \
+             VALUES ($1, $2, 128, 'application/pdf')",
+            &[&node_a_live, &space_a],
+        )
+        .await
+        .expect("seed live file");
+    let version_a: i64 = owner
+        .query_one(
+            "INSERT INTO public.drive_file_versions \
+               (file_node_id, space_id, content_sha256, size_bytes, content_type, author_user_id) \
+             VALUES ($1, $2, $3, 128, 'application/pdf', $4) RETURNING id",
+            &[&node_a_live, &space_a, &att_sha, &user_a],
+        )
+        .await
+        .expect("seed live version")
+        .try_get(0)
+        .expect("version id");
     let _node_a2_other_space: i64 = owner
         .query_one(
             "INSERT INTO public.drive_nodes (space_id, kind, name, created_by) VALUES ($1, 'file', $2, $3) RETURNING id",
@@ -1000,16 +1019,25 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
             .expect("reauth drive");
         assert_eq!(auth_drive.len(), 1);
         assert_eq!(auth_drive[0].id, node_a_live);
-        let invalid_version = DocumentKey::DriveFile {
+        let version = |sub_id| DocumentKey::DriveFile {
             space_id: space_a,
             id: node_a_live,
-            sub_id: 0,
+            sub_id,
         };
-        assert!(
-            reauthorize_drive_candidates(&mut tx, &[invalid_version], None)
+        for sub_id in [0, i64::MAX] {
+            assert!(
+                reauthorize_drive_candidates(&mut tx, &[version(sub_id)], None)
+                    .await
+                    .expect("invalid version")
+                    .is_empty()
+            );
+        }
+        let versions = [version(i64::MAX), version(version_a)];
+        assert_eq!(
+            reauthorize_drive_candidates(&mut tx, &versions, None)
                 .await
-                .expect("invalid version")
-                .is_empty()
+                .expect("valid version after missing version"),
+            auth_drive
         );
         tx.finish().await.expect("finish");
     }
