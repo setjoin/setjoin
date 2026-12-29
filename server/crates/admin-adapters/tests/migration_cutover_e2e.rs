@@ -556,3 +556,49 @@ fn restore_reconciles_new_delivery_owner_and_attachment_after_folder_mapping() {
     );
     assert_eq!(check(delivery("new", "Team", owner, 3)), Ok(()));
 }
+
+#[test]
+fn t09_recovered_unknown_keeps_reason_and_missing_delivery() {
+    // #20 requires the reason for an unverified item to survive reconciliation.
+    let source = batch(ALPHA, &["old"]);
+    let target = batch(ALPHA, &["old"]);
+    let accepted = delivery("new", ALPHA);
+    let unsupported = || Difference::Unsupported {
+        side: Side::Recovered,
+        reason: "body unavailable".into(),
+    };
+    for action in [RecoveryAction::Replay, RecoveryAction::RestoreAndReconcile] {
+        let check = |recovered: &Snapshot| {
+            let drill = RecoveryDrill {
+                action,
+                ..replay(&accepted, recovered)
+            };
+            verify_recovery(&source, &target, &Mapping::default(), &drill)
+        };
+
+        let mut recovered = batch(ALPHA, &["old"]);
+        recovered
+            .unsupported
+            .push(("new".into(), "body unavailable".into()));
+        assert_eq!(
+            check(&recovered),
+            Err(RecoveryFailure::Reconciliation(discrepancy(
+                "new",
+                vec![unsupported(), Difference::Missing]
+            )))
+        );
+
+        // A complete delivery count cannot resolve a retained observation.
+        recovered.messages.push(delivery("new", ALPHA));
+        assert_eq!(
+            check(&recovered),
+            Err(RecoveryFailure::Reconciliation(discrepancy(
+                "new",
+                vec![unsupported()]
+            )))
+        );
+
+        let fresh = batch(ALPHA, &["old", "new"]);
+        assert_eq!(check(&fresh), Ok(()));
+    }
+}
