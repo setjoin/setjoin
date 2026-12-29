@@ -24,7 +24,9 @@ export async function readOwnDeviceId(expectedBridge?: SetjoinNativeBridge): Pro
 		if (native === webFallbacks || (expectedBridge && native !== expectedBridge)) return null;
 		const store = native.secureStore;
 		if (store === webFallbacks.secureStore) return null;
-		const raw = await store.get('device_id');
+		const get = store.get;
+		if (get === webFallbacks.secureStore.get) return null;
+		const raw = await get.call(store, 'device_id');
 		if (typeof raw !== 'string' || !/^[\x21-\x7e]+$/.test(raw)) return null;
 		return getNative() === native && native.secureStore === store ? raw : null;
 	} catch {

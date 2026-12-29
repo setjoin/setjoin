@@ -13,7 +13,7 @@ interface CandidateEnvelope {
 function focusedWorkIsUnsafe(): boolean {
 	const active = document.activeElement as HTMLElement | null;
 	if (!active) return false;
-	return active.matches('input, textarea, select, [contenteditable="true"], [aria-busy="true"]');
+	return active.closest('input, textarea, select, [contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], [aria-busy="true"]') !== null;
 }
 
 async function candidateBuildId(): Promise<string | null> {
@@ -98,6 +98,7 @@ export function installServiceWorkerGenerationCoordinator(
 		if (canActivate()) reloadOnce(activating.buildId);
 	};
 	const onPotentialSafeBoundary = () => { void maybeActivate(); };
+	const onFocusOut = () => { requestAnimationFrame(onPotentialSafeBoundary); };
 
 	void serviceWorker.ready.then((ready) => {
 		if (disposed) return;
@@ -116,7 +117,7 @@ export function installServiceWorkerGenerationCoordinator(
 	});
 	serviceWorker.addEventListener('controllerchange', onControllerChange);
 	document.addEventListener('visibilitychange', onPotentialSafeBoundary);
-	document.addEventListener('focusout', onPotentialSafeBoundary);
+	document.addEventListener('focusout', onFocusOut);
 
 	return {
 		setSafeToActivate(next) {
@@ -129,7 +130,7 @@ export function installServiceWorkerGenerationCoordinator(
 			registration?.installing?.removeEventListener('statechange', onStateChange);
 			serviceWorker.removeEventListener('controllerchange', onControllerChange);
 			document.removeEventListener('visibilitychange', onPotentialSafeBoundary);
-			document.removeEventListener('focusout', onPotentialSafeBoundary);
+			document.removeEventListener('focusout', onFocusOut);
 		},
 	};
 }

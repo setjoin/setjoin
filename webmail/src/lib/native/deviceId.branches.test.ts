@@ -44,6 +44,15 @@ describe('readOwnDeviceId', () => {
 		expect(get).not.toHaveBeenCalled();
 	});
 
+	it('rejects a copy of the browser store before reading its local device id', async () => {
+		const get = vi.spyOn(webFallbacks.secureStore, 'get').mockResolvedValue('browser-id');
+		vi.stubGlobal('window', {
+			setjoinNative: { capabilities: ['secureStore'], secureStore: { ...webFallbacks.secureStore } },
+		});
+		await expect(readOwnDeviceId()).resolves.toBeNull();
+		expect(get).not.toHaveBeenCalled();
+	});
+
 	it('discards a valid identity if the shell changes before the read resolves', async () => {
 		const shell = { capabilities: ['secureStore'], secureStore: { get: async () => 'old-id' } };
 		const host = { setjoinNative: shell };

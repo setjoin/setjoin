@@ -54,6 +54,8 @@ describe('shell generation state', () => {
 			type: 'installed', buildId: 'b1', members: ['/index.html', '/api/me', '/service-worker.js'],
 		});
 		expect(retainedMemberBuilds(state, '/index.html')).toEqual(['b1']);
+		expect(retainedMemberBuilds(state, '//setjoin.invalid/index.html')).toEqual([]);
+		expect(retainedMemberBuilds(state, '/other/../index.html')).toEqual([]);
 		expect(retainedMemberBuilds(state, '/api/me')).toEqual([]);
 		expect(retainedMemberBuilds(state, '/service-worker.js')).toEqual([]);
 		state.generations.b1.buildId = 'other';
@@ -115,6 +117,26 @@ describe('shell generation state', () => {
 		const rollback = reduceShellGenerationState(state, { type: 'installed', buildId: 'b1', members: ['/index.html'] });
 		const failed = reduceShellGenerationState(rollback, { type: 'failed', buildId: 'b1' });
 		expect(failed).toEqual({ ...state, failedBuildId: 'b1' });
+	});
+
+	it('rejects a rollback that would transfer an acknowledgement to a different member list', () => {
+		let state = emptyShellGenerationState();
+		for (const buildId of ['b1', 'b2']) {
+			state = reduceShellGenerationState(state, { type: 'installed', buildId, members: ['/index.html', `/${buildId}.js`] });
+			state = reduceShellGenerationState(state, { type: 'activated', buildId, activatedAtMs: 10 });
+			state = reduceShellGenerationState(state, { type: 'mounted', buildId });
+		}
+		const rollback = reduceShellGenerationState(state, {
+			type: 'installed', buildId: 'b1', members: ['/index.html', '/other.js'],
+		});
+		expect(rollback).toEqual(state);
+		expect(retainedMemberBuilds(rollback, '/other.js')).toEqual([]);
+		expect(retainedMemberBuilds(rollback, '/b1.js')).toEqual(['b1']);
+		const retry = reduceShellGenerationState(rollback, {
+			type: 'installed', buildId: 'b1', members: ['/index.html', '/b1.js'],
+		});
+		expect(retry.candidateBuildId).toBe('b1');
+		expect(retry.generations.b1).toEqual(state.generations.b1);
 	});
 
 	it('refuses to promote a missing or mismatched generation after activation', () => {

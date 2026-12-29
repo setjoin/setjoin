@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { MAIL_SCHEMA_VERSION } from '$lib/offline/migrations';
 import { createContractBridge } from './backgroundWorkHarness';
 
 const sql = 'INSERT INTO meta_mail (key, value) VALUES (?, ?)';
@@ -68,9 +69,9 @@ describe('native contract bridge', () => {
 		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
 	});
 
-	it('refuses malformed parameters before applying any statement', async () => {
+	it.each([null, {}, { toJSON: () => [] }])('refuses malformed parameters before applying any statement (%j)', async (params) => {
 		const bridge = createContractBridge();
-		const malformed = { sql: 'INSERT INTO other (value) VALUES (?)', params: {} as unknown[] };
+		const malformed = { sql: 'INSERT INTO other (value) VALUES (?)', params: params as unknown as unknown[] };
 		await expect(bridge.transactionBatch!('mail', [page, malformed], budget)).rejects.toThrow('invalid-params');
 		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
 	});
@@ -90,6 +91,25 @@ describe('native contract bridge', () => {
 		expect(bridge.log.map(entry => entry.disposition)).toEqual(['refused', 'refused']);
 		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
 		expect(bridge.table('mail', '__ddl')).toEqual([]);
+	});
+
+	it('never applies the bundled mail migration to an authorized drive store', async () => {
+		const bridge = createContractBridge({ authorizedAppKeys: ['mail', 'drive'] });
+		await expect(bridge.migrateStore!('drive', MAIL_SCHEMA_VERSION)).rejects.toThrow('unmanaged-store');
+		expect(bridge.table('drive', 'meta_mail')).toEqual([]);
+		expect(bridge.table('drive', '__ddl')).toEqual([]);
+	});
+
+	it('allows one schema initialization per drive store even after a wipe and reopen', async () => {
+		const bridge = createContractBridge({ authorizedAppKeys: ['drive'] });
+		const ddl = 'CREATE TABLE IF NOT EXISTS extra (id INTEGER)';
+		await bridge.open('drive');
+		await bridge.execSchemaInit!('drive', ddl);
+		await expect(bridge.execSchemaInit!('drive', ddl)).rejects.toThrow('one-shot-consumed');
+		await bridge.wipe('drive');
+		await bridge.open('drive');
+		await expect(bridge.execSchemaInit!('drive', ddl)).resolves.toBe(0);
+		expect(bridge.table('drive', '__ddl')).toEqual([{ name: 'extra', sql: ddl }]);
 	});
 
 	it('records a crash without an admission or a partial page', async () => {
