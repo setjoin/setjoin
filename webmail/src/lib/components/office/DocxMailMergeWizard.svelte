@@ -174,8 +174,12 @@
 		const seen = new SvelteMap<string, number>();
 		return source.rows.map(({ rowIndex, cells, diagnostics }) => {
 			const warnings = [...(diagnostics ?? [])];
-			const recipient = cells[emailIndex] ?? '';
-			if (cells.length !== source.headers.length) warnings.push('Column count mismatch');
+			const text = (index: number) => typeof cells?.[index] === 'string' ? cells[index] : '';
+			const recipient = text(emailIndex);
+			if (!Array.isArray(cells) || cells.length !== source.headers.length) warnings.push('Column count mismatch');
+			else if (source.headers.some((_, index) => !Object.hasOwn(cells, index) || typeof cells[index] !== 'string')) {
+				warnings.push('Invalid cell value');
+			}
 			if (!recipient.trim()) warnings.push('Missing email');
 			else if (!validEmail(recipient)) warnings.push('Invalid email');
 			else {
@@ -185,7 +189,7 @@
 				else seen.set(key, rowIndex);
 			}
 			const values = indices.map((index, i) => {
-				const value = cells[index] ?? '';
+				const value = text(index);
 				if (placeholders[i].required && !value.trim()) warnings.push(`Missing ${placeholders[i].name}`);
 				return value;
 			});

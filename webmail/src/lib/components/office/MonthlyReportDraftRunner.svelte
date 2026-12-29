@@ -84,10 +84,13 @@
 	let generate = $state<HTMLButtonElement>();
 	let verify = $state<HTMLButtonElement>();
 
-	$effect(() => {
-		if (interrupted && run.phase === 'idle') {
+	let prevKey: Run | undefined;
+	$effect.pre(() => {
+		const key = interrupted ? run : undefined;
+		if (key && key !== prevKey && (run.phase === 'idle' || run.phase === 'missing')) {
 			run.record('interrupted', 'Run interrupted. Verify the draft folder before trying again.');
 		}
+		prevKey = key;
 		if (run.phase === 'interrupted' && hasFolder) run.destination ??= folderId;
 	});
 

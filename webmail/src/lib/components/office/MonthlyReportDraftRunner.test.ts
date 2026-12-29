@@ -165,6 +165,22 @@ describe('Monthly report PDF draft', () => {
 		expect(generate()).toBeDisabled();
 	});
 
+	it('requires another verification when a new interruption follows a missing draft', async () => {
+		const { rerender, onGenerate, onVerify } = mount({ interrupted: true });
+		onVerify.mockResolvedValueOnce(missing);
+		await fireEvent.click(verify());
+		expect(generate()).toBeEnabled();
+		await rerender({ interrupted: false });
+		await rerender({ interrupted: true });
+		expect(generate()).toBeDisabled();
+		await fireEvent.click(generate());
+		expect(onGenerate).not.toHaveBeenCalled();
+		await fireEvent.click(verify());
+		expect(onVerify).toHaveBeenCalledTimes(2);
+		expect(announcement()).toHaveTextContent('Verified May.pdf');
+		expect(generate()).toBeDisabled();
+	});
+
 	it('keeps an uncertain write blocked through a failed check and retries the same run', async () => {
 		const { onGenerate, onVerify } = mount();
 		onGenerate.mockRejectedValueOnce(new Error('interrupted'));

@@ -214,6 +214,35 @@ describe('DOCX review pane', () => {
 		expect(screen.getByText('Reviewed by legal.')).toBeVisible();
 	});
 
+	it('keeps drafts through filtering and equivalent refreshes but discards removed or rebound targets', async () => {
+		const { filter, rerender, onReview } = setup();
+		await fireEvent.click(button('Reply to Sam'));
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Private draft' } });
+		await fireEvent.change(filter, { target: { value: 'insertions' } });
+		await rerender({ items: [{ ...thread }, insertion] });
+		await fireEvent.change(filter, { target: { value: 'all' } });
+		expect(screen.getByRole('textbox')).toHaveValue('Private draft');
+
+		await rerender({ items: [{ ...resolved, id: thread.id }] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(button('Reply to Lee'));
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Another draft' } });
+		await rerender({ items: [] });
+		await rerender({ items: [{ ...resolved, id: thread.id }] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(onReview).not.toHaveBeenCalled();
+	});
+
+	it('discards a nested reply when a different thread reuses the same IDs', async () => {
+		const { rerender } = setup();
+		await fireEvent.click(button('Reply to Ari'));
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Private draft' } });
+		await rerender({ items: [{ ...thread, body: 'Different topic' }] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(button('Reply to Ari')).toBeEnabled();
+	});
+
 	it('keeps the draft after a failed save and returns focus on Escape', async () => {
 		const { onReview } = setup();
 		onReview.mockRejectedValueOnce(new Error('internal detail'));

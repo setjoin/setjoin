@@ -134,7 +134,10 @@
 		}
 		return false;
 	});
-	const unsupported = $derived(!revoked && (!types.includes(chart.type) || !positions.includes(chart.legend) || invalidSeries));
+	const invalidMetadata = $derived(!revoked && (typeof chart.title !== 'string' || typeof chart.subtitle !== 'string' ||
+		(chart.axis !== null && (typeof chart.axis?.min !== 'number' || typeof chart.axis?.max !== 'number'))));
+	const unsupported = $derived(!revoked && (!types.includes(chart.type) || !positions.includes(chart.legend) ||
+		invalidSeries || invalidMetadata));
 	let draft = $derived(createDraft(revoked || unsupported ? undefined : chart, readOnly || revoked || unsupported));
 	let disabled = $derived(draft.locked || draft.saving);
 	let pie = $derived(draft.type === 'pie');
@@ -426,6 +429,7 @@
 		{/if}
 		<p role="status" aria-live="polite" aria-atomic="true" class:problem={!!error && !draft.locked}>
 			{revoked ? 'Access to this chart was revoked.' : invalidSeries ? 'Invalid chart series.'
+				: invalidMetadata ? 'Invalid chart titles or axis bounds.'
 				: unsupported ? 'Unsupported chart type or legend position.'
 				: readOnly ? 'Read-only chart.' : draft.saving ? 'Saving chart…'
 				: error || `${visible.length} of ${draft.series.length} series visible.`}

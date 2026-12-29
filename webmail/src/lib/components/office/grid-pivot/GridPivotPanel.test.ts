@@ -207,6 +207,25 @@ describe('GridPivotPanel', () => {
 		expect(status()).toHaveTextContent('Settings applied.');
 	});
 
+	it('keeps Apply locked when the host publishes the submitted changes before resolving', async () => {
+		const { onApply, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onApply.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(range('Chart values'), { target: { value: 'Report!C2:C6' } });
+		await fireEvent.click(action());
+		const { chartValues, ...rest } = onApply.mock.calls[0][0];
+		await rerender({ config: { chartValues, ...rest } });
+		expect(status()).toHaveTextContent('Applying settings');
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onApply).toHaveBeenCalledExactlyOnceWith({ ...config, chartValues: 'Report!C2:C6' });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(status()).toHaveTextContent('Settings applied.');
+		expect(action()).toBeDisabled();
+	});
+
 	it('ignores a late completion after the host replaces the configuration', async () => {
 		const { onApply, rerender } = setup();
 		let finish!: () => void;

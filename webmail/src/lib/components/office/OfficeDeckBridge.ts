@@ -99,17 +99,17 @@ export class OfficeDeckBridge {
 			return false;
 		}
 		const { checkpointSeq, presenterGeneration, presenterParticipantId, pageIndex } = cp;
-		if (!Number.isSafeInteger(checkpointSeq) || checkpointSeq < 0 || !positive(presenterGeneration) ||
-			!positive(presenterParticipantId)) {
+		if (!Number.isSafeInteger(checkpointSeq) || checkpointSeq < 0 || !positive(presenterGeneration)) {
 			this.#clear();
 			return false;
 		}
 		if (checkpointSeq < this.#sequence || presenterGeneration < this.#generation) return false;
 		this.#clear();
-		if (presenterGeneration === this.#generation && presenterParticipantId !== this.#presenter) return false;
-
 		this.#sequence = checkpointSeq;
+		if (presenterGeneration > this.#generation) this.#presenter = null;
 		this.#generation = presenterGeneration;
+		if (!positive(presenterParticipantId) ||
+			(this.#presenter !== null && presenterParticipantId !== this.#presenter)) return false;
 		this.#presenter = presenterParticipantId;
 		if (cp.status !== 'ACTIVE' || !positive(cp.myParticipantId) || !Array.isArray(slides) ||
 			!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex > MAX_PAGE_INDEX) return false;

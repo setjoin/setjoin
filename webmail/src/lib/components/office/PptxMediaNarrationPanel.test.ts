@@ -96,7 +96,7 @@ describe('PPTX media and narration', () => {
 
 	it.each([
 		{ startMs: null }, { endMs: '12000' }, { autoplay: 'false' }, { kind: 'unknown' },
-		{ name: null }, { captions: { language: 'en', webvtt: null } }
+		{ volume: null }, { volume: '75000' }, { name: null }, { captions: { language: 'en', webvtt: null } }
 	])('blocks malformed clip settings before drafting %o', async change => {
 		const malformed = { ...video, ...change } as unknown as PptxMediaClip;
 		const { rerender, onSave } = setup({ clips: [audio, malformed], permission: 'granted' });
