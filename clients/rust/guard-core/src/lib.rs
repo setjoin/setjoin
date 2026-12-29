@@ -110,8 +110,12 @@ impl GuardCore {
     fn check_raw_key(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), GuardError> {
         let mut stmt = tx.prepare(
             "SELECT label, 1 FROM totp_accounts
+             UNION ALL SELECT issuer, 1 FROM totp_accounts
+             UNION ALL SELECT seed_enc, 0 FROM totp_accounts
+             UNION ALL SELECT uri_enc, 0 FROM totp_accounts
              UNION ALL SELECT value, 1 FROM meta WHERE key GLOB 'ss:*'
              UNION ALL SELECT value, 0 FROM meta WHERE key='ecdh_sk_enc'
+             UNION ALL SELECT kind, 1 FROM vault_items
              UNION ALL SELECT data_enc, 0 FROM vault_items",
         )?;
         let mut rows = stmt.query([])?;
@@ -404,6 +408,14 @@ impl GuardCore {
         let encoded =
             encoded.ok_or_else(|| GuardError::Crypto("no device recovery wrap".into()))?;
         Self::decode_wrap(encoded)
+    }
+
+    fn check_biometric_recovery(tx: &rusqlite::Transaction<'_>) -> Result<(), GuardError> {
+        Self::recovery_wrap(Self::meta_text(tx, "kek_wrapped")?.as_deref())?;
+        if Self::meta_text(tx, "kek_domain_wrapped")?.is_some() {
+            return Err(GuardError::Crypto("conflicting key wraps".into()));
+        }
+        Ok(())
     }
 
     fn existing_alias(tx: &rusqlite::Transaction<'_>) -> Result<Option<String>, GuardError> {
@@ -793,7 +805,7 @@ impl GuardCore {
                 .map_err(|_| GuardError::Database("lock".into()))?;
             let tx = self.active_transaction(&conn)?;
             if tier == KeyTier::Biometric {
-                Self::recovery_wrap(Self::meta_text(&tx, "kek_wrapped")?.as_deref())?;
+                Self::check_biometric_recovery(&tx)?;
             }
             Self::existing_alias(&tx)?
         };
@@ -838,9 +850,7 @@ impl GuardCore {
         }
         Self::persist_wrapped_key(&tx, tier, blob)?;
         match tier {
-            KeyTier::Biometric => {
-                Self::recovery_wrap(Self::meta_text(&tx, "kek_wrapped")?.as_deref())?;
-            }
+            KeyTier::Biometric => Self::check_biometric_recovery(&tx)?,
             KeyTier::DeviceUnlock => {
                 tx.execute(
                     "DELETE FROM meta WHERE key IN ('kek_bio_wrapped','kek_domain_wrapped')",

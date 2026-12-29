@@ -9,6 +9,7 @@
 use sha2::{Digest, Sha256};
 
 const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
+const HEADER_LEN: usize = b"%PDF-1.7".len();
 const FRAME_WINDOW: usize = 1024;
 const MAX_TARGETS: usize = 4096;
 const MAX_PROBE_BYTES: usize = 4096;
@@ -119,7 +120,8 @@ pub fn verify_redacted_copy<'a>(
             budget = budget
                 .checked_sub(source_revision.len())
                 .ok_or(Denial::ScanLimit)?;
-            if candidate == source_revision {
+            // Changing the version alone leaves every source object intact.
+            if candidate[HEADER_LEN..] == source_revision[HEADER_LEN..] {
                 return Err(Denial::IncompleteBurn);
             }
         }
