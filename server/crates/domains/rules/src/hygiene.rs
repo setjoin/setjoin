@@ -136,6 +136,30 @@ fn covers_dismissed_sender(mailbox: MailboxId, domain: &str, dismissals: &Dismis
     })
 }
 
+fn parse_utc_micros_time(at: &str) -> Option<SystemTime> {
+    let p = setjoin_contracts::rfc3339::parse_strict(at)?;
+    if p.offset_secs != 0 {
+        return None;
+    }
+    let y = i64::from(p.year) - i64::from(p.month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(p.month);
+    let d = i64::from(p.day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs =
+        days * 86_400 + i64::from(p.hour) * 3600 + i64::from(p.minute) * 60 + i64::from(p.second);
+    let micros = i128::from(secs) * 1_000_000 + i128::from(p.nanosecond / 1_000);
+    let offset = Duration::from_micros(u64::try_from(micros.unsigned_abs()).ok()?);
+    if micros < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(offset)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(offset)
+    }
+}
+
 fn recent(as_of: SystemTime, at: SystemTime, window: Duration) -> bool {
     as_of.duration_since(at).is_ok_and(|age| age <= window)
 }
@@ -487,17 +511,9 @@ fn complete<'a>(
         id > 0
             && at.len() == 27
             && at.ends_with('Z')
-            && setjoin_contracts::rfc3339::is_strict(at)
-            && at.parse::<jiff::Timestamp>().ok().is_some_and(|timestamp| {
-                let micros = timestamp.as_microsecond();
-                let offset = Duration::from_micros(micros.unsigned_abs());
-                let received = if micros < 0 {
-                    SystemTime::UNIX_EPOCH.checked_sub(offset)
-                } else {
-                    SystemTime::UNIX_EPOCH.checked_add(offset)
-                };
+            && parse_utc_micros_time(at).is_some_and(|time| {
                 let window = Duration::from_secs(u64::from(REPLAY_DAYS) * 86_400);
-                received.is_some_and(|time| recent(as_of, time, window))
+                recent(as_of, time, window)
             })
             && subject.len() <= 3992 // At most 998 four-byte UTF-8 characters.
             && subject.chars().count() <= 998

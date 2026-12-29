@@ -620,7 +620,7 @@ pub async fn webhook_delete(
             default_deadline(),
             &sql::SELF_WEBHOOK_DELETE,
             &[&user, &id],
-            webhook_delete_result,
+            |rows| webhook_delete_result(&rows),
         )
         .await
 }
