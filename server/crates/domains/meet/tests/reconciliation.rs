@@ -110,6 +110,8 @@ struct MockDb {
     ingested: Mutex<Vec<(i64, i64, String, i64)>>,
     finalized: Mutex<Vec<(i64, i64)>>,
     failed_unbound_called: AtomicBool,
+    stale_requests: Result<Vec<i64>, String>,
+    recording_state: &'static str,
     semantic_pending: bool,
     breakouts: Result<Vec<OpenBreakout>, String>,
     initial_assignments: Mutex<Option<Vec<BreakoutAssignment>>>,
@@ -134,6 +136,8 @@ impl MockDb {
             ingested: Mutex::new(Vec::new()),
             finalized: Mutex::new(Vec::new()),
             failed_unbound_called: AtomicBool::new(false),
+            stale_requests: Ok(Vec::new()),
+            recording_state: "active",
             semantic_pending: true,
             breakouts: Ok(Vec::new()),
             initial_assignments: Mutex::new(None),
@@ -184,7 +188,7 @@ impl MeetWorkerStore for MockDb {
         })
     }
     fn list_stale_requested_recordings(&self, _: i32) -> BoxFuture<'_, Result<Vec<i64>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { self.stale_requests.clone() })
     }
     fn bind_egress_failed<'a>(&'a self, _: i64, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
@@ -196,7 +200,7 @@ impl MeetWorkerStore for MockDb {
         Box::pin(async {
             Ok(vec![ReconcileRecording {
                 id: 42,
-                state: "active".into(),
+                state: self.recording_state.into(),
                 egress_id: "EG_recording".into(),
                 staging_key: Some("meet-egress/42-room.mp4".into()),
                 room_name: "active-room".into(),
@@ -586,6 +590,37 @@ async fn egress_start_without_timestamps_survives_the_first_sweep() {
             serde_json::json!({"egressId": "EG_orphan"})
         )]
     );
+}
+
+#[tokio::test]
+async fn stale_request_lookup_failure_does_not_skip_a_committed_recording_stop() {
+    let mut db = MockDb::new(false);
+    db.stale_requests = Err("lookup unavailable".into());
+    db.recording_state = "stopping";
+    let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let (livekit, peer) = livekit_peer(true, false, move |path, body| {
+        if path == "/twirp/livekit.Egress/ListEgress" {
+            return (
+                200,
+                r#"{"items":[{"egressId":"EG_recording","status":"EGRESS_ACTIVE"}]}"#,
+            );
+        }
+        log.lock().unwrap().push((path.to_owned(), body));
+        (200, "{}")
+    })
+    .await;
+    let runner = MeetReconcileRunner::<_, MockStore>::new(db, livekit, None);
+    runner.tick().await;
+    peer.abort();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(
+            "/twirp/livekit.Egress/StopEgress".to_owned(),
+            serde_json::json!({"egressId": "EG_recording"})
+        )]
+    );
+    assert!(runner.db.events.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
