@@ -20,7 +20,7 @@ use super::ews_throttle_budget::{Outcome, Scope as ThrottleScope, ThrottleBudget
 use super::pst_export_plan::{
     plan_export, ExportItem, ExportPlan, ExportRequest, PlanError, ProgressReceipt,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BatchLimits {
@@ -140,6 +140,7 @@ enum FolderState {
 struct Folder {
     planner: BatchPlanner,
     checkpoint: Option<DeltaCheckpoint>,
+    seen_states: BTreeSet<[u8; 32]>,
     pending: Option<PendingPage>,
     state: FolderState,
 }
@@ -183,6 +184,7 @@ impl<'a> ExchangeMigrationEngine<'a> {
                 planner: BatchPlanner::new(limits.items, limits.estimated_bytes, limits.attempts)
                     .map_err(EngineError::Limits)?,
                 checkpoint: None,
+                seen_states: BTreeSet::new(),
                 pending: None,
                 state: FolderState::Open,
             };
@@ -362,7 +364,13 @@ impl Folder {
         totals: &mut SyncTotals,
     ) -> Result<SyncStatus, EngineError> {
         let Some(pending) = self.pending.as_mut() else {
-            self.pending = Some(load_page(scope, self.checkpoint.as_mut(), budget, io)?);
+            self.pending = Some(load_page(
+                scope,
+                self.checkpoint.as_mut(),
+                &mut self.seen_states,
+                budget,
+                io,
+            )?);
             return Ok(SyncStatus::Pending);
         };
 
@@ -452,6 +460,7 @@ impl Folder {
         *totals = next;
         self.checkpoint = Some(committed.candidate);
         if committed.page.last {
+            self.seen_states.clear();
             self.state = FolderState::Closed;
         }
         Ok(SyncStatus::Committed {
@@ -487,6 +496,7 @@ fn resume_cursor<'a>(
 fn load_page(
     scope: Scope<'_>,
     mut checkpoint: Option<&mut DeltaCheckpoint>,
+    seen_states: &mut BTreeSet<[u8; 32]>,
     budget: &mut ThrottleBudget,
     io: &mut impl ExchangeIo,
 ) -> Result<PendingPage, EngineError> {
@@ -501,9 +511,7 @@ fn load_page(
         io,
         |io| io.sync_folder_items(scope.folder, previous.as_deref()),
         |page| {
-            if (!page.last && previous.as_deref() == Some(page.sync_state.as_str()))
-                || page.items.iter().any(|(id, _)| id.trim().is_empty())
-            {
+            if page.items.iter().any(|(id, _)| id.trim().is_empty()) {
                 return Err(EngineError::InvalidResponse);
             }
             // Stage advancement on an independent copy. The exposed checkpoint
@@ -518,6 +526,13 @@ fn load_page(
                 DeltaCheckpoint::new(scope, page.progress, &page.sync_state)
                     .map_err(EngineError::Checkpoint)?
             };
+            super::ews::check_page_state(
+                seen_states,
+                previous.as_deref().unwrap_or_default(),
+                &page.sync_state,
+                page.last,
+            )
+            .map_err(|_| EngineError::InvalidResponse)?;
             Ok(PendingPage {
                 page,
                 candidate,
@@ -1178,6 +1193,41 @@ mod tests {
                 Err(EngineError::Throttled { retry_after_ms: 20 })
             );
         }
+    }
+
+    #[test]
+    fn newer_progress_cannot_replay_an_earlier_sync_state_after_retry() -> Result<(), EngineError> {
+        let (mut engine, mut budget, mut peer) = fixture(&[FOLDER]);
+        advance(&mut engine, InitialSync);
+        let first = page(1, false, &[]);
+        let old_state = first.sync_state.clone();
+        drain(&mut engine, &mut budget, &mut peer, FOLDER, first);
+        let second = page(2, false, &[]);
+        let current_state = second.sync_state.clone();
+        drain(&mut engine, &mut budget, &mut peer, FOLDER, second);
+        engine.apply(engine.current(), Step::Retry)?;
+        let key = engine.current();
+        for last in [true, false] {
+            let mut replay = page(3, last, &[("stale", 1)]);
+            replay.sync_state.clone_from(&old_state);
+            peer.page = Some(replay);
+            assert_eq!(
+                engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+                Err(EngineError::InvalidResponse)
+            );
+            assert_eq!(peer.saved[FOLDER], current_state);
+            assert_eq!(engine.totals.pages, 2);
+            assert_eq!(
+                engine.apply(key, AdvanceTo(IncrementalDelta)),
+                Err(EngineError::SyncIncomplete)
+            );
+        }
+        let mut final_page = page(3, true, &[]);
+        final_page.sync_state = current_state;
+        drain(&mut engine, &mut budget, &mut peer, FOLDER, final_page);
+        assert!(peer.calls.is_empty());
+        assert_eq!(advance(&mut engine, IncrementalDelta).sync.pages, 3);
+        Ok(())
     }
 
     #[test]
