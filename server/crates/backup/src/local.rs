@@ -47,6 +47,9 @@ impl Local {
                 Ok(m) if i < components.len() - 1 && !m.is_dir() => {
                     return Err("posix: object parent is not a directory".into())
                 }
+                Ok(m) if i == components.len() - 1 && !m.is_file() => {
+                    return Err("posix: object is not a regular file".into())
+                }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                 Err(e) => return Err(format!("posix: inspect confined object path: {e}")),

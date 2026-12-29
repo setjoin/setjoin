@@ -361,6 +361,10 @@ async fn posix_download_checks_source_before_truncating_destination() -> Result<
     }
     let output = TempFile::new("backup-output-", ".dump")?;
     output.write(b"keep")?;
+    assert_eq!(
+        store.head("dir").await,
+        Err("posix: object is not a regular file".into())
+    );
     assert!(store.get_file("dir", &output.path).await.is_err());
     assert_eq!(fs::read(&output.path).map_err(|e| e.to_string())?, b"keep");
     store.get_file("dir/dump", &output.path).await?;

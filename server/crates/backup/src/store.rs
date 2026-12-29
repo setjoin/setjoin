@@ -3,9 +3,14 @@ use crate::{digest, hex, hmac};
 use reqwest::{header, Client, Method, Response, StatusCode};
 use std::path::Path;
 
+enum CopyTarget<'a> {
+    Stage(&'a mut tokio::fs::File),
+    Download(&'a Path),
+}
+
 // Copy bytes only. Filesystem copies also propagate the source permissions
 // onto private staging files and restore targets.
-async fn copy_file_bytes(source: &Path, destination: &Path) -> Result<(), String> {
+async fn copy_file_bytes(source: &Path, destination: CopyTarget<'_>) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     use tokio::io::AsyncWriteExt;
     let mut input = tokio::fs::File::open(source)
@@ -15,20 +20,28 @@ async fn copy_file_bytes(source: &Path, destination: &Path) -> Result<(), String
     if src.is_dir() {
         return Err("posix: copy source is a directory".into());
     }
-    let mut output = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .truncate(false)
-        .open(destination)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut download;
+    let output = match destination {
+        // A queued create can outlive cancellation and recreate a dropped stage.
+        CopyTarget::Stage(file) => file,
+        CopyTarget::Download(path) => {
+            download = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .truncate(false)
+                .open(path)
+                .await
+                .map_err(|e| e.to_string())?;
+            &mut download
+        }
+    };
     let dst = output.metadata().await.map_err(|e| e.to_string())?;
     if (src.dev(), src.ino()) == (dst.dev(), dst.ino()) {
         return Err("posix: copy destination aliases source".into());
     }
     output.set_len(0).await.map_err(|e| e.to_string())?;
-    tokio::io::copy(&mut input, &mut output)
+    tokio::io::copy(&mut input, output)
         .await
         .map_err(|e| e.to_string())?;
     output.flush().await.map_err(|e| e.to_string())
@@ -344,8 +357,8 @@ impl Store {
     }
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<(), String> {
         if let Some(local) = &self.local {
-            let stage = local.stage(key)?;
-            copy_file_bytes(path, &stage.temp).await?;
+            let mut stage = local.stage(key)?;
+            copy_file_bytes(path, CopyTarget::Stage(&mut stage.file)).await?;
             return stage.commit().await;
         }
         self.upload_file(key, path, None).await
@@ -401,7 +414,7 @@ impl Store {
     pub async fn get_file(&self, key: &str, path: &Path) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         if let Some(local) = &self.local {
-            copy_file_bytes(&local.path(key, true)?, path).await?;
+            copy_file_bytes(&local.path(key, true)?, CopyTarget::Download(path)).await?;
             return tokio::fs::File::open(path)
                 .await
                 .map_err(|e| e.to_string())?
@@ -476,8 +489,13 @@ impl Store {
         size: u64,
     ) -> Result<(), String> {
         if let Some(local) = &self.local {
-            let stage = local.stage(dest_key)?;
-            source.get_file(source_key, &stage.temp).await?;
+            let mut stage = local.stage(dest_key)?;
+            if let Some(origin) = &source.local {
+                let path = origin.path(source_key, true)?;
+                copy_file_bytes(&path, CopyTarget::Stage(&mut stage.file)).await?;
+            } else {
+                source.get_file(source_key, &stage.temp).await?;
+            }
             // The source can change between verification and this transfer.
             let (hash, copied) = file_digest(&stage.temp).await?;
             check_copy_source(dest_key, size, &hash, copied)?;
@@ -550,6 +568,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn late_copy_cannot_recreate_a_removed_stage() -> Result<(), String> {
+        let (_cleanup, store, _) = crate::recovery::tests::verified_fixture().await;
+        let local = store.local.as_ref().ok_or("missing local fixture")?;
+        let key = format!("blobs/{}", digest(b"abc"));
+        let source = local.path(&key, true)?;
+        let stage = local.stage(&key)?;
+        let path = stage.temp.clone();
+        let mut file = stage.file.try_clone().await.map_err(|e| e.to_string())?;
+        drop(stage);
+        copy_file_bytes(&source, CopyTarget::Stage(&mut file)).await?;
+        assert!(!path.try_exists().map_err(|e| e.to_string())?);
+        assert_eq!(store.get(&key, 3).await?, b"abc");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn remote_copy_rejects_changed_local_bytes_before_put() -> Result<(), String> {

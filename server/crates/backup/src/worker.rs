@@ -100,6 +100,13 @@ fn check_metadata_sizes(config: usize, signed_index: usize) -> Result<(), String
     Ok(())
 }
 
+fn check_publication(config: &[u8], signed_index: usize) -> Result<(), String> {
+    check_metadata_sizes(config.len(), signed_index)?;
+    serde_json::from_slice::<crate::recovery::UniqueConfig>(config)
+        .map(|_| ())
+        .map_err(|_| "config.json contains invalid protected configuration".into())
+}
+
 fn parse_signing_seed(raw: &str) -> Option<Vec<u8>> {
     if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -568,7 +575,7 @@ impl Engine {
         index.signature =
             STANDARD_NO_PAD.encode(self.signer.sign(json(&index).as_bytes()).as_ref());
         let signed_index = json(&index).into_bytes();
-        if let Err(e) = check_metadata_sizes(config.len(), signed_index.len()) {
+        if let Err(e) = check_publication(&config, signed_index.len()) {
             return self
                 .fail(id, vec![e], blobs.len() as i32, copied, skipped)
                 .await;
@@ -948,6 +955,29 @@ mod tests {
         assert_eq!(super::parse_signing_seed(&raw), Some(vec![0xab; 32]));
         raw.replace_range(30..32, "+1");
         assert!(super::parse_signing_seed(&raw).is_none());
+    }
+
+    #[test]
+    fn publication_rejects_configuration_that_restore_cannot_read() {
+        let export = |value: &str| {
+            super::json(&BTreeMap::from([(
+                "setting",
+                super::ConfigEntry {
+                    value: value.into(),
+                    encrypted: true,
+                },
+            )]))
+        };
+        assert_eq!(
+            super::check_publication(export(r#""text""#).as_bytes(), 1),
+            Ok(())
+        );
+        for value in ["null", "{}", r#""""#] {
+            assert_eq!(
+                super::check_publication(export(value).as_bytes(), 1),
+                Err("config.json contains invalid protected configuration".into())
+            );
+        }
     }
 
     #[test]
