@@ -468,7 +468,7 @@ pub const LOGIN_HISTORY_SUMMARY: SqlContract = SqlContract {
     id: "user_settings.login_history_summary",
     domain: "user-settings",
     sql: concat!(
-        "SELECT COUNT(*)::bigint, COUNT(DISTINCT location)::bigint, COALESCE(to_char(MIN(occurred_at), ",
+        "SELECT COUNT(*)::bigint, COUNT(DISTINCT location)::bigint, COALESCE(to_char(MIN(occurred_at) AT TIME ZONE 'UTC', ",
         rfc3339_fmt!(),
         "), '') \
          FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - interval '7 days'",
@@ -686,6 +686,12 @@ mod tests {
             let gate = " HAVING $1::bigint::text = current_setting('app.current_user_id', true)";
             assert!(sql.ends_with(gate), "{}", contract.id);
         }
+    }
+
+    #[test]
+    fn history_summary_formats_the_first_failure_in_utc() {
+        let sql = LOGIN_HISTORY_SUMMARY.sql;
+        assert!(sql.contains("to_char(MIN(occurred_at) AT TIME ZONE 'UTC', "));
     }
 
     #[test]
