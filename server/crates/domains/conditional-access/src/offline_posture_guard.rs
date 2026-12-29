@@ -202,6 +202,22 @@ impl OfflinePostureGuard {
         Ok(policy)
     }
 
+    fn check_posture(&mut self, proof: Attestation) -> Result<(), Denial> {
+        if proof.compromised {
+            self.revoked = true;
+            return Err(Denial::Revoked);
+        }
+        if self.floor.is_some_and(|p| proof.os_version < p.min_os_version)
+            || !proof.encrypted
+            || !proof.screen_lock_enabled
+        {
+            self.failed_posture_at = self.failed_posture_at.max(Some(proof.attested_at));
+            self.last_online_at = None;
+            return Err(Denial::Noncompliant);
+        }
+        Ok(())
+    }
+
     /// Only Ok admits. Missing authority, policy or evidence never starts grace.
     pub fn evaluate(
         &mut self,
@@ -233,7 +249,21 @@ impl OfflinePostureGuard {
         if now >= self.expires_at {
             return Err(Denial::InvalidSession);
         }
-        let policy = self.tighten(policy.ok_or(Denial::InvalidPolicy)?)?;
+        let policy = match policy
+            .ok_or(Denial::InvalidPolicy)
+            .and_then(|p| self.tighten(p))
+        {
+            Ok(policy) => policy,
+            Err(reason) => {
+                // A matching proof from this second is fresh under every valid TTL.
+                if let Some(proof) =
+                    attestation.filter(|p| p.binding == self.binding && p.attested_at == now)
+                {
+                    self.check_posture(proof)?;
+                }
+                return Err(reason);
+            }
+        };
         let proof = attestation.ok_or(Denial::InvalidAttestation)?;
         if proof.binding != self.binding {
             return Err(Denial::BindingMismatch);
@@ -243,18 +273,7 @@ impl OfflinePostureGuard {
         {
             return Err(Denial::InvalidAttestation);
         }
-        if proof.compromised {
-            self.revoked = true;
-            return Err(Denial::Revoked);
-        }
-        if proof.os_version < policy.min_os_version
-            || !proof.encrypted
-            || !proof.screen_lock_enabled
-        {
-            self.failed_posture_at = self.failed_posture_at.max(Some(proof.attested_at));
-            self.last_online_at = None;
-            return Err(Denial::Noncompliant);
-        }
+        self.check_posture(proof)?;
         // An authority outage cannot erase a verified posture failure or renew grace.
         let live = live.ok_or(Denial::Unavailable)?;
         if live.checked_at != now
