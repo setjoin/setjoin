@@ -39,6 +39,13 @@ describe('PdfSet signature envelope tampering (#1976)', () => {
 			outerEnvelope: { ...proof, pdfVersionId: 'version-previous' }
 		},
 		'an unencrypted copy': { outerEnvelope: { ...proof, encrypted: false } },
+		'an unencrypted copy reporting encryption on read': {
+			outerEnvelope: new Proxy({ ...proof, encrypted: false }, {
+				get(target, key) {
+					return key === 'encrypted' ? true : Reflect.get(target, key);
+				}
+			})
+		},
 		'missing restoration evidence': { outerEnvelope: null },
 		'editable admission after signing': { admission: 'SafeEditable' }
 	};

@@ -276,17 +276,22 @@ function camt(source: string) {
 		statementCurrency ??= currency;
 		if (currency !== statementCurrency) throw new InvalidStatement('currency', index + 1);
 		// One entry is one bank movement. Do not attribute a batch to its first transaction.
-		const details = children(entry, 'NtryDtls').flatMap(detail => children(detail, 'TxDtls'));
-		const tx = details.length === 1 ? details[0] : undefined;
+		const groups = children(entry, 'NtryDtls');
+		const details = groups.flatMap(detail => children(detail, 'TxDtls'));
+		const batchSize = groups.length === 1 ? optionalValue(child(groups[0], 'Btch'), 'NbOfTxs') : undefined;
+		const tx = groups.length === 1 && details.length === 1
+			&& (batchSize === undefined || /^0*1$/.test(batchSize)) ? details[0] : undefined;
 		const refs = tx && child(tx, 'Refs');
 		const reference = value(refs, 'EndToEndId');
 		const servicerRef = value(entry, 'AcctSvcrRef');
-		if (servicerRef) {
-			if (servicerRefs.has(servicerRef)) throw new InvalidStatement('duplicate', index + 1);
-			servicerRefs.add(servicerRef);
+		const transactionRef = value(refs, 'AcctSvcrRef');
+		for (const ref of new SvelteSet([servicerRef, transactionRef])) {
+			if (!ref) continue;
+			if (servicerRefs.has(ref)) throw new InvalidStatement('duplicate', index + 1);
+			servicerRefs.add(ref);
 		}
 		return {
-			id: value(entry, 'NtryRef') || servicerRef || value(refs, 'AcctSvcrRef'),
+			id: value(entry, 'NtryRef') || servicerRef || transactionRef,
 			date: date ?? dateTime?.slice(0, 10) ?? '',
 			currency, amount: (direction === 'DBIT' ? '-' : '') + text,
 			reference: reference === 'NOTPROVIDED' ? '' : reference,

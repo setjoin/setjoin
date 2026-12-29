@@ -40,6 +40,12 @@ describe('sales order confirmation', () => {
 			.toStrictEqual({ orderId: 'SO-42', deliveryId: 'DL-12' });
 	});
 
+	it('preserves a valid surrogate pair in a delivery reference', () => {
+		const deliveryId = 'DL-\u{20000}';
+		const result = validateSalesOrder({ ...draft, fulfillment: { ...fulfillment, deliveryId } });
+		expect(result.request?.deliveryId).toBe(deliveryId);
+	});
+
 	it('blocks even a one-unit shortfall on a profitable order and ignores draft permissions', () => {
 		const forged = { ...discounted, canConfirmBelowCost: true };
 		const result = validateSalesOrder({ ...draft, order: forged });
@@ -97,7 +103,9 @@ describe('sales order confirmation', () => {
 		{ ...fulfillment, deliveryId: ' ' },
 		{ ...fulfillment, deliveryId: '\u200b' },
 		{ ...fulfillment, deliveryId: 'DL-\r\n12' },
+		{ ...fulfillment, deliveryId: 'DL-\ud84012' },
 		{ ...fulfillment, invoiceId: '' },
+		{ ...fulfillment, invoiceId: 'INV-\udc005' },
 		{ ...fulfillment, invoiceId: 'INV-\u202e51' },
 		{ ...fulfillment, deliveryDate: '0000-01-01' },
 		{ ...fulfillment, deliveryDate: '2027-02-29' },

@@ -56,6 +56,22 @@ describe('PdfSet signing order', () => {
 		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
 	});
 
+	it('rejects a signed replacement for a stored pending signer or timestamp', () => {
+		const signers = new Proxy([first, second], {
+			get(target, key) {
+				return key === '1' ? done : Reflect.get(target, key);
+			}
+		});
+		const substituted = new Proxy(second, {
+			get(target, key) {
+				return key === 'signedAt' ? done.signedAt : Reflect.get(target, key);
+			}
+		});
+		for (const chain of [signers, [first, substituted]]) {
+			expect(validateEnvelope(company, { ...envelope, signers: chain })).toStrictEqual({ state: 'invalidOrder' });
+		}
+	});
+
 	it('rejects an inherited signature in a missing position', () => {
 		const signers = [first];
 		signers.length = 2;
@@ -73,6 +89,19 @@ describe('PdfSet signing order', () => {
 });
 
 describe('read-only signed version', () => {
+	it('uses the validated signed flag for the preservation notice without reading it again', () => {
+		let reads = 0;
+		const version = new Proxy(pdf, {
+			get(target, key) {
+				if (key === 'signed' && ++reads > 1) return false;
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateEnvelope(company, { ...envelope, pdf: version }))
+			.toMatchObject({ state: 'pending', signedCount: 1, preserved: true });
+		expect(reads).toBe(1);
+	});
+
 	const invalid: Record<string, Partial<SignEnvelope['pdf']>> = {
 		'unsigned after signing': unsigned,
 		'editable after signing': { admission: 'SafeEditable' },
@@ -119,5 +148,20 @@ describe('CompanyTx and linked access', () => {
 		expect(validateEnvelope(company, revoked)).toEqual(denied);
 		const computed = { ...company, get authorized(): never { throw new Error('Grant accessed'); } };
 		expect(validateEnvelope(computed, envelope)).toEqual(denied);
+	});
+
+	it('withholds the preview when a read contradicts the stored grant or company', () => {
+		const unauthorized = new Proxy({ ...company, authorized: false }, {
+			get(target, key) {
+				return key === 'authorized' ? true : Reflect.get(target, key);
+			}
+		});
+		const foreign = new Proxy({ ...pdf, companyId: 'other' }, {
+			get(target, key) {
+				return key === 'companyId' ? company.companyId : Reflect.get(target, key);
+			}
+		});
+		expect(validateEnvelope(unauthorized, envelope)).toStrictEqual(denied);
+		expect(validateEnvelope(company, { ...envelope, pdf: foreign })).toStrictEqual(denied);
 	});
 });

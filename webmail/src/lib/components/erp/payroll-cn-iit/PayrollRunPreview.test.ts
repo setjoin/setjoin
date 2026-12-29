@@ -91,6 +91,18 @@ describe('PayrollRunPreview', () => {
 		expect(panel).toHaveTextContent('Sie');
 	});
 
+	it('keeps the selection across equivalent props and resets it for a new month', async () => {
+		const { rerender } = render(PayrollRunPreview, { ...enabled });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: insured.employeeId } });
+		await rerender({ scope: { ...scope }, run: { ...run, employees: [...run.employees] } });
+		expect(screen.getByRole('combobox')).toHaveValue(insured.employeeId);
+		expect(screen.getByRole('status')).toHaveTextContent('17,860.00');
+
+		await rerender({ run: { ...run, period: '2026-02' } });
+		expect(screen.getByRole('combobox')).toHaveValue(basic.employeeId);
+		expect(screen.getByRole('status')).toHaveTextContent(basic.employeeId);
+	});
+
 	it.each(scopeChanges)('resets overlapping employee IDs on a direct switch to %o', async change => {
 		const { rerender } = render(PayrollRunPreview, { ...enabled });
 		const nextScope = { ...scope, ...change };

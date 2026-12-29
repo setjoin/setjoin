@@ -50,7 +50,7 @@ export type ConfirmationRequest = Pick<FulfillmentLink, 'orderId' | 'deliveryId'
 function validId(value: string): boolean {
 	return typeof value === 'string' && value.trim() === value &&
 		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) &&
-		!/[\p{Cc}\p{Bidi_Control}]/u.test(value);
+		!/[\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(value);
 }
 
 function inScope(access: SalesAccess, record: CompanyScope): boolean {

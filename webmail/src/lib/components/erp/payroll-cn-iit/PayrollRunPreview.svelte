@@ -17,9 +17,14 @@
 	const view = $derived(result?.status === 'valid' ? result : null);
 	const options = $derived(view?.payslips.map(slip => slip.employeeId) ?? []);
 	let selected = $state('');
-	// Each validated snapshot produces fresh options, even when employee IDs overlap.
-	// Revocation empties them. Locale-only updates leave the selection alone.
+	let prevKey: string | null = null;
 	$effect.pre(() => {
+		const key = view && scope ? JSON.stringify([
+			scope.tenantId, scope.companyId, scope.identityId, scope.authGeneration,
+			scope.capabilityGeneration, view.period, options
+		]) : null;
+		if (key === prevKey) return;
+		prevKey = key;
 		selected = options[0] ?? '';
 	});
 	const employee = $derived(view?.payslips.find(slip => slip.employeeId === selected) ?? view?.payslips[0]);

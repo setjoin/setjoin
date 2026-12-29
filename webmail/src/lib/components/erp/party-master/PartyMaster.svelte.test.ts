@@ -131,6 +131,41 @@ describe('PartyMaster', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('INV-64');
 	});
 
+	it('keeps edits across rejected snapshots until a different valid series arrives', async () => {
+		const { rerender } = render(PartyMaster, props);
+		const tax = screen.getByLabelText('Tax ID (optional)');
+		const vendor = screen.getByRole('checkbox', { name: 'Vendor' });
+		await fireEvent.input(tax, { target: { value: '987654' } });
+		await fireEvent.click(vendor);
+		const invalid = { ...sequence, series: ' INV ' };
+		await rerender({ ...props, sequence: invalid });
+		expect(screen.getByRole('button')).toBeDisabled();
+		expect(tax).toHaveValue('987654');
+		expect(vendor).toBeChecked();
+
+		await rerender({ ...props, party: { ...party }, sequence: { ...sequence } });
+		expect(screen.getByRole('button')).toBeEnabled();
+		expect(tax).toHaveValue('987654');
+		expect(vendor).toBeChecked();
+
+		await rerender({ ...props, sequence: { ...sequence, series: 'PO', lastNumber: -1 } });
+		expect(screen.getByRole('button')).toBeDisabled();
+		expect(tax).toHaveValue('987654');
+		await rerender({ ...props, sequence: { ...sequence, series: 'PO' } });
+		expect(tax).toHaveValue(party.taxId);
+		expect(vendor).not.toBeChecked();
+	});
+
+	it('discards edits on an identity change even while the series is invalid', async () => {
+		const invalid = { ...props, sequence: { ...sequence, series: '' } };
+		const { rerender } = render(PartyMaster, invalid);
+		await fireEvent.input(screen.getByLabelText('Tax ID (optional)'), { target: { value: '987654' } });
+		const identityId = 'member-b';
+		await rerender({ ...invalid, identityId, membership: { ...membership, identityId } });
+		expect(screen.getByLabelText('Tax ID (optional)')).toHaveValue(party.taxId);
+		expect(screen.getByRole('button')).toBeDisabled();
+	});
+
 	it('rejects malformed series without echoing them or losing the last valid counter', async () => {
 		const { container, rerender } = render(PartyMaster, props);
 		await fireEvent.click(screen.getByRole('button'));

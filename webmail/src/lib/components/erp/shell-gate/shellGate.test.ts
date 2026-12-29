@@ -65,6 +65,35 @@ describe('ERP shell visibility', () => {
 		});
 	});
 
+	it('never falls back to an inherited company ID removed by an earlier getter', () => {
+		const session = {
+			__proto__: { companyId: 'north' }, ...snapshot.session, companyId: 'south',
+			get guest() {
+				Reflect.deleteProperty(this, 'companyId');
+				return false;
+			}
+		};
+		expect(validateErpShell({ ...snapshot, session })).toStrictEqual({ state: 'unavailable' });
+
+		const binding = {
+			__proto__: { companyId: 'north' }, ...sales, companyId: 'south',
+			get tenantId() {
+				Reflect.deleteProperty(this, 'companyId');
+				return scope.tenantId;
+			}
+		};
+		expect(validateErpShell({ ...snapshot, bindings: [binding] })).toStrictEqual({ state: 'denied' });
+	});
+
+	it('withholds an earlier grant when a matching binding cannot be read', () => {
+		const unreadable = {
+			...sales,
+			get active(): boolean { throw new Error('Binding unavailable'); }
+		};
+		expect(validateErpShell({ ...snapshot, bindings: [sales, unreadable] }))
+			.toStrictEqual({ state: 'unavailable' });
+	});
+
 	it('ignores an inherited grant at a missing binding index', () => {
 		const bindings = new Array<unknown>(1);
 		Object.setPrototypeOf(bindings, [sales]);

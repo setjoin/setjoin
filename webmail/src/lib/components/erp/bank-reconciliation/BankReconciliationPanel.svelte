@@ -57,18 +57,31 @@
 	});
 	const rows = $derived(result?.ok ? result.rows : []);
 	let reviewKey: string | null = null;
+	let chosen: readonly string[] | undefined;
+
+	function selectionKey(selected: readonly string[]) {
+		return rows.length ? JSON.stringify([
+			scopeKey, format, source,
+			rows.map((row, index) => {
+				const match = row.candidates.find(({ entry }) => entry.id === selected[index]);
+				return match && [row.kind, match === row.candidates[0],
+					match.entry.id, match.entry.date, match.entry.reference, match.confidence];
+			})
+		]) : null;
+	}
+
+	function rememberSelection() {
+		chosen = [...review.selected];
+		reviewKey = selectionKey(chosen);
+	}
+
 	// A fresh selection also detaches any outstanding preview from the next review.
 	$effect.pre(() => {
-		const key = rows.length ? JSON.stringify([
-			scopeKey, format, source,
-			rows.map(row => row.candidates.map(({ entry, confidence }) =>
-				[entry.id, entry.date, entry.reference, confidence]))
-		]) : null;
-		if (key === reviewKey) return;
-		reviewKey = key;
-		review = {
-			selected: rows.map(row => row.kind === 'suggested' ? row.candidates[0].entry.id : '')
-		};
+		const suggested = rows.map(row => row.kind === 'suggested' ? row.candidates[0].entry.id : '');
+		if (selectionKey(chosen ?? suggested) === reviewKey) return;
+		chosen = undefined;
+		reviewKey = selectionKey(suggested);
+		review = { selected: suggested };
 	});
 	const pairs = $derived(validateSelection(rows, review.selected));
 	const busy = $derived(review.phase === 'pending');
@@ -100,15 +113,17 @@
 	}
 
 	function choose(index: number, id: string) {
-		if (busy) return;
+		if (busy || review.selected[index] === id) return;
 		review.selected[index] = id;
 		review.phase = undefined;
+		rememberSelection();
 	}
 
 	async function preview() {
 		const current = review;
 		const matches = pairs;
 		if (!active || !matches?.length || busy || current.phase === 'done') return;
+		rememberSelection();
 		current.phase = 'pending';
 		try {
 			await onPreview?.(matches);
