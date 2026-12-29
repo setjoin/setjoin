@@ -171,8 +171,7 @@ impl<'a> NotebookShareLinkGuard<'a> {
         password: Option<&[u8]>,
     ) -> Result<Role, Denied> {
         access.require_direct_user(book)?;
-        if now < self.last_seen
-            || book.scope != self.scope
+        if book.scope != self.scope
             || book.owner != self.owner
             || book.acl_version != self.acl_version
         {
@@ -186,8 +185,11 @@ impl<'a> NotebookShareLinkGuard<'a> {
             .issued_at
             .checked_add(ttl.min(book.max_ttl_secs.max(0)))
             .ok_or(Denied)?;
-        self.last_seen = now;
         self.expires_at = deadline;
+        if now < self.last_seen {
+            return Err(Denied);
+        }
+        self.last_seen = now;
         let role = match self.audience {
             Audience::Internal if access.user_id != self.owner => {
                 self.role.min(access.membership.ok_or(Denied)?)
@@ -506,6 +508,30 @@ mod tests {
         );
         assert_eq!(link.authorize(OWNER, &BOOK, 15, &TOKEN, None), Err(Denied));
         assert_eq!(link.authorize(OWNER, &BOOK, 14, &TOKEN, None), Err(Denied));
+    }
+
+    #[test]
+    fn clock_rollback_still_records_a_tighter_deadline() -> Result<(), Denied> {
+        let mut link = issue(OWNER, &BOOK, PUBLIC, 10)?;
+        let tighter = Notebook {
+            max_ttl_secs: 5,
+            ..BOOK
+        };
+        assert_eq!(
+            link.authorize(OWNER, &BOOK, 13, &TOKEN, None)?,
+            Role::Reader
+        );
+        assert_eq!(
+            link.authorize(OWNER, &tighter, 12, &TOKEN, None),
+            Err(Denied)
+        );
+        assert_eq!(link.authorize(OWNER, &BOOK, 12, &TOKEN, None), Err(Denied));
+        assert_eq!(
+            link.authorize(OWNER, &BOOK, 14, &TOKEN, None)?,
+            Role::Reader
+        );
+        assert_eq!(link.authorize(OWNER, &BOOK, 15, &TOKEN, None), Err(Denied));
+        Ok(())
     }
 
     #[test]

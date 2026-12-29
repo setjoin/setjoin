@@ -136,6 +136,10 @@ impl ArchivePlanner {
         })
     }
 
+    pub(crate) fn tenant_id(&self) -> i64 {
+        self.tenant_id
+    }
+
     pub fn shards(&self) -> &[Shard] {
         &self.shards
     }

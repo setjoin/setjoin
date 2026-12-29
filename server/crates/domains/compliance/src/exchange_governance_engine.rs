@@ -208,10 +208,10 @@ impl GovernanceEngine<'_> {
                         return Err(Error::InvalidAction);
                     }
                     if action == mrm::RetentionAction::MoveToArchive {
-                        provision = self.archive.plan_provision().map_err(Error::Archive)?;
-                        if provision.is_some_and(|p| p.tenant_id != self.tenant_id) {
+                        if self.archive.tenant_id() != self.tenant_id {
                             return Err(Error::TenantMismatch);
                         }
+                        provision = self.archive.plan_provision().map_err(Error::Archive)?;
                     }
                 }
                 Decision::Retention(report.decision)
@@ -634,6 +634,25 @@ mod tests {
         };
         let plan = engine.evaluate(access, Request::Delete(excluded))?;
         assert_eq!(plan.audit.decision, Decision::AllowDelete);
+        Ok(())
+    }
+
+    #[test]
+    fn due_move_rejects_foreign_archive_without_expansion() -> Result<(), Error> {
+        let fixture = Fixture::new()?;
+        let access = audit::MailboxAccess {
+            tenant_id: 2,
+            action: Action::Move,
+            ..ACCESS
+        };
+        let engine = GovernanceEngine {
+            tenant_id: access.tenant_id,
+            ..fixture.engine()
+        };
+        assert!(matches!(
+            engine.evaluate(access, retention(MoveToArchive, CLEAR)),
+            Err(Error::TenantMismatch)
+        ));
         Ok(())
     }
 
