@@ -14,6 +14,7 @@
 	// same "no live fetch for invisible state" posture DES-010 already uses).
 	import { SvelteSet } from 'svelte/reactivity';
 	import * as chatApi from '$lib/chat/api';
+	import { snippet } from './messagePreview';
 	import type { ChatMessage, RosterMember } from '$lib/chat/api';
 	import { chatErrorMessage } from '$lib/chat/store.svelte';
 	import { EmptyState, Spinner, Button, showToast } from '$lib/components/ui';
@@ -68,12 +69,6 @@
 	function authorName(authorId: number | null, federatedSenderAddr?: string | null): string {
 		if (authorId == null) return federatedSenderAddr ?? t('chat.dm.federatedUnknownSender');
 		return roster.find((m) => m.userId === authorId)?.displayName ?? String(authorId);
-	}
-
-	function snippet(m: ChatMessage): string {
-		if (m.body) return m.body;
-		if (m.msgType === 'voice') return t('chat.list.voiceMessage');
-		return '';
 	}
 
 	function formatTime(iso: string): string {

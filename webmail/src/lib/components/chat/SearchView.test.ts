@@ -65,6 +65,17 @@ afterEach(() => {
 });
 
 describe('SearchView', () => {
+	it('withholds quarantined and deleted message bodies from previews', async () => {
+		searchMessages.mockResolvedValueOnce([
+			msg({ authorId: null, federatedSenderAddr: 'pat@bravo.test', spamQuarantined: true, body: 'hidden spam' }),
+			msg({ messageId: 2, deletedAt: '2026-07-13T00:00:00Z', body: 'hidden text' }),
+		]);
+		render(SearchView, { initialQuery: 'hidden', onJump: noop });
+		expect(await screen.findByText('Possible spam — from bravo.test')).toBeTruthy();
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(screen.queryByText(/hidden spam|hidden text/)).toBeNull();
+	});
+
 	it.each(['resolve', 'reject'])('ignores a superseded search on late %s', async (outcome) => {
 		const first = Promise.withResolvers<ChatMessage[]>();
 		searchMessages.mockReturnValueOnce(first.promise).mockResolvedValueOnce([msg({ body: 'current result' })]);

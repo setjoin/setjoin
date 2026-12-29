@@ -122,7 +122,7 @@
 		!(message.pendingAttachmentPayload?.length && (isFederatedRoom || !chatStore.attachmentsEnabled)));
 	let canPin = $derived(isLive && (convKind === 'channel' ? canModerate : true));
 	let canSave = $derived(isLive);
-	let canTranslate = $derived(isLive);
+	let canTranslate = $derived.by(() => isLive && !isPoll && !isCall && (!isQuarantined || quarantineRevealed));
 	let hasOverflow = $derived(canPin || canSave || canTranslate || canEdit || canDelete);
 	const saveOwner = Symbol();
 	const confirmedSave = $derived(bookmarks.get(rowKey)?.saved ?? false);

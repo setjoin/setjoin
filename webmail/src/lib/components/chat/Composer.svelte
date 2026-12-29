@@ -272,6 +272,11 @@
 			mediaRecorder.ondataavailable = (e: BlobEvent) => {
 				if (request === micRequest && e.data.size > 0) recordedChunks.push(e.data);
 			};
+			mediaRecorder.onstop = () => {
+				if (request !== micRequest) return;
+				mediaRecorder = null;
+				cancelRecording();
+			};
 			mediaRecorder.start();
 		} catch {
 			if (request !== micRequest) return;
@@ -421,7 +426,7 @@
 		const body = draft.trim();
 		if (!body || sendDisabled) return;
 		const owner = draftScope;
-		const selected = mentions;
+		const revision = draftRevision;
 		const bc = broadcast;
 		submitting = true;
 		try {
@@ -429,7 +434,7 @@
 			// BEFORE awaiting scheduleSend — a rejection lost the typed message
 			// with no way to recover it. Clear only after the call succeeds.
 			await chatStore.scheduleSend(channelId, body, fireAtIso, parentId ?? null, mentionIds, bc);
-			if (owner !== draftScope || draft !== value || mentions !== selected || bc !== broadcast) return;
+			if (owner !== draftScope || revision !== draftRevision || bc !== broadcast) return;
 			value = '';
 			mentions = [];
 			broadcast = null;
@@ -479,6 +484,7 @@
 	// A reused composer starts a fresh draft for each channel and thread.
 	let lastTypingAt = 0;
 	let draftScope = 0;
+	let draftRevision = 0;
 	let prevDraftKey: string | undefined;
 
 	$effect.pre(() => {
@@ -578,6 +584,7 @@
 	}
 
 	function updateDraft(next: string, cursor: number, editStart = cursor): void {
+		draftRevision++;
 		// Keep only selected spans in the unchanged prefix or suffix of the edit.
 		if (mentions.length) {
 			const delta = next.length - value.length;

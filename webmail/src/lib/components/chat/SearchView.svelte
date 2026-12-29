@@ -13,6 +13,7 @@
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import * as chatApi from '$lib/chat/api';
+	import { snippet } from './messagePreview';
 	import type { ChatMessage } from '$lib/chat/api';
 	import { chatStore } from '$lib/chat/store.svelte';
 	import { EmptyState, Spinner, Input, Checkbox, Button, showToast } from '$lib/components/ui';
@@ -102,12 +103,6 @@
 	function channelLabel(channelId: number): string {
 		const c = chatStore.conversations.find((cv) => cv.channelId === channelId);
 		return c?.name ?? t('chat.list.unknownDm');
-	}
-
-	function snippet(m: ChatMessage): string {
-		if (m.body) return m.body;
-		if (m.msgType === 'voice') return t('chat.list.voiceMessage');
-		return '';
 	}
 
 	function formatTime(iso: string): string {

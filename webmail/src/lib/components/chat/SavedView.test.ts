@@ -70,6 +70,17 @@ beforeEach(() => {
 });
 
 describe('SavedView', () => {
+	it('withholds quarantined and deleted message bodies from previews', async () => {
+		listSaves.mockResolvedValueOnce([
+			msg({ authorId: null, federatedSenderAddr: 'pat@bravo.test', spamQuarantined: true, body: 'hidden spam' }),
+			msg({ messageId: 2, deletedAt: '2026-07-13T00:00:00Z', body: 'hidden text' }),
+		]);
+		render(SavedView, { onJump: noop });
+		expect(await screen.findByText('Possible spam — from bravo.test')).toBeTruthy();
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(screen.queryByText(/hidden spam|hidden text/)).toBeNull();
+	});
+
 	it('keeps a confirmed removal when an earlier removal fails', async () => {
 		const first = Promise.withResolvers<{ saved: boolean }>();
 		listSaves.mockResolvedValueOnce([msg({ body: 'keep' }), msg({ messageId: 2, body: 'remove' })]);

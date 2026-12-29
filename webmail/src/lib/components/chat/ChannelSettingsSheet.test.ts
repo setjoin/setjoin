@@ -154,6 +154,25 @@ describe('ChannelSettingsSheet', () => {
 		await waitFor(() => expect(addMember).toHaveBeenCalledWith(5, 9));
 	});
 
+	it.each([
+		{ userId: 0, historyFromJoin: true },
+		{ userId: Number.MAX_SAFE_INTEGER + 1, historyFromJoin: true },
+		{ userId: 9, historyFromJoin: 'false' },
+		{ userId: 9, historyFromJoin: null },
+	])('rejects a guest preview with an invalid identity or history policy %j', async (fields) => {
+		jmapSession.set({ effectiveCapabilities: { apps: {}, features: { guest_accounts: true } } } as never);
+		previewGuest.mockResolvedValueOnce({ kind: 'activeGuest', displayName: 'Pat', ...fields });
+		render(ChannelSettingsSheet, {
+			open: true, channelId: 5, kind: 'channel', canManage: true, notifLevel: 'all',
+			postPermission: 'all', broadcastPermission: 'admins', onClose: noop, onSaved: noop,
+		});
+		await fireEvent.input(screen.getByLabelText('Add guest by exact email'), { target: { value: 'pat@example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview access' }));
+		expect(await screen.findByRole('alert')).toBeTruthy();
+		expect(screen.queryByText(/This guest will see/)).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Add to channel' })).toBeNull();
+	});
+
 	it('ignores a late preview after the exact email changes, so it cannot drive member-add', async () => {
 		jmapSession.set({ effectiveCapabilities: { apps: {}, features: { assist: false, bundles: false, guest_accounts: true, guest_invite: false } } } as never);
 		const stale = deferred<{ kind: 'activeGuest'; userId: number; displayName: string; historyFromJoin: boolean }>();
@@ -596,6 +615,16 @@ describe('ChannelSettingsSheet — Pillar C2 Task 7: bind-to-federation + Q13 ar
 		await waitFor(() => expect((screen.getByText('Archive channel') as HTMLButtonElement).disabled).toBe(true));
 		expect(screen.getByText('Remove all member organizations before archiving this room')).toBeTruthy();
 		expect(updateChannel).not.toHaveBeenCalled();
+	});
+
+	it('keeps Archive blocked for a hub member with an unknown state', async () => {
+		const read = Promise.resolve({ ...roster(), members: [{ domain: 'partner.test', state: 'unknown' }] });
+		getFederationRoomRoster.mockReturnValueOnce(read);
+		render(ChannelSettingsSheet, { ...baseProps, canManage: true, federatedRoomId: 'room1@hub.test', isFederatedRoomHub: true });
+		expect(getFederationRoomRoster).toHaveBeenCalledWith(5);
+		await read;
+		await tick();
+		expect(screen.getByRole('button', { name: 'Archive channel' })).toBeDisabled();
 	});
 
 	it('a hub with an EMPTY roster enables Archive; clicking it archives and calls onSaved + onClose', async () => {

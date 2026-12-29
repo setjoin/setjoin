@@ -543,6 +543,26 @@ describe('Composer — A3 QoL Task 15: voice recording', () => {
 		expect(screen.queryByLabelText('Stop recording')).toBeNull();
 	});
 
+	it('releases the microphone and send lock when the recorder stops on its own', async () => {
+		const stop = vi.fn();
+		vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValueOnce({
+			getTracks: () => [{ stop }],
+		} as unknown as MediaStream);
+		let endStream!: () => void;
+		vi.stubGlobal('MediaRecorder', class extends FakeMediaRecorder {
+			override start() { endStream = () => super.stop(); }
+		});
+		render(Composer, { channelId: 1 });
+		await fireEvent.click(screen.getByLabelText('Record voice message'));
+		await screen.findByLabelText('Stop recording');
+		endStream();
+		await tick();
+		expect(stop).toHaveBeenCalledTimes(1);
+		expect(chatStore.addAttachments).not.toHaveBeenCalled();
+		expect(screen.getByLabelText('Record voice message')).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+	});
+
 	it('drops final audio delivered after switching threads', async () => {
 		let finish!: () => void;
 		vi.stubGlobal('MediaRecorder', class extends FakeMediaRecorder {
@@ -782,7 +802,7 @@ describe('Composer — A3 QoL Task 15: poll creation ("+" menu)', () => {
 });
 
 describe('Composer — A3 QoL Task 15: send-later + scheduled queue', () => {
-	it('blocks duplicate sends during scheduling and preserves newer edits on success', async () => {
+	it.each(['next draft', 'original'])('blocks duplicate sends during scheduling and preserves a retyped "%s" on success', async (next) => {
 		const request = Promise.withResolvers<void>();
 		chatStore.scheduleSend = vi.fn().mockReturnValue(request.promise);
 		render(Composer, { channelId: 1 });
@@ -793,11 +813,12 @@ describe('Composer — A3 QoL Task 15: send-later + scheduled queue', () => {
 		await fireEvent.keyDown(getTextarea(), { key: 'Enter' });
 		expect(chatStore.send).not.toHaveBeenCalled();
 		expect(chatStore.scheduleSend).toHaveBeenCalledTimes(1);
-		await fireEvent.input(getTextarea(), { target: { value: 'next draft' } });
+		await fireEvent.input(getTextarea(), { target: { value: '' } });
+		await fireEvent.input(getTextarea(), { target: { value: next } });
 		request.resolve();
 		await request.promise;
 		await tick();
-		expect(getTextarea().value).toBe('next draft');
+		expect(getTextarea().value).toBe(next);
 		expect(screen.getByLabelText('Send later')).toBeEnabled();
 	});
 
