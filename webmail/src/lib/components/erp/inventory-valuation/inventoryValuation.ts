@@ -66,6 +66,8 @@ export function checkPostingBalance(entries: readonly JournalEntry[]) {
 			if (typeof line?.amountMinor !== 'bigint') return invalid;
 			const { side, account, amountMinor } = line;
 			if (side !== 'debit' && side !== 'credit') return invalid;
+			if (account !== 'inventory' && account !== 'receiptsClearing'
+				&& account !== 'cogs' && account !== 'priceVariance') return invalid;
 			if (amountMinor < 0n) balanced = false;
 			if (side === 'debit') {
 				hasDebit = true;
