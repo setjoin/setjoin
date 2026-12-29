@@ -197,8 +197,14 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 	rows = run.employees;
 	if (!Array.isArray(rows) ||
 		employees.some((employee, index) => !(index in rows) || !Object.hasOwn(rows, index) ||
-			rows[index] !== employee || !matches(active, employee)) ||
-		rows.length !== count || !matches(active, run) || !matches(active, scope)) return { status: 'unavailable' };
+			rows[index] !== employee || !matches(active, employee))) return { status: 'unavailable' };
+	// A later slot getter can change an earlier row. Recheck without invoking slot getters again.
+	for (const [index, employee] of employees.entries()) {
+		const slot = Object.getOwnPropertyDescriptor(rows, index);
+		if (!(index in rows) || !slot || ('value' in slot && rows[index] !== employee) ||
+			!matches(active, employee)) return { status: 'unavailable' };
+	}
+	if (rows.length !== count || !matches(active, run) || !matches(active, scope)) return { status: 'unavailable' };
 	return result;
 }
 

@@ -237,12 +237,28 @@ describe('payroll run validation', () => {
 		expect(validatePayrollRun(active, { ...run, employees: [employee] })).toStrictEqual({ status: 'unavailable' });
 	});
 
-	it('rejects a previously checked row reassigned while reading the next row', () => {
+	it.each([1, 2])('rejects a previously checked row reassigned on read %i of the next slot', read => {
 		const first = { ...basic };
 		const employees = [first, insured];
+		let reads = 0;
 		Object.defineProperty(employees, 1, {
 			get() {
-				first.companyId = 'company-b';
+				if (++reads === read) first.companyId = 'company-b';
+				return insured;
+			}
+		});
+		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
+	});
+
+	it.each(['removes', 'replaces'])('withholds diagnostics if the final slot read %s an earlier row', change => {
+		const employees = [{ ...basic, grossFen: -1n }, insured];
+		let reads = 0;
+		Object.defineProperty(employees, 1, {
+			get() {
+				if (++reads === 2) {
+					if (change === 'removes') Reflect.deleteProperty(employees, 0);
+					else employees[0] = { ...basic, companyId: 'company-b' };
+				}
 				return insured;
 			}
 		});
