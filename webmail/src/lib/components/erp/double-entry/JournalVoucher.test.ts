@@ -122,6 +122,39 @@ describe('journal voucher', () => {
 		expect(view.container.childElementCount).toBe(0);
 	});
 
+	it('preserves focused edits and review across equivalent copies but resets on a line change', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
+		const account = field('Account 1');
+		account.focus();
+		await fireEvent.input(account, { target: { value: '2002' } });
+		await view.rerender({
+			company: { ...company }, voucher: { ...draft, lines: draft.lines.map(line => ({ ...line })) }
+		});
+		expect(field('Account 1')).toHaveFocus();
+		expect(field('Account 1')).toHaveValue('2002');
+		await fireEvent.click(button('Preview voucher'));
+		await view.rerender({ voucher: { ...draft } });
+		expect(entries('Draft preview')[0][0]).toBe('2002');
+
+		const lines = [{ ...draft.lines[0], account: '3003' }, draft.lines[1]];
+		await view.rerender({ voucher: { ...draft, lines } });
+		expect(field('Account 1')).toHaveValue('3003');
+	});
+
+	it('keeps a reversal for an equivalent posting and clears it on an amount change', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: posted } });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'red-storno' } });
+		await view.rerender({ voucher: { ...posted, lines: posted.lines.map(line => ({ ...line })) } });
+		expect(screen.getByRole('combobox')).toHaveValue('red-storno');
+		expect(entries('Red storno (China)')[0]).toEqual(['1001', '-125', '0']);
+
+		const lines = [{ ...posted.lines[0], debit: '126' }, { ...posted.lines[1], credit: '126' }];
+		await view.rerender({ voucher: { ...posted, lines } });
+		expect(screen.getByRole('combobox')).toHaveValue('');
+		expect(screen.getAllByRole('table')).toHaveLength(1);
+		expect(entries('Journal voucher')[0]).toEqual(['1001', '126', '0']);
+	});
+
 	it('discards edits and draft preview when the company changes with the same snapshot', async () => {
 		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
 		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
