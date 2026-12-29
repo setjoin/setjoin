@@ -5,7 +5,7 @@
 //! wires `Intercept`, `PolicyGate`, and the unconfigured catch-all fallback.
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, UPGRADE};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
@@ -13,6 +13,8 @@ use hyper_util::rt::TokioIo;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = BoxBody<Bytes, BoxError>;
+
+const MAX_SIGNAL_BODY: usize = 4 << 20;
 
 /// Default SFU signal address when `LIVEKIT_URL` is unset or does not name a valid authority.
 pub const SFU_SIGNAL: &str = "127.0.0.1:7880";
@@ -291,10 +293,7 @@ pub async fn serve(
         out.append(k.clone(), v.clone());
     }
     let body: Body = if gunzip {
-        let Ok(all) = body.collect().await else {
-            return empty(StatusCode::BAD_GATEWAY, out);
-        };
-        let Ok(decoded) = decode_gzip(&all.to_bytes()) else {
+        let Ok(decoded) = read_signal_gzip(body).await else {
             return empty(StatusCode::BAD_GATEWAY, out);
         };
         Full::new(decoded).map_err(|n| match n {}).boxed()
@@ -307,10 +306,24 @@ pub async fn serve(
     resp
 }
 
+async fn read_signal_gzip<B>(body: B) -> Result<Bytes, BoxError>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    let encoded = Limited::new(body, MAX_SIGNAL_BODY).collect().await?;
+    decode_gzip(&encoded.to_bytes()).map_err(Into::into)
+}
+
 fn decode_gzip(encoded: &[u8]) -> std::io::Result<Bytes> {
     use std::io::Read;
     let mut decoded = Vec::new();
-    flate2::read::MultiGzDecoder::new(encoded).read_to_end(&mut decoded)?;
+    flate2::read::MultiGzDecoder::new(encoded)
+        .take(MAX_SIGNAL_BODY as u64 + 1)
+        .read_to_end(&mut decoded)?;
+    if decoded.len() > MAX_SIGNAL_BODY {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
     Ok(Bytes::from(decoded))
 }
 
@@ -679,6 +692,33 @@ mod tests {
         let crc = encoded.len() - 8;
         encoded[crc] ^= 1;
         assert!(decode_gzip(&encoded).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signal_gzip_limits_encoded_and_combined_decoded_bytes() -> Result<(), BoxError> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let payload = vec![0; MAX_SIGNAL_BODY];
+        let mut stored = GzEncoder::new(Vec::new(), Compression::none());
+        stored.write_all(&payload)?;
+        let stored = stored.finish()?;
+        assert!(stored.len() > MAX_SIGNAL_BODY);
+        let body = Full::new(Bytes::from(stored));
+        assert!(read_signal_gzip(body).await.is_err());
+
+        let mut member = GzEncoder::new(Vec::new(), Compression::fast());
+        member.write_all(&payload)?;
+        let mut encoded = member.finish()?;
+        let body = Full::new(Bytes::copy_from_slice(&encoded));
+        assert_eq!(read_signal_gzip(body).await?.as_ref(), payload.as_slice());
+        let mut extra = GzEncoder::new(&mut encoded, Compression::fast());
+        extra.write_all(b"x")?;
+        extra.finish()?;
+        assert!(encoded.len() < MAX_SIGNAL_BODY);
+        let body = Full::new(Bytes::from(encoded));
+        assert!(read_signal_gzip(body).await.is_err());
         Ok(())
     }
 
