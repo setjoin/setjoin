@@ -1,6 +1,7 @@
 //! DB-free checks for ERP install and reducer reload SQL (#1935 through #1992).
 #![forbid(unsafe_code)]
 
+use setjoin_agent::sha256_hex;
 use std::collections::BTreeSet;
 
 struct Contract {
@@ -199,22 +200,265 @@ fn inline_reducer(migration: &str) -> Option<&str> {
         .then_some(inline)
 }
 
-#[test]
-fn inline_and_standalone_reducers_match_byte_for_byte() -> Result<(), String> {
-    for contract in CONTRACTS {
-        let version = contract.version;
-        let inline = inline_reducer(contract.migration)
-            .ok_or_else(|| format!("{version} missing or ambiguous reducer"))?;
-        if inline != contract.reducer {
-            let offset = inline
-                .bytes()
-                .zip(contract.reducer.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            return Err(format!("{version} reducer differs at byte offset {offset}"));
-        }
+// sql/erp.DOX.md documents the V036 changes. Use the immutable migration
+// and pg_proc.prosrc digests reviewed in scripts/guards/erp_reducer_replay.py.
+// The standalone files are the observations, never the source of replacements.
+const V035: &str =
+    include_str!("../../../../sql/dbschema/V035__longtail_r1_consolidation_and_smtp_fence.sql");
+const V036: &str = include_str!(
+    "../../../../sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql"
+);
+
+struct Upgrade {
+    version: &'static str,
+    source: &'static str,
+    history_sha256: &'static str,
+    bodies: &'static [(&'static str, &'static str)],
+}
+
+const UPGRADES: &[Upgrade] = &[
+    Upgrade {
+        version: "V033",
+        source: "-- Source: sql/reducers/erp_m4_w4_ops_cn_governance.sql",
+        history_sha256: "a7facb1408d869457b8e4302049d31fcc1dad721772b135fb0069b75935697be",
+        bodies: &[(
+            "erp_bank_statement_import",
+            "424e879850aba8895e6c944d56279022f8415e8aa8882845d000305aa949f69b",
+        )],
+    },
+    Upgrade {
+        version: "V034",
+        source: "-- Source: sql/reducers/erp_phase2_migration_consolidation.sql",
+        history_sha256: "e35470d5e9ecfb4fdec6108736f4be4928b2632b93cdc6b1c4662bc932e25617",
+        bodies: &[
+            (
+                "erp_migration_batch_guard",
+                "ca05a59df63309de9400751afe7c5914f8e94ba559c5d5b7848df9e3db81c371",
+            ),
+            (
+                "erp_migration_mapping_guard",
+                "aa315e3ad6210eddb5fa6ab4da0cb82d475d33b593f7e46324beac0a6a54b454",
+            ),
+            (
+                "erp_intercompany_elimination_post",
+                "cfa24fdca669d080b982b32334c9e70614014efb7ca7cc414559744a58f98227",
+            ),
+        ],
+    },
+];
+
+// Scan the whole forward history, including ALTER and DROP outside marked
+// sections. Fold identifier spelling only here, never in byte comparisons.
+fn erp_function_targets(sql: &str) -> Vec<String> {
+    let folded = sql.to_ascii_lowercase();
+    folded
+        .split("function")
+        .skip(1)
+        .filter_map(|tail| {
+            tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .find(|word| !matches!(*word, "" | "if" | "exists" | "public"))
+        })
+        .filter(|name| name.starts_with("erp_"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn check_rollup_order(v035: &str, v036: &str) -> Result<(), String> {
+    let names = UPGRADES
+        .iter()
+        .flat_map(|step| step.bodies.iter().map(|&(name, _)| name));
+    if !erp_function_targets(v035).is_empty() || !erp_function_targets(v036).into_iter().eq(names) {
+        return Err("unexpected V035/V036 ERP function inventory or order".into());
+    }
+    let sources = v036
+        .lines()
+        .filter(|line| line.starts_with("-- Source: sql/reducers/erp_"));
+    if !sources.eq(UPGRADES.iter().map(|step| step.source)) {
+        return Err("unexpected V036 ERP source inventory or order".into());
     }
     Ok(())
+}
+
+fn definition<'a>(sql: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("CREATE OR REPLACE FUNCTION public.{name}(");
+    let mut starts = sql.match_indices(prefix.as_str());
+    let (start, _) = starts.next()?;
+    if starts.next().is_some() {
+        return None;
+    }
+    let end = "\n$$;";
+    let tail = &sql[start..];
+    Some(&tail[..tail.find(end)? + end.len()])
+}
+
+fn check_reducer(version: &str, migration: &str, reload: &str, v036: &str) -> Result<(), String> {
+    let inline = inline_reducer(migration)
+        .ok_or_else(|| format!("{version} missing or ambiguous reducer"))?;
+    let mut effective = inline.to_owned();
+    if let Some(step) = UPGRADES.iter().find(|step| step.version == version) {
+        if sha256_hex(migration.as_bytes()) != step.history_sha256 {
+            return Err(format!("{version} historical migration changed"));
+        }
+        let marker = format!("\n\n{}\n\n", step.source);
+        let (block, _) = v036
+            .split_once("\n\n-- End V036 canonical reducers.")
+            .and_then(|(canonical, _)| canonical.split_once(&marker))
+            .and_then(|(_, tail)| tail.split_once("\n\n-- Source: "))
+            .ok_or_else(|| format!("{version} missing V036 source block"))?;
+        let mut definitions = Vec::new();
+        for &(name, digest) in step.bodies {
+            let old = definition(inline, name)
+                .ok_or_else(|| format!("{version} missing or ambiguous {name}"))?;
+            let new = definition(block, name)
+                .ok_or_else(|| format!("V036 missing or ambiguous {name}"))?;
+            let (header, _) = old.split_once("$$").unwrap();
+            let body = new
+                .strip_prefix(header)
+                .and_then(|sql| sql.strip_prefix("$$"))
+                .and_then(|sql| sql.strip_suffix("$$;"))
+                .ok_or_else(|| format!("V036 {name} declaration changed"))?;
+            if sha256_hex(body.as_bytes()) != digest {
+                return Err(format!("V036 {name} body changed"));
+            }
+            definitions.push(new);
+            effective = effective.replacen(old, new, 1);
+        }
+        if block != definitions.join("\n\n") {
+            return Err(format!("{version} unexpected V036 source contents"));
+        }
+    }
+    if effective != reload {
+        let offset = effective
+            .bytes()
+            .zip(reload.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        return Err(format!("{version} reducer differs at byte offset {offset}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn inline_and_standalone_reducers_match_byte_for_byte() -> Result<(), String> {
+    check_rollup_order(V035, V036)?;
+    for contract in CONTRACTS {
+        check_reducer(contract.version, contract.migration, contract.reducer, V036)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn forward_history_rejects_unexpected_targets_and_sources() {
+    for ddl in [
+        "CREATE FUNCTION erp_extra() RETURNS void",
+        "aLtEr\nFUNCTION \"public\" . \"erp_migration_batch_guard\"() RESET ALL",
+        "DROP FUNCTION IF EXISTS public.erp_migration_mapping_guard()",
+    ] {
+        for result in [
+            check_rollup_order(&format!("{V035}\n{ddl}"), V036),
+            check_rollup_order(V035, &format!("{V036}\n{ddl}")),
+        ] {
+            assert_eq!(
+                result.unwrap_err(),
+                "unexpected V035/V036 ERP function inventory or order"
+            );
+        }
+    }
+    for step in UPGRADES {
+        for changed in [
+            V036.replacen(step.source, "", 1),
+            V036.replacen(step.source, "-- Source: sql/reducers/erp_other.sql", 1),
+            format!("{V036}\n{}", step.source),
+        ] {
+            assert_eq!(
+                check_rollup_order(V035, &changed).unwrap_err(),
+                "unexpected V036 ERP source inventory or order"
+            );
+        }
+    }
+    let first = definition(V036, "erp_migration_batch_guard").unwrap();
+    let second = definition(V036, "erp_migration_mapping_guard").unwrap();
+    let reordered = V036.replacen(
+        &format!("{first}\n\n{second}"),
+        &format!("{second}\n\n{first}"),
+        1,
+    );
+    assert_eq!(
+        check_rollup_order(V035, &reordered).unwrap_err(),
+        "unexpected V035/V036 ERP function inventory or order"
+    );
+}
+
+#[test]
+fn historical_and_v036_replacements_reject_drift_even_when_reload_agrees() {
+    for step in UPGRADES {
+        let version = step.version;
+        let contract = CONTRACTS.iter().find(|c| c.version == version).unwrap();
+        let history = contract.migration;
+        let reload = contract.reducer;
+        let marker = format!("{}\n\n", step.source);
+        let changed = V036.replacen(&marker, &format!("{marker}-- unexpected\n"), 1);
+        assert_eq!(
+            check_reducer(version, history, reload, &changed).unwrap_err(),
+            format!("{version} unexpected V036 source contents")
+        );
+        for &(name, _) in step.bodies {
+            let old = definition(history, name).unwrap();
+            let new = definition(V036, name).unwrap();
+            assert_ne!(old, new, "{name}");
+            assert_eq!(definition(reload, name), Some(new));
+            let rewritten = history.replacen(old, new, 1);
+            assert_eq!(
+                check_reducer(version, &rewritten, reload, V036).unwrap_err(),
+                format!("{version} historical migration changed")
+            );
+            for invalid in [String::new(), format!("{new}\n\n{new}")] {
+                let changed = V036.replacen(new, &invalid, 1);
+                assert_eq!(
+                    check_reducer(version, history, reload, &changed).unwrap_err(),
+                    format!("V036 missing or ambiguous {name}")
+                );
+            }
+            for (invalid, part) in [
+                (old.to_owned(), "body"),
+                (new.replacen("'UTC'", "'GMT'", 1), "declaration"),
+                (new.replacen("\nBEGIN\n", "\nBEGIN\n  NULL;\n", 1), "body"),
+            ] {
+                assert_ne!(invalid, new);
+                let changed = V036.replacen(new, &invalid, 1);
+                let matching = reload.replacen(new, &invalid, 1);
+                for actual in [reload, matching.as_str()] {
+                    assert_eq!(
+                        check_reducer(version, history, actual, &changed).unwrap_err(),
+                        format!("V036 {name} {part} changed")
+                    );
+                }
+                assert!(check_reducer(version, history, &matching, V036)
+                    .unwrap_err()
+                    .starts_with(&format!("{version} reducer differs at byte offset ")));
+            }
+        }
+    }
+}
+
+#[test]
+fn reload_comparison_preserves_untouched_bytes() {
+    for contract in CONTRACTS {
+        let version = contract.version;
+        let reload = contract.reducer;
+        for changed in [
+            reload.replacen("-- ERP", "--  ERP", 1),
+            reload.replacen(" AS $$", " AS  $$", 1),
+            reload.replacen("$$;\n\n", "$$;\n", 1),
+            reload.replacen("REVOKE ALL ON FUNCTION", "REVOKE  ALL ON FUNCTION", 1),
+            reload.strip_suffix('\n').unwrap().to_owned(),
+        ] {
+            assert_ne!(changed, reload, "{version}");
+            assert!(check_reducer(version, contract.migration, &changed, V036)
+                .unwrap_err()
+                .starts_with(&format!("{version} reducer differs at byte offset ")));
+        }
+    }
 }
 
 fn switches_role(sql: &str) -> bool {
