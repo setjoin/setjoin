@@ -65,6 +65,7 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { uniqueBindings } from './uniqueBindings';
 	import { Button, Dialog, Input, Radio, Select } from '$lib/components/ui';
 
 	let {
@@ -150,7 +151,9 @@
 	const variants = $derived(Object.entries(selected.variants).map(([value, label]) => ({ value, label })));
 	const soundOptions = $derived([
 		{ value: 'none', label: 'No sound' }, { value: 'stopPrevious', label: 'Stop previous sound' },
-		...sounds.map(sound => ({ value: 'play:' + sound.relId, label: sound.name }))
+		...uniqueBindings(sounds, sound => sound.relId)
+			.filter(sound => !/[\s\p{Cc}]/u.test(sound.relId))
+			.map(sound => ({ value: 'play:' + sound.relId, label: sound.name }))
 	]);
 
 	function milliseconds(text: string) {

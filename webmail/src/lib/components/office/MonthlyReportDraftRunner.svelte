@@ -114,7 +114,8 @@
 			if (run !== current) return;
 			if (result.runId !== current.id || result.folderId !== request.folderId || folderId !== request.folderId) {
 				current.record('conflict', 'The result does not match this run and folder. Check the original destination.');
-			} else if (result.outcome === 'saved' && result.draftId.trim() && /^[^/\\]+\.pdf$/i.test(result.fileName)) {
+			} else if (result.outcome === 'saved' && typeof result.draftId === 'string' && result.draftId.trim()
+				&& typeof result.fileName === 'string' && /^[^/\\\p{Cc}]+\.pdf$/iu.test(result.fileName)) {
 				current.record('complete', `${checking ? 'Verified' : 'Saved'} ${result.fileName}. Nothing was sent.`);
 			} else if (checking && result.outcome === 'missing') {
 				current.record('missing', 'No draft was found.');

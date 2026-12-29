@@ -275,6 +275,24 @@ describe('PptxTransitionInspector', () => {
 		expect(button('Save')).toBeEnabled();
 	});
 
+	it('requires a unique nonblank relationship for an embedded sound', async () => {
+		const onSave = vi.fn();
+		const sound = { relId: 'rId8', name: 'Chime' };
+		const { rerender } = render(PptxTransitionInspector, {
+			slideId: 3, value: { ...fade, sound: { relId: sound.relId } }, onSave,
+			sounds: [sound, { ...sound, name: 'Bell' }, { relId: '', name: 'Blank' }]
+		});
+		expect(screen.getByRole('status')).toHaveTextContent('sound is unavailable');
+		expect(button('Save')).toBeDisabled();
+		expect(button('Apply to all')).toBeDisabled();
+		expect(screen.queryByRole('option', { name: 'Blank' })).toBeNull();
+		await rerender({ sounds: [sound] });
+		await fireEvent.click(button('Save'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith({
+			slideId: 3, scope: 'slide', transition: { ...fade, sound: { relId: sound.relId } }
+		});
+	});
+
 	it('blocks duplicate saves, reports failure without exposing details and isolates late results', async () => {
 		const first = Promise.withResolvers<void>();
 		const second = Promise.withResolvers<void>();

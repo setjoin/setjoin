@@ -162,6 +162,20 @@ describe('PPTX animation timeline', () => {
 		expect(onChange).not.toHaveBeenCalled();
 	});
 
+	it('withholds ambiguous animation targets until their IDs are unique again', async () => {
+		const { rerender, onChange } = setup();
+		await rerender({ targets: [...targets, { id: title.targetId, label: 'Other title' }] });
+		expect(rows()[0]).toHaveTextContent('Missing object');
+		expect(screen.getByLabelText('Target object')).toHaveDisplayValue('Chart');
+		expect(button('Preview sequence')).toBeDisabled();
+		await fireEvent.input(duration(), { target: { value: '600' } });
+		expect(onChange).not.toHaveBeenCalled();
+		await rerender({ targets });
+		expect(button('Preview sequence')).toBeEnabled();
+		await fireEvent.input(duration(), { target: { value: '700' } });
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([{ ...title, durationMs: 700 }, chart]);
+	});
+
 	it('previews overlapping steps, relative delays and subsequent clicks without mutating', async () => {
 		vi.useFakeTimers();
 		const { onChange } = setup([

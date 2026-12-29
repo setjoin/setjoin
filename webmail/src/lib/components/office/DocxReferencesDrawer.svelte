@@ -18,6 +18,7 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { Badge, Button, Drawer, Input, Select, Textarea } from '$lib/components/ui';
+	import { uniqueBindings } from './uniqueBindings';
 
 	interface Props {
 		open?: boolean;
@@ -37,7 +38,7 @@
 
 	let {
 		open = true, readOnly = false, revoked = false, notes = [], citationStyle = 'APA',
-		sources = [], bibliography = [], hasBibliography = false, captions = [],
+		sources: sourceRows = [], bibliography = [], hasBibliography = false, captions: captionRows = [],
 		brokenReferences = [], onSave, onClose,
 	}: Props = $props();
 
@@ -53,6 +54,8 @@
 	let target = $state('');
 	let referenceKind = $state<ReferenceKind>('object');
 	let style = $derived(citationStyle);
+	const sources = $derived(uniqueBindings(sourceRows, item => item.id));
+	const captions = $derived(uniqueBindings(captionRows, item => item.target));
 	let selectedCaption = $derived(captions.find((item) => item.target === target));
 	let selectedSource = $derived(sources.find((item) => item.id === sourceId));
 	let noteError = $state('');
@@ -132,6 +135,8 @@
 
 	async function save(edit: ReferenceEdit, message: string) {
 		if (disabled || !onSave) return;
+		if (edit.type === 'insertCitation' && !selectedSource) return;
+		if (edit.type === 'insertReference' && !selectedCaption) return;
 		const request = Symbol();
 		pending = request;
 		failure = status = '';
