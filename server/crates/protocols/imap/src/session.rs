@@ -425,7 +425,7 @@ impl Session {
             let args = raw_args.trim_end_matches(' ');
             let mut quit = false;
             match cmd.as_str() {
-                "LOGOUT" | "STARTTLS" | "UNSELECT" if !args.is_empty() => {
+                "LOGOUT" | "STARTTLS" | "UNSELECT" | "NOOP" | "NAMESPACE" if !args.is_empty() => {
                     self.reply(tag, "BAD Invalid arguments");
                 }
                 "CAPABILITY" => {
