@@ -6,8 +6,10 @@ export type SnoozePreset = '5m' | '1h' | 'tomorrow';
 // Resolve a snooze preset to an absolute ISO instant (the reducer wants a future time).
 export function presetToISO(preset: SnoozePreset): string {
 	const d = new Date();
-	if (preset === '5m') d.setMinutes(d.getMinutes() + 5);
-	else if (preset === '1h') d.setHours(d.getHours() + 1);
+	// Durations use elapsed time even when the local clock repeats an hour.
+	// Tomorrow stays at 09:00 on the next local calendar day.
+	if (preset === '5m') d.setTime(d.getTime() + 5 * 60_000);
+	else if (preset === '1h') d.setTime(d.getTime() + 60 * 60_000);
 	else {
 		d.setDate(d.getDate() + 1);
 		d.setHours(9, 0, 0, 0);

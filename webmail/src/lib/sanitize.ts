@@ -50,7 +50,7 @@ function canonicalizeCSS(value: string): string {
 // A remote http(s) (or protocol-relative) URL — these fire a network GET when an
 // <img> renders, even inside the sandboxed reading-pane iframe, leaking recipient
 // IP/User-Agent + read confirmation (tracking pixels). Relative (`/api/blobs/…`),
-// `cid:` (rewritten upstream) and inline `data:` images are NOT remote.
+// `cid:` (resolved during email display) and inline `data:` images are NOT remote.
 const REMOTE_URL = /^\s*(?:https?:)?\/\//i;
 
 // ponytail: curated best-effort list of common ESP (email service provider)
@@ -177,12 +177,19 @@ function classifyAndTagLink(el: Element): void {
     }
 }
 
+// Match the MIME renderer's literal, ASCII case-insensitive IDs. Keep URI
+// escapes literal and let the HTML parser resolve character references.
+function cidKey(reference: string): string {
+    return reference.replace(/[A-Z]/g, letter => letter.toLowerCase());
+}
+
 // Per-call hook state. DOMPurify.sanitize is synchronous, so set-before /
 // reset-after around each call is race-free (no concurrent sanitize calls
 // share these).
 let allowRemoteImages = false;
 let loadEverything = false; // per-message "load everything" escape hatch — also loads tracker-classified images
 let trackerCount = 0;
+let inlineImageBlobs: ReadonlyMap<string, string | null> | undefined;
 // Per-node classification from the element pass, read by the attribute pass
 // for the SAME node — WeakSet so entries from prior sanitize() calls (whose
 // nodes are unreachable garbage) are never seen again.
@@ -197,6 +204,10 @@ function installStyleHook() {
         const el = node as Element;
         if (data.tagName === 'img') {
             const src = el.getAttribute('src') || '';
+            if (inlineImageBlobs && /^cid:/i.test(src)) {
+                const blob = inlineImageBlobs.get(cidKey(src));
+                if (blob) el.setAttribute('src', `/api/blobs/${blob}`);
+            }
             if (REMOTE_URL.test(src)) {
                 const host = extractHostname(src);
                 if (isTrackerDomain(host) || isZeroArea(el)) {
@@ -270,8 +281,8 @@ export function sanitizeHTML(
     }
 }
 
-// Render an email's HTML body for display: rewrite inline cid: images to their
-// content-addressed /api/blobs/<sha> URL, then sanitize. Single source of truth shared
+// Render an email's HTML body for display. Resolve whole image sources during
+// sanitization so a short CID cannot rewrite longer IDs or text. Shared
 // by the reading-pane card and the print helper — do NOT re-inline this logic.
 export function renderEmailBodyHTML(
     email: Pick<Email, 'bodyHTML' | 'inlineImages'>,
@@ -282,16 +293,21 @@ export function renderEmailBodyHTML(
         if (out) out.trackersBlocked = 0;
         return '';
     }
-    let html = email.bodyHTML;
-    const inlineImages = email.inlineImages || {};
-    for (const [cid, sha256] of Object.entries(inlineImages)) {
-        html = html.replaceAll(cid, `/api/blobs/${sha256}`);
+    if (!email.inlineImages) return sanitizeHTML(email.bodyHTML, opts, out);
+    const blobs = new Map<string, string | null>();
+    for (const [cid, sha256] of Object.entries(email.inlineImages)) {
+        if (cid.length <= 4 || !/^cid:/i.test(cid)) continue;
+        const key = cidKey(cid);
+        // A legacy message can contain multiple spellings of one ID.
+        // Avoid picking a part based on the order of JSON object keys.
+        blobs.set(key, blobs.has(key) ? null : sha256);
     }
-    return sanitizeHTML(
-        html,
-        { allowRemoteImages: opts?.allowRemoteImages ?? false, loadEverything: opts?.loadEverything ?? false },
-        out,
-    );
+    inlineImageBlobs = blobs;
+    try {
+        return sanitizeHTML(email.bodyHTML, opts, out);
+    } finally {
+        inlineImageBlobs = undefined;
+    }
 }
 
 // C2 fix: the OUTBOUND compose profile — pinned here (not left to a per-call

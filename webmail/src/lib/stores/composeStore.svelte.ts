@@ -1071,7 +1071,9 @@ export class ComposeStore {
 			this.galValidated ? this.galResults.filter((card) => card.source !== 'local') : []
 		);
 		const activePersonalEmails = collectCardPrimaryEmailSet(this.personalResults);
-		const raw = suggestRecipients(q, 5, this.sharedAccountId);
+		// Apply the five-row limit after filtering the bounded cache. Matches already shown
+		// as contacts or waiting for directory validation must not use a suggestion slot.
+		const raw = suggestRecipients(q, Infinity, this.sharedAccountId);
 		this.cacheSuggestions = raw.filter((s) => {
 			const norm = s.email.toLowerCase().trim();
 			if (requiresDirectoryValidation(s, localDomains)) {
@@ -1081,7 +1083,7 @@ export class ComposeStore {
 			}
 			if (s.source === 'local' && activePersonalEmails.has(norm)) return false;
 			return true;
-		});
+		}).slice(0, 5);
 	}
 
 	// Total count of dropdown options (groups → personal contacts → cache → GAL) for keyboard nav.
@@ -1430,6 +1432,15 @@ export class ComposeStore {
 	pruneOrphanedInlineImages(html: string) {
 		for (const a of [...this.attachments]) {
 			if (a.inline && a.previewUrl && !html.includes(a.previewUrl)) {
+				// ComposeScreen removes the placeholder on failure. Keep the File
+				// and chip for Retry, which now uploads a regular attachment.
+				if (a.status === 'failed') {
+					this.#revokeInlinePreview(a);
+					delete a.inline;
+					delete a.previewUrl;
+					delete a.cid;
+					continue;
+				}
 				this.removeAttachment(this.attachments.indexOf(a));
 			}
 		}

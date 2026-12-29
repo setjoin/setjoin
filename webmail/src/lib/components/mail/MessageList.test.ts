@@ -832,6 +832,143 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		await tick();
 	}
 
+	async function resizeListViewport(
+		grid: HTMLElement,
+		observed: Map<Element, ResizeObserverCallback>,
+		height: number,
+	) {
+		Object.defineProperty(grid, 'clientHeight', { value: height, configurable: true });
+		observed.get(grid)!([], {} as ResizeObserver);
+		await tick();
+	}
+
+	it('keeps the End selection focused when the viewport shrinks and uses the new page size', async () => {
+		const observed = installResizeObserverStub();
+		const props = { ...baseProps, threads: makeLargeList(100), overscan: 0, onOpen: vi.fn() };
+		const { container, rerender } = render(MessageList, props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await setListViewport(container, observed, 8 * 84, 0);
+		await fireEvent.keyDown(grid, { key: 'End' });
+		await rerender({ ...props, selectedId: 'e-99' });
+		const subject = rowAt(grid, 99).querySelector<HTMLButtonElement>('.sj-mailrow__subject')!;
+		expect(document.activeElement).toBe(subject);
+		expect(grid.scrollTop).toBe(92 * 84);
+
+		await resizeListViewport(grid, observed, 2 * 84);
+		expect(grid.scrollTop).toBe(98 * 84);
+		expect(document.activeElement).toBe(subject);
+		expect(subject.tabIndex).toBe(0);
+		expect(rowAt(grid, 99).getAttribute('aria-selected')).toBe('true');
+		expect(props.onOpen).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'e-99' }));
+
+		await fireEvent.keyDown(subject, { key: 'PageUp' });
+		await tick();
+		expect(props.onOpen).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'e-97' }));
+		expect(document.activeElement).toBe(rowAt(grid, 97).querySelector('.sj-mailrow__subject'));
+	});
+
+	it('replaces the End jump on a click-only selection without a preceding focus event', async () => {
+		const observed = installResizeObserverStub();
+		const props = { ...baseProps, threads: makeLargeList(100), overscan: 0, onOpen: vi.fn() };
+		const { container, rerender } = render(MessageList, props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await resizeListViewport(grid, observed, 8 * 84);
+		await fireEvent.keyDown(grid, { key: 'End' });
+		await rerender({ ...props, selectedId: 'e-99' });
+		const previous = rowAt(grid, 99).querySelector('.sj-mailrow__subject');
+		const clicked = rowAt(grid, 92).querySelector<HTMLButtonElement>('.sj-mailrow__subject')!;
+		await fireEvent.click(clicked);
+		expect(document.activeElement).toBe(previous);
+		expect(props.onOpen).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'e-92' }));
+		await rerender({ ...props, selectedId: 'e-92' });
+
+		await resizeListViewport(grid, observed, 2 * 84);
+		expect(grid.scrollTop).toBe(92 * 84);
+		expect(rowAt(grid, 92).getAttribute('aria-selected')).toBe('true');
+		expect(clicked.tabIndex).toBe(0);
+		expect(props.onOpen).toHaveBeenCalledTimes(2);
+	});
+
+	it('reveals the focused subject inside a row taller than the resized grid', async () => {
+		const observed = installResizeObserverStub();
+		const props = { ...baseProps, threads: makeLargeList(2), onOpen: vi.fn() };
+		const { container, rerender } = render(MessageList, props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await resizeListViewport(grid, observed, 2 * 84);
+		const subject = rowAt(grid, 1).querySelector<HTMLButtonElement>('.sj-mailrow__subject')!;
+		vi.spyOn(grid, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 10, 320, grid.clientHeight));
+		vi.spyOn(subject, 'getBoundingClientRect').mockImplementation(
+			() => new DOMRect(0, 10 + 84 + 55 - grid.scrollTop, 320, 24),
+		);
+
+		await fireEvent.keyDown(grid, { key: 'ArrowDown' });
+		await rerender({ ...props, selectedId: 'e-1' });
+		expect(document.activeElement).toBe(subject);
+		await resizeListViewport(grid, observed, 40);
+		expect(subject.getBoundingClientRect().top).toBeGreaterThanOrEqual(10);
+		expect(subject.getBoundingClientRect().bottom).toBeLessThanOrEqual(50);
+		const offset = grid.scrollTop;
+		await fireEvent.keyDown(subject, { key: 'End' });
+		await tick();
+		expect(grid.scrollTop).toBe(offset);
+		expect(document.activeElement).toBe(subject);
+		expect(props.onOpen).toHaveBeenCalledTimes(1);
+	});
+
+	it('realigns a restored selection when a new grid reports its first viewport', async () => {
+		const observed = installResizeObserverStub();
+		const props = { ...baseProps, threads: makeLargeList(100), overscan: 0, selectedId: 'e-80' };
+		const { container, rerender } = render(MessageList, props);
+		await rerender({ ...props, loading: true });
+		await rerender(props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await resizeListViewport(grid, observed, 2 * 84);
+		expect(grid.scrollTop).toBe(79 * 84);
+		expect(rowAt(grid, 80).getAttribute('aria-selected')).toBe('true');
+		expect(rowAt(grid, 80).querySelector('.sj-mailrow__subject')?.getAttribute('tabindex')).toBe('0');
+	});
+
+	it('adjusts a centered jump for measured heights until the user scrolls away', async () => {
+		const observed = installResizeObserverStub();
+		const onOpen = vi.fn();
+		const { container, component } = render(MessageList, {
+			...baseProps, threads: makeLargeList(100), overscan: 0, onOpen,
+		});
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await setListViewport(container, observed, 3 * 84, 0);
+		component.scrollToIndex(40, 'center');
+		await tick();
+		expect(grid.scrollTop).toBe(39 * 84);
+		const above = rowAt(grid, 39);
+		reportHeights(observed.get(above)!, [above, 168]);
+		await tick();
+		expect(grid.scrollTop).toBe(40 * 84);
+		expect(rowAt(grid, 40).getAttribute('aria-selected')).toBe('false');
+
+		grid.scrollTop = 10 * 84;
+		await fireEvent.scroll(grid);
+		await resizeListViewport(grid, observed, 2 * 84);
+		expect(grid.scrollTop).toBe(10 * 84);
+		expect(grid.querySelector('[data-vindex="40"]')).toBeNull();
+		expect(onOpen).not.toHaveBeenCalled();
+	});
+
+	it('releases a previous jump when a different visible row takes focus', async () => {
+		const observed = installResizeObserverStub();
+		const { container, component } = render(MessageList, {
+			...baseProps, threads: makeLargeList(100), overscan: 0,
+		});
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await resizeListViewport(grid, observed, 3 * 84);
+		component.scrollToIndex(40, 'center');
+		await tick();
+		const sender = rowAt(grid, 39).querySelector<HTMLButtonElement>('.sj-person-card__trigger')!;
+		sender.focus();
+		await resizeListViewport(grid, observed, 84);
+		expect(grid.scrollTop).toBe(39 * 84);
+		expect(document.activeElement).toBe(sender);
+	});
+
 	it('builds one layout for newly mounted rows on a large jump without a ResizeObserver', async () => {
 		vi.stubGlobal('ResizeObserver', undefined);
 		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {

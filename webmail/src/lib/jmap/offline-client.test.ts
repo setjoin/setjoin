@@ -63,6 +63,7 @@ vi.mock('$lib/offline/personalSession', async () => {
 	const personalLease = writable<PersonalLease | null>(lease);
 	return {
 		personalLease, mailLoginGeneration, mailAuthorityRevision,
+		mailLoginSignal: () => new AbortController().signal,
 		isDisplayOnlySession: vi.fn((_session: JmapSession | null) => false),
 		captureMailLogin() {
 			const generation = get(mailLoginGeneration);
@@ -649,6 +650,85 @@ describe('personal offline mutations', () => {
 		});
 		await expect(offline.emailSet(null, { one: {} }, null)).rejects.toThrow();
 		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+
+	async function cachedArchive() {
+		const { getStore } = await import('$lib/offline/store');
+		const { rememberInbox } = await import('$lib/offline/readpath');
+		const { offline: state } = await import('$lib/offline/state.svelte');
+		const { InboxStore } = await import('$lib/stores/inboxStore.svelte');
+		const { EmailActionStore } = await import('$lib/stores/emailActionStore.svelte');
+		await rememberInbox(owner, [{ id: '11', name: 'Inbox', role: 'inbox' }]);
+		await getStore()!.upsertMessage({
+			id: '42', threadId: '42', receivedAt: 10, flags: [], hasAttachment: false,
+			cacheState: 'meta', syncedAt: 0, subject: 'Local copy', preview: '',
+			from: 'a@x', to: 'b@y', cc: '', bcc: '', tagIds: ['11', '13'],
+		});
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		state.setWorkOffline(true);
+		const inbox = new InboxStore();
+		const actions = new EmailActionStore(inbox);
+		await inbox.loadEmails();
+		const email = inbox.emails[0];
+		inbox.selectedEmail = email;
+		expect(email.id).toBe('42');
+		expect(email.mailboxIds).toEqual({});
+		const archive = () => actions.dispatch({ type: 'archive', email });
+		const close = () => { inbox.teardown(); state.setWorkOffline(false); };
+		return { inbox, email, archive, close };
+	}
+
+	it('queues only the cached Inbox removal and replays it exactly once after a restart', async () => {
+		const local = await cachedArchive();
+		try {
+			await expect(local.archive()).resolves.toEqual({ pending: true });
+			expect(local.inbox.selectedEmail).toBe(local.email);
+			expect(online.loadSession).not.toHaveBeenCalled();
+			expect(online.emailSet).not.toHaveBeenCalled();
+			expect(db._actionQueue).toHaveLength(1);
+			expect(db._actionQueue[0]).toMatchObject({ type: 'emailSetUpdate', status: 'pending' });
+			expect(JSON.parse(db._actionQueue[0].payload)).toEqual({
+				id: '42', patch: { 'mailboxIds/11': null }, acct: null,
+				_sjOwner: { v: 1, origin: owner.origin, userId: owner.userId, mailboxId: owner.mailboxId },
+			});
+		} finally {
+			local.close();
+		}
+
+		// Recreate the renderer modules against the same SQLite queue.
+		vi.resetModules();
+		const resumed = await import('./offline-client');
+		const session = await import('$lib/offline/personalSession');
+		(session.personalLease as Writable<PersonalLease | null>).set({ ...owner });
+		const wire = await import('./client');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
+		vi.mocked(wire.loadSession).mockResolvedValue(discovery());
+		vi.mocked(wire.emailSet).mockResolvedValue({ accountId: '71', updated: { '42': null } });
+		await resumed.replayPendingActions();
+		await resumed.replayPendingActions();
+		expect(wire.emailSet).toHaveBeenCalledTimes(1);
+		expect(wire.emailSet).toHaveBeenCalledWith(null, { '42': { 'mailboxIds/11': null } }, null, '71', expect.any(Function));
+		expect(db._actionQueue).toEqual([]);
+	});
+
+	it.each(['lease', 'workspace', 'logout', 'quota'])('does not claim a cached Archive after %s failure', async failure => {
+		const local = await cachedArchive();
+		try {
+			if (failure === 'lease') admission.set({ ...owner });
+			if (failure === 'workspace') local.inbox.accountOverride = target;
+			if (failure === 'logout') vi.mocked(lifecycle.verifyPersonalLease).mockImplementationOnce(async () => {
+				(lifecycle.mailLoginGeneration as Writable<number>).update(n => n + 1);
+				return true;
+			});
+			if (failure === 'quota') db.transactionBatch.mockRejectedValueOnce(new Error('full'));
+			if (failure === 'lease' || failure === 'workspace') await expect(local.archive()).resolves.toBeNull();
+			else await expect(local.archive()).rejects.toThrow();
+			expect(db._actionQueue).toEqual([]);
+			expect(online.loadSession).not.toHaveBeenCalled();
+			expect(online.emailSet).not.toHaveBeenCalled();
+		} finally {
+			local.close();
+		}
 	});
 
 	it('distinguishes an uncommitted browser action, guarded online-only writes and a retained draft', async () => {

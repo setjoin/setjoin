@@ -43,7 +43,8 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import SearchIntentRail from '$lib/components/mail/SearchIntentRail.svelte';
 	import { mailIdentity } from '$lib/mail/identity';
-	import { buildSearchIntentPreview } from '$lib/search/searchIntent';
+	import { buildSearchIntentPreview, tokenizeSearch } from '$lib/search/searchIntent';
+	import { parseSearch, type SearchFilter } from '$lib/stores/searchQuery';
 	import OfflineStatus from '$lib/components/OfflineStatus.svelte';
 	import BiometricUnlock from '$lib/components/BiometricUnlock.svelte';
 	import { rememberInbox } from '$lib/offline/readpath';
@@ -947,13 +948,12 @@
 		void openReply({ all: true });
 	}
 
-	// Mark read / unread (A2). Optimistic via the action store; refreshes counts.
+	// The action store updates the reactive copies. Keep the selected object
+	// so an overlapping read or flag edit can still roll back its own fields.
 	async function setRead(read: boolean, email?: Email) {
 		const target = email ?? store.selectedEmail;
 		if (!target) return;
-		await mutate({ type: 'setRead', email: target, read }, () => {
-			if (store.selectedEmail === target) store.selectedEmail = { ...target };
-		});
+		await mutate({ type: 'setRead', email: target, read });
 	}
 
 	async function setFollowUp(sel: FollowUpSelection) {
@@ -962,7 +962,6 @@
 		await mutate({
 			type: 'followUp', email: target, dueAt: sel.dueAt, reminderAt: sel.reminderAt,
 		}, () => {
-			if (store.selectedEmail === target) store.selectedEmail = { ...target };
 			showToast(t('triage.followup.flagged_due', { date: sel.dueAt.toLocaleString() }));
 		});
 	}
@@ -1244,26 +1243,46 @@
 	}
 
 	// ── Quick-filter chips (#15) ──
-	// A no-typing toolbar for the handful of filters people reach for constantly.
-	// Each chip toggles an exact search-operator token in/out of the raw query and
-	// re-runs the existing parseSearch→loadEmails pipeline. Active state is DERIVED
-	// from rawSearch (single source of truth), so hand-typing the same operator
-	// lights the chip too. `to:me` resolves to the caller's own address.
-	let searchTokens = $derived(store.rawSearch.trim().split(/\s+/).filter(Boolean));
-	let quickChips = $derived([
-		{ token: 'is:unread', label: t('inbox.filter_chip.unread') },
-		{ token: 'is:flagged', label: t('inbox.filter_chip.flagged') },
-		{ token: 'has:attachment', label: t('inbox.filter_chip.attachments') },
-		...($user?.email ? [{ token: `to:${$user.email}`, label: t('inbox.filter_chip.to_me') }] : []),
-	]);
-	function toggleChip(token: string) {
-		const toks = store.rawSearch.trim().split(/\s+/).filter(Boolean);
-		const i = toks.indexOf(token);
-		if (i >= 0) toks.splice(i, 1);
-		else toks.push(token);
-		store.rawSearch = toks.join(' ');
-		handleSearch();
+	// The parser can skip punctuation such as the apostrophe in O'Reilly.
+	// Keep source offsets so toggling a chip only edits the matching operators.
+	const searchTerms = $derived.by(() => {
+		const query = store.rawSearch;
+		let cursor = 0;
+		return tokenizeSearch(query).map(raw => {
+			const start = query.indexOf(raw, cursor);
+			cursor = start + raw.length;
+			const filter: SearchFilter = /^(?:is|has|to):/i.test(raw) ? parseSearch(raw, []) : {};
+			return { start, end: cursor, filter };
+		});
+	});
+
+	function quickChip(token: string, label: string, key: 'hasKeyword' | 'hasAttachment' | 'to') {
+		const value = parseSearch(token, [])[key];
+		const active = searchTerms.findLast(term => term.filter[key] !== undefined)?.filter[key] === value;
+		function toggle() {
+			const query = store.rawSearch;
+			let cursor = 0;
+			let next = '';
+			for (const { start, end, filter } of searchTerms) {
+				if (filter[key] !== value) continue;
+				// Remove each equivalent spelling and just one adjacent separator.
+				const preceding = start > cursor && /\s/.test(query[start - 1]);
+				next += query.slice(cursor, preceding ? start - 1 : start);
+				cursor = !preceding && /\s/.test(query[end] ?? '') ? end + 1 : end;
+			}
+			next += query.slice(cursor);
+			if (!active) next += (next ? ' ' : '') + token;
+			applySearchIntent(next);
+		}
+		return { token, label, active, toggle };
 	}
+
+	const quickChips = $derived([
+		quickChip('is:unread', t('inbox.filter_chip.unread'), 'hasKeyword'),
+		quickChip('is:flagged', t('inbox.filter_chip.flagged'), 'hasKeyword'),
+		quickChip('has:attachment', t('inbox.filter_chip.attachments'), 'hasAttachment'),
+		...($user?.email ? [quickChip(`to:${$user.email}`, t('inbox.filter_chip.to_me'), 'to')] : []),
+	]);
 
 	// ── VIP filter chip ──
 	// ponytail: v1 composes a single `from:` search term (the parser AND-merges
@@ -1483,23 +1502,21 @@
 	});
 
 	// ── Keyboard shortcuts ──
+	function openAdjacentConversation(step: 1 | -1) {
+		// A refresh or work filter can leave the open message outside the grid.
+		// Treat that as no selection so j starts at the first visible conversation.
+		const id = store.selectedEmail?.id;
+		const index = id
+			? visibleThreadList.findIndex(thread => thread.emails.some(email => email.id === id))
+			: -1;
+		const target = visibleThreadList[index + step]?.emails[0];
+		if (target) void openEmail(target);
+	}
+
 	onMount(() => {
 		const cleanups: Array<() => void> = [];
-		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.nextMessage, () => {
-			if (!store.selectedEmail) {
-				if (store.threadList.length > 0) openEmail(store.threadList[0].emails[0]);
-				return;
-			}
-			const idx = store.threadList.findIndex((t) => t.emails.some((e) => e.id === store.selectedEmail?.id));
-			if (idx >= 0 && idx < store.threadList.length - 1) {
-				openEmail(store.threadList[idx + 1].emails[0]);
-			}
-		}));
-		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.prevMessage, () => {
-			if (!store.selectedEmail) return;
-			const idx = store.threadList.findIndex((t) => t.emails.some((e) => e.id === store.selectedEmail?.id));
-			if (idx > 0) openEmail(store.threadList[idx - 1].emails[0]);
-		}));
+		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.nextMessage, () => openAdjacentConversation(1)));
+		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.prevMessage, () => openAdjacentConversation(-1)));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.reply, () => { if (store.selectedEmail) replyTo(); }));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.replyAll, () => { if (store.selectedEmail) replyAllTo(); }));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.forward, () => { if (store.selectedEmail) forwardEmail(); }));
@@ -1720,7 +1737,8 @@
 		<SearchIntentRail
 			intent={searchIntentState.preview.intent}
 			mailboxes={store.mailboxes}
-			zeroResults={!localInbox && store.listConfirmed && !initialLoad && !store.loading && !store.listIssue && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
+			zeroResults={!localInbox && store.listConfirmed && !initialLoad && !store.loading && !store.listIssue &&
+				store.totalEmails === 0 && store.currentPosition === 0 && store.rawSearch.trim() === store.appliedSearch}
 			onEdit={(raw) => (store.rawSearch = raw)}
 			onApply={applySearchIntent}
 		/>
@@ -1736,9 +1754,9 @@
 				<button
 					type="button"
 					class="sj-inbox__chip"
-					class:is-active={searchTokens.includes(chip.token)}
-					aria-pressed={searchTokens.includes(chip.token)}
-					onclick={() => toggleChip(chip.token)}
+					class:is-active={chip.active}
+					aria-pressed={chip.active}
+					onclick={chip.toggle}
 				>
 					{chip.label}
 				</button>

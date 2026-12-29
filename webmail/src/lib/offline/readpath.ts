@@ -4,7 +4,14 @@ import { personalLease } from './personalSession';
 import type { PersonalLease } from './personalQueue';
 import { getStore } from './store';
 
-export interface ListRow { id: string; receivedAt: number; subject?: string; from?: string; }
+export interface ListRow {
+	id: string;
+	receivedAt: number;
+	subject?: string;
+	from?: string;
+	/** Only the Inbox membership was read. The rest of the label set is unknown. */
+	currentInboxId: () => string | null;
+}
 
 function inboxKey(lease: PersonalLease) {
 	return 'inbox:' + JSON.stringify([lease.origin, lease.userId, lease.mailboxId]);
@@ -26,7 +33,8 @@ async function cachedInbox(limit: number, offset: number, search?: string): Prom
 	if (!tag || !lease.isCurrent()) throw new Error('Offline Inbox unavailable');
 	const rows = await store.listInbox(tag, limit, offset, search);
 	if (!lease.isCurrent()) throw new Error('Offline mail cache unavailable');
-	return rows.map(({ id, receivedAt, subject, from }) => ({ id, receivedAt, subject, from }));
+	const currentInboxId = () => get(personalLease) === lease && lease.isCurrent() ? tag : null;
+	return rows.map(({ id, receivedAt, subject, from }) => ({ id, receivedAt, subject, from, currentInboxId }));
 }
 
 export function loadList(opts: { limit: number; offset?: number }): Promise<ListRow[]> {

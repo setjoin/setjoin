@@ -752,6 +752,8 @@ BEGIN
       IF v_patch ? 'mailboxIds' OR v_has_mb_patch THEN
         DECLARE
           v_new_primary BIGINT;
+          v_added_location BIGINT;
+          v_initial_tags BIGINT[];
           v_tag_id      BIGINT;
           v_add_group   TEXT;
           v_want_tags   BIGINT[] := '{}'::BIGINT[];
@@ -781,6 +783,7 @@ BEGIN
             WHERE mt.message_id = v_id
               AND mt.received_at = v_msg_received_at
               AND m.mailbox_id = p_mailbox_id;
+            v_initial_tags := v_want_tags;
 
             IF array_length(v_patch_mb_del, 1) IS NOT NULL THEN
               SELECT COALESCE(array_agg(t), '{}'::BIGINT[])
@@ -806,6 +809,9 @@ BEGIN
               END IF;
               IF NOT (v_tag_id = ANY(v_want_tags)) THEN
                 v_want_tags := array_append(v_want_tags, v_tag_id);
+                IF v_add_group = 'location' THEN
+                  v_added_location := v_tag_id;
+                END IF;
               END IF;
             END LOOP;
           END IF;
@@ -814,11 +820,17 @@ BEGIN
            WHERE mailbox_id = p_mailbox_id AND name = 'Inbox'
              AND exclusive_group = 'location' AND id = ANY(v_want_tags);
           IF v_old_folder IS NOT NULL AND v_old_folder = ANY(v_want_tags) THEN
-            v_new_primary := v_old_folder;
+            -- Archive can promote a surviving user label. Its inverse
+            -- restores the location as the IMAP folder without losing labels.
+            v_new_primary := COALESCE(v_added_location, v_old_folder);
           ELSIF v_patch ? 'mailboxIds' THEN
             -- A return from Trash needs a new primary. Preserve the existing
             -- whole-map behavior for label-only moves and other destinations.
             v_new_primary := COALESCE(v_inbox_id, v_old_folder, v_want_tags[1]);
+          ELSIF v_old_folder IS NULL AND v_initial_tags @> v_want_tags AND v_initial_tags <@ v_want_tags THEN
+            -- A previous whole-map Archive can leave no primary. A repeated
+            -- removal must not assign one, rewrite UIDs or advance state.
+            v_new_primary := NULL;
           ELSE
             SELECT u.t INTO v_new_primary
             FROM unnest(v_want_tags) WITH ORDINALITY AS u(t, ord)

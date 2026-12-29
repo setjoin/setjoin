@@ -49,10 +49,45 @@ describe('print document semantics and contents', () => {
 		expectDocument(doc, 'en-US', 'Status <May> & June');
 		const main = doc.querySelector('main')!;
 		expect(main.textContent).toContain('Sample sender <sender@example.test>');
-		expect(main.textContent).toContain(new Date('2026-05-01T09:00:00Z').toLocaleString());
+		expect(main.textContent).toContain(new Date('2026-05-01T09:00:00Z').toLocaleString('en-US', { hourCycle: 'h23' }));
 		expect(main.querySelector('pre')?.textContent).toBe(message.bodyText);
 		expect(main.textContent?.match(/First line/g)).toHaveLength(1);
 		expect(main.querySelector('literal')).toBeNull();
+	});
+
+	it('keeps the sender and attachment reference intact when reprinting in another locale', async () => {
+		// The print document follows the active locale (DOX, Mail helpers) and
+		// uses a 24-hour clock (DESIGN §6). Pick a local afternoon in every zone.
+		const received = new Date(2026, 4, 13, 17, 8, 9);
+		const mail: Email = {
+			...message,
+			from: [{ name: 'Müller & 李 <研发>', email: 'team@example.test' }],
+			receivedAt: received.toISOString(),
+			hasAttachment: true,
+			attachments: [{ blobId: 'report-part', name: 'Übersicht & 预算.pdf', size: 2048, disposition: 'attachment' }],
+			bodyText: 'Anbei Übersicht & 预算.pdf'
+		};
+		const original = structuredClone(mail);
+		for (const [locale, lang] of [['de', 'de-DE'], ['zh', 'zh-CN'], ['en', 'en-US']] as const) {
+			await switchLocale(locale);
+			const doc = preview(() => printMessage(mail));
+			expectDocument(doc, lang, message.subject!);
+			const header = doc.querySelector('main .sj-print-head')!;
+			expect(header.textContent?.match(/Müller & 李 <研发> <team@example\.test>/g)).toHaveLength(1);
+			expect(header.textContent).toContain(received.toLocaleDateString(lang));
+			expect(header.textContent?.match(/17:08:09/g)).toHaveLength(1);
+			expect(doc.querySelector('main pre')?.textContent).toBe(original.bodyText);
+			expect(doc.querySelector('a[download]')).toBeNull();
+		}
+		expect(mail).toEqual(original);
+	});
+
+	it('prints a bare address once when the name, date and attachments are absent', () => {
+		const doc = preview(() => printMessage({
+			...message, from: [{ email: 'team@example.test' }], receivedAt: undefined, attachments: []
+		}));
+		const header = doc.querySelector('main .sj-print-head')!;
+		expect(header.textContent?.trim()).toMatch(/^Status <May> & June\s+team@example\.test$/);
 	});
 
 	it.each([

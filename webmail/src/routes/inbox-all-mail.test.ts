@@ -6,6 +6,7 @@ import { authenticated, authInitializing, user } from '$lib/stores/auth';
 import { jmapSession } from '$lib/stores/session';
 import { InboxStore } from '$lib/stores/inboxStore.svelte';
 import { loadSession, resetJmapAuthContext } from '$lib/jmap/client';
+import * as mailWrites from '$lib/jmap/offline-client';
 import { endMailLogin, personalLease, updateMailIdentity } from '$lib/offline/personalSession';
 import { offline } from '$lib/offline/state.svelte';
 import { BRIDGE_VERSION } from '$lib/native/types';
@@ -276,6 +277,30 @@ describe('personal Inbox with an admitted cache', () => {
 		expect(api.requests('Email/nudges')).toHaveLength(0);
 		expect(api.requests('Email/set')).toHaveLength(0);
 		expect(api.discoveries()).toBe(0);
+	});
+
+	it('reports a cached Inbox Archive as queued without offering Undo', async () => {
+		clearToasts();
+		const api = gateway();
+		admitCache();
+		const write = vi.spyOn(mailWrites, 'emailSet').mockResolvedValue({ kind: 'queued', offline: true, operation: 'edit' });
+		offline.setWorkOffline(true);
+		try {
+			render(InboxPage);
+			await fireEvent.click(await screen.findByText('Local copy'));
+			await screen.findByRole('heading', { name: 'Local copy' });
+			const toolbar = document.querySelector<HTMLElement>('.sj-reading-pane__toolbar')!;
+			await fireEvent.click(within(toolbar).getByRole('button', { name: 'Archive' }));
+			await waitFor(() => expect(toasts).toHaveLength(1));
+			expect(toasts[0].message).toBe('Change queued on this device.');
+			expect(toasts[0].onAction).toBeUndefined();
+			expect(toasts[0].actionLabel).toBeUndefined();
+			expect(write).toHaveBeenCalledExactlyOnceWith(null, { '102': { 'mailboxIds/11': null } },
+				null, null, { current: expect.any(Function) });
+			expect(api.discoveries()).toBe(0);
+		} finally {
+			clearToasts();
+		}
 	});
 
 	it('starts locally before discovery and retires pending detail reads on the next disconnect', async () => {

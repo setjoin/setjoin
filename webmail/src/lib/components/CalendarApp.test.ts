@@ -25,7 +25,7 @@ import { fetchTasks } from '$lib/stores/tasks';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
 import { createMeeting, MeetError } from '$lib/meet/api';
 import { user } from '$lib/stores/auth';
-import { setLocale } from '$lib/i18n';
+import { localeCode, setLocale } from '$lib/i18n';
 import { jmapSession } from '$lib/stores/session';
 import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from '$lib/sync/webmail/runtime.svelte';
 
@@ -2739,6 +2739,112 @@ describe('CalendarApp', () => {
 	});
 
 	describe('calendar navigation and inclusive controls (#899)', () => {
+		it.each(['week', 'workweek'] as const)('distinguishes the same hour on both sides of New Year in %s', async (mode) => {
+			selectedDate.set(new Date(2026, 11, 31, 23, 45));
+			viewMode.set(mode);
+			render(CalendarApp);
+			const last = screen.getByRole('button', { name: /December 31, 2026 Create event at 23:00/ });
+			const next = screen.getByRole('button', { name: /January 1, 2027 Create event at 23:00/ });
+			last.focus();
+			await fireEvent.click(last);
+			expect(screen.getByLabelText('Start date')).toHaveValue('2026-12-31');
+			expect(screen.getByLabelText('Start time')).toHaveValue('23:00');
+			expect(screen.getByLabelText('End date')).toHaveValue('2027-01-01');
+			expect(screen.getByLabelText('End time')).toHaveValue('00:00');
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(last).toHaveFocus();
+			setLocale('zh');
+			await tick();
+			expect(next).toHaveAccessibleName(/2027年1月1日.*23:00.*新建事件/);
+		});
+
+		it('announces the selected local day when navigating an empty grid past midnight', async () => {
+			selectedDate.set(new Date(2026, 11, 15));
+			const { container } = render(CalendarApp);
+			const cell = screen.getByRole('button', { name: /Create event on .*December 31/ });
+			cell.focus();
+			await fireEvent.keyDown(cell, { key: ' ' });
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			await fireEvent.click(screen.getByRole('button', { name: 'Day' }));
+			const midnight = () => screen.getByRole('button', { name: 'Create event at 00:00' });
+			expect(midnight()).toHaveAccessibleDescription('Thursday, December 31, 2026');
+			await fireEvent.click(screen.getByRole('button', { name: 'Next period' }));
+			expect(screen.getByText('Friday, January 1, 2027')).toHaveAttribute('aria-live', 'polite');
+			expect(midnight()).toHaveAccessibleDescription('Friday, January 1, 2027');
+			await fireEvent.click(midnight());
+			expect(screen.getByLabelText('Start date')).toHaveValue('2027-01-01');
+			expect(screen.getByLabelText('Start time')).toHaveValue('00:00');
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			await fireEvent.click(screen.getByRole('button', { name: 'Today' }));
+			expect(container.querySelector('.day-column')).toHaveClass('today');
+			await fireEvent.click(screen.getByRole('button', { name: 'Next period' }));
+			expect(container.querySelector('.day-column')).not.toHaveClass('today');
+		});
+
+		it.each(['week', 'day'] as const)('aligns %s slots and the second clock at midnight and a spring transition', (mode) => {
+			const zone = 'America/New_York';
+			const saved = localStorage.getItem('sj-cal-tz2');
+			localStorage.setItem('sj-cal-tz2', zone);
+			try {
+				selectedDate.set(new Date(2026, 2, 8));
+				viewMode.set(mode);
+				const { container } = render(CalendarApp);
+				const slots = container.querySelectorAll<HTMLButtonElement>('[data-day="2026-03-08"] .hour-slot');
+				const labels = container.querySelectorAll('.time-gutter + .time-gutter .time-label');
+				expect(slots).toHaveLength(24);
+				expect(labels).toHaveLength(24);
+				const clock = new Intl.DateTimeFormat(localeCode(), {
+					timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+				});
+				// 02:00 is skipped in Los Angeles, but remains selectable in UTC and Shanghai.
+				for (const hour of [0, 1, 2, 3]) {
+					const local = new Date(2026, 2, 8, hour);
+					const skipped = local.getHours() !== hour;
+					expect(slots[hour].disabled).toBe(skipped);
+					expect(labels[hour].textContent).toBe(skipped ? '' : clock.format(local));
+				}
+			} finally {
+				if (saved === null) localStorage.removeItem('sj-cal-tz2');
+				else localStorage.setItem('sj-cal-tz2', saved);
+			}
+		});
+
+		it.each(['Asia/Tokyo', 'America/New_York'])('anchors the Work Week clock to a visible date after selecting Sunday (%s)', async (zone) => {
+			const saved = localStorage.getItem('sj-cal-tz2');
+			localStorage.setItem('sj-cal-tz2', zone);
+			try {
+				selectedDate.set(new Date(2026, 2, 1));
+				const { container } = render(CalendarApp);
+				const sunday = screen.getByRole('button', { name: /Create event on .*March 8, 2026/ });
+				sunday.focus();
+				await fireEvent.keyDown(sunday, { key: 'Enter' });
+				await fireEvent.keyDown(document, { key: 'Escape' });
+				await fireEvent.click(screen.getByRole('button', { name: 'Work Week' }));
+
+				const columns = Array.from(container.querySelectorAll<HTMLElement>('.week-grid .day-column'));
+				expect(columns.map((column) => column.dataset.day)).toEqual([
+					'2026-03-02', '2026-03-03', '2026-03-04', '2026-03-05', '2026-03-06'
+				]);
+				for (const column of columns) {
+					expect(within(column).getByRole('button', { name: /Create event at 02:00/ })).toBeEnabled();
+				}
+				const labels = container.querySelectorAll('.time-gutter + .time-gutter .time-label');
+				const clock = new Intl.DateTimeFormat(localeCode(), {
+					timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+				});
+				const losAngeles = Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/Los_Angeles';
+				expect(labels[2].textContent).toBe(losAngeles && zone === 'Asia/Tokyo'
+					? '19:00' : clock.format(new Date(2026, 2, 2, 2)));
+				// New York's Sunday offset differs even when the viewer's zone is UTC.
+				expect(labels[18].textContent).toBe(clock.format(new Date(2026, 2, 2, 18)));
+				await fireEvent.click(screen.getByRole('button', { name: 'Day' }));
+				expect(container.querySelector('.day-grid .day-column')).toHaveAttribute('data-day', '2026-03-08');
+			} finally {
+				if (saved === null) localStorage.removeItem('sj-cal-tz2');
+				else localStorage.setItem('sj-cal-tz2', saved);
+			}
+		});
+
 		it('retains the date selected with Enter when switching from month to day', async () => {
 			render(CalendarApp);
 			const cell = screen.getByRole('button', { name: /Create event on .*June 19/ });

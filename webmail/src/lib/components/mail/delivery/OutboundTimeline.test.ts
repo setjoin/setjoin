@@ -1,9 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
-import { afterEach, describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import OutboundTimeline from './OutboundTimeline.svelte';
-import type { Recipient } from '$lib/types/delivery';
+import type { Attempt, Recipient } from '$lib/types/delivery';
 
 const minsAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
 const minsFromNow = (m: number) => new Date(Date.now() + m * 60_000).toISOString();
@@ -59,6 +59,13 @@ const queued: Recipient = {
 	attempts: [],
 };
 
+// smtp/outbound logs one reply per address occurrence at the same attempt number.
+// The trace groups all of those replies on one remaining position of the address.
+const firstPass = { n: 1, at: '2026-06-21T10:00:00Z', mxHost: 'mx.dest.test', tls: true };
+const accepted: Attempt = { ...firstPass, smtpCode: 250, smtpText: 'accepted copy', outcome: 'accepted' };
+const temporary: Attempt = { ...firstPass, smtpCode: 451, smtpText: 'busy', outcome: 'deferred' };
+const rejected: Attempt = { ...firstPass, smtpCode: 550, smtpText: 'no mailbox', outcome: 'rejected' };
+
 // Server delivers problems-first; the client renders as-is.
 const all: Recipient[] = [bounced, deferred, queued, delivered];
 
@@ -92,6 +99,23 @@ describe('OutboundTimeline', () => {
 		expect(container.querySelector('.chip--bad')).toBeTruthy();
 	});
 
+	it.each([
+		{ attempts: [accepted, temporary], latest: temporary },
+		{ attempts: [temporary, accepted], latest: null },
+	])('auto-expands both same-number replies once on a remaining bounce %#', ({ attempts, latest }) => {
+		const remaining: Recipient = {
+			...bounced, email: 'same@dest.test', attempts, mxHost: latest?.mxHost ?? null,
+			lastSmtpCode: latest?.smtpCode ?? null, lastSmtpText: latest?.smtpText ?? null,
+		};
+		const { container } = render(OutboundTimeline, { recipients: [remaining], overallStatus: 'bounced' });
+		const button = screen.getByRole('button', { expanded: true });
+		expect(button).toHaveAccessibleName(/same@dest\.test, Bounced/);
+		expect(button).not.toHaveTextContent(/250|accepted copy/);
+		expect(screen.getAllByText('attempt 1')).toHaveLength(2);
+		const replies = Array.from(container.querySelectorAll('.att__v'), (node) => node.textContent);
+		expect(replies).toEqual(attempts.map((a) => expect.stringContaining(`${a.smtpCode} ${a.smtpText}`)));
+	});
+
 	it('a queued recipient uses the info chip, not warning', () => {
 		const { container } = render(OutboundTimeline, { recipients: [queued] });
 		expect(screen.getByText('Queued')).toBeTruthy();
@@ -105,7 +129,7 @@ describe('OutboundTimeline', () => {
 	});
 
 	it('never renders a per-recipient "Sending" chip (C3: sending lives only on the overall digest)', () => {
-		// The per-recipient surface dropped 'sending'; only delivered/bounced/deferred/queued chips exist.
+		// Sending describes the entire queue job and is absent from the recipient status vocabulary.
 		render(OutboundTimeline, { recipients: all });
 		expect(screen.queryByText('Sending')).toBeNull();
 	});
@@ -143,6 +167,43 @@ describe('OutboundTimeline', () => {
 		expect(sub?.textContent).not.toContain('250');
 	});
 
+	it('keeps a delivered duplicate with no timing or history separate from the earlier copy', async () => {
+		const duplicate: Recipient = { ...queued, email: delivered.email, status: 'delivered' };
+		render(OutboundTimeline, { recipients: [delivered, duplicate] });
+		const [original, copy] = screen.getAllByRole('button');
+		expect(original).toHaveTextContent('mx1.example.com');
+		expect(copy).toHaveAccessibleName('Recipient 2 of 2, alice@example.com, Delivered');
+		expect(copy).toHaveTextContent('time unknown');
+		expect(copy).not.toHaveTextContent(/recently|mx1.example.com/);
+		await fireEvent.click(copy);
+		expect(screen.getByText('No details returned.')).toBeVisible();
+	});
+
+	it('does not infer an outstanding send or another success from a legacy queued duplicate', async () => {
+		// Older problem-first traces put the fallback queued copy ahead of the delivered one.
+		const fallback = { ...queued, email: delivered.email };
+		const confirmed = {
+			...delivered, mxHost: firstPass.mxHost, deliveredAt: firstPass.at,
+			lastSmtpText: accepted.smtpText, attempts: [accepted, { ...accepted }],
+		};
+		const view = render(OutboundTimeline, { recipients: [fallback, confirmed], overallStatus: 'delivered' });
+		const [copy, original] = screen.getAllByRole('button');
+		expect(copy).toHaveAccessibleName('Recipient 1 of 2, alice@example.com, Unknown');
+		expect(copy).not.toHaveTextContent(/queued|waiting|retrying|delivered/i);
+		await fireEvent.click(copy);
+		expect(screen.getByText('No details returned.')).toBeVisible();
+		await fireEvent.click(original);
+		expect(screen.getAllByText('250 accepted copy')).toHaveLength(2);
+
+		// A fresh list can insert a different problem ahead of this same position.
+		await view.rerender({ recipients: [bounced, fallback, confirmed], overallStatus: 'bounced' });
+		expect(screen.getByRole('button', { expanded: true })).toBe(original);
+		expect(original).toHaveAccessibleName(/Recipient 3 of 3, alice@example\.com, Delivered/);
+		await view.rerender({ recipients: [bounced], overallStatus: 'bounced' });
+		await view.rerender({ recipients: [fallback, confirmed], overallStatus: 'delivered' });
+		expect(screen.queryByRole('button', { expanded: true })).toBeNull();
+	});
+
 	it('bounced inline sub-line shows the real MX + code, never literal {mx}/{code} placeholders', () => {
 		const { container } = render(OutboundTimeline, { recipients: [bounced] });
 		const sub = container.querySelector('.rcpt__sub');
@@ -160,6 +221,72 @@ describe('OutboundTimeline', () => {
 		expect(sub?.textContent).toContain('(attempt 2)');
 		// no ISO timestamp leaked
 		expect(sub?.textContent).not.toMatch(/\dT\d/);
+	});
+
+	it('keeps two retry positions and one shared pass before and after an admin retry', async () => {
+		const email = 'same@dest.test';
+		const first: Recipient = {
+			...deferred, email, mxHost: firstPass.mxHost, nextAttemptAt: null,
+			lastSmtpCode: 550, lastSmtpText: rejected.smtpText, attempts: [accepted, temporary, rejected],
+		};
+		const second: Recipient = { ...queued, email, status: 'deferred' };
+		const view = render(OutboundTimeline, { recipients: [first, second], overallStatus: 'deferred' });
+		for (const overallStatus of ['deferred', 'queued']) {
+			if (overallStatus === 'queued') {
+				await view.rerender({ recipients: [{ ...first }, { ...second }], overallStatus });
+			}
+			const buttons = screen.getAllByRole('button');
+			expect(buttons).toHaveLength(2);
+			expect(buttons[0]).toHaveAccessibleName(/Recipient 1 of 2.*Retrying.*attempt 1.*SMTP 550/);
+			expect(buttons[1]).toHaveAccessibleName('Recipient 2 of 2, same@dest.test, Retrying');
+			for (const button of buttons) {
+				expect(button).toHaveTextContent('Retrying');
+				expect(button).not.toHaveTextContent(/attempt 0|queued|not yet attempted/i);
+			}
+			await fireEvent.click(buttons[0]);
+			expect(screen.getAllByText('attempt 1')).toHaveLength(3);
+			const history = Array.from(view.container.querySelectorAll('.att__v'), (row) => row.textContent);
+			expect(history).toEqual([
+				expect.stringContaining('250 accepted copy'),
+				expect.stringContaining('451 busy'),
+				expect.stringContaining('550 no mailbox'),
+			]);
+			await fireEvent.click(buttons[1]);
+			expect(screen.getByText('No details returned.')).toBeVisible();
+			expect(screen.queryByText(/No delivery attempts|250 accepted copy|451 busy/)).toBeNull();
+		}
+	});
+
+	it('suppresses an inconsistent retry hint when the server reports an uncertain hold', async () => {
+		render(OutboundTimeline, { recipients: [deferred], overallStatus: 'uncertain' });
+		const button = screen.getByRole('button');
+		expect(button).toHaveAccessibleName('Recipient 1 of 1, carol@slowmail.net, Unknown');
+		expect(button).not.toHaveTextContent(/Retrying|next attempt/i);
+		await fireEvent.click(button);
+		expect(screen.getByText('attempt 2')).toBeVisible();
+	});
+
+	it.each([null, '2026-06-21T10:08:00Z'])('omits a fabricated attempt number on a deferred duplicate with next time %s', async (nextAttemptAt) => {
+		vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(2026, 5, 21, 10) });
+		try {
+			const first = { ...deferred, nextAttemptAt };
+			render(OutboundTimeline, { recipients: [first, { ...first, attempts: [] }] });
+			const [original, duplicate] = screen.getAllByRole('button');
+			expect(original).toHaveTextContent('attempt 2');
+			expect(duplicate).toHaveAccessibleName(/Recipient 2 of 2.*Retrying.*SMTP 450/);
+			expect(duplicate).not.toHaveAccessibleName(/attempt 0/);
+			expect(duplicate).not.toHaveTextContent(/attempt 0/);
+			expect(duplicate).toHaveTextContent('450 4.2.1 Mailbox busy');
+			if (nextAttemptAt) {
+				expect(duplicate).toHaveTextContent('in 8 minutes');
+				expect(duplicate).toHaveAccessibleName(/in 8 minutes/);
+			}
+			await fireEvent.click(duplicate);
+			expect(screen.getByText('No details returned.')).toBeVisible();
+			expect(screen.queryByText(/No delivery attempts/)).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('escapes remote SMTP text (no raw HTML injection)', () => {

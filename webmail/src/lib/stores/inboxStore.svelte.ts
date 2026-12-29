@@ -103,6 +103,16 @@ export class InboxStore {
 	mailboxes = $state<Mailbox[]>([]);
 	primaryFolders = $state.raw<Mailbox[] | null>(null);
 	emails = $state<Email[]>([]);
+	// Cache membership belongs to a particular local row and lease. Never
+	// present it to whole-map edits as the complete set of mailboxIds.
+	#cachedInboxIds = new WeakMap<Email, () => string | null>();
+
+	cachedInboxId(email: Email): string | null {
+		if (this.accountOverride !== null || this.view !== 'inbox' || this.tagFilter ||
+			(this.online && !offline.effectiveOffline) || !this.emails.includes(email)) return null;
+		return this.#cachedInboxIds.get(email)?.() ?? null;
+	}
+
 	threads = $state<Map<string, InboxThread>>(new Map());
 	#selectedEmail = $state<Email | null>(null);
 	// A missing Reply-To is meaningful only on a confirmed full read. A
@@ -113,7 +123,7 @@ export class InboxStore {
 		return this.#selectedEmail;
 	}
 	set selectedEmail(email: Email | null) {
-		// Read and follow-up actions replace the object without starting a new read.
+		// Replacing a list row with full detail for the same ID keeps the current thread read.
 		if (this.#selectedEmail?.id !== email?.id) {
 			this.#threadGen++;
 			this.#replyProjection = undefined;
@@ -537,6 +547,9 @@ export class InboxStore {
 				if (!current()) return;
 				syncExec?.fence?.assertCommitAllowed();
 				this.emails = reset ? fetched : [...this.emails, ...fetched];
+				// The list and reading pane use Svelte's proxies, not the raw rows.
+				const first = this.emails.length - rows.length;
+				rows.forEach((row, i) => this.#cachedInboxIds.set(this.emails[first + i], row.currentInboxId));
 				this.currentPosition = (reset ? 0 : this.currentPosition) + fetched.length;
 				this.totalEmails = this.currentPosition; // unknown offline; disable "load more"
 				this.hasMore = false;

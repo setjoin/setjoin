@@ -27,6 +27,7 @@ const EVENT_KEYS: Record<string, string> = {
 	queued: 'admin.trace_review.event_queued',
 	pending: 'admin.trace_review.event_pending',
 	sending: 'admin.trace_review.event_sending',
+	uncertain: 'admin.device_review.unconfirmed',
 	failed: 'admin.trace_review.event_failed',
 };
 
@@ -47,6 +48,7 @@ export function traceEventVariant(event: string): TraceEventVariant {
 		case 'bounced':
 			return 'danger';
 		case 'deferred':
+		case 'uncertain':
 		case 'queued':
 			return 'warning';
 		case 'pending':

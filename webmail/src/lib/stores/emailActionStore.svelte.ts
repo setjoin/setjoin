@@ -40,6 +40,7 @@ interface HostThread {
  */
 export interface ActionHost {
 	mailboxes: Mailbox[];
+	cachedInboxId?(email: Email): string | null;
 	selectedEmail: Email | null;
 	threadEmails: Email[];
 	recordFlagChange(id: string, apply: (copy: Email) => void): void;
@@ -83,7 +84,7 @@ export type EmailAction =
  * on the toast's Undo, calls `store.undo(snapshot)`.
  *
  * - `prevMailboxIds` set → undo restores the email's prior location set.
- * - Thread archive restores only the removed location. Mute restores the prior sets.
+ * - Archive restores only the removed location. Mute restores the prior sets.
  */
 export interface Snapshot {
 	emailId: string;
@@ -313,13 +314,19 @@ export class EmailActionStore {
 		return pending;
 	}
 
+	private archiveLocation(email: Email): string | null {
+		const locations = this.host.mailboxes.filter(m => email.mailboxIds?.[m.id] === true && isSystemLocation(m));
+		if (!locations.length) return null;
+		if (locations.length !== 1 || !locations[0].id.trim()) throw new MailWriteIssue('unknown');
+		return locations[0].id;
+	}
+
 	private async archiveThread(scope: Scope, email: Email, threadId: string): Promise<Snapshot | PendingEdit> {
 		// Thread/get spans folders. Only archive members in the initiating location.
-		const locations = this.host.mailboxes.filter(m => email.mailboxIds[m.id] === true && isSystemLocation(m));
-		if (locations.length !== 1 || !locations[0].id.trim() || !threadId.trim() || email.threadId !== threadId) {
+		const location = this.archiveLocation(email);
+		if (!location || !threadId.trim() || email.threadId !== threadId) {
 			throw new MailWriteIssue('unknown');
 		}
-		const location = locations[0].id;
 		const visible = this.host.threads.get(threadId)?.emails.map(row => row.id) ?? [];
 		await loadSession();
 		requireCurrent(scope.current);
@@ -372,14 +379,27 @@ export class EmailActionStore {
 				locks.delete(threadId);
 			}
 		}
-		const prevMailboxIds = { ...email.mailboxIds };
-		const mailboxIds = stripLocationTags(prevMailboxIds, this.host.mailboxes);
-		await loadSession();
-		if (await edit(scope, { [email.id]: { mailboxIds } })) return pendingEdit;
-		requireCurrent(scope.current);
+		const cached = scope.account === null ? this.host.cachedInboxId?.(email) : null;
+		const location = cached ?? this.archiveLocation(email);
+		if (!location) return null;
+		if (!location.trim() || !email.id.trim()) throw new MailWriteIssue('unknown');
+		// As with thread archive, never replay a stale label set on Archive or Undo.
+		const current = cached
+			? () => scope.current() && this.host.cachedInboxId?.(email) === cached
+			: scope.current;
+		if (!cached) await loadSession();
+		requireCurrent(current);
+		const update = { [email.id]: { [`mailboxIds/${location}`]: null } };
+		const result = await emailSet(null, update, null, scope.account, { current });
+		requireCurrent(current);
+		if (confirmedEdit(result, [email.id], scope.account)) return pendingEdit;
 		this.clearIfSelected(email.id);
 		await this.host.loadEmails();
-		return { emailId: email.id, prevMailboxIds };
+		// Acknowledging an already removed location does not grant us an Undo.
+		const receipt = result.kind === 'online' ? result.response : null;
+		if (receipt && 'oldState' in receipt && 'newState' in receipt &&
+			typeof receipt.oldState === 'string' && receipt.oldState && receipt.oldState === receipt.newState) return null;
+		return { emailId: email.id, archived: { location, ids: [email.id] } };
 	}
 
 	private async trash(scope: Scope, email: Email): Promise<Snapshot | PendingEdit> {
@@ -595,19 +615,32 @@ export class EmailActionStore {
 	}
 
 	private async setRead(scope: Scope, email: Email, read: boolean): Promise<null | PendingEdit> {
-		const prev = email.keywords?.['$seen'] ?? false;
-		if (prev === read) return null;
-		email.keywords = { ...email.keywords, $seen: read };
+		if ((email.keywords?.$seen ?? false) === read) return null;
+		// A conversation card and its list row can be separate Email/get results.
+		const previous = this.emailCopies(email).map(copy => ({ copy, seen: copy.keywords?.$seen }));
+		const apply = (copy: Email) => {
+			if (copy.keywords?.$seen !== read) copy.keywords = { ...copy.keywords, $seen: read };
+		};
+		for (const { copy } of previous) apply(copy);
 		try {
 			await loadSession();
 			requireCurrent(scope.current);
-			if (await edit(scope, { [email.id]: { keywords: { ...email.keywords, $seen: read } } })) return pendingEdit;
+			// Other flags may still be optimistic on this copy. Write only our field.
+			if (await edit(scope, { [email.id]: { keywords: { $seen: read } } })) return pendingEdit;
 			requireCurrent(scope.current);
-			await this.host.refreshMailboxes();
 		} catch (e) {
-			if (scope.current() && email.keywords?.$seen === read) email.keywords = { ...email.keywords, $seen: prev };
+			if (scope.current()) for (const { copy, seen } of previous) {
+				if (seen === read || copy.keywords?.$seen !== read) continue;
+				const keywords = { ...copy.keywords };
+				if (seen === undefined) delete keywords.$seen;
+				else keywords.$seen = seen;
+				copy.keywords = keywords;
+			}
 			throw e;
 		}
+		// A later count refresh can fail independently of the accepted edit.
+		this.confirmFlag(email, apply);
+		await this.host.refreshMailboxes();
 		return null;
 	}
 
@@ -616,7 +649,7 @@ export class EmailActionStore {
 		requireCurrent(scope.current);
 		if (await edit(scope, {
 			[email.id]: {
-				keywords: { ...email.keywords, $flagged: true },
+				keywords: { $flagged: true },
 				flagDueAt: dueAt.toISOString(),
 				flagReminderAt: reminderAt ? reminderAt.toISOString() : null,
 			},

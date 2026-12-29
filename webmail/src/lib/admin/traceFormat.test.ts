@@ -29,6 +29,7 @@ describe('trace format helpers', () => {
 	it.each([
 		['pending', 'info', 'Pending', 'Ausstehend', '等待中'],
 		['sending', 'info', 'Sending', 'In Zustellung', '投递中'],
+		['uncertain', 'warning', 'Unconfirmed', 'Unbestätigt', '未确认'],
 		['delivered', 'success', 'Delivered', 'Zugestellt', '已投递'],
 		['bounced', 'danger', 'Bounced', 'Zurückgewiesen', '已退信'],
 		['deferred', 'warning', 'Deferred', 'Zurückgestellt', '已延迟'],

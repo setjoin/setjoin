@@ -7,32 +7,62 @@
 
 	type IconName = ComponentProps<typeof Icon>['name'];
 
-	// `overallStatus` is part of the trace contract (the panel digest renders it); the
-	// per-recipient timeline itself doesn't display it, so we accept-and-ignore it here.
-	let { recipients, overallStatus: _overallStatus = undefined }: { recipients: Recipient[]; overallStatus?: string } = $props();
+	let { recipients, overallStatus }: { recipients: Recipient[]; overallStatus?: string } = $props();
 
-	// D-D5: auto-expand the first `bounced` recipient on mount (its "why" is the payload).
-	const firstBouncedIdx = $derived(recipients.findIndex((r) => r.status === 'bounced'));
-	let openIdx = $state<number | null>(null);
-	let initialized = $state(false);
+	// Use the occurrence within each address or attempt number. An unrelated
+	// recipient moving earlier in the list must not take over an open disclosure.
+	function keyedRows<T>(items: T[], identify: (item: T) => string | number) {
+		const counts: Record<string, number> = Object.create(null);
+		return items.map((item) => {
+			const id = identify(item);
+			const occurrence = counts[id] ?? 0;
+			counts[id] = occurrence + 1;
+			return { key: `${occurrence}:${id}`, item };
+		});
+	}
+
+	const rows = $derived(keyedRows(recipients, (r) => r.email));
+	const hasHistory = $derived.by(() => {
+		const byAddress: Record<string, boolean> = Object.create(null);
+		for (const r of recipients) {
+			if (r.attempts.length) byAddress[r.email] = true;
+		}
+		return byAddress;
+	});
+
+	// Older traces defaulted a second copy to queued after consuming the
+	// address history. Neither an unattempted send nor a success follows from that.
+	function displayStatus(r: Recipient): string | null {
+		if (r.status === 'queued' && (hasHistory[r.email] || overallStatus === 'delivered' ||
+			overallStatus === 'bounced' || overallStatus === 'uncertain')) return null;
+		if (r.status === 'deferred' && overallStatus === 'uncertain') return null;
+		return r.status;
+	}
+
+	// D-D5: auto-expand the first bounce once, then respect the user's choice.
+	let openKey = $state<string | null>();
 	$effect(() => {
-		// Run once on mount: seed openIdx from the first bounce (or stay collapsed).
-		if (!initialized) {
-			initialized = true;
-			openIdx = firstBouncedIdx >= 0 ? firstBouncedIdx : null;
+		if (openKey === undefined) {
+			openKey = rows.find(({ item }) => item.status === 'bounced')?.key ?? null;
+		} else if (openKey !== null && !rows.some(({ key }) => key === openKey)) {
+			openKey = null;
 		}
 	});
 
 	// ── D-D3 chip taxonomy: icon + WORD + colour. The WORD is the colour-blind guarantee. ──
 	type ChipMeta = { cls: string; icon: IconName; label: string };
-	function chipMeta(status: string): ChipMeta {
+	function chipMeta(status: string | null): ChipMeta {
 		switch (status) {
+			case null:
+				return { cls: 'chip--neutral', icon: 'CircleDashed', label: t('admin.queue.unknown') };
 			case 'delivered':
 				return { cls: 'chip--ok', icon: 'CheckCheck', label: t('delivery.outbound.status.delivered') };
 			case 'bounced':
 				return { cls: 'chip--bad', icon: 'XCircle', label: t('delivery.outbound.status.bounced') };
 			case 'deferred':
 				return { cls: 'chip--warn', icon: 'Clock', label: t('delivery.outbound.status.deferred') };
+			case 'uncertain':
+				return { cls: 'chip--warn', icon: 'AlertTriangle', label: t('admin.device_review.unconfirmed') };
 			case 'queued':
 				return { cls: 'chip--info', icon: 'Clock', label: t('delivery.outbound.status.queued') };
 			default:
@@ -71,10 +101,9 @@
 		return { rel, future };
 	}
 
-	// "delivered {rel} ago" — strip the locale's directional wrapper to a bare "{rel} ago".
-	function agoFragment(iso: string | null): string {
+	function deliveredWhen(iso: string | null): string {
 		const p = relParts(iso);
-		return p ? p.rel : t('delivery.outbound.recently');
+		return p ? t('delivery.outbound.delivered', { when: p.rel }) : t('delivery.outbound.time_unknown');
 	}
 
 	function codeText(code: number | null, text: string | null): string {
@@ -84,64 +113,56 @@
 		return parts.join(' ');
 	}
 
-	function attemptNumber(r: Recipient): number {
-		return r.attempts.length > 0 ? r.attempts[r.attempts.length - 1].n : r.attempts.length;
-	}
-
-	// Deferred timing fragment (D-D8): future → "next attempt in ~{rel}"; past → "retrying now";
-	// null → "retrying". Always suffix "(attempt {n})".
+	// An address can appear again without a separate attempt history.
 	function deferredWhen(r: Recipient): string {
 		const p = relParts(r.nextAttemptAt);
-		const attemptNo = attemptNumber(r);
+		const attemptNo = r.attempts.at(-1)?.n;
+		if (attemptNo === undefined) return p?.future ? p.rel : '';
 		if (p && p.future) return t('delivery.outbound.next_attempt', { rel: p.rel, n: String(attemptNo) });
 		if (p && !p.future) return t('delivery.outbound.retrying_now', { n: String(attemptNo) });
 		return t('delivery.outbound.retrying_attempt', { n: String(attemptNo) });
 	}
 
-	// Inline sub-line for the statuses with no mx/code (queued) — D-D3 templates.
+	// An uncertain position can carry history from a different copy of the address.
 	function subText(r: Recipient): string {
 		switch (r.status) {
 			case 'queued':
 				return t('delivery.outbound.waiting_to_send');
+			case 'uncertain':
+				return t('admin.trace_review.event_held');
 			default:
 				return r.status;
 		}
 	}
 
 	// ── Truthful aria-label, built by OMITTING null clauses (D-D8). ──
-	function ariaLabel(r: Recipient, i: number, n: number): string {
+	function ariaLabel(r: Recipient, i: number, n: number, status: string | null, label: string): string {
 		const parts: string[] = [
 			t('delivery.outbound.recipient_of', { index: String(i + 1), count: String(n) }),
 			r.email,
+			label,
 		];
-		const status: string = r.status;
-		switch (r.status) {
+		switch (status) {
 			case 'delivered':
-				parts.push(t('delivery.outbound.status.delivered'));
 				if (r.mxHost) parts.push(t('delivery.outbound.to_host', { mx: r.mxHost }));
 				if (r.lastSmtpCode != null) parts.push(t('delivery.outbound.smtp_code', { code: String(r.lastSmtpCode) }));
 				break;
 			case 'bounced':
-				parts.push(t('delivery.outbound.status.bounced'));
 				if (r.mxHost) parts.push(t('delivery.outbound.rejected_by', { mx: r.mxHost }));
 				if (r.lastSmtpCode != null) parts.push(t('delivery.outbound.smtp_code', { code: String(r.lastSmtpCode) }));
 				if (r.lastSmtpText) parts.push(r.lastSmtpText);
 				break;
 			case 'deferred': {
-				const attemptNo = attemptNumber(r);
-				parts.push(t('delivery.outbound.status.deferred'));
-				const p = relParts(r.nextAttemptAt);
-				if (p && p.future) parts.push(t('delivery.outbound.next_attempt', { rel: p.rel, n: String(attemptNo) }));
-				else if (p && !p.future) parts.push(t('delivery.outbound.retrying_now', { n: String(attemptNo) }));
-				else parts.push(t('delivery.outbound.retrying_attempt', { n: String(attemptNo) }));
+				const when = deferredWhen(r);
+				if (when) parts.push(when);
 				if (r.lastSmtpCode != null) parts.push(t('delivery.outbound.smtp_code', { code: String(r.lastSmtpCode) }));
 				break;
 			}
-			case 'queued':
-				parts.push(t('delivery.outbound.status.queued'), t('delivery.outbound.not_yet_attempted'));
+			case 'uncertain':
+				parts.push(subText(r));
 				break;
-			default:
-				parts.push(status);
+			case 'queued':
+				parts.push(t('delivery.outbound.not_yet_attempted'));
 				break;
 		}
 		return parts.join(', ');
@@ -150,30 +171,31 @@
 	// ── Per-attempt expanded value: "{rel} · {mx} · {TLS?} · {code} {text}" (D-D6). ──
 	function attemptValue(a: Attempt): { when: string; mx: string | null; tls: boolean; codeText: string } {
 		return {
-			when: a.at ? agoFragment(a.at) : t('delivery.outbound.time_unknown'),
+			when: relParts(a.at)?.rel ?? t('delivery.outbound.time_unknown'),
 			mx: a.mxHost,
 			tls: a.tls,
 			codeText: codeText(a.smtpCode, a.smtpText),
 		};
 	}
 
-	function toggle(i: number) {
-		openIdx = openIdx === i ? null : i;
+	function toggle(key: string) {
+		openKey = openKey === key ? null : key;
 	}
 
 	const n = $derived(recipients.length);
 </script>
 
 <ol class="rcpts" role="list">
-	{#each recipients as r, i (r.email)}
-		{@const chip = chipMeta(r.status)}
-		<li class="rcpt" class:rcpt--open={openIdx === i}>
+	{#each rows as { key, item: r }, i (key)}
+		{@const status = displayStatus(r)}
+		{@const chip = chipMeta(status)}
+		<li class="rcpt" class:rcpt--open={openKey === key}>
 			<button
 				type="button"
 				class="rcpt__btn"
-				aria-expanded={openIdx === i}
-				aria-label={ariaLabel(r, i, n)}
-				onclick={() => toggle(i)}
+				aria-expanded={openKey === key}
+				aria-label={ariaLabel(r, i, n, status, chip.label)}
+				onclick={() => toggle(key)}
 			>
 				<span class="chip {chip.cls}">
 					<Icon name={chip.icon} size={14} class="chip__ic" />
@@ -182,37 +204,38 @@
 				<span class="rcpt__main">
 					<span class="rcpt__email">{r.email}</span>
 					<span class="rcpt__sub">
-						{#if r.status === 'delivered'}
+						{#if status === 'delivered'}
 							<!-- D-D11: no {code} inline on the happy path -->
 							{#if r.mxHost}
-								{t('delivery.outbound.to_prefix')} <span class="mx">{r.mxHost}</span> · {t('delivery.outbound.delivered', { when: agoFragment(r.deliveredAt) })}
+								{t('delivery.outbound.to_prefix')} <span class="mx">{r.mxHost}</span> · {deliveredWhen(r.deliveredAt)}
 							{:else}
-								{t('delivery.outbound.delivered', { when: agoFragment(r.deliveredAt) })}
+								{deliveredWhen(r.deliveredAt)}
 							{/if}
-						{:else if r.status === 'bounced'}
+						{:else if status === 'bounced'}
 							{#if r.mxHost}
 								{t('delivery.outbound.rejected_by_prefix')} <span class="mx">{r.mxHost}</span>{t('delivery.outbound.rejected_by_suffix')}
 							{:else}
 								{t('delivery.outbound.rejected')}
 							{/if}
 							{#if codeText(r.lastSmtpCode, r.lastSmtpText)} · <span class="rcpt__code">{codeText(r.lastSmtpCode, r.lastSmtpText)}</span>{/if}
-						{:else if r.status === 'deferred'}
-							{deferredWhen(r)}
-							{#if codeText(r.lastSmtpCode, r.lastSmtpText)} · <span class="rcpt__code">{codeText(r.lastSmtpCode, r.lastSmtpText)}</span>{/if}
-						{:else}
+						{:else if status === 'deferred'}
+							{@const when = deferredWhen(r)}
+							{@const code = codeText(r.lastSmtpCode, r.lastSmtpText)}
+							{when}{#if code}{#if when} · {/if}<span class="rcpt__code">{code}</span>{/if}
+						{:else if status !== null}
 							{subText(r)}
 						{/if}
 					</span>
 				</span>
 				<span class="chev" aria-hidden="true">›</span>
 			</button>
-			{#if openIdx === i}
+			{#if openKey === key}
 				<div class="rcpt__detail">
 					{#if r.attempts.length === 0}
-						<p class="att__empty">{t('delivery.outbound.no_attempts')}</p>
+						<p class="att__empty">{status === 'queued' ? t('delivery.outbound.no_attempts') : t('admin.trace_review.details_missing')}</p>
 					{:else}
 						<div class="att">
-							{#each r.attempts as a, ai (a.n)}
+							{#each keyedRows(r.attempts, (attempt) => attempt.n) as { key: attemptKey, item: a }, ai (attemptKey)}
 								{@const v = attemptValue(a)}
 								{#if ai > 0}<span class="att__sep" aria-hidden="true"></span>{/if}
 								<span class="att__n">{t('delivery.outbound.attempt', { n: String(a.n) })}</span>
@@ -291,6 +314,9 @@
 	}
 	.chip--info {
 		color: var(--info-fg);
+	}
+	.chip--neutral {
+		color: var(--text-secondary);
 	}
 
 	.rcpt__main {

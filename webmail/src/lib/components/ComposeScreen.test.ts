@@ -12,7 +12,7 @@ import { composeStore } from '$lib/stores/compose';
 import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
 import { getSendCount, recordSend, suggestRecipients } from '$lib/utils/contactRanking';
-import { assistComplete, emailGet, emailSubmissionCancel, jmapCall, mailboxGet } from '$lib/jmap/client';
+import { assistComplete, emailGet, emailSubmissionCancel, jmapCall, mailboxGet, putBlob, sha256Hex } from '$lib/jmap/client';
 import type { DelegatedAccount } from '$lib/jmap/client';
 import { ComposeStore } from '$lib/stores/composeStore.svelte';
 import { MailWriteIssue } from '$lib/stores/mailWrite';
@@ -80,6 +80,8 @@ vi.mock('$lib/jmap/client', async (orig) => {
 		contactQuery: vi.fn(async () => ({ ids: [] })),
 		contactGet: vi.fn(async () => []),
 		uploadBlob: vi.fn(async () => ({ blobId: 'b1', size: 1 })),
+		sha256Hex: vi.fn(),
+		putBlob: vi.fn(),
 		emailSubmissionCancel: vi.fn(async () => ({ cancelled: true })),
 		assistComplete: vi.fn(async () => ''),
 		getDelegatedAccounts: getDelegatedAccountsMock,
@@ -1662,6 +1664,58 @@ describe('ComposeScreen', () => {
 			expect(screen.getByRole('button', { name: t('compose.discard') })).toBeDisabled();
 			expect(send()).toBeDisabled();
 			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+		});
+
+		it('keeps a failed inline upload on a saved draft and queues the retried file once', async () => {
+			const image = new File(['chart'], 'chart.png', { type: 'image/png' });
+			const blobId = 'a'.repeat(64);
+			const retry = deferred<void>();
+			const revoke = vi.fn();
+			vi.stubGlobal('URL', class extends URL {
+				static createObjectURL = vi.fn(() => 'blob:chart');
+				static revokeObjectURL = revoke;
+			});
+			vi.mocked(sha256Hex).mockResolvedValue(blobId);
+			vi.mocked(putBlob).mockRejectedValueOnce(new Error('Upload interrupted')).mockReturnValueOnce(retry.promise);
+			try {
+				await mount();
+				await fireEvent.input(subject(), { target: { value: 'Chart' } });
+				await advance(5000);
+				expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe('saved-1');
+
+				await fireEvent.click(screen.getByRole('button', { name: 'Insert image' }));
+				const picker = within(screen.getByRole('dialog', { name: 'Insert image' }));
+				await fireEvent.change(picker.getByLabelText('Upload image from your computer'), { target: { files: [image] } });
+				await advance(5000);
+				expect(document.querySelector('.tiptap-editor img')).toBeNull();
+				expect(revoke).toHaveBeenCalledWith('blob:chart');
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				expect(screen.getByText('chart.png')).toBeVisible();
+
+				await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+				await advance();
+				expect(send()).toBeDisabled();
+				expect(screen.getByRole('button', { name: 'Cancel upload of chart.png' })).toBeEnabled();
+				expect(vi.mocked(putBlob).mock.calls[1][1]).toBe(image);
+				retry.resolve();
+				await advance();
+				expect(screen.getByRole('button', { name: 'Remove attachment chart.png' })).toBeEnabled();
+				await fireEvent.click(send());
+				await advance();
+				const staged = emailSetMock.mock.calls[1][0]?.['email-1'] as { attachments: unknown[] };
+				expect(staged.attachments).toEqual([{ blobId, name: image.name, size: image.size, type: image.type }]);
+				receipt.resolve({ kind: 'queued', operation: 'submission', offline: true });
+				await advance();
+				expect(screen.getByText(t('mail.submission_queued')).closest('[role="status"]')).toHaveTextContent(image.name);
+				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+				expect(putBlob).toHaveBeenCalledTimes(2);
+				expect(revoke).toHaveBeenCalledOnce();
+			} finally {
+				retry.resolve();
+				vi.mocked(putBlob).mockReset();
+				vi.mocked(sha256Hex).mockReset();
+				vi.unstubAllGlobals();
+			}
 		});
 
 		async function pendingSend() {

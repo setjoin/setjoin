@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { settled } from 'svelte';
+import { setLocale } from '$lib/i18n';
 import RemindersWindow from './RemindersWindow.svelte';
 import * as deferredViews from './deferredViews';
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
@@ -243,6 +244,59 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss — Board review' }));
 		await vi.waitFor(() => expect(h.reminderDismiss).toHaveBeenCalledWith('r2'));
+	});
+
+	it('snoozes for elapsed time across the repeated hour and keeps reminder order on a language switch', async () => {
+		vi.stubEnv('TZ', 'America/Los_Angeles');
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			// The two 01:20s are an hour apart. A local clock setter can choose the wrong one.
+			const before = '2026-11-01T01:18:00-07:00';
+			const after = '2026-11-01T01:05:00-08:00';
+			const task = { ...first, fireAt: before, firedAt: before };
+			const event = { ...second, fireAt: after, firedAt: after };
+			vi.setSystemTime(new Date('2026-11-01T01:20:00-07:00'));
+			h.reminderGet.mockResolvedValueOnce([task]);
+			render(RemindersWindow);
+			await fireEvent.click(await screen.findByRole('button', { name: 'In 1 hour — Prepare launch' }));
+			expect(h.reminderSnooze).toHaveBeenNthCalledWith(1, task.id, '2026-11-01T09:20:00.000Z');
+
+			// Reminder/get orders by original fireAt, even when a snoozed row returns.
+			const snoozedUntil = '2026-11-01T01:20:00-08:00';
+			vi.setSystemTime(new Date(snoozedUntil));
+			h.reminderGet.mockResolvedValueOnce([event, { ...task, firedAt: snoozedUntil, snoozedUntil }]);
+			await h.refresh!();
+			await screen.findByText(event.title);
+			const live = screen.getByRole('status');
+			const announcement = live.textContent;
+			setLocale('zh');
+			await settled();
+			const rows = screen.getAllByRole('listitem');
+			expect(rows[0]).toHaveTextContent(event.title);
+			expect(rows[1]).toHaveTextContent(task.title);
+			expect(live.textContent).toBe(announcement);
+			expect(h.reminderGet).toHaveBeenCalledTimes(2);
+
+			await fireEvent.click(screen.getByRole('button', { name: '5 分钟后 — Prepare launch' }));
+			expect(h.reminderSnooze).toHaveBeenNthCalledWith(2, task.id, '2026-11-01T09:25:00.000Z');
+			expect(screen.getByText(event.title)).toBeVisible();
+		} finally {
+			setLocale('en');
+			vi.useRealTimers();
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it('keeps Tomorrow at 09:00 local time across the year boundary', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			vi.setSystemTime(new Date(2026, 11, 31, 23, 58));
+			render(RemindersWindow);
+			await fireEvent.click(await screen.findByRole('button', { name: 'Tomorrow — Board review' }));
+			expect(h.reminderSnooze).toHaveBeenCalledWith(second.id, new Date(2027, 0, 1, 9).toISOString());
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('announces the first loaded reminders once in one persistent polite region and not on a same-id refresh', async () => {

@@ -29,7 +29,8 @@ export function printMessage(message: Email, accountId = '') {
 	const from = email.from?.[0];
 	const fromName = from?.name || from?.email || '';
 	const fromEmail = from?.email || '';
-	const date = email.receivedAt ? new Date(email.receivedAt).toLocaleString() : '';
+	const lang = localeCode();
+	const date = email.receivedAt ? new Date(email.receivedAt).toLocaleString(lang, { hourCycle: 'h23' }) : '';
 	const subject = email.subject || t('offline.conflict.no_subject');
 
 	const bodyHTML = renderEmailBodyHTML(email);
@@ -40,7 +41,7 @@ export function printMessage(message: Email, accountId = '') {
 		: escapeHtml(fromName);
 
 	const doc = `<!doctype html>
-<html lang="${localeCode()}">
+<html lang="${lang}">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:">

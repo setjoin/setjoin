@@ -154,14 +154,14 @@ describe('EmailActionStore.dispatch — archive', () => {
 		const snapshot = asSnap(await store.dispatch({ type, email }));
 		const location = type === 'trash' ? { 'mb-trash': true } : type === 'mute' ? { 'mb-muted': true } : {};
 		expect(emailSet).toHaveBeenCalledWith(null, {
-			e1: { mailboxIds: { ...labels, ...location } },
+			e1: type === 'archive' ? { 'mailboxIds/mb-inbox': null } : { mailboxIds: { ...labels, ...location } },
 		}, null, 'team', { current: expect.any(Function) });
 		expect(snapshot).not.toBeNull();
 		await store.undo(snapshot!);
 		await store.undo(snapshot!);
 		expect(emailSet).toHaveBeenCalledTimes(2);
 		expect(emailSet).toHaveBeenLastCalledWith(null, {
-			e1: { mailboxIds: original },
+			e1: type === 'archive' ? { 'mailboxIds/mb-inbox': true } : { mailboxIds: original },
 		}, null, 'team', { current: expect.any(Function) });
 	});
 
@@ -173,29 +173,119 @@ describe('EmailActionStore.dispatch — archive', () => {
 		const snap = asSnap(await store.dispatch({ type: 'archive', email: target }));
 
 		expect(loadSession).toHaveBeenCalled();
-		// archive = strip location tags (mb-inbox removed, mb-finance kept).
-		const patch = emailSet.mock.calls[0][1] as Record<string, { mailboxIds: Record<string, boolean> }>;
-		expect(patch['e1'].mailboxIds).toEqual({ 'mb-finance': true });
+		expect(emailSet.mock.calls[0][1]).toEqual({ e1: { 'mailboxIds/mb-inbox': null } });
 		expect(host.selectedEmail).toBeNull();
 		expect(host.loadEmails).toHaveBeenCalled();
-		// snapshot carries the prior mailboxIds for undo.
-		expect(snap).not.toBeNull();
-		expect(snap!.prevMailboxIds).toEqual({ 'mb-inbox': true, 'mb-finance': true });
+		expect(snap).toEqual({ emailId: 'e1', archived: { location: 'mb-inbox', ids: ['e1'] } });
 	});
 
-	it('undo restores the prior mailboxIds and reloads', async () => {
-		const target = em('e1', { mailboxIds: { 'mb-inbox': true } });
-		const host = makeHost({ selectedEmail: target });
-		const store = new EmailActionStore(host as never);
+	it('restores only Sent after a live refresh adds one label and removes another', async () => {
+		const kept = { 'archive-label': true, 'mb-snoozed': true };
+		const target = em('e1', { mailboxIds: { ...kept, 'mb-sent': true, 'mb-finance': true } });
+		const host = makeHost({
+			selectedEmail: target, emails: [target], mailboxes: [...MAILBOXES, mb('mb-snoozed', { role: 'snoozed' })],
+		});
+		const store = new EmailActionStore(host);
 		const snap = asSnap(await store.dispatch({ type: 'archive', email: target }));
-		emailSet.mockClear();
-		host.loadEmails.mockClear();
 
+		host.emails = [em('e1', { mailboxIds: { ...kept, 'new-label': true } })];
 		await store.undo(snap!);
 
-		const patch = emailSet.mock.calls[0][1] as Record<string, { mailboxIds: Record<string, boolean> }>;
-		expect(patch['e1'].mailboxIds).toEqual({ 'mb-inbox': true });
-		expect(host.loadEmails).toHaveBeenCalled();
+		expect(emailSet.mock.calls.map(([, update]) => update)).toEqual([
+			{ e1: { 'mailboxIds/mb-sent': null } },
+			{ e1: { 'mailboxIds/mb-sent': true } },
+		]);
+		expect(host.loadEmails).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		['unchanged', '8', null],
+		['changed', '9', { emailId: 'e1', archived: { location: 'mb-inbox', ids: ['e1'] } }],
+	] as const)('refreshes the row and checks the %s state before offering Undo', async (_, newState, expected) => {
+		const email = inboxMember('e1');
+		const host = makeHost({ selectedEmail: email });
+		emailSet.mockResolvedValueOnce({
+			kind: 'online', response: { updated: { e1: null }, oldState: '8', newState },
+		});
+		await expect(new EmailActionStore(host).dispatch({ type: 'archive', email })).resolves.toEqual(expected);
+		expect(host.loadEmails).toHaveBeenCalledTimes(1);
+		expect(emailSet).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		['no tags', {}],
+		['a user label named Archive', { 'archive-label': true, 'unknown': true }],
+	] as const)('skips an already archived message with %s without offering Undo', async (_, mailboxIds) => {
+		const email = em('e1', { mailboxIds: { ...mailboxIds } });
+		const host = makeHost({ selectedEmail: email });
+		await expect(new EmailActionStore(host).dispatch({ type: 'archive', email })).resolves.toBeNull();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(email);
+		expect(host.loadEmails).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['conflicting locations', em('e1', { mailboxIds: { 'mb-inbox': true, 'mb-sent': true } })],
+		['a blank location ID', em('e1', { mailboxIds: { ' ': true } })],
+		['a blank message ID', inboxMember(' ')],
+	] as const)('refuses to archive a message with %s', async (_, email) => {
+		const host = makeHost({ selectedEmail: email, mailboxes: [...MAILBOXES, mb(' ', { role: 'trash' })] });
+		await expect(new EmailActionStore(host).dispatch({ type: 'archive', email }))
+			.rejects.toMatchObject({ reason: 'unknown' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(email);
+		expect(host.loadEmails).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['a different account', { accountId: 'other', updated: { e1: null } }, 'unknown'],
+		['a different message', { updated: { e2: null } }, 'unknown'],
+		['a missing receipt', { updated: {}, oldState: '8', newState: '8' }, 'unknown'],
+		['an unrelated denial', { notUpdated: { e2: { type: 'forbidden' } } }, 'unknown'],
+		['a refusal', { notUpdated: { e1: { type: 'overQuota' } } }, 'rejected'],
+	] as const)('keeps the selection and permits another Archive after %s', async (_, response, reason) => {
+		const email = inboxMember('e1');
+		const host = makeHost({ accountOverride: 'team', selectedEmail: email });
+		const store = new EmailActionStore(host);
+		emailSet.mockResolvedValueOnce({ kind: 'online', response });
+		await expect(store.dispatch({ type: 'archive', email })).rejects.toMatchObject({ reason });
+		expect(host.selectedEmail).toBe(email);
+		expect(host.accessRevoked).toBe(false);
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		await expect(store.dispatch({ type: 'archive', email })).resolves.toMatchObject({
+			archived: { location: 'mb-inbox', ids: ['e1'] },
+		});
+		expect(emailSet).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		['queued', { kind: 'queued', offline: true, operation: 'edit' }],
+		['unconfirmed', { kind: 'online', response: { updated: {} } }],
+	] as const)('does not reload or repeat Archive Undo when %s', async (outcome, receipt) => {
+		const host = makeHost();
+		const store = new EmailActionStore(host);
+		const snap = asSnap(await store.dispatch({ type: 'archive', email: inboxMember('e1') }));
+		const onError = vi.fn();
+		emailSet.mockResolvedValueOnce(receipt);
+		const result = await store.undo(snap!, onError);
+		await store.undo(snap!, onError);
+		expect(result).toEqual(outcome === 'queued' ? { pending: true } : undefined);
+		if (outcome === 'queued') expect(onError).not.toHaveBeenCalled();
+		else expect(onError).toHaveBeenCalledWith(expect.objectContaining({ reason: 'unknown' }));
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(emailSet.mock.calls[1][1]).toEqual({ e1: { 'mailboxIds/mb-inbox': true } });
+		expect(host.loadEmails).toHaveBeenCalledTimes(1);
+	});
+
+	it('ignores Undo once the original workspace has closed, even with the same account ID', async () => {
+		const host = makeHost({ accountOverride: 'team' });
+		const store = new EmailActionStore(host);
+		let active = true;
+		const snap = asSnap(await store.dispatch({ type: 'archive', email: inboxMember('e1') }, () => active));
+		active = false;
+		await store.undo(snap!);
+		expect(emailSet).toHaveBeenCalledTimes(1);
+		expect(host.loadEmails).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -902,7 +992,7 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		const host = makeHost({ accountOverride: 'shared-1' });
 		const store = new EmailActionStore(host as never);
 		emailSet.mockRejectedValueOnce(new JmapMethodError('forbidden'));
-		await expect(store.dispatch({ type: 'archive', email: em('e1') })).rejects.toThrow('forbidden');
+		await expect(store.dispatch({ type: 'archive', email: inboxMember('e1') })).rejects.toThrow('forbidden');
 		expect(host.accessRevoked).toBe(true);
 	});
 
@@ -939,7 +1029,7 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		{ type: 'urn:ietf:params:jmap:error:forbiddenExtension', revoked: false },
 		{ type: 'urn:ietf:params:jmap:error:accountNotFound.extra', revoked: false },
 	])('checks the exact shared denial identity for $type', async ({ type, revoked }) => {
-		const target = em('e1');
+		const target = inboxMember('e1');
 		const host = makeHost({ accountOverride: 'shared-1', selectedEmail: target });
 		const error = new JmapMethodError(type, 'forbidden');
 		emailSet.mockRejectedValueOnce(error);
@@ -1053,7 +1143,7 @@ describe('#756 personal writes and ownership changes', () => {
 	});
 
 	it.each(['archive', 'trash', 'blockSender', 'notSpam'] as const)('keeps the selection on a failed %s', async (type) => {
-		const target = em('e1');
+		const target = type === 'archive' ? inboxMember('e1') : em('e1');
 		const host = makeHost({ selectedEmail: target });
 		emailSet.mockRejectedValueOnce(new Error('unavailable'));
 		await expect(new EmailActionStore(host).dispatch({ type, email: target })).rejects.toThrow();
@@ -1061,11 +1151,15 @@ describe('#756 personal writes and ownership changes', () => {
 		expect(host.loadEmails).not.toHaveBeenCalled();
 	});
 
-	it('returns pending without archive success, refresh or Undo', async () => {
-		const target = em('e1');
-		const host = makeHost({ selectedEmail: target });
+	it.each(['cached', 'online'])('returns pending without archive success, refresh or Undo for a %s row', async source => {
+		const target = source === 'cached' ? em('e1') : inboxMember('e1');
+		const host = makeHost({ selectedEmail: target, cachedInboxId: () => source === 'cached' ? 'mb-inbox' : null });
 		emailSet.mockResolvedValueOnce({ kind: 'queued', offline: true, operation: 'edit' });
 		await expect(new EmailActionStore(host).dispatch({ type: 'archive', email: target })).resolves.toEqual({ pending: true });
+		expect(emailSet.mock.calls[0][1]).toEqual({ e1: { 'mailboxIds/mb-inbox': null } });
+		expect(() => assertQueueInput(emailSet.mock.calls[0][1])).not.toThrow();
+		expect(loadSession).toHaveBeenCalledTimes(source === 'cached' ? 0 : 1);
+		if (source === 'cached') expect(target.mailboxIds).toEqual({});
 		expect(host.loadEmails).not.toHaveBeenCalled();
 		expect(host.selectedEmail).toBe(target);
 	});
@@ -1074,7 +1168,7 @@ describe('#756 personal writes and ownership changes', () => {
 		const host = makeHost({ accountOverride: 'shared-1' });
 		const store = new EmailActionStore(host);
 		emailSet.mockRejectedValueOnce(new Error('forbidden'));
-		await expect(store.dispatch({ type: 'archive', email: em('e1') })).rejects.toThrow();
+		await expect(store.dispatch({ type: 'archive', email: inboxMember('e1') })).rejects.toThrow();
 		await expect(store.dispatch({ type: 'applyQuickStep', id: '1', email: em('e1') })).rejects.toThrow();
 		expect(host.accessRevoked).toBe(false);
 		expect(applyQuickStep).not.toHaveBeenCalled();
@@ -1083,7 +1177,7 @@ describe('#756 personal writes and ownership changes', () => {
 	it('does not rebind the Undo patch to a different login', async () => {
 		const host = makeHost();
 		const store = new EmailActionStore(host);
-		const snap = asSnap(await store.dispatch({ type: 'archive', email: em('e1') }))!;
+		const snap = asSnap(await store.dispatch({ type: 'archive', email: inboxMember('e1') }))!;
 		login++;
 		await store.undo(snap);
 		expect(emailSet).toHaveBeenCalledTimes(1);

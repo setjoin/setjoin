@@ -356,6 +356,7 @@ async function installInboxCommandBarMocks(
 	page: Page,
 	options: {
 		extendedInbox?: boolean;
+		secondInboxMessage?: boolean;
 		tour?: boolean;
 		locale?: 'en' | 'zh' | 'de';
 		theme?: 'light' | 'dark';
@@ -450,6 +451,10 @@ async function installInboxCommandBarMocks(
 		receivedAt: NOW,
 		keywords: { $seen: true },
 	};
+	const inboxMessages = [mockedEmail];
+	if (options.secondInboxMessage) {
+		inboxMessages.push({ ...mockedEmail, id: 'e-740', threadId: 't-740', subject: 'Travel receipts', preview: '' });
+	}
 	const trashedEmail = {
 		...mockedEmail,
 		id: 'e-trash',
@@ -468,7 +473,7 @@ async function installInboxCommandBarMocks(
 		for (const [name, _args, callId] of calls) {
 			if (name === 'Mailbox/get' || name === 'Mailbox/query') {
 				const list = [
-					{ id: 'mb1', name: 'Inbox', role: 'inbox', totalEmails: 1, unreadEmails: 0 },
+					{ id: 'mb1', name: 'Inbox', role: 'inbox', totalEmails: inboxMessages.length, unreadEmails: 0 },
 					...(options.trashFixture === 'missing' ? [] : [
 						{ id: 'mb2', name: 'Trash', role: 'trash', totalEmails: options.trashFixture === 'message' ? 1 : 0, unreadEmails: 0 },
 					]),
@@ -512,11 +517,11 @@ async function installInboxCommandBarMocks(
 				const filter = _args.filter as { inMailbox?: string; subject?: string } | undefined;
 				const ids = filter?.inMailbox === 'mb4' ? drafts.map((draft) => draft.id)
 					: filter?.inMailbox === 'mb2' && options.trashFixture === 'message' ? [trashedEmail.id]
-						: filter?.subject || filter?.inMailbox === 'mb5' ? [] : [mockedEmail.id];
+						: filter?.subject || filter?.inMailbox === 'mb5' ? [] : inboxMessages.map((email) => email.id);
 				methodResponses.push([name, { accountId: _args.accountId, ids, total: ids.length, position: 0 }, callId]);
 			} else if (name === 'Email/get' && options.extendedInbox) {
 				const ids = _args.ids as string[];
-				const list = [mockedEmail, ...(options.trashFixture === 'message' ? [trashedEmail] : []), ...drafts].filter((email) => ids.includes(String(email.id)));
+				const list = [...inboxMessages, ...(options.trashFixture === 'message' ? [trashedEmail] : []), ...drafts].filter((email) => ids.includes(String(email.id)));
 				methodResponses.push([name, { accountId: _args.accountId, list, state: 's1' }, callId]);
 			} else if (name === 'Email/set' && options.extendedInbox) {
 				writes.push(name);
@@ -1531,6 +1536,46 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 		}
 	}
 
+	test('keeps the focused subject visible in a short grid after ArrowDown and repeated End', async ({ page }) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installInboxCommandBarMocks(page, { extendedInbox: true, secondInboxMessage: true });
+		await page.goto('/inbox');
+		await page.getByRole('tab', { name: 'Flat', exact: true }).click();
+		const grid = page.getByRole('grid', { name: 'Messages' });
+		const subjects = grid.locator('.sj-mailrow__subject');
+		await expect(subjects).toHaveText(['Quarterly planning', 'Travel receipts']);
+		await subjects.first().focus();
+
+		// Constrain only the list, keeping the wide layout and the real touch targets.
+		await grid.evaluate((node) => { node.style.flex = '0 0 40px'; });
+		const last = grid.locator('[data-vindex="1"]');
+		const sender = last.locator('.sj-person-card__trigger');
+		await expect(sender).toHaveAttribute('tabindex', '-1');
+		expect((await requiredBox(sender, 'Sender')).height).toBeGreaterThanOrEqual(44);
+
+		const checkSubject = async () => {
+			const subject = subjects.last();
+			await expect(subject).toBeFocused();
+			await expect(subject).toHaveAttribute('tabindex', '0');
+			await expect(last).toHaveAttribute('aria-selected', 'true');
+			const viewport = await requiredBox(grid, 'Messages');
+			const button = await requiredBox(subject, 'Travel receipts');
+			expect(viewport.height).toBe(40);
+			expect(button.height).toBeGreaterThan(0);
+			expect(button.y).toBeGreaterThanOrEqual(viewport.y);
+			expect(button.y + button.height).toBeLessThanOrEqual(viewport.y + viewport.height);
+			return grid.evaluate((node) => node.scrollTop);
+		};
+
+		await page.keyboard.press('ArrowDown');
+		const offset = await checkSubject();
+		expect(offset).toBeGreaterThan(0);
+		await page.keyboard.press('End');
+		expect(await checkSubject()).toBe(offset);
+		await page.keyboard.press('End');
+		expect(await checkSubject()).toBe(offset);
+	});
+
 	test.describe('Desktop sidebar rows', () => {
 		test.use({ hasTouch: false });
 
@@ -1608,6 +1653,45 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
 		});
 	}
+
+	test('clears zero-result searches and quick filters on mailbox Back and Forward', async ({ page }) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		const { queries, writes } = await installInboxCommandBarMocks(page, { extendedInbox: true });
+		await page.goto('/inbox');
+		const result = page.getByText('Quarterly planning', { exact: true });
+		const search = page.getByRole('textbox', { name: 'Search mail', exact: true });
+		const chips = page.getByRole('group', { name: 'Quick filters' });
+		const flagged = chips.getByRole('button', { name: 'Flagged' });
+		const empty = page.getByText(/^No matches\./);
+		const expectCleanInbox = async (accountId: '1' | 'shared') => {
+			await expect.poll(() => queries.at(-1)?.accountId).toBe(accountId);
+			await expect(result).toBeVisible();
+			await expect(search).toHaveValue('');
+			await expect(empty).toHaveCount(0);
+			await expect(chips).toHaveCount(accountId === '1' ? 1 : 0);
+			expect(queries.at(-1)?.filter).not.toHaveProperty('subject');
+			expect(queries.at(-1)?.filter).not.toHaveProperty('hasKeyword');
+		};
+
+		await expect(result).toBeVisible();
+		await search.fill('subject:absent is:flagged');
+		await search.press('Enter');
+		await expect(empty).toBeVisible();
+		await expect(flagged).toHaveAttribute('aria-pressed', 'true');
+		await page.getByRole('navigation', { name: 'Mail folders' })
+			.getByRole('button', { name: 'support@example.test', exact: true }).tap();
+		await expectCleanInbox('shared');
+
+		await page.goBack();
+		await expectCleanInbox('1');
+		await expect(flagged).toHaveAttribute('aria-pressed', 'false');
+		await search.fill('subject:missing is:unread');
+		await search.press('Enter');
+		await expect(empty).toBeVisible();
+		await page.goForward();
+		await expectCleanInbox('shared');
+		expect(writes).toEqual([]);
+	});
 
 	test('moves an ordinary labeled message to Trash without submission or destroy', async ({ page }) => {
 		await page.setViewportSize({ width: 1440, height: 800 });

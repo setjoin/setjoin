@@ -321,13 +321,13 @@ export function computeScrollTopForIndex(
 		return Math.min(maxScroll, Math.max(0, centered));
 	}
 
-	if (itemTop < currentScrollTop) {
-		return Math.min(maxScroll, Math.max(0, itemTop));
-	}
-	if (itemBottom > currentScrollTop + effectiveViewport) {
-		return Math.min(maxScroll, Math.max(0, itemBottom - effectiveViewport));
-	}
-	return currentScrollTop;
+	// Stay between the two edge alignments. For a row taller than the
+	// viewport the edges swap order, but repeated jumps must still settle.
+	const endAligned = itemBottom - effectiveViewport;
+	const lower = Math.min(itemTop, endAligned);
+	const upper = Math.max(itemTop, endAligned);
+	const nearest = Math.max(lower, Math.min(upper, currentScrollTop));
+	return Math.min(maxScroll, Math.max(0, nearest));
 }
 
 /** Locate the virtual item representing an email (or its collapsed parent thread header). */

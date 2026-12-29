@@ -175,6 +175,7 @@
 	let activeIndex = $state(-1);
 	let measureVersion = $state(0);
 
+	let jumpTarget = $state.raw<{ index: number; key: string; align: ScrollAlign } | null>(null);
 	let anchorKey: string | null = null;
 	let anchorDelta = 0;
 	let lastSyncedSelectedId: string | null = null;
@@ -216,7 +217,22 @@
 		return buildVirtualLayout(virtualItems, activeDensity, measurements.heights);
 	});
 
-	const range = $derived(computeVirtualRange(layout, scrollTop, viewportHeight, overscan));
+	// Resolve the jump before windowing. A shorter viewport or taller measured
+	// rows can otherwise unmount the focused button before scrollTop catches up.
+	const resolvedScrollTop = $derived.by(() => {
+		const anchored = resolveAnchorScrollTop(
+			virtualItems,
+			layout,
+			anchorKey,
+			anchorDelta,
+			scrollTop,
+			viewportHeight,
+		);
+		if (!jumpTarget || virtualItems[jumpTarget.index]?.key !== jumpTarget.key) return anchored;
+		return computeScrollTopForIndex(layout, jumpTarget.index, anchored, viewportHeight, jumpTarget.align);
+	});
+
+	const range = $derived(computeVirtualRange(layout, resolvedScrollTop, viewportHeight, overscan));
 	const startIndex = $derived(range.start);
 	const endIndex = $derived(range.end);
 	const paddingTop = $derived(range.paddingTop);
@@ -243,7 +259,7 @@
 	// row positions, so no synchronous per-row DOM reads are needed.
 	const tabWindow = $derived.by(() => {
 		const rows = visibleItems.filter(isNavigableItem);
-		const top = Math.max(0, Math.min(scrollTop, layout.totalHeight - viewportHeight));
+		const top = resolvedScrollTop;
 		const bottom = top + viewportHeight;
 		let eligible = rows;
 		if (viewportHeight > 0) {
@@ -360,12 +376,35 @@
 
 	$effect(() => measurements.disconnect);
 
+	function applyScrollTop(next: number) {
+		scrollTop = next;
+		if (scrollEl) scrollEl.scrollTop = next;
+		captureAnchor(next);
+	}
+
 	/** Scroll a virtual item index into view and synchronize window state immediately. */
 	export function scrollToIndex(index: number, align: ScrollAlign = 'nearest'): void {
-		const nextScroll = computeScrollTopForIndex(layout, index, scrollTop, viewportHeight, align);
-		scrollTop = nextScroll;
-		if (scrollEl) scrollEl.scrollTop = nextScroll;
-		captureAnchor(nextScroll);
+		const item = virtualItems[Math.max(0, Math.min(index, virtualItems.length - 1))];
+		jumpTarget = item ? { index: item.index, key: item.key, align } : null;
+		applyScrollTop(computeScrollTopForIndex(layout, index, scrollTop, viewportHeight, align));
+	}
+
+	// An oversized row can fill the viewport with its sender alone. Only in
+	// that case measure the focused control and keep scrolling local to the grid.
+	function revealFocusedControl() {
+		const grid = scrollEl;
+		if (!grid || jumpTarget?.align !== 'nearest' || viewportHeight <= 0) return;
+		const { index } = jumpTarget;
+		if (layout.offsets[index + 1] - layout.offsets[index] <= viewportHeight) return;
+		const focused = grid.ownerDocument.activeElement;
+		if (!(focused instanceof HTMLElement) || !grid.contains(focused) || focusedNavigableRowIndex(focused) !== index) return;
+
+		const control = focused.getBoundingClientRect();
+		const top = grid.getBoundingClientRect().top + grid.clientTop;
+		if (!control.height || (control.top >= top && control.bottom <= top + viewportHeight)) return;
+		const centered = grid.scrollTop + control.top - top + (control.height - viewportHeight) / 2;
+		const next = computeScrollTopForIndex(layout, index, centered, viewportHeight);
+		if (Math.abs(next - scrollTop) >= 1) applyScrollTop(next);
 	}
 
 	onMount(() => {
@@ -386,6 +425,7 @@
 	// Both initial loads and empty results retire the grid. Pagination keeps it mounted.
 	$effect(() => {
 		if (!gridVisible) {
+			jumpTarget = null;
 			scrollTop = 0;
 			viewportHeight = 0;
 			viewportWidth = 0;
@@ -421,14 +461,8 @@
 		const el = scrollEl;
 		const elChanged = el !== syncedScrollEl;
 		syncedScrollEl = el;
-		const resolved = resolveAnchorScrollTop(
-			virtualItems,
-			layout,
-			anchorKey,
-			anchorDelta,
-			scrollTop,
-			viewportHeight,
-		);
+		if (jumpTarget && virtualItems[jumpTarget.index]?.key !== jumpTarget.key) jumpTarget = null;
+		const resolved = resolvedScrollTop;
 		const stateChanged = Math.abs(resolved - scrollTop) >= 1;
 		if (stateChanged) {
 			scrollTop = resolved;
@@ -437,11 +471,12 @@
 			el.scrollTop = resolved;
 		}
 		captureAnchor(resolved);
+		revealFocusedControl();
 	});
 
 	// Keep off-screen selection synchronized when selectedId changes externally (e.g. global j/k or deep link).
 	$effect(() => {
-		if (!selectedId) {
+		if (!gridVisible || !selectedId) {
 			lastSyncedSelectedId = null;
 			return;
 		}
@@ -458,6 +493,8 @@
 		if (!scrollEl) return;
 		const next = scrollEl.scrollTop;
 		if (next !== scrollTop) {
+			// A centered jump can round to the nearest device pixel.
+			if (Math.abs(next - resolvedScrollTop) >= 1) jumpTarget = null;
 			scrollTop = next;
 		}
 		captureAnchor(next);
@@ -471,6 +508,7 @@
 				`[data-vindex="${targetIdx}"] .sj-mailrow__subject, [data-vindex="${targetIdx}"] .sj-msglist__thread-header`,
 			);
 			target?.focus({ preventScroll: true });
+			revealFocusedControl();
 		});
 	}
 
@@ -480,6 +518,11 @@
 		const idx = Number(rowEl.dataset.vindex);
 		if (!Number.isInteger(idx) || idx < 0 || idx >= virtualItems.length) return -1;
 		return isNavigableItem(virtualItems[idx]) ? idx : -1;
+	}
+
+	function handleListFocus(e: FocusEvent) {
+		if (!jumpTarget || !(e.target instanceof HTMLElement)) return;
+		if (focusedNavigableRowIndex(e.target) !== jumpTarget.index) jumpTarget = null;
 	}
 
 	function handleListKeydown(e: KeyboardEvent) {
@@ -620,6 +663,7 @@
 			aria-rowcount={totalRowCount}
 			bind:this={scrollEl}
 			onscroll={handleScroll}
+			onfocusin={handleListFocus}
 			onkeydown={handleListKeydown}
 		>
 			{#if paddingTop > 0}
@@ -648,6 +692,7 @@
 						</div>
 					</div>
 				{:else if item.kind === 'thread-header'}
+					{@const unread = item.thread.emails.some((email) => !email.keywords?.['$seen'])}
 					<div
 						class="sj-msglist__item sj-msglist__thread"
 						role="row"
@@ -661,15 +706,21 @@
 							<button
 								type="button"
 								class="sj-msglist__thread-header"
+								data-unread={unread ? 'true' : 'false'}
 								class:sj-msglist__thread-header--expanded={item.thread.expanded}
 								tabindex={item.index === tabbableIndex ? 0 : -1}
 								aria-expanded={item.thread.expanded}
 								onclick={() => {
 									activeIndex = item.index;
+									scrollToIndex(item.index);
 									onToggleThread(item.thread.id);
 								}}
 								onkeydown={(e) => handleThreadKeydown(e, item.thread.id)}
 							>
+								<span class="sj-msglist__thread-dot" aria-hidden="true"></span>
+								{#if unread}
+									<span class="sr-only">{t('inbox.filter_chip.unread')}</span>
+								{/if}
 								<span class="sj-msglist__thread-chevron" aria-hidden="true">
 									<Icon name={item.thread.expanded ? 'ChevronDown' : 'ChevronRight'} size={14} strokeWidth={1.75} />
 								</span>
@@ -725,6 +776,7 @@
 								tour={item.kind === 'row' ? item.tour : undefined}
 								onOpen={() => {
 									activeIndex = item.index;
+									scrollToIndex(item.index);
 									lastSyncedSelectedId = item.email.id;
 									onOpen(item.email);
 								}}
@@ -887,6 +939,21 @@
 		box-shadow: var(--focus-ring);
 	}
 
+	.sj-msglist__thread-dot {
+		flex: none;
+		width: var(--space-2);
+		height: var(--space-2);
+		border-radius: var(--radius-full);
+	}
+
+	.sj-msglist__thread-header[data-unread='true'] .sj-msglist__thread-dot {
+		background: var(--accent);
+	}
+
+	.sj-msglist__thread-header[data-unread='true'] .sj-msglist__thread-subject {
+		font-weight: var(--weight-semibold);
+	}
+
 	.sj-msglist__thread-chevron {
 		color: var(--text-tertiary);
 		display: inline-flex;
@@ -954,6 +1021,11 @@
 	}
 
 	@media (forced-colors: active) {
+		.sj-msglist__thread-header[data-unread='true'] .sj-msglist__thread-dot {
+			forced-color-adjust: none;
+			background: Highlight;
+		}
+
 		.sj-msglist__thread-header:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: -2px;
