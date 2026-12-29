@@ -263,6 +263,37 @@ describe('AvailabilityResults', () => {
 		expect(screen.getAllByRole('button')).toHaveLength(2);
 	});
 
+	it('withholds suggestions when a result collection is missing', async () => {
+		const { rerender } = render(AvailabilityResults, {
+			result, labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		for (const missing of [{ windows: null }, { slots: null }]) {
+			await rerender({ result: { ...result, ...missing } as unknown as AvailabilityResult });
+			expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+	});
+
+	it('checks a suggested time against busy evidence in overlapping windows', async () => {
+		const availability = (start: string): AvailabilityResult => ({
+			...result,
+			windows: [result.windows[0], {
+				start: EDT_START, end: EST_END,
+				people: [{ index: 0, state: 'known', busy: [{ start, end: EST_START }] }]
+			}]
+		});
+		const onPick = vi.fn();
+		const { rerender } = render(AvailabilityResults, {
+			result: availability(EDT_START), labels: [], checkedAt: null, zone: 'UTC', onPick
+		});
+		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ result: availability(EDT_END) });
+		expect(screen.getAllByRole('button')).toHaveLength(2);
+		await fireEvent.click(screen.getAllByRole('button')[0]);
+		expect(onPick).toHaveBeenCalledExactlyOnceWith(edtSlot);
+	});
+
 	it('retires stale recommendations even for a one-nanosecond overlap with a peer', async () => {
 		const availability = (end: string): AvailabilityResult => ({
 			...result,

@@ -65,6 +65,23 @@ describe('UID and RECURRENCE-ID matching', () => {
 			.toMatchObject({ uid: null, exceptions: [{ match: 'orphan' }] });
 	});
 
+	it('does not repair mixed date and time formats into a matching exception', () => {
+		const { exceptions } = previewRecurrence(series, [
+			exception('20260119T09:00:00Z'), exception('2026-01-19T090000Z'), exception('20260119T090000Z')
+		]);
+		expect(exceptions.map(row => [row.match, row.duplicate])).toEqual([
+			['orphan', false], ['orphan', false], ['matched', false]
+		]);
+	});
+
+	it('withholds matches for non-string identifiers without losing valid neighbors', () => {
+		const invalid = { uid: series.uid, recurrenceId: 20260112 } as unknown as RecurrenceOverride;
+		const { exceptions } = previewRecurrence(series, [invalid, invalid, exception(series.start)]);
+		expect(exceptions.map(row => [row.match, row.duplicate])).toEqual([
+			['orphan', false], ['orphan', false], ['matched', false]
+		]);
+	});
+
 	it('does not treat absent identifiers as a duplicate series key', () => {
 		const missing = { uid: series.uid };
 		const result = previewRecurrence(series, [missing, missing]);

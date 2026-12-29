@@ -82,6 +82,15 @@ describe('RoomListHierarchyPicker', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('No rooms match these filters.');
 	});
 
+	it('omits available rooms without a usable resource ID', () => {
+		const { results } = setup([{
+			...buildings[0],
+			floors: [{ ...buildings[0].floors[0], rooms: [{ ...cedar, id: ' ' }, cedar] }]
+		}]);
+		expect(results.getAllByRole('button')).toHaveLength(1);
+		expect(results.getByRole('button')).toHaveAttribute('data-room-id', cedar.id);
+	});
+
 	it('retires a room when a conflicting copy appears outside the selected building', async () => {
 		const { building, results, rerender } = setup();
 		await fireEvent.change(building, { target: { value: 'north' } });

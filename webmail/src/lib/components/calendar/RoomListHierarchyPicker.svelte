@@ -25,6 +25,7 @@
 	import { SvelteMap } from 'svelte/reactivity';
 	import { locale, t } from '$lib/i18n';
 	import { normalize } from '$lib/validation';
+	import { validId } from './room-booking/roomBooking';
 
 	let { buildings, onSelect }: {
 		buildings: readonly RoomBuilding[];
@@ -70,7 +71,9 @@
 		const counts = new SvelteMap<string, number>();
 		for (const site of buildings) {
 			for (const floor of site.floors) {
-				for (const room of floor.rooms) counts.set(room.id, (counts.get(room.id) ?? 0) + 1);
+				for (const room of floor.rooms) {
+					if (validId(room?.id)) counts.set(room.id, (counts.get(room.id) ?? 0) + 1);
+				}
 			}
 		}
 		return counts;
@@ -84,7 +87,7 @@
 				if (floorId && floor.id !== floorId) continue;
 				const location = `${site.name} · ${floor.name}`;
 				for (const room of floor.rooms) {
-					if (roomCounts.get(room.id) !== 1) continue;
+					if (roomCounts.get(room?.id) !== 1) continue;
 					if (!Number.isSafeInteger(room.capacity) || room.capacity < capacity) continue;
 					if (!required.every((feature) => room.equipment.includes(feature))) continue;
 					if (term && !normalize(`${room.name} ${location}`).toLowerCase().includes(term)) continue;
