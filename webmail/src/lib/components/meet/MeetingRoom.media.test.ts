@@ -467,6 +467,30 @@ describe('MeetingRoom inbound media', () => {
 		expect(good.attach).toHaveBeenCalledOnce();
 	});
 
+	it('clears the owned audio element if SDK detach fails during deactivation', async () => {
+		const f = fixture(2);
+		const [peer, other] = f.remotes;
+		const mic = f.add(peer, Microphone);
+		const good = f.add(other, Microphone);
+		const pub = peer.getTrackPublication(Microphone)!;
+		await f.start();
+		f.expectActive(mic, good);
+		const element = mic.element!;
+		// jsdom has no media pipeline. Give the element a synthetic source
+		// so dropping the DOM node without silencing it cannot pass.
+		Object.defineProperty(element, 'srcObject', { value: {}, writable: true });
+		mic.detach.mockImplementationOnce(() => { throw new Error('SDK unavailable'); });
+		pub.isEnabled = false;
+		f.sdk.emit(RoomEvent.TrackSubscriptionStatusChanged, pub, TrackPublication.SubscriptionStatus.Unsubscribed, peer);
+		await tick();
+		expect(mic.detach).toHaveBeenCalledExactlyOnceWith(element);
+		expect(element.srcObject).toBeNull();
+		expect(element.isConnected).toBe(false);
+		expect(mic.stop).not.toHaveBeenCalled();
+		expect(good.element?.isConnected).toBe(true);
+		expect(good.attach).toHaveBeenCalledOnce();
+	});
+
 	it('detaches on unmount, remounts once and retires all microphones on disconnect', async () => {
 		const f = fixture(1);
 		const [peer] = f.remotes;
