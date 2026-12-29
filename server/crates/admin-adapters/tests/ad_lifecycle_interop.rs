@@ -1,5 +1,6 @@
 //! AD planning and the PostgreSQL reducers used by the normalized directory worker.
-//! Database cases require the conformance database and roll back their fixtures.
+//! Reducer cases roll back their fixtures. The normalized export case commits
+//! through the worker in a dedicated clone of the idle lane template.
 #![forbid(unsafe_code)]
 
 use serde_json::json;
@@ -18,6 +19,66 @@ use setjoin_directory_sync::{
     ldap::{client::entry_disabled, new_uuid},
 };
 use setjoin_pg::{Param, Row, Type, WorkerPool, WorkerTx};
+
+#[path = "ad_lifecycle_interop/ad_export.rs"]
+mod ad_export;
+
+#[tokio::test]
+async fn normalized_ad_export_replay() {
+    let domain = ad_export::validate_snapshots();
+    let db = Db::for_case("normalized_ad_export_replay").expect("requires a disposable PG lane");
+    let mut worker = url::Url::parse(db.worker.as_deref().expect("explicit DB_WORKER_DSN"))
+        .expect("worker database URL");
+    let template = std::env::var("LANE_TEMPLATE_DB").expect("requires an idle LANE_TEMPLATE_DB");
+    assert!(
+        (1..=63).contains(&template.len())
+            && template
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && !matches!(template.as_str(), "postgres" | "template0" | "template1"),
+        "expected a dedicated schema-loaded test template"
+    );
+    let admin = db.connect().await.expect("test lane connection");
+    let assigned = worker.path().trim_start_matches('/');
+    assert!(
+        admin
+            .query_one(
+                "SELECT current_database()::text=$1 AND current_database()::text<>$2
+            AND current_setting('server_version_num')::integer >= 170000
+            AND EXISTS (SELECT FROM pg_database WHERE datname::text=$2)
+            AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname::text=$2)",
+                &[&assigned, &template],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0),
+        "expected matching lane databases and a separate idle PG17+ template"
+    );
+
+    let clone = format!("ad_export_{}", new_uuid().replace('-', ""));
+    worker.set_path(&clone);
+    eprintln!("Creating disposable AD export database {clone}");
+    admin
+        .batch_execute(&format!(
+            "CREATE DATABASE \"{clone}\" TEMPLATE \"{template}\""
+        ))
+        .await
+        .expect("create isolated AD export clone");
+    // Unwind any assertion failure inside the task before disposing of this clone.
+    let result = tokio::spawn(tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        ad_export::exercise(worker, clone.clone(), domain),
+    ))
+    .await;
+    admin
+        .batch_execute(&format!("DROP DATABASE \"{clone}\" WITH (FORCE)"))
+        .await
+        .expect("remove isolated AD export clone");
+    eprintln!("Removed disposable AD export database {clone}");
+    result
+        .expect("AD export replay failed")
+        .expect("AD export replay timed out");
+}
 
 const DOMAIN: &str = "example.com";
 const BASE: &str = "DC=example,DC=com";
