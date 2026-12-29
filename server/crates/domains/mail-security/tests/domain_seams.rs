@@ -335,6 +335,41 @@ async fn dmarc_report_worker_builds_and_enqueues_mailto_report_and_skips_https()
 }
 
 #[tokio::test]
+async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_counts() {
+    for (total, pass, fail, spf, dkim) in [
+        (2, 1, 0, 1, 0),
+        (2, 2, 1, 2, 0),
+        (2, 3, -1, 2, 1),
+        (2, 2, 0, 3, 0),
+        (2, 2, 0, 2, -1),
+        (i64::MAX, i64::MAX, 1, i64::MAX, 0),
+        (i64::MAX, i64::MAX, 0, i64::MAX, 0),
+    ] {
+        let mut store = dmarc_report_store();
+        let data = store.report_data.get_mut("news.example.com").unwrap();
+        let mut row = data.rows[0].clone();
+        row.total = total;
+        row.count_pass = pass;
+        row.count_fail = fail;
+        row.spf_pass = spf;
+        row.dkim_pass = dkim;
+        data.rows.push(row);
+        let runner = DmarcReportRunner::new(store, "mx.example.test".into());
+        runner.tick().await;
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn dmarc_report_worker_keeps_rows_on_invalid_header_input() {
+    let runner = DmarcReportRunner::new(dmarc_report_store(), "mx.example.test\r\n".into());
+    runner.tick().await;
+    assert!(runner.store().enqueued.lock().unwrap().is_empty());
+    assert!(runner.store().deleted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn dmarc_report_worker_keeps_rows_for_invalid_policy_or_unusable_size_limit() {
     for (policy, limit) in [
         ("invalid", "10m"),

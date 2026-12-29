@@ -216,14 +216,7 @@ fn tags(input: &str, instance: usize) -> Result<BTreeMap<&str, &str>, ArcError> 
             "d" => dns_name(value) && value.contains('.'),
             "s" => dns_name(value),
             "t" => value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit()),
-            "b" | "bh" => {
-                let data = value.trim_end_matches('=');
-                !data.is_empty()
-                    && !value.ends_with("===")
-                    && data
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b' '))
-            }
+            "b" | "bh" => valid_base64_shape(value),
             _ => true,
         };
         if !valid {
@@ -231,6 +224,21 @@ fn tags(input: &str, instance: usize) -> Result<BTreeMap<&str, &str>, ArcError> 
         }
     }
     Ok(tags)
+}
+
+fn valid_base64_shape(value: &str) -> bool {
+    let mut symbols = 0usize;
+    let mut padding = 0usize;
+    for byte in value.bytes() {
+        match byte {
+            b' ' => continue,
+            b'=' if padding < 2 => padding += 1,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if padding == 0 => {}
+            _ => return false,
+        }
+        symbols += 1;
+    }
+    symbols != 0 && symbols.is_multiple_of(4)
 }
 
 fn check_seal(input: &str, instance: usize) -> Result<(), ArcError> {
@@ -525,6 +533,22 @@ mod tests {
                 let value = format!("{original}; {extra}");
                 fields[index].1 = &value;
                 assert!(validate_arc_chain(&fields).is_err(), "{extra}");
+            }
+        }
+    }
+
+    #[test]
+    fn base64_quartets_ignore_spaces_without_rewriting_evidence() {
+        for (index, original) in [(0, "YQ=="), (1, "Yg=="), (1, "Yw==")] {
+            let mut fields = chain(1);
+            fields[index].1 = fields[index].1.replace(original, "Y Q= =");
+            let parsed = validate(&fields).unwrap().unwrap();
+            assert!(std::str::from_utf8(parsed.canonical_headers())
+                .unwrap()
+                .contains("Y Q= ="));
+            for bad in ["Y", "YQ=", "Y=Q=", "Y= = =", "YQ== YQ=="] {
+                fields[index].1 = FIRST[index].1.replace(original, bad);
+                assert_eq!(validate(&fields).unwrap_err(), InvalidTag);
             }
         }
     }
