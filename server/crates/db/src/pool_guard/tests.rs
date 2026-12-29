@@ -260,6 +260,28 @@ fn refuses_sequence_mutations_on_read_only_pools() -> Result<(), GuardError> {
 }
 
 #[test]
+fn refuses_session_local_sequence_reads_on_pooled_connections() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT currval($1::regclass)",
+            "SELECT pg_catalog.CuRrVaL($1::regclass)",
+            "SELECT lastval()",
+            "SELECT pg_catalog.LaStVaL()",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT $1::bigint AS lastval_id")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_backend_cancellation_and_termination_on_pooled_reads() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for pool in [Request, Worker] {

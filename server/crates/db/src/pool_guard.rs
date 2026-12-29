@@ -183,6 +183,9 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "setseed",
         "nextval",
         "setval",
+        // Session-local sequence values can outlive the previous borrower's transaction.
+        "currval",
+        "lastval",
         "into",
         "insert",
         "update",
