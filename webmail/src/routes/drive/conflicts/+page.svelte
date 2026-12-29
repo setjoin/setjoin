@@ -74,7 +74,7 @@
 		let prevKey: DriveConflictSnapshot['current'] | undefined;
 		const unsubscribe = untrack(() => queue?.subscribe(value => {
 			if (login.aborted || signal.aborted) return;
-			snapshot = value;
+			snapshot = value && { ...value };
 			const next = untrack(() => current);
 			if (next === prevKey) return;
 			reviewing = false;

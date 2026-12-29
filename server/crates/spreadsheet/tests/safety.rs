@@ -175,6 +175,39 @@ fn crc_mismatch_is_rejected_before_any_edit() {
 }
 
 #[test]
+fn imported_table_formulas_must_be_unique_and_valid() -> setjoin_spreadsheet::Result<()> {
+    use setjoin_spreadsheet::TotalsRowFunction;
+
+    let mut book = Workbook::new();
+    book.add_table(0, "Sales", a1("A1"), a1("B3"), 1, 1, true)?;
+    book.set_table_calculated_column_formula("Sales", "Column2", "A2*2")?;
+    book.set_table_totals_function("Sales", "Column2", TotalsRowFunction::Sum)?;
+    let base = book.to_bytes()?;
+    Workbook::from_bytes(&base)?;
+    let part = "xl/tables/table1.xml";
+    for tag in ["calculatedColumnFormula", "totalsRowFormula"] {
+        let open = format!("<{tag}>");
+        let duplicate = replace_part_text(&base, part, |xml| {
+            xml.replace(&open, &format!("{open}42</{tag}>{open}"))
+        });
+        assert_invalid(&duplicate, tag);
+        for replacement in [
+            format!("{open}Missing!A1+"),
+            format!("{open}'[Book.xlsx]Data'!A1+"),
+            format!(r#"<{tag} xmlns="urn:foreign">"#),
+        ] {
+            let changed = replace_part_text(&base, part, |xml| xml.replace(&open, &replacement));
+            assert_unsupported(&changed, tag);
+        }
+    }
+    let foreign = replace_part_text(&base, part, |xml| {
+        xml.replace("<tableColumn ", r#"<tableColumn xmlns="urn:foreign" "#)
+    });
+    assert_unsupported(&foreign, "foreign table column");
+    Ok(())
+}
+
+#[test]
 fn imported_names_are_unique_within_each_unicode_folded_scope() -> setjoin_spreadsheet::Result<()> {
     let mut book = Workbook::new();
     book.add_sheet("Second")?;
@@ -580,6 +613,23 @@ fn destination_is_never_overwritten_and_no_temp_file_survives() {
         !names.iter().any(|name| name.ends_with(".tmp")),
         "no temp files left: {names:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn save_new_preserves_a_dangling_destination_symlink() -> setjoin_spreadsheet::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let destination = directory.path().join("output.xlsx");
+    let missing = directory.path().join("missing.xlsx");
+    std::os::unix::fs::symlink(&missing, &destination)?;
+
+    assert!(matches!(
+        Workbook::new().save_new(&destination),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(fs::read_link(&destination)?, missing);
+    assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+    Ok(())
 }
 
 #[test]

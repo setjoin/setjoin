@@ -48,7 +48,8 @@
 			|| !Object.hasOwn(value, 'resourceType') || !Object.hasOwn(value, 'bookingPolicy')
 			|| ('capacity' in value && !Object.hasOwn(value, 'capacity'))) throw new Error();
 		const { id, name: rawName, resourceType, bookingPolicy, capacity } = value as Record<string, unknown>;
-		const name = typeof rawName === 'string' ? rawName.replace(/\p{Bidi_Control}/gu, '').trim() : '';
+		if (typeof rawName !== 'string' || /\p{Surrogate}/u.test(rawName)) throw new Error();
+		const name = rawName.replace(/\p{Bidi_Control}/gu, '').trim();
 		if (!isPositiveBigIntId(id) || !/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(name)
 			|| (resourceType !== 'room' && resourceType !== 'equipment')
 			|| (bookingPolicy !== 'manual' && bookingPolicy !== 'auto-accept' && bookingPolicy !== 'decline-conflict')
@@ -66,16 +67,22 @@
 		if (!current()) return;
 		if (!Object.hasOwn(response, 'methodResponses')) throw new Error();
 		const { methodResponses } = response;
-		if (!Array.isArray(methodResponses) || methodResponses.length !== 1
-			|| !Array.isArray(methodResponses[0]) || methodResponses[0].length !== 3) throw new Error();
-		const [method, result, callId] = methodResponses[0];
+		if (!Array.isArray(methodResponses) || methodResponses.length !== 1 || !Object.hasOwn(methodResponses, 0)) throw new Error();
+		const invocation = methodResponses[0];
+		if (!Array.isArray(invocation) || invocation.length !== 3
+			|| !Object.hasOwn(invocation, 0) || !Object.hasOwn(invocation, 1) || !Object.hasOwn(invocation, 2)) throw new Error();
+		const [method, result, callId] = invocation;
 		if (method !== 'CalendarEvent/resourceList' || callId !== '0'
 			|| !result || typeof result !== 'object' || Array.isArray(result)
 			|| !Object.hasOwn(result, 'accountId') || !Object.hasOwn(result, 'list')
 			|| result.type !== undefined || result.accountId !== accountId || !Array.isArray(result.list)) {
 			throw new Error();
 		}
-		const resources = Array.from(result.list, readResource);
+		const resources: Resource[] = [];
+		for (let i = 0; i < result.list.length; i++) {
+			if (!Object.hasOwn(result.list, i)) throw new Error();
+			resources.push(readResource(result.list[i]));
+		}
 		if (new SvelteSet(resources.map(resource => resource.id)).size !== resources.length) throw new Error();
 		return { resources, nowMs: Date.now() };
 	}

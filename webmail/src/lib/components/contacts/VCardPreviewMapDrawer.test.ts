@@ -204,6 +204,16 @@ describe('VCardPreviewMapDrawer', () => {
 		expect(window.open).not.toHaveBeenCalled();
 	});
 
+	it('revokes consent when a malformed provider would coerce to the approved URL', async () => {
+		const { rerender } = show({ mapProviderUrl });
+		await fireEvent.click(button(/View map — 1 Oak Road/));
+		expect(button('Open map')).toBeVisible();
+		await rerender({ mapProviderUrl: [mapProviderUrl] as unknown as string });
+		expect(screen.queryByRole('button', { name: 'Open map' })).toBeNull();
+		expect(button(/View map — 1 Oak Road/)).toBeDisabled();
+		expect(window.open).not.toHaveBeenCalled();
+	});
+
 	it('confirms and opens the same normalized internationalized provider host', async () => {
 		show({ mapProviderUrl: 'https://bücher.example.org/find' });
 		await fireEvent.click(button(/View map — 1 Oak Road/));
@@ -221,6 +231,16 @@ describe('VCardPreviewMapDrawer', () => {
 		expect(window.open).toHaveBeenCalledExactlyOnceWith(
 			'https://maps.example.org/find%20place?region=Z%C3%BCrich%26West&q=1+Oak+Road', '_blank', 'noopener,noreferrer',
 		);
+	});
+
+	it('keeps the card available without map actions for a scalar postal list', () => {
+		show({
+			contact: { ...contact, postalAddresses: '1 Oak Road' as unknown as string[] },
+			mapProviderUrl,
+		});
+		expect(screen.getByRole('heading', { name: contact.displayName })).toBeVisible();
+		expect(button('Copy vCard')).toBeEnabled();
+		expect(screen.queryByRole('button', { name: /View map/ })).toBeNull();
 	});
 
 	it('excludes malformed postal entries and preserves a valid multiline selection', async () => {

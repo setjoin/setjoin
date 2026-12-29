@@ -64,7 +64,7 @@
 	}[$locale]);
 
 	function parseProvider(value?: string | null) {
-		if (!value || !/^https:\/\/[^/?#@]+(?:[/?#]|$)/i.test(value) ||
+		if (typeof value !== 'string' || !/^https:\/\/[^/?#@]+(?:[/?#]|$)/i.test(value) ||
 			/[\s\\\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(value) || /%(?![a-f0-9]{2})/i.test(value)) return null;
 		try {
 			const url = new SvelteURL(value);
@@ -86,7 +86,8 @@
 		|| labels.unnamed);
 	const emails = $derived(contact.emails?.length ? contact.emails
 		: contact.email ? [{ type: '', address: contact.email }] : []);
-	const addresses = $derived(contact.postalAddresses?.filter(isValidPostalAddress) ?? []);
+	const addresses = $derived(Array.isArray(contact.postalAddresses)
+		? contact.postalAddresses.filter(isValidPostalAddress) : []);
 	const provider = $derived(parseProvider(mapProviderUrl));
 	// A refreshed contact object with the same ID must not release an in-flight export.
 	const contactId = $derived(contact.id);

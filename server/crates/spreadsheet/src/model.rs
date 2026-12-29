@@ -345,11 +345,16 @@ impl Workbook {
     pub fn save_new(&self, path: impl AsRef<Path>) -> Result<()> {
         let destination = path.as_ref();
         let bytes = self.to_bytes()?;
-        if destination.exists() {
-            return Err(Error::Conflict(format!(
+        let conflict = || {
+            Error::Conflict(format!(
                 "destination already exists and is never overwritten: {}",
                 destination.display()
-            )));
+            ))
+        };
+        match std::fs::symlink_metadata(destination) {
+            Ok(_) => return Err(conflict()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
         }
         let file_name = destination
             .file_name()
@@ -404,37 +409,18 @@ impl Workbook {
             return Err(Error::Io(error));
         }
 
-        // Publish no-clobber. A hard link is atomic and refuses an existing
-        // destination on every supported filesystem; rename is the fallback.
-        match std::fs::hard_link(&temp_path, destination) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&temp_path);
-                Ok(())
+        // A rename could replace a destination created after the initial check.
+        let published = std::fs::hard_link(&temp_path, destination);
+        let _ = std::fs::remove_file(&temp_path);
+        published.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                || std::fs::symlink_metadata(destination).is_ok()
+            {
+                conflict()
+            } else {
+                Error::Io(error)
             }
-            Err(_link_error) => {
-                if destination.exists() {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(Error::Conflict(format!(
-                        "destination already exists and is never overwritten: {}",
-                        destination.display()
-                    )));
-                }
-                match std::fs::rename(&temp_path, destination) {
-                    Ok(()) => Ok(()),
-                    Err(rename_error) => {
-                        let _ = std::fs::remove_file(&temp_path);
-                        if destination.exists() {
-                            Err(Error::Conflict(format!(
-                                "destination already exists and is never overwritten: {}",
-                                destination.display()
-                            )))
-                        } else {
-                            Err(Error::Io(rename_error))
-                        }
-                    }
-                }
-            }
-        }
+        })
     }
 
     /// All worksheets in workbook order.
@@ -987,6 +973,23 @@ impl Workbook {
                             )));
                         }
                     }
+                }
+            }
+        }
+        for table in self
+            .tables
+            .iter()
+            .filter(|table| table.sheet_index != index)
+        {
+            for formula in table.formulas() {
+                if scan_sheet_references(formula)?
+                    .iter()
+                    .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                {
+                    return Err(Error::Conflict(format!(
+                        "cannot delete worksheet {deleted_name:?}: referenced by table {:?}",
+                        table.name
+                    )));
                 }
             }
         }
@@ -1837,7 +1840,7 @@ impl Workbook {
         Ok(())
     }
 
-    fn validate_formula(&self, formula: &str) -> Result<()> {
+    pub(crate) fn validate_formula(&self, formula: &str) -> Result<()> {
         if formula.is_empty() {
             return Err(Error::Invalid("formula must not be empty".to_owned()));
         }
@@ -3579,6 +3582,32 @@ mod tests {
                 Some(expected)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn delete_sheet_checks_table_templates_even_when_cells_are_overridden() -> Result<()> {
+        let mut book = Workbook::new();
+        let rates = book.add_sheet("Rates")?;
+        let fees = book.add_sheet("Fees")?;
+        book.add_table(0, "Sales", addr("A1"), addr("B3"), 1, 1, true)?;
+        book.set_table_calculated_column_formula("Sales", "Column2", "Rates!$A$1")?;
+        book.set_cell_value(0, addr("B2"), CellValue::Number(7.0))?;
+        let column = &mut book.tables[0].columns[1];
+        column.totals_row_function = TotalsRowFunction::Custom;
+        column.totals_row_formula = Some("Fees!$A$1".into());
+
+        let before = book.to_bytes()?;
+        for index in [rates, fees] {
+            assert!(matches!(book.delete_sheet(index), Err(Error::Conflict(_))));
+            assert_eq!(book.to_bytes()?, before);
+        }
+        assert_eq!(book.append_table_row("Sales", &[])?, 3);
+        assert_eq!(
+            book.cell(0, addr("B3")).and_then(|c| c.formula.as_deref()),
+            Some("Rates!$A$1")
+        );
+        book.delete_sheet(0)?;
         Ok(())
     }
 

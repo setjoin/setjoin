@@ -241,6 +241,8 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	if (trace.length !== value.evaluated.length) return null;
 	if (trace.some((row) => row.outcome !== row.outcome.trim())) return null;
 	if (trace.some((row) => row.outcome === 'applied' && row.policy_id !== matchedPolicyId)) return null;
+	if (trace.some((row) => row.first_failed_key &&
+		(row.policy_id === matchedPolicyId || row.outcome.startsWith('would_')))) return null;
 	if (new SvelteSet(trace.map((row) => row.policy_id)).size !== trace.length) return null;
 	if (matchedPolicyId === null) {
 		const deciding = trace.find((row) => row.outcome.startsWith('would_'));
