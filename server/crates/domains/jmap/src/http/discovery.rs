@@ -217,7 +217,9 @@ impl JmapCommands {
                 "maxSizeRequest":super::JMAP_BODY_CAP,"maxConcurrentRequests":4,
                 "maxCallsInRequest":super::MAX_CALLS_IN_REQUEST,
                 "maxSizeMethodArguments":super::MAX_SIZE_METHOD_ARGUMENTS,
-                "maxObjectsInGet":256,"maxObjectsInSet":128,"collationAlgorithms":["i;unicode-casemap"]
+                "maxObjectsInGet":super::get::MAX_IDS,
+                "maxObjectsInSet":crate::email_set_batch_cap_guard::MAX_OBJECTS,
+                "collationAlgorithms":["i;unicode-casemap"]
             },
             (MAIL):{},(CALENDARS):{},(CONTACTS):{},
             (TASKS):tasks,(SUBMISSION):submission,
