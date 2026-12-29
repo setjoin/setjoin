@@ -68,6 +68,8 @@ describe('PdfSet signing order', () => {
 			}
 		});
 		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
+		const truncated = new Proxy(signers, { ownKeys: () => ['0', 'length'] });
+		expect(validateEnvelope(company, { ...envelope, signers: truncated })).toStrictEqual({ state: 'invalidOrder' });
 	});
 
 	it('rejects a signed replacement for a stored pending signer or timestamp', () => {
@@ -90,6 +92,19 @@ describe('PdfSet signing order', () => {
 		const signers = [first];
 		signers.length = 2;
 		Object.setPrototypeOf(signers, [first, done]);
+		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
+	});
+
+	it('rejects a missing position even when a proxy reports the inherited signature as its own', () => {
+		const inherited = [first, done];
+		const sparse = [first];
+		sparse.length = 2;
+		Object.setPrototypeOf(sparse, inherited);
+		const signers = new Proxy(sparse, {
+			getOwnPropertyDescriptor(target, key) {
+				return Reflect.getOwnPropertyDescriptor(target, key) ?? Reflect.getOwnPropertyDescriptor(inherited, key);
+			}
+		});
 		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
 	});
 
