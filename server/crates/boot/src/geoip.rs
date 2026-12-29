@@ -65,6 +65,10 @@ fn open(path: &Path, cache: bool, pin: &str) -> Result<CountryDb, String> {
     CountryDb::from_bytes(std::fs::read(path).map_err(|e| e.to_string())?, cache, pin)
 }
 
+fn same_download_origin(first: &reqwest::Url, next: &reqwest::Url) -> bool {
+    first.origin() == next.origin()
+}
+
 async fn download(path: &Path, pin: &str) -> Result<(), String> {
     use futures_util::StreamExt;
     use jiff::{civil::Date, tz::TimeZone, Span, Timestamp};
@@ -83,10 +87,8 @@ async fn download(path: &Path, pin: &str) -> Result<(), String> {
                 return attempt.error("geoip: stopped after 3 redirects");
             }
             if let Some(first) = attempt.previous().first() {
-                if attempt.url().host_str() != first.host_str()
-                    || attempt.url().port() != first.port()
-                {
-                    return attempt.error("geoip: refusing off-host redirect");
+                if !same_download_origin(first, attempt.url()) {
+                    return attempt.error("geoip: refusing cross-origin redirect");
                 }
             }
             attempt.follow()
@@ -172,6 +174,20 @@ fn publish_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::publish_cache;
     use std::fs;
+
+    #[test]
+    fn geoip_redirects_preserve_https_origin() {
+        let first = reqwest::Url::parse("https://geo.example.org/db").unwrap();
+        for (target, allowed) in [
+            ("https://geo.example.org:443/latest", true),
+            ("http://geo.example.org/latest", false),
+            ("https://geo.example.org:8443/latest", false),
+            ("https://other.example.org/latest", false),
+        ] {
+            let next = reqwest::Url::parse(target).unwrap();
+            assert_eq!(super::same_download_origin(&first, &next), allowed);
+        }
+    }
 
     #[test]
     fn late_geoip_download_preserves_the_first_complete_cache() {
