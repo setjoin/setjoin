@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { get } from 'svelte/store';
+	import { SvelteDate } from 'svelte/reactivity';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import {
 		Button,
 		IconButton,
@@ -109,6 +111,9 @@
 	// #11 inline "Add to Contacts": which attachment (by blobId) is mid-import,
 	// so the icon-button can show a busy state without a per-card global flag.
 	let addingContactBlobId = $state<string | null>(null);
+	const lifetime = new AbortController();
+	const importSignal = AbortSignal.any([mailLoginSignal(), lifetime.signal]);
+	onDestroy(() => lifetime.abort());
 
 	// Image + PDF preview inline; everything else stays a plain download. v1 is
 	// browser-native (no PDF.js) — the gateway serves these Content-Disposition:
@@ -128,31 +133,39 @@
 	// {imported,skipped,errors} result. Reuses the same import surface CsvImportModal
 	// drives, so jmap_state/push already fire on a successful import.
 	async function addToContacts(att: Attachment) {
-		if (downloadBlocked || addingContactBlobId) return;
+		const mailbox = accountId;
+		const message = source.id;
+		const current = () => !importSignal.aborted && !downloadBlocked && mailbox === accountId && message === source.id;
+		if (!current() || addingContactBlobId) return;
 		addingContactBlobId = att.blobId;
 		try {
 			if (get(addressBooks).length === 0) await loadAddressBooks();
+			if (!current()) return;
 			const books = get(addressBooks);
 			if (books.length === 0) {
 				showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 				return;
 			}
-			const blobRes = await httpRequest(inlineUrl(att));
+			const blobRes = await httpRequest(inlineUrl(att), { signal: importSignal });
+			if (!current()) return;
 			const blob = await blobRes.blob();
+			if (!current()) return;
 			const form = new FormData();
 			form.set('file', blob, att.name ?? 'contact.vcf');
 			form.set('addressBookId', String(books[0].id));
 			const result = await typedFetch<{ imported?: number }>('/api/contacts/import/vcf', {
 				method: 'POST',
+				signal: importSignal,
 				body: form,
 			});
-			if (result.imported === 0) {
+			if (!current()) return;
+			if (!Number.isSafeInteger(result.imported) || (result.imported ?? 0) < 1) {
 				showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 				return;
 			}
 			showToast(t('inbox.add_to_contacts_success'), { variant: 'success' });
 		} catch {
-			showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
+			if (current()) showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 		} finally {
 			addingContactBlobId = null;
 		}
@@ -346,10 +359,10 @@
 
 	function formatDateFull(iso: string | undefined): string {
 		if (!iso) return '';
-		return new Date(iso).toLocaleString();
+		return new SvelteDate(iso).toLocaleString();
 	}
 
-	const shortDate = $derived(email.receivedAt ? new Date(email.receivedAt).toLocaleDateString() : '');
+	const shortDate = $derived(email.receivedAt ? new SvelteDate(email.receivedAt).toLocaleDateString() : '');
 
 	const canOpenNote = $derived($user?.accountType === 'member' && $jmapSession?.username === $user.email
 		&& $effectiveCaps.enabledApps.includes('notes') && !access.error && !isCiphertext(source)
@@ -366,8 +379,6 @@
 	const pending = $derived(canOpenNote && pendingNote && pendingNote.generation === $discoveryRevision
 		&& pendingNote.ref.mailboxId === Number(accountId) && pendingNote.ref.messageId === Number(email.id)
 		&& pendingNote.ref.receivedAt === email.receivedAt ? pendingNote : undefined);
-	const lifetime = new AbortController();
-	onDestroy(() => lifetime.abort());
 
 	async function openNote() {
 		if (!canOpenNote || openingNote || !email.receivedAt) return;

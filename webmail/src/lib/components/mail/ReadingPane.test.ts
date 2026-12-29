@@ -16,6 +16,7 @@ import { isNative } from '$lib/native';
 import { offline } from '$lib/offline/state.svelte';
 import { e5ui } from '$lib/offline/e5ui.svelte';
 import { tick } from 'svelte';
+import { t } from '$lib/i18n';
 import { protectRead } from '$lib/mail/protectedMail';
 import { printMessage } from '$lib/mail/printMessage';
 import { assistComplete } from '$lib/jmap/client';
@@ -876,6 +877,26 @@ describe('ReadingPane — print (Feature 2)', () => {
 });
 
 describe('ReadingPane — read-receipt $effect (Track A MDN privacy)', () => {
+	it('scopes expansion, sender details and read receipts to the mailbox even when IDs repeat', async () => {
+		const onReadReceipt = vi.fn();
+		const onMarkSeen = vi.fn();
+		const email = makeEmail({ keywords: {}, readReceiptRequested: true });
+		const view = render(ReadingPane, {
+			accountId: '42', email, mailboxes: [], currentRole: null,
+			actions: acts({ onReadReceipt, onMarkSeen }), readReceiptPolicy: 'ask',
+		});
+		await fireEvent.click(bannerButton(view.container, 'Send'));
+		const sender = view.getByRole('button', { name: 'Sender details' });
+		await view.rerender({ accountId: '77', email: makeEmail({ keywords: {}, readReceiptRequested: false }) });
+		expect(view.getByRole('button', { name: 'Sender details' })).not.toBe(sender);
+		expect(view.container.querySelector(bannerSelector)).toBeNull();
+		expect(onMarkSeen).toHaveBeenCalledTimes(2);
+		await view.rerender({ accountId: '42', email });
+		expect(view.container.querySelector(bannerSelector)).toBeInTheDocument();
+		expect(onMarkSeen).toHaveBeenCalledTimes(3);
+		expect(onReadReceipt).toHaveBeenCalledExactlyOnceWith(true);
+	});
+
 	// The consent banner is a role="region" labelled by the privacy prompt string.
 	const bannerSelector = '[role="region"][aria-label="Send a read receipt?"]';
 
@@ -1260,6 +1281,40 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			expect(queryByRole('button', { name: 'Show original' })).toBeNull();
 		});
 
+		it('keeps a dismissed completion from replacing a newer translation', async () => {
+			const late = Promise.withResolvers<string>();
+			vi.mocked(assistComplete).mockReturnValueOnce(late.promise).mockResolvedValueOnce('Current translation');
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			const run = async (name: string) => {
+				await fireEvent.click(view.getByRole('button', { name: 'Assist' }));
+				await fireEvent.click(await view.findByRole('menuitem', { name }));
+			};
+			await run('Summarize');
+			const dismiss = t('mail.summarize_dismiss');
+			await fireEvent.click(view.getByRole('button', { name: dismiss }));
+			expect(view.queryByRole('button', { name: dismiss })).toBeNull();
+			await run('Translate');
+			expect(await view.findByText('Current translation')).toBeInTheDocument();
+			late.resolve('Old summary');
+			await late.promise;
+			await tick();
+			expect(view.queryByText('Old summary')).toBeNull();
+			expect(view.getByText('Current translation')).toBeInTheDocument();
+		});
+
+		it('rejects oversized UTF-8 prompts for both summary and smart replies before dispatch', async () => {
+			const view = render(ReadingPane, {
+				email: makeEmail({ bodyText: '界'.repeat(180_000) }), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			await fireEvent.focus(view.container.querySelector('textarea')!);
+			await fireEvent.click(view.getByRole('button', { name: 'Assist' }));
+			await fireEvent.click(await view.findByRole('menuitem', { name: 'Summarize' }));
+			expect(view.getByText(t('mail.assist_too_long'))).toBeInTheDocument();
+			expect(assistComplete).not.toHaveBeenCalled();
+		});
+
 		it('mirrors the failure copy per mode (translate vs summarize)', async () => {
 			vi.mocked(assistComplete).mockRejectedValue(new Error('boom'));
 			const { getByRole, findByRole, findByText } = render(ReadingPane, {
@@ -1290,6 +1345,16 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			expect(chips).toHaveLength(3);
 			await fireEvent.click(chips[0]);
 			expect(textarea.value).toBe('Sounds good');
+		});
+
+		it('deduplicates normalized suggestions before rendering the three keyed chips', async () => {
+			vi.mocked(assistComplete).mockResolvedValue('Yes\n- Yes\n2. Later\nNo');
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			await fireEvent.focus(view.container.querySelector('textarea')!);
+			const chips = await view.findAllByRole('button', { name: /Use suggested reply/ });
+			expect(chips.map(chip => chip.textContent?.trim())).toEqual(['Yes', 'Later', 'No']);
 		});
 
 		it('renders no chips and does not throw when assist rejects', async () => {

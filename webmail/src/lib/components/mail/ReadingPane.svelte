@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { captureMailLogin } from '$lib/offline/personalSession';
 	import { composeStore } from '$lib/stores/compose';
 	import { ignoreComposeShortcut } from '$lib/stores/composeStore.svelte';
@@ -166,21 +167,22 @@
 	// Expanded cards. Seed to the newest message; reset whenever the newest changes
 	// (thread switch, or the thread finishing its cross-folder fetch). Uses the same
 	// track-last-id pattern as the read-receipt $effect below.
-	let expandedIds = $state<Set<string>>(new Set());
-	let lastNewestId: string | null = null;
+	let expandedIds = $state(new SvelteSet<string>());
+	let lastNewestKey: string | null = null;
 	$effect(() => {
 		const newest = cards[cards.length - 1];
 		const newestId = newest?.id ?? null;
-		if (newestId === lastNewestId) return;
-		lastNewestId = newestId;
-		expandedIds = new Set(newestId ? [newestId] : []);
+		const key = JSON.stringify([accountId, newestId]);
+		if (key === lastNewestKey) return;
+		lastNewestKey = key;
+		expandedIds = new SvelteSet(newestId ? [newestId] : []);
 		// Read-on-expand (WAVE-5 #6): opening a thread marks ONLY the auto-expanded
 		// message $seen; collapsed older messages stay unread until expanded.
 		if (newest && !newest.keywords?.['$seen']) onMarkSeen?.(newest);
 	});
 
 	function toggleCard(id: string) {
-		const next = new Set(expandedIds);
+		const next = new SvelteSet(expandedIds);
 		if (next.has(id)) next.delete(id);
 		else {
 			next.add(id);
@@ -200,12 +202,16 @@
 	let assistMode = $state<AssistMode>('summary');
 	let assistResult = $state('');
 	let assistLoading = $state(false);
+	let assistRequest = 0;
 	let assistError = $state<'' | 'failed' | 'too_long'>('');
 
 	// Mirrors shared/assist MaxRequestBytes (512 KiB — the server 422s above it).
 	// Pre-checking client-side turns the inevitable rejection into the specific
 	// size-cap copy instead of a generic failure; the server stays the gate.
 	const ASSIST_MAX_BYTES = 512 * 1024;
+	function exceedsAssistLimit(prompt: string) {
+		return prompt.length > ASSIST_MAX_BYTES || new TextEncoder().encode(prompt).byteLength > ASSIST_MAX_BYTES;
+	}
 
 	const assistMenuItems = $derived<MenuItem[]>([
 		{ id: 'summarize', label: t('mail.summarize') },
@@ -221,23 +227,24 @@
 
 	async function runAssist(mode: AssistMode) {
 		if (!featureAssist || assistLoading) return;
+		const request = ++assistRequest;
 		const login = captureMailLogin();
 		const key = replyKey;
-		const current = () => login() && !closed && key === replyKey;
+		const current = () => login() && !closed && key === replyKey && request === assistRequest;
 		assistMode = mode;
 		assistLoading = true;
 		assistError = '';
 		assistResult = '';
 		const text = email.bodyText || email.preview || '';
-		if (text.length > ASSIST_MAX_BYTES) {
-			assistError = 'too_long';
-			assistLoading = false;
-			return;
-		}
 		const prompt =
 			mode === 'summary'
 				? `Summarize this email in 3-5 concise bullet points, plain text only:\n\n${text}`
 				: `Translate this email into ${LOCALE_LANGUAGE[$locale] ?? 'English'}. Output only the translation, plain text only:\n\n${text}`;
+		if (exceedsAssistLimit(prompt)) {
+			assistError = 'too_long';
+			assistLoading = false;
+			return;
+		}
 		try {
 			// SECURITY: the result is rendered as PLAIN TEXT ({assistResult} binding,
 			// never {@html}). LLM output is attacker-influenceable (the email body
@@ -254,6 +261,8 @@
 	// "Show original" (translation) and the X (both modes) drop the panel — the
 	// original body is always rendered below, untouched.
 	function dismissAssist() {
+		assistRequest++;
+		assistLoading = false;
 		assistResult = '';
 		assistError = '';
 	}
@@ -306,7 +315,7 @@
 	// re-opening doesn't re-call the model; loaded lazily on first reply focus to
 	// bound provider cost. Silent-degrade — never an error UI (nice-to-have).
 	let replySuggestions = $state<string[]>([]);
-	const suggestionCache = new Map<string, string[]>();
+	const suggestionCache = new SvelteMap<string, string[]>();
 
 	async function loadReplySuggestions() {
 		if (!featureAssist || isSent || replyText.trim()) return;
@@ -319,20 +328,21 @@
 			return;
 		}
 		const text = email.bodyText || email.preview || '';
-		if (!text || text.length > ASSIST_MAX_BYTES) return;
+		if (!text) return;
 		const prompt =
 			`Suggest exactly 3 short (max 6 words each) reply options to this email. ` +
 			`One per line, no numbering, no quotes, plain text only:\n\n${text}`;
+		if (exceedsAssistLimit(prompt)) return;
 		try {
 			// SECURITY: chips render as PLAIN TEXT (button label binding, never
 			// {@html}); clicking only fills the reply box for review (never auto-sends).
 			const raw = await assistComplete([{ role: 'user', content: prompt }], $locale);
 			if (!current()) return;
-			const parsed = raw
+			const lines = raw
 				.split('\n')
 				.map((l) => l.replace(/^[\s\-*\d.)"']+/, '').replace(/["']+$/, '').trim())
-				.filter(Boolean)
-				.slice(0, 3);
+				.filter(Boolean);
+			const parsed = [...new SvelteSet(lines)].slice(0, 3);
 			suggestionCache.set(key, parsed);
 			replySuggestions = parsed;
 		} catch {
@@ -344,13 +354,14 @@
 	// protection restriction disables the controls without losing that text.
 	$effect(() => {
 		void replyOwner;
+		showMailWork = false;
+		showSenderControl = false;
 		replyRevision++;
 		replyText = '';
 	});
 
 	$effect(() => {
 		void replyKey;
-		assistLoading = false;
 		dismissAssist();
 		replySuggestions = [];
 	});
@@ -359,24 +370,23 @@
 	// resolveReceiptAction decides: 'never' → nothing; 'always' → auto-send consent;
 	// 'ask' → show the consent banner. We track the email we last acted on so opening,
 	// switching, and reopening behave correctly and we never double-fire.
-	let receiptPromptEmailId = $state<string | null>(null);
-	let lastReceiptEmailId: string | null = null;
+	let receiptPromptOwner = $state<string | null>(null);
+	let lastReceiptOwner: string | null = null;
 
 	$effect(() => {
-		const id = email.id;
-		if (id === lastReceiptEmailId) return;
-		lastReceiptEmailId = id;
-		receiptPromptEmailId = null;
+		if (replyOwner === lastReceiptOwner) return;
+		lastReceiptOwner = replyOwner;
+		receiptPromptOwner = null;
 		const action = resolveReceiptAction(readReceiptPolicy, email.readReceiptRequested === true);
 		if (action.send) {
 			onReadReceipt?.(action.consent === true);
 		} else if (action.prompt) {
-			receiptPromptEmailId = id;
+			receiptPromptOwner = replyOwner;
 		}
 	});
 
 	function answerReceipt(consent: boolean) {
-		receiptPromptEmailId = null;
+		receiptPromptOwner = null;
 		onReadReceipt?.(consent);
 	}
 
@@ -391,7 +401,7 @@
 
 	/** Due-date chip near the subject when the follow-up flag carries a due instant. */
 	const followUpDueLabel = $derived(
-		email.flagDueAt ? new Date(email.flagDueAt).toLocaleString() : '',
+		email.flagDueAt ? new SvelteDate(email.flagDueAt).toLocaleString() : '',
 	);
 
 	const isSpam = $derived(currentRole === 'spam' || currentRole === 'junk');
@@ -649,7 +659,7 @@
 		     to the viewport height, leaving below-fold content un-watermarked. -->
 		<div class="sj-reading-body__inner">
 		<!-- Read-receipt consent prompt (Track A privacy, policy 'ask') -->
-		{#if receiptPromptEmailId === email.id}
+		{#if receiptPromptOwner === replyOwner}
 			<div class="sj-receipt-prompt" role="region" aria-label={t('privacy.send_receipt_prompt')}>
 				<span class="sj-receipt-prompt__text">{t('privacy.send_receipt_prompt')}</span>
 				<div class="sj-receipt-prompt__actions">
@@ -761,7 +771,7 @@
 		     Reply/Forward act on the pane's context message (per-message reply is
 		     out of scope); delivery inspection is per-card. -->
 		<div class="sj-reading-pane__cards">
-			{#each cards as m (m.id)}
+			{#each cards as m (JSON.stringify([accountId, m.id]))}
 				<MessageCard
 					email={withKnownSensitivity(m, email)}
 					expanded={expandedIds.has(m.id)}

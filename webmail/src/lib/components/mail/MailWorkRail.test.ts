@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render } from '@testing-library/svelte/svelte5';
+import { SvelteDate } from 'svelte/reactivity';
 import MailWorkRail from './MailWorkRail.svelte';
 import { endMailLogin } from '$lib/offline/personalSession';
 import { user } from '$lib/stores/auth';
@@ -83,12 +84,40 @@ describe('MailWorkRail', () => {
 		}));
 	});
 
-	it('keeps read-only delegates on a non-mutating surface', async () => {
-		const { container } = render(MailWorkRail, {
-			accountId: '99', threadId: 'thread-1', canCollaborate: false,
+	it('does not treat a failed work read as a confirmed unassigned thread', async () => {
+		mocks.get.mockRejectedValueOnce(new Error('Read failed'));
+		const view = render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: true,
+			commentsEnabled: true, onClose: vi.fn(),
+		});
+		expect(await view.findByRole('alert')).toBeInTheDocument();
+		expect(view.queryByText('Claim conversation')).toBeNull();
+		expect(view.queryByLabelText('Private comment')).toBeNull();
+		expect(mocks.commentGet).not.toHaveBeenCalled();
+	});
+
+	it('does not claim a loaded conversation after logout', async () => {
+		const view = render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: true,
 			commentsEnabled: false, onClose: vi.fn(),
 		});
+		const claim = await view.findByText('Claim conversation');
+		endMailLogin();
+		await fireEvent.click(claim);
+		expect(mocks.set).not.toHaveBeenCalled();
+	});
+
+	it('keeps read-only delegates on a non-mutating surface', async () => {
+		mocks.commentGet.mockResolvedValue([{
+			kind: 'comment', id: 'c1', authorUserId: '7', authorDisplay: 'Agent', body: 'My note', tombstoned: false,
+		}]);
+		const { container } = render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: false,
+			commentsEnabled: true, onClose: vi.fn(),
+		});
 		await vi.waitFor(() => expect(container.textContent).toContain('View only'));
+		expect(container.textContent).toContain('My note');
+		expect(container.textContent).not.toContain('Edit comment');
 		expect(container.textContent).not.toContain('Claim conversation');
 		expect(mocks.set).not.toHaveBeenCalled();
 	});
@@ -108,6 +137,56 @@ describe('MailWorkRail', () => {
 		expect(mocks.commentSet).toHaveBeenCalledWith({
 			accountId: '99', threadId: 'thread-1', expectedGeneration: '3', body: 'Only delegates see this',
 		});
+	});
+
+	it('displays an offset deadline locally and preserves an unsaved change through a poll', async () => {
+		const dueAt = '2026-07-01T23:15:42-07:00';
+		const instant = new SvelteDate(dueAt);
+		const digits = (value: number) => String(value).padStart(2, '0');
+		const local = `${instant.getFullYear()}-${digits(instant.getMonth() + 1)}-${digits(instant.getDate())}` +
+			`T${digits(instant.getHours())}:${digits(instant.getMinutes())}`;
+		mocks.get.mockResolvedValue({ accountId: '99', state: '4', list: [{
+			id: 'thread-1', threadId: 'thread-1', status: 'owned', assigneeUserId: '7', dueAt, generation: '3',
+		}] });
+		vi.useFakeTimers();
+		try {
+			const view = render(MailWorkRail, {
+				accountId: '99', threadId: 'thread-1', canCollaborate: true,
+				commentsEnabled: false, onClose: vi.fn(),
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			const input = view.container.querySelector<HTMLInputElement>('input[type="datetime-local"]')!;
+			expect(input.value).toBe(local);
+			const save = view.getByRole('button', { name: 'Save' });
+			expect(save).toBeDisabled();
+			const edited = '2026-07-03T14:30';
+			await fireEvent.input(input, { target: { value: edited } });
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(mocks.get).toHaveBeenCalledTimes(2);
+			expect(input.value).toBe(edited);
+			const poll = Promise.withResolvers<{ accountId: string; state: string; list: never[] }>();
+			mocks.get.mockReturnValueOnce(poll.promise).mockResolvedValueOnce({
+				accountId: '99', state: '5', list: [{
+					id: 'thread-1', threadId: 'thread-1', status: 'owned', assigneeUserId: '7',
+					dueAt: new SvelteDate(edited).toISOString(), generation: '4',
+				}],
+			});
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(mocks.get).toHaveBeenCalledTimes(3);
+			await fireEvent.click(save);
+			expect(mocks.set).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+				action: 'due', expectedGeneration: '3', dueAt: new SvelteDate(edited).toISOString(),
+			}));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(mocks.get).toHaveBeenCalledTimes(4);
+			poll.resolve({ accountId: '99', state: '4', list: [] });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(view.container.querySelector('input[type="datetime-local"]')).toHaveValue(edited);
+			expect(view.getByRole('button', { name: 'Save' })).toBeDisabled();
+			view.unmount();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('polls the delegated mailbox while visible and stops after unmount', async () => {
@@ -178,6 +257,28 @@ describe('MailWorkRail', () => {
 		}));
 	});
 
+	it('drops recipients selected in a cancelled edit before posting a new comment', async () => {
+		mocks.commentGet.mockResolvedValue([{
+			kind: 'comment', id: 'c1', authorUserId: '7', authorDisplay: 'Agent', body: 'Old note', tombstoned: false,
+		}]);
+		const view = render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: true,
+			commentsEnabled: true, onClose: vi.fn(),
+		});
+		await fireEvent.click(await view.findByText('Edit comment'));
+		await fireEvent.input(view.getByLabelText('Mention people'), { target: { value: 'Ada' } });
+		const member = await view.findByText('Ada');
+		await fireEvent.click(member);
+		expect(member.closest('button')).toHaveAttribute('aria-pressed', 'true');
+		await fireEvent.click(view.getByText('Cancel'));
+		expect(view.getByLabelText('Mention people')).toHaveValue('');
+		await fireEvent.input(view.getByLabelText('Private comment'), { target: { value: 'Different note' } });
+		await fireEvent.click(view.getByText('Add comment'));
+		expect(mocks.commentSet).toHaveBeenCalledExactlyOnceWith({
+			accountId: '99', threadId: 'thread-1', expectedGeneration: '0', body: 'Different note',
+		});
+	});
+
 	it('revises an own comment by appending a replacement and retaining mentions', async () => {
 		mocks.get.mockResolvedValue({ accountId: '99', state: '4', list: [{
 			id: 'thread-1', threadId: 'thread-1', status: 'owned', assigneeUserId: '7', dueAt: null, generation: '3',
@@ -226,6 +327,12 @@ describe('MailWorkRail', () => {
 			commentsEnabled: false, onClose: vi.fn(),
 		});
 		const timezone = await vi.waitFor(() => getByLabelText('IANA time zone'));
+		const minutes = getByLabelText('First response target (business minutes)');
+		for (const value of ['', '0', '1.5', '525601']) {
+			await fireEvent.input(minutes, { target: { value } });
+			expect(getByText('Save').closest('button')).toBeDisabled();
+		}
+		expect(mocks.policySet).not.toHaveBeenCalled();
 		await fireEvent.input(timezone, { target: { value: 'Asia/Shanghai' } });
 		await fireEvent.input(getByLabelText('Workday ends'), { target: { value: '18:00' } });
 		await fireEvent.input(getByLabelText('First response target (business minutes)'), { target: { value: '240' } });
