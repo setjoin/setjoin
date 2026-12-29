@@ -40,9 +40,6 @@ fn folder_argument(raw: &str) -> Option<(String, &str)> {
         return quoted_name(raw);
     }
     let (name, rest) = raw.split_at(raw.find(' ').unwrap_or(raw.len()));
-    if name.contains(['(', ')', '{', '%', '*']) {
-        return None;
-    }
     Some((mailbox_name(name)?, rest))
 }
 
@@ -65,29 +62,44 @@ fn list_delimiter_requested(args: &str) -> bool {
 }
 
 impl Session {
+    async fn listing_hierarchy(&self) -> Option<(Tree, String)> {
+        let tree = self.owned_folders().await.ok()?;
+        let separator = escape(tree.list_delimiter()?);
+        Some((tree, separator))
+    }
+
+    pub(crate) async fn namespace(&mut self, tag: &str) {
+        let separator = if self.authed {
+            let Some((_, separator)) = self.listing_hierarchy().await else {
+                self.reply(tag, "NO Server error");
+                return;
+            };
+            separator
+        } else {
+            "/".to_owned()
+        };
+        self.reply("*", &format!("NAMESPACE ((\"\" \"{separator}\")) NIL NIL"));
+        self.reply(tag, "OK NAMESPACE completed");
+    }
+
     pub(crate) async fn list(&mut self, tag: &str, args: &str) {
         if !self.authed {
             self.reply(tag, "NO Authentication required");
             return;
         }
-        let Ok(tree) = self.owned_folders().await else {
+        let Some((tree, separator)) = self.listing_hierarchy().await else {
             self.reply(tag, "NO Server error");
             return;
         };
         if list_delimiter_requested(args) {
-            let Some(delimiter) = tree.list_delimiter() else {
-                self.reply(tag, "NO Server error");
-                return;
-            };
-            let separator = escape(delimiter);
             self.reply("*", &format!("LIST (\\Noselect) \"{separator}\" \"\""));
         } else {
-            self.list_folders(&tree);
+            self.list_folders(&tree, &separator);
         }
         self.reply(tag, "OK LIST completed");
     }
 
-    fn list_folders(&mut self, tree: &Tree) {
+    fn list_folders(&mut self, tree: &Tree, separator: &str) {
         let parents: HashSet<_> = tree.published().filter_map(|f| f.parent).collect();
         for folder in tree.published() {
             let mut flags = String::from(if parents.contains(&folder.id) {
@@ -98,7 +110,6 @@ impl Session {
             if folder.system {
                 flags.push_str(special_use(folder.display()));
             }
-            let separator = escape(&folder.separator);
             let path = escape(&folder.path);
             self.reply("*", &format!("LIST ({flags}) \"{separator}\" \"{path}\""));
         }
@@ -114,7 +125,7 @@ impl Session {
             self.reply(tag, "BAD Missing STATUS items");
             return;
         };
-        let Some(folder) = mailbox_name(mailbox.trim_end()) else {
+        let Some(folder) = mailbox_name(mailbox.trim_end_matches(' ')) else {
             self.reply(tag, "BAD Invalid mailbox name");
             return;
         };
