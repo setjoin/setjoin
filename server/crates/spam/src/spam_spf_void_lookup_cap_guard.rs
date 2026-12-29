@@ -346,6 +346,7 @@ impl<U, A> SpfVoidLookupCapGuard<U, A> {
         if peer.is_unspecified()
             || peer.is_multicast()
             || peer.is_loopback()
+            || matches!(peer, IpAddr::V4(ip) if ip.is_broadcast())
             || !valid_sender(request.sender, self.is_domain)
         {
             return Err(Denial::InvalidEvidence);
@@ -1125,6 +1126,14 @@ mod tests {
             },
             Request {
                 peer: IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+                ..MAIL
+            },
+            Request {
+                peer: IpAddr::V4(Ipv4Addr::BROADCAST),
+                ..MAIL
+            },
+            Request {
+                peer: IpAddr::V6(Ipv4Addr::BROADCAST.to_ipv6_mapped()),
                 ..MAIL
             },
         ] {

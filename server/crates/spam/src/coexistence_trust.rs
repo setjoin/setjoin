@@ -330,6 +330,10 @@ fn arc_instance(name: &str, value: &str) -> Result<u64, Denial> {
         if key.is_empty() || body.is_empty() {
             return Err(InvalidArc);
         }
+        // RFC 8617 forbids h= on a seal, even when the verifier reports success.
+        if name.eq_ignore_ascii_case("ARC-Seal") && key.eq_ignore_ascii_case("h") {
+            return Err(InvalidArc);
+        }
         if key.eq_ignore_ascii_case("i") {
             if instance.is_some()
                 || body.starts_with('0')
@@ -802,6 +806,7 @@ mod tests {
             arc_set(2).replace("i=2;", "i=256;"),
             arc_set(2).replace("cv=pass;", "cv=fail;"),
             arc_set(2).replace("cv=pass;", "cv=pass; cv=pass;"),
+            arc_set(2).replace("cv=pass;", "cv=pass; h=from;"),
             arc_set(2).replace("cv=pass;", ""),
             arc_set(2).replace("relay.example; spf=pass", "relay.example"),
             arc_set(2).replace("relay.example; spf=pass", "; spf=pass"),

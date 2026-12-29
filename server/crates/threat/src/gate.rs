@@ -993,8 +993,11 @@ impl Config {
             ("CAPTCHA_ENABLED", "captcha.enabled", "captcha"),
             ("TARPIT_ENABLED", "tarpit.enabled", "tarpit"),
         ] {
-            let enabled = get(env, path)
-                .is_none_or(|v| matches!(v.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True"));
+            let enabled = match get(env, path).as_deref() {
+                None | Some("1" | "t" | "T" | "true" | "TRUE" | "True") => true,
+                Some("0" | "f" | "F" | "false" | "FALSE" | "False") => false,
+                Some(_) => return Err(format!("invalid {env}")),
+            };
             c.overrides.insert(format!("feature.{key}"), enabled);
         }
         let number = |env: &str, path: &str, default: i32, max: i32| -> Result<i32, String> {
@@ -1091,6 +1094,32 @@ fn client_type<'a>(protocol: &'a str, agent: &str, post: bool) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threat_toggle_settings_require_explicit_booleans() {
+        let defaults = Config::from_lookup(&|_, _| None).unwrap();
+        for (env, key) in [
+            ("THREAT_FEED_ENABLED", "feature.threat_feed"),
+            ("GEO_BLOCK_ENABLED", "feature.geo_block"),
+            ("SPRAY_DETECT_ENABLED", "feature.spray_detect"),
+            ("CAPTCHA_ENABLED", "feature.captcha"),
+            ("TARPIT_ENABLED", "feature.tarpit"),
+        ] {
+            assert!(defaults.overrides[key]);
+            let parse = |value: &str| {
+                Config::from_lookup(&|name, _| (name == env).then(|| value.to_owned()))
+            };
+            for invalid in ["", "treu", "false ", "2"] {
+                assert_eq!(parse(invalid).err(), Some(format!("invalid {env}")));
+            }
+            for value in ["1", "t", "T", "true", "TRUE", "True"] {
+                assert!(parse(value).unwrap().overrides[key]);
+            }
+            for value in ["0", "f", "F", "false", "FALSE", "False"] {
+                assert!(!parse(value).unwrap().overrides[key]);
+            }
+        }
+    }
 
     #[test]
     fn lockout_keys_bound_long_names_and_keep_short_ones() {

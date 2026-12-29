@@ -233,9 +233,14 @@ impl OfflinePostureGuard {
         if self.revoked {
             return Err(Denial::Revoked);
         }
-        if let Some(record) = live {
-            self.observe(record)?;
-        }
+        let authority = match live {
+            Some(record) if record.binding != self.binding => Err(Denial::BindingMismatch),
+            Some(record) => {
+                self.observe(record)?;
+                Ok(record)
+            }
+            None => Err(Denial::Unavailable),
+        };
         if !actor.direct
             || actor.tenant_id != Some(self.binding.tenant_id)
             || actor.owner != self.binding.owner
@@ -277,7 +282,7 @@ impl OfflinePostureGuard {
         }
         self.check_posture(proof)?;
         // An authority outage cannot erase a verified posture failure or renew grace.
-        let live = live.ok_or(Denial::Unavailable)?;
+        let live = authority?;
         if live.checked_at != now
             || live.revocation_watermark < 0
             || live.password_changed_at.is_some_and(|at| at < 0)
