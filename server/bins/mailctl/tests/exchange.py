@@ -103,7 +103,7 @@ def build_bundle(source):
     return result
 
 
-def upload(case, got, raw, doc):
+def upload_calls(case, raw, doc, run):
     assert doc["importable"]
     project = flag(case["args"], "project-id")
     attrs = {
@@ -126,7 +126,6 @@ def upload(case, got, raw, doc):
             "x-audit-reason": "Import verified Exchange assessment bundle",
         },
     )
-    run, artifact = (json.loads(r["body"]) for r in case["responses"])
     second = admin(
         "PUT",
         f"exchange-replacement/runs/{run['id']}/bundle",
@@ -138,6 +137,11 @@ def upload(case, got, raw, doc):
             "x-content-sha256": sha(raw),
         },
     )
+    return [first, second]
+
+
+def upload(case, got, raw, doc):
+    run, artifact = (json.loads(r["body"]) for r in case["responses"])
     output = ordered(
         dict(
             run,
@@ -146,7 +150,58 @@ def upload(case, got, raw, doc):
             originDigest=doc["originDigest"],
         )
     )
-    check(got, calls=[first, second], out=pretty(output))
+    check(got, calls=upload_calls(case, raw, doc, run), out=pretty(output))
+
+
+def check_assessment_boundaries(binary, observe, cases):
+    fixtures = {c["name"]: c for c in cases}
+    for action, usage in (
+        ("inspect", "<bundle.sja> [--json]"),
+        ("diagnose", "<bundle.sja> --output <new-file>"),
+        ("report", "<bundle.sja> --output <new-dir> [--format html,json] [--inventory <independent-counts.json>]"),
+        ("collect", "--input collector.json --output DIR [--resume checkpoint.json]"),
+    ):
+        case = fixtures[f"c-exchange-{action}"]
+        failed(
+            observe(binary, dict(case, args=[*case["args"], "extra.sja"])),
+            f"usage: mailctl exchange assess {action} {usage}",
+            code=2,
+            files=dict.fromkeys(case.get("capture_files", [])) or None,
+        )
+
+    case = fixtures["c-exchange-import"]
+    prefix = ["exchange", "assess", "import"]
+    path = "$HOME/bundle.sja"
+    for args in (
+        [path, "--project-id", "17", "other.sja"],
+        ["--project-id", "17", path, "--server", "$SERVER"],
+        [path, "--project-id", "17", "--server="],
+    ):
+        failed(
+            observe(binary, dict(case, args=[*prefix, *args])),
+            "usage: mailctl exchange assess import <bundle.sja> --project-id ID [--server URL] [--json]",
+            code=2,
+        )
+
+    raw = case["files"]["bundle.sja"]
+    run = case["responses"][0]
+    calls = upload_calls(case, raw, json.loads(raw), json.loads(run["body"]))
+    valid = dict(case, args=[*prefix, "--project-id", "17", "--json", path])
+    upload(valid, observe(binary, valid), raw, json.loads(raw))
+    invalid = "IMPORT-004: server returned an invalid artifact receipt"
+    for body, code, error in (
+        ('{"stored":false,"stored":true}', 6, 'duplicate JSON key "stored"'),
+        ("null", 10, invalid),
+        ("{}", 10, invalid),
+        ('{"stored":false}', 10, invalid),
+        ('{"stored":"true"}', 10, invalid),
+    ):
+        failed(
+            observe(binary, dict(case, responses=[run, {"body": body}])),
+            error,
+            calls=calls,
+            code=code,
+        )
 
 
 def verify_report_landmarks(page, locale):

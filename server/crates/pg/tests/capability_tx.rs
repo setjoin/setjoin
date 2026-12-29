@@ -1955,6 +1955,64 @@ async fn interactive_read_deadline_bounds_query_and_finish() {
 }
 
 #[tokio::test]
+async fn stalled_interactive_commit_and_rollback_quarantine_the_connection() {
+    let Some(fx) = setup_fixture("interactive_write_deadline").await else {
+        return;
+    };
+    let proxy = BeginFaultProxy::start(parse_target_addr(&fx.app_dsn)).await;
+    let pool = AppPool::from_dsn_with(
+        &replace_host_port(&fx.app_dsn, proxy.addr),
+        1,
+        Timeouts {
+            statement: Duration::from_millis(500),
+            ..Timeouts::default()
+        },
+    )
+    .unwrap();
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let user = mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+    let env = make_envelope(user.authority());
+    let warm = pool.begin_user_read(&user).await.unwrap();
+    warm.finish().await.unwrap();
+    let limit = Instant::now() + Duration::from_millis(500);
+    let write = pool.run_user_write(&env, &user, limit, async |tx| {
+        tx.query("SELECT 1::int4", &[]).await?;
+        proxy.mode.store(FAULT_STALL_COMMIT, Ordering::SeqCst);
+        Ok::<_, setjoin_pg::StatementFailure>(42)
+    });
+    let out = tokio::time::timeout(Duration::from_secs(3), write)
+        .await
+        .expect("interactive COMMIT stalled past the command deadline");
+    assert_eq!(proxy.mode.load(Ordering::SeqCst), FAULT_OFF);
+    assert!(matches!(
+        out,
+        CommandOutcome::Unknown { operation } if operation == env.operation
+    ));
+
+    let admin = mint::admin(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+    let env = make_envelope(admin.authority());
+    let tx = pool
+        .begin_admin_write(&env, &admin, deadline())
+        .await
+        .unwrap();
+    proxy.mode.store(FAULT_STALL_ROLLBACK, Ordering::SeqCst);
+    let err = tokio::time::timeout(Duration::from_secs(3), tx.rollback())
+        .await
+        .expect("interactive ROLLBACK stalled")
+        .unwrap_err();
+    assert_eq!(proxy.mode.load(Ordering::SeqCst), FAULT_OFF);
+    assert!(err.message.contains("rollback timed out"));
+
+    let rows = pool
+        .run_user_read_pipelined(&user, "SELECT 7", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<_, i32>(0), 7);
+    proxy._task.abort();
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn worker_write_deadline_bounds_statement_and_rollback() {
     use setjoin_db::lifecycle::LifecycleError;
 

@@ -3,7 +3,7 @@
 //! check-in reducer. Callers hold a `VerifiedDevice`; HTTP framing is in auth.
 use serde_json::{json, Value};
 use setjoin_authz::device::VerifiedDevice;
-use setjoin_pg::{AuthDb, Type};
+use setjoin_pg::{AuthDb, StatementFailure, Type};
 use std::collections::BTreeMap;
 
 /// Owner-approved security bound (#341): Go accepted any count in 64 KiB.
@@ -32,7 +32,9 @@ pub enum CheckinError {
 
 impl Effective {
     fn decode(text: &str) -> Option<Self> {
-        let value: Value = serde_json::from_str(text).ok()?;
+        let Value::Object(value) = serde_json::from_str(text).ok()? else {
+            return None;
+        };
         let mut policies = BTreeMap::new();
         match value.get("policies") {
             None | Some(Value::Null) => {}
@@ -82,7 +84,29 @@ pub async fn effective_policy(exec: &AuthDb, device: &VerifiedDevice) -> Option<
         .read_contract(&crate::sql::DEVICE_TRUST_L85, &[(&id, Type::INT8)])
         .await
         .ok()?;
-    Effective::decode(&rows.first()?.get::<_, Option<String>>(0)?)
+    Effective::decode(rows.first()?.try_get(0).ok()?)
+}
+
+fn checkin_result(text: Option<&str>) -> Result<Effective, StatementFailure> {
+    text.and_then(Effective::decode)
+        .ok_or_else(|| StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid device check-in policy".into(),
+        })
+}
+
+fn checkin_events(events: &[Event]) -> Result<String, CheckinError> {
+    if events.len() > EVENT_CAP {
+        return Err(CheckinError::Failed);
+    }
+    Ok(Value::Array(
+        events
+            .iter()
+            .map(|e| json!({"type": e.kind, "data": e.data}))
+            .collect(),
+    )
+    .to_string())
 }
 
 /// POST /device/checkin effects in one acknowledged transaction: COMMIT is
@@ -95,23 +119,14 @@ pub async fn checkin(
     events: &[Event],
 ) -> Result<Effective, CheckinError> {
     let id = device.id();
-    let events = Value::Array(
-        events
-            .iter()
-            .map(|e| json!({"type": e.kind, "data": e.data}))
-            .collect(),
+    let events = checkin_events(events)?;
+    exec.run_protocol_tx_contract(
+        &crate::sql::DEVICE_TRUST_L117,
+        &[(&id, Type::INT8), (&events, Type::TEXT)],
+        |rows| checkin_result(rows.first().and_then(|r| r.try_get(0).ok())),
     )
-    .to_string();
-    let raw = exec
-        .run_protocol_tx_contract(
-            &crate::sql::DEVICE_TRUST_L117,
-            &[(&id, Type::INT8), (&events, Type::TEXT)],
-            |rows| Ok(rows.first().and_then(|r| r.get::<_, Option<String>>(0))),
-        )
-        .await
-        .map_err(|_| CheckinError::Failed)?;
-    let text = raw.ok_or(CheckinError::Failed)?;
-    Effective::decode(&text).ok_or(CheckinError::Failed)
+    .await
+    .map_err(|_| CheckinError::Failed)
 }
 
 /// `time.Now().UTC()` as encoding/json writes it (RFC3339Nano, zeros trimmed).
@@ -191,6 +206,30 @@ mod tests {
             Some(effective(&[], false))
         );
         assert_eq!(Effective::decode(r#"{"policies":{"a":1}}"#), None);
+    }
+    #[test]
+    fn checkin_rejects_invalid_policy_before_commit() {
+        for text in [
+            None,
+            Some(""),
+            Some("null"),
+            Some("[]"),
+            Some("false"),
+            Some(r#"{"policies":{"a":1}}"#),
+            Some(r#"{"wipe_requested":"true"}"#),
+        ] {
+            assert!(checkin_result(text).is_err(), "{text:?}");
+        }
+        assert_eq!(
+            checkin_result(Some(r#"{"policies":null,"wipe_requested":true}"#)),
+            Ok(effective(&[], true))
+        );
+    }
+    #[test]
+    fn checkin_event_cap_is_inclusive() {
+        let events = vec![Event::default(); EVENT_CAP + 1];
+        assert!(checkin_events(&events[..EVENT_CAP]).is_ok());
+        assert!(checkin_events(&events).is_err());
     }
     #[test]
     fn updated_at_is_go_rfc3339nano_utc() {

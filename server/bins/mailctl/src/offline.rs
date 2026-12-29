@@ -18,22 +18,22 @@ pub fn run(cmd: &str, action: &str, args: &[String]) -> Result<(), Failure> {
             if f.get("hostname").is_empty() {
                 return Err("--hostname is required (e.g., mail.example.com)".into());
             }
-            let usage = f.get("usage").parse::<i64>().unwrap_or(3) as u8;
-            let selector = f.get("selector").parse::<i64>().unwrap_or(1) as u8;
-            let matching = f.get("matching").parse::<i64>().unwrap_or(1) as u8;
-            if usage > 3 {
+            let usage = f.get("usage").parse::<i64>().unwrap_or(3);
+            let selector = f.get("selector").parse::<i64>().unwrap_or(1);
+            let matching = f.get("matching").parse::<i64>().unwrap_or(1);
+            if !(0..=3).contains(&usage) {
                 return Err(format!(
                     "invalid usage {usage}: must be 0-3 (PKIX-TA, PKIX-EE, DANE-TA, DANE-EE)"
                 )
                 .into());
             }
-            if selector > 1 {
+            if !(0..=1).contains(&selector) {
                 return Err(format!(
                     "invalid selector {selector}: must be 0 (full cert) or 1 (SPKI)"
                 )
                 .into());
             }
-            if matching > 2 {
+            if !(0..=2).contains(&matching) {
                 return Err(format!("invalid matching type {matching}: must be 0 (exact), 1 (SHA-256), or 2 (SHA-512)").into());
             }
             let data = std::fs::read(f.get("cert")).map_err(|e| {
@@ -76,6 +76,9 @@ pub fn run(cmd: &str, action: &str, args: &[String]) -> Result<(), Failure> {
             }
             if host.len() > 253 {
                 return Err(format!("hostname exceeds 253 octets ({})", host.len()).into());
+            }
+            if "_25._tcp.".len() + host.len() > 253 {
+                return Err("TLSA owner name exceeds 253 octets".into());
             }
             for label in host.split('.') {
                 if label.is_empty() {

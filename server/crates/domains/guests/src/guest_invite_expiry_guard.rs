@@ -142,7 +142,7 @@ type Hash = CtOutput<Sha256>;
 impl TenantPolicy<'_> {
     fn validate(&self) -> Result<(), Denied> {
         if !(1..=MAX_TTL_SECS).contains(&self.max_ttl_secs)
-            || !(1..=MAX_DOMAINS_PER_LIST).contains(&self.allowed_domains.len())
+            || self.allowed_domains.len() > MAX_DOMAINS_PER_LIST
             || self.blocked_domains.len() > MAX_DOMAINS_PER_LIST
             || !self
                 .allowed_domains
@@ -775,6 +775,27 @@ mod tests {
         }
         let mut guard = issued();
         assert_eq!(guard.redeem(LIVE, &blocked, &token(), 11), Err(Denied));
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Ok(()));
+    }
+
+    #[test]
+    fn empty_allowlist_cannot_hide_expiry_or_a_shorter_ceiling() {
+        let empty = TenantPolicy {
+            allowed_domains: &[],
+            ..POLICY
+        };
+        for (max_ttl_secs, now) in [(60, 70), (59, 11)] {
+            let mut guard = issued();
+            let policy = TenantPolicy {
+                max_ttl_secs,
+                ..empty
+            };
+            assert_eq!(guard.redeem(LIVE, &policy, &token(), now), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+        }
+        let mut guard = issued();
+        assert_eq!(guard.redeem(LIVE, &empty, &token(), 11), Err(Denied));
         assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Ok(()));
     }
 

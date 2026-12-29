@@ -1304,10 +1304,13 @@ fn existing_event_act_reason(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(invalid)?;
-            if !organizer.eq_ignore_ascii_case(email) || !actor.eq_ignore_ascii_case(email) {
+            if !actor.eq_ignore_ascii_case(email) {
                 return Ok(Some("attendees_forbidden"));
             }
         }
+    }
+    if !organizer.eq_ignore_ascii_case(actor) {
+        return Ok(Some("attendees_forbidden"));
     }
     Ok(None)
 }
@@ -1398,40 +1401,18 @@ pub async fn calendar_propose_mutate(
         ));
     }
 
-    let event_id_opt = match action.as_str() {
-        "create" => {
-            if req
-                .event_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-            {
-                return Err(AgentError::InvalidArgument(
-                    "eventId must not be provided when action is 'create'".into(),
-                ));
-            }
-            None
-        }
-        "update" | "delete" | "cancel" => {
-            let raw = req
-                .event_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AgentError::InvalidArgument(format!(
-                        "eventId is required when action is '{action}'"
-                    ))
-                })?;
-            Some(crate::parse_positive_id_str(raw, "eventId")?)
-        }
-        _ => unreachable!(),
-    };
-
-    let cal_id_opt = match non_empty_opt(req.calendar_id.as_deref()) {
-        Some(raw) => Some(crate::parse_positive_id_str(&raw, "calendarId")?),
-        None => None,
-    };
+    let event_id_opt = crate::parse_optional_positive_id(req.event_id.as_deref(), "eventId")?;
+    if action == "create" && event_id_opt.is_some() {
+        return Err(AgentError::InvalidArgument(
+            "eventId must not be provided when action is 'create'".into(),
+        ));
+    }
+    if action != "create" && event_id_opt.is_none() {
+        return Err(AgentError::InvalidArgument(format!(
+            "eventId is required when action is '{action}'"
+        )));
+    }
+    let cal_id_opt = crate::parse_optional_positive_id(req.calendar_id.as_deref(), "calendarId")?;
 
     let mut requires_act_reason = precheck_calendar_mutate_request(&req, own_primary_mb)
         .err()
@@ -1931,6 +1912,28 @@ mod tests {
                 target_calendar_act_reason(42, Some(invalid)),
                 Err(AgentError::Unavailable(_))
             ));
+        }
+    }
+
+    #[test]
+    fn foreign_organizer_requires_confirmation_without_attendee_rows() {
+        let mut wrapper = json!({
+            "isOwner": true,
+            "event": {"organizer": {"email": "owner@example.test"}}
+        });
+        for attendees in [None, Some(Value::Null), Some(json!([]))] {
+            if let Some(value) = attendees {
+                wrapper["event"]["attendees"] = value;
+            }
+            let raw = wrapper.to_string();
+            assert_eq!(
+                existing_event_act_reason(Some(&raw), "other@example.test"),
+                Ok(Some("attendees_forbidden"))
+            );
+            assert_eq!(
+                existing_event_act_reason(Some(&raw), "Owner@example.test"),
+                Ok(None)
+            );
         }
     }
 

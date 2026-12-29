@@ -7,6 +7,14 @@ use serde_json::{json, Value};
 const PHASE: &str = "V1A assessment only — replacement readiness not established";
 const REGISTRY: &[u8] = include_bytes!("exchange_registry_v1.json");
 
+fn bundle_path<'a>(leading: Option<&'a str>, positional: &'a [String]) -> Option<&'a str> {
+    match (leading, positional) {
+        (Some(path), []) => Some(path),
+        (None, [path]) => Some(path.as_str()),
+        _ => None,
+    }
+}
+
 pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
     if action != "assess" || args.is_empty() {
         return Err(Failure::from("usage: mailctl exchange assess preflight|sample|collect|inspect|report|import|diagnose").exit(2));
@@ -129,12 +137,9 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             (None, a)
         };
         let f = crate::flags::parse("exchange assess inspect", a, &[], &["json"], false);
-        let path = path
-            .or_else(|| f.positional.first().map(String::as_str))
-            .ok_or_else(|| {
-                Failure::from("usage: mailctl exchange assess inspect <bundle.sja> [--json]")
-                    .exit(2)
-            })?;
+        let path = bundle_path(path, &f.positional).ok_or_else(|| {
+            Failure::from("usage: mailctl exchange assess inspect <bundle.sja> [--json]").exit(2)
+        })?;
         let (b, _) = read_bundle(path)?;
         let mut counts = std::collections::BTreeMap::new();
         for p in b.probes.as_deref().unwrap_or_default() {
@@ -172,8 +177,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             &[],
             false,
         );
-        let path = path
-            .or_else(|| f.positional.first().map(String::as_str))
+        let path = bundle_path(path, &f.positional)
             .filter(|_| !f.get("output").is_empty())
             .ok_or_else(|| {
                 Failure::from(concat!(
@@ -200,8 +204,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             (None, a)
         };
         let f = crate::flags::parse("exchange assess diagnose", a, &["output"], &[], false);
-        let path = path
-            .or_else(|| f.positional.first().map(String::as_str))
+        let path = bundle_path(path, &f.positional)
             .filter(|_| !f.get("output").is_empty())
             .ok_or_else(|| {
                 Failure::from(
@@ -229,7 +232,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             &["non-interactive"],
             false,
         );
-        if f.get("input").is_empty() || f.get("output").is_empty() {
+        if !f.positional.is_empty() || f.get("input").is_empty() || f.get("output").is_empty() {
             return Err(Failure::from("usage: mailctl exchange assess collect --input collector.json --output DIR [--resume checkpoint.json]").exit(2));
         }
         if !f.get("resume").is_empty() {
@@ -298,7 +301,11 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             false,
         );
         let id = f.get("project-id").parse::<i64>().unwrap_or(0);
-        let path=path.or_else(||f.positional.first().map(String::as_str)).filter(|_|id>0).ok_or_else(||Failure::from("usage: mailctl exchange assess import <bundle.sja> --project-id ID [--server URL] [--json]").exit(2))?;
+        let path = bundle_path(path, &f.positional)
+            .filter(|_| id > 0 && (!f.set("server") || !f.get("server").trim().is_empty()))
+            .ok_or_else(|| {
+                Failure::from("usage: mailctl exchange assess import <bundle.sja> --project-id ID [--server URL] [--json]").exit(2)
+            })?;
         let (b, raw) = read_bundle(path)?;
         if !b.importable {
             return Err(Failure::from(
@@ -351,7 +358,16 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             )
             .map_err(api_exit)?;
         let artifact: Value =
-            serde_json::from_slice(&response).map_err(|e| Failure::from(e.to_string()).exit(6))?;
+            crate::offline::strict(&response).map_err(|e| Failure::from(e).exit(6))?;
+        if artifact.as_object().is_none_or(|obj| obj.is_empty())
+            || artifact
+                .get("stored")
+                .is_some_and(|v| v.as_bool() != Some(true))
+        {
+            return Err(
+                Failure::from("IMPORT-004: server returned an invalid artifact receipt").exit(10),
+            );
+        }
         if f.boolean("json") {
             println!(
                 "{}",

@@ -316,11 +316,18 @@ pub(crate) fn parse_positive_id_str(raw: &str, field: &str) -> Result<i64, Agent
         .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
 }
 
+pub(crate) fn parse_optional_positive_id(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<i64>, AgentError> {
+    raw.map(|id| parse_positive_id_str(id, field)).transpose()
+}
+
 pub(crate) fn validate_rfc3339_arg(
     raw: Option<&str>,
     field: &str,
 ) -> Result<Option<String>, AgentError> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(s) = raw else {
         return Ok(None);
     };
     if parse_strict(s).is_none() {
@@ -392,6 +399,36 @@ mod tests {
             }),
             AgentError::NotFound(_)
         ));
+    }
+
+    #[test]
+    fn blank_mutation_targets_are_not_omitted() {
+        for field in ["draftId", "calendarId", "eventId", "parentMessageId"] {
+            assert_eq!(parse_optional_positive_id(None, field), Ok(None));
+            assert_eq!(parse_optional_positive_id(Some("42"), field), Ok(Some(42)));
+            for raw in ["", "  "] {
+                assert!(matches!(
+                    parse_optional_positive_id(Some(raw), field),
+                    Err(AgentError::InvalidArgument(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn optional_timestamps_reject_blank_or_padded_values() {
+        let valid = "2026-01-01T00:00:00Z";
+        assert_eq!(validate_rfc3339_arg(None, "after"), Ok(None));
+        assert_eq!(
+            validate_rfc3339_arg(Some(valid), "after"),
+            Ok(Some(valid.to_owned()))
+        );
+        for raw in ["", "  ", " 2026-01-01T00:00:00Z "] {
+            assert!(matches!(
+                validate_rfc3339_arg(Some(raw), "after"),
+                Err(AgentError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[test]

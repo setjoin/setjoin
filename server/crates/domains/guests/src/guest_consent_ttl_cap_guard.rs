@@ -384,6 +384,12 @@ impl GuestConsentTtlCapGuard {
         actor().require_guest(binding)?;
         let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
         let allowed = policy.validate(binding)?;
+        if matches!(&consent.status, Status::Issued(grant) if now >= grant.expires_at) {
+            // A rollback must not revive another grant that also expired.
+            self.advance(now);
+            consent.status = Status::Closed(Denial::Expired);
+            return Err(Denial::Expired);
+        }
         let requested = Scopes::parse(request.requested_scopes)?;
         if !requested.subset_of(allowed) {
             return Err(Denial::InvalidScopes);
@@ -446,12 +452,6 @@ impl GuestConsentTtlCapGuard {
                 }
                 if !grant.granted.subset_of(allowed) || !requested.subset_of(grant.granted) {
                     return Err(Denial::InvalidScopes);
-                }
-                if now >= grant.expires_at {
-                    // A rollback must not revive another grant that also expired.
-                    self.advance(now);
-                    consent.status = Status::Closed(Denial::Expired);
-                    return Err(Denial::Expired);
                 }
                 let ttl = grant
                     .expires_at
@@ -1170,6 +1170,25 @@ mod tests {
         assert_eq!(
             check(&mut g, &mut separate, live(other), access(other, READ), 10),
             Ok(12)
+        );
+    }
+
+    #[test]
+    fn denied_scope_at_expiry_cannot_reopen_consent_on_clock_rollback() {
+        let b = binding();
+        let (mut g, mut c) = setup();
+        assert_eq!(
+            check(&mut g, &mut c, live(b), issue(b, READ, READ, 10), 0),
+            Ok(10)
+        );
+        assert_eq!(
+            check(&mut g, &mut c, live(b), access(b, JOIN), 10),
+            Err(Expired)
+        );
+        assert!(g.active.is_empty());
+        assert_eq!(
+            check(&mut g, &mut c, live(b), access(b, READ), 9),
+            Err(Expired)
         );
     }
 

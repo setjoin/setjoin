@@ -765,6 +765,34 @@ enum TxFailure {
     CommitRefused(String),
 }
 
+async fn commit_write(
+    lease: &ManagedLease,
+    deadline: Instant,
+    failure: &mut Option<TxFailure>,
+) -> CommitObservation {
+    match tokio::time::timeout_at(deadline.into(), lease.client().batch_execute("COMMIT")).await {
+        Ok(Ok(())) => CommitObservation::Committed,
+        Ok(Err(e)) => {
+            let code = e.code().map(|c| c.code());
+            let obs = commit_failure_observation(code);
+            if let (CommitObservation::RolledBack, Some(code)) = (obs, code) {
+                *failure = Some(TxFailure::CommitRefused(code.to_owned()));
+            }
+            obs
+        }
+        Err(_) => CommitObservation::Unknown,
+    }
+}
+
+// Rollback may start after the command deadline. Bound its acknowledgement
+// separately, using the same pool budget as a read transaction's final reply.
+async fn rollback_write(lease: &ManagedLease) -> Result<(), StatementFailure> {
+    tokio::time::timeout(lease.read_timeout, lease.client().batch_execute("ROLLBACK"))
+        .await
+        .map_err(|_| StatementFailure::refused("rollback timed out"))?
+        .map_err(|e| StatementFailure::from_db(&e))
+}
+
 // Dropping just the borrowed statement future leaves the transaction alive
 // and the server may still execute it. Only a completed await disarms rollback.
 async fn track_write<T>(
@@ -1097,6 +1125,7 @@ impl MailboxTx<ReadWrite> {
         mut self,
         result: Option<Result<T, E>>,
         operation: OperationId,
+        deadline: Instant,
     ) -> CommandOutcome<T, E> {
         let mut lc = self.lifecycle.take().expect("rw lifecycle present");
         let mut outcome_value = None;
@@ -1111,17 +1140,7 @@ impl MailboxTx<ReadWrite> {
         {
             match lc.request_commit(self.principal.authority(), Instant::now()) {
                 Ok(()) => {
-                    let obs = match self.lease.client().batch_execute("COMMIT").await {
-                        Ok(()) => CommitObservation::Committed,
-                        Err(e) => {
-                            let code = e.code().map(|c| c.code().to_owned());
-                            let obs = commit_failure_observation(code.as_deref());
-                            if let (CommitObservation::RolledBack, Some(code)) = (obs, code) {
-                                self.failure = Some(TxFailure::CommitRefused(code));
-                            }
-                            obs
-                        }
-                    };
+                    let obs = commit_write(&self.lease, deadline, &mut self.failure).await;
                     let _ = lc.observe_commit(obs);
                 }
                 Err(e) => {
@@ -1134,7 +1153,7 @@ impl MailboxTx<ReadWrite> {
 
         if matches!(lc.phase(), Phase::Active | Phase::RollbackPending) {
             let _ = lc.request_rollback();
-            let obs = match self.lease.client().batch_execute("ROLLBACK").await {
+            let obs = match rollback_write(&self.lease).await {
                 Ok(()) => RollbackObservation::Acknowledged,
                 Err(_) => RollbackObservation::Unknown,
             };
@@ -1311,6 +1330,7 @@ impl UserTx<ReadWrite> {
         mut self,
         result: Option<Result<T, E>>,
         operation: OperationId,
+        deadline: Instant,
     ) -> CommandOutcome<T, E> {
         let mut lc = self.lifecycle.take().expect("rw lifecycle present");
         let mut outcome_value = None;
@@ -1325,17 +1345,7 @@ impl UserTx<ReadWrite> {
         {
             match lc.request_commit(self.principal.authority(), Instant::now()) {
                 Ok(()) => {
-                    let obs = match self.lease.client().batch_execute("COMMIT").await {
-                        Ok(()) => CommitObservation::Committed,
-                        Err(e) => {
-                            let code = e.code().map(|c| c.code().to_owned());
-                            let obs = commit_failure_observation(code.as_deref());
-                            if let (CommitObservation::RolledBack, Some(code)) = (obs, code) {
-                                self.failure = Some(TxFailure::CommitRefused(code));
-                            }
-                            obs
-                        }
-                    };
+                    let obs = commit_write(&self.lease, deadline, &mut self.failure).await;
                     let _ = lc.observe_commit(obs);
                 }
                 Err(e) => {
@@ -1348,7 +1358,7 @@ impl UserTx<ReadWrite> {
 
         if matches!(lc.phase(), Phase::Active | Phase::RollbackPending) {
             let _ = lc.request_rollback();
-            let obs = match self.lease.client().batch_execute("ROLLBACK").await {
+            let obs = match rollback_write(&self.lease).await {
                 Ok(()) => RollbackObservation::Acknowledged,
                 Err(_) => RollbackObservation::Unknown,
             };
@@ -1487,6 +1497,7 @@ pub struct AdminWriteTx<A: sealed::AuditState> {
     principal: VerifiedAdmin,
     lifecycle: TransactionLifecycle,
     operation: OperationId,
+    deadline: Instant,
     failure: Option<TxFailure>,
     _audit: PhantomData<A>,
 }
@@ -1591,7 +1602,7 @@ impl<A: sealed::AuditState> AdminWriteTx<A> {
     /// Explicitly roll back this admin write transaction.
     pub async fn rollback(mut self) -> Result<(), StatementFailure> {
         let _ = self.lifecycle.request_rollback();
-        match self.lease.client().batch_execute("ROLLBACK").await {
+        match rollback_write(&self.lease).await {
             Ok(()) => {
                 let _ = self
                     .lifecycle
@@ -1608,7 +1619,7 @@ impl<A: sealed::AuditState> AdminWriteTx<A> {
                     .lifecycle
                     .observe_rollback(RollbackObservation::Unknown);
                 self.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
+                Err(e)
             }
         }
     }
@@ -1636,7 +1647,7 @@ impl AdminRollbackOnlyTx {
     /// Explicitly roll back this unaudited admin transaction.
     pub async fn rollback(mut self) -> Result<(), StatementFailure> {
         let _ = self.lifecycle.request_rollback();
-        match self.lease.client().batch_execute("ROLLBACK").await {
+        match rollback_write(&self.lease).await {
             Ok(()) => {
                 let _ = self
                     .lifecycle
@@ -1653,7 +1664,7 @@ impl AdminRollbackOnlyTx {
                     .lifecycle
                     .observe_rollback(RollbackObservation::Unknown);
                 self.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
+                Err(e)
             }
         }
     }
@@ -1728,6 +1739,7 @@ impl AdminWriteTx<Unaudited> {
             principal: self.principal,
             lifecycle: self.lifecycle,
             operation: self.operation,
+            deadline: self.deadline,
             failure: self.failure,
             _audit: PhantomData,
         })
@@ -1869,6 +1881,7 @@ impl AdminWriteTx<Unaudited> {
                     principal: self.principal,
                     lifecycle: self.lifecycle,
                     operation: self.operation,
+                    deadline: self.deadline,
                     failure: self.failure,
                     _audit: PhantomData,
                 },
@@ -1897,17 +1910,7 @@ impl AdminWriteTx<Audited> {
                 .request_commit(self.principal.authority(), Instant::now())
             {
                 Ok(()) => {
-                    let obs = match self.lease.client().batch_execute("COMMIT").await {
-                        Ok(()) => CommitObservation::Committed,
-                        Err(e) => {
-                            let code = e.code().map(|c| c.code().to_owned());
-                            let obs = commit_failure_observation(code.as_deref());
-                            if let (CommitObservation::RolledBack, Some(code)) = (obs, code) {
-                                self.failure = Some(TxFailure::CommitRefused(code));
-                            }
-                            obs
-                        }
-                    };
+                    let obs = commit_write(&self.lease, self.deadline, &mut self.failure).await;
                     let _ = self.lifecycle.observe_commit(obs);
                 }
                 Err(e) => {
@@ -1923,7 +1926,7 @@ impl AdminWriteTx<Audited> {
             Phase::Active | Phase::RollbackPending
         ) {
             let _ = self.lifecycle.request_rollback();
-            let obs = match self.lease.client().batch_execute("ROLLBACK").await {
+            let obs = match rollback_write(&self.lease).await {
                 Ok(()) => RollbackObservation::Acknowledged,
                 Err(_) => RollbackObservation::Unknown,
             };
@@ -2985,7 +2988,8 @@ impl AppPool {
             _mode: PhantomData,
         };
         let result = body(&mut tx).await;
-        tx.finish_rw(Some(result), envelope.operation).await
+        tx.finish_rw(Some(result), envelope.operation, deadline)
+            .await
     }
 
     /// Run a bounded mailbox effect write transaction guarded by:
@@ -3079,7 +3083,8 @@ impl AppPool {
                 Err(err)
             }
         };
-        tx.finish_rw(Some(result), envelope.operation).await
+        tx.finish_rw(Some(result), envelope.operation, deadline)
+            .await
     }
 
     /// Wait on the submission lock under current authority, then read the
@@ -3222,7 +3227,8 @@ impl AppPool {
             _mode: PhantomData,
         };
         let result = body(&mut tx).await;
-        tx.finish_rw(Some(result), envelope.operation).await
+        tx.finish_rw(Some(result), envelope.operation, deadline)
+            .await
     }
 
     /// Run a bounded mailbox-less user effect write transaction guarded by
@@ -3314,7 +3320,8 @@ impl AppPool {
                 Err(err)
             }
         };
-        tx.finish_rw(Some(result), envelope.operation).await
+        tx.finish_rw(Some(result), envelope.operation, deadline)
+            .await
     }
 
     // ---- Admin transactions ----
@@ -3430,6 +3437,7 @@ impl AppPool {
             principal: principal.clone(),
             lifecycle,
             operation: envelope.operation,
+            deadline,
             failure: None,
             _audit: PhantomData,
         })
@@ -4357,6 +4365,7 @@ impl AdminWorkerPool {
             principal: principal.clone(),
             lifecycle,
             operation: envelope.operation,
+            deadline,
             failure: None,
             _audit: PhantomData,
         })

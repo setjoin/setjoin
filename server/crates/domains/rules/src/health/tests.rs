@@ -347,6 +347,28 @@ fn offers_follow_delivery_order_and_only_confirm_the_exact_cleanup() {
 }
 
 #[test]
+fn delivery_id_tiebreak_cannot_authorize_shadow_cleanup() {
+    let conditions = all_mail();
+    let mut rows = [rule(1, &conditions), rule(2, &conditions)];
+    rows[0].stop_processing = true;
+    rows[0].priority = 0;
+    let shadow = Finding::Shadowed { rule_id: 2, by: 1 };
+    let choices = [Action::Reorder, Action::Merge, Action::Dismiss].map(|a| offer(shadow, a));
+    assert_eq!(offers(scope(), &snapshot(&rows)).unwrap(), choices);
+
+    rows[0].priority = rows[1].priority;
+    assert_eq!(diagnose(mailbox(), &rows).unwrap(), [shadow]);
+    let tied = snapshot(&rows);
+    assert_eq!(offers(scope(), &tied), Ok(vec![]));
+    for choice in choices {
+        assert_eq!(
+            plan(scope(), &tied, choice, Some(choice)),
+            Err(Rejection::Unavailable)
+        );
+    }
+}
+
+#[test]
 fn reloaded_dismissal_hides_all_findings_for_one_rule_and_preserves_its_stop() {
     let conditions = all_mail();
     let mut first = rule(1, &conditions);
@@ -354,6 +376,7 @@ fn reloaded_dismissal_hides_all_findings_for_one_rule_and_preserves_its_stop() {
     first.enabled_for = Some(Duration::MAX);
     let mut second = first.clone();
     second.id = 2;
+    first.priority = 0;
     let rows = [second, first];
     let current = snapshot(&rows);
     let dismiss = offer(Finding::Dead { rule_id: 1 }, Action::Dismiss);
@@ -403,6 +426,7 @@ fn reloaded_dismissal_hides_all_findings_for_one_rule_and_preserves_its_stop() {
 fn confirmation_rechecks_live_reachability_and_scope() {
     let conditions = all_mail();
     let mut first = rule(1, &conditions);
+    first.priority = 0;
     first.stop_processing = true;
     let later = rule(2, &conditions);
     let rows = [first.clone(), later.clone()];
@@ -513,6 +537,7 @@ fn full_inventory_accepts_one_dismissal_per_rule() {
     let rows = (1..=100)
         .map(|id| {
             let mut row = rule(id, &conditions);
+            row.priority = if id == 1 { 0 } else { 1 };
             row.enabled_for = Some(Duration::MAX);
             row.stop_processing = true;
             row
