@@ -601,6 +601,116 @@ async fn search_response_mode_is_connection_scoped() {
     outcome.expect("search negotiation");
 }
 
+#[tokio::test]
+async fn fetch_envelope_encoding_is_connection_scoped() {
+    use futures_util::FutureExt;
+    use std::panic::AssertUnwindSafe;
+
+    async fn select(client: &mut peer::Peer) {
+        client.send("s SELECT Inbox\r\n").await;
+        client
+            .expect_all("select", peer::selected("s", false, 6, 1111, 21))
+            .await;
+    }
+
+    async fn connect(addr: std::net::SocketAddr) -> peer::Peer {
+        let mut client = peer::Peer::connect(addr, "plain").await;
+        client
+            .send("l LOGIN alice@imap2.test imap2-app-token-alice\r\n")
+            .await;
+        client.expect("login", &peer::login("l")).await;
+        select(&mut client).await;
+        client
+    }
+
+    async fn fetch(client: &mut peer::Peer, [subject, to, cc]: [&str; 3]) {
+        // RFC 3501 §§4.3 and 9, RFC 9051 QUOTED-CHAR, env-to and env-cc.
+        // Each list contains adjacent tuples, with SP only between fields.
+        let from = r#"((NIL NIL "bob" "example.org"))"#;
+        let envelope = format!(
+            "ENVELOPE (\"Tue, 04 Mar 2025 10:20:30 +0000\" \"{subject}\" {from} {from} {from} \
+             ((\"{to}\" NIL \"zoe\" \"to.test\")(NIL NIL \"legacy\" \"to.test\")) \
+             ((NIL NIL \"copy\" \"cc.test\")(\"{cc}\" NIL \"li\" \"cc.test\")) \
+             NIL NIL \"<mid-3@imap2.test>\")"
+        );
+        client
+            .send("f FETCH 1 ENVELOPE\r\nu UID FETCH 3 ENVELOPE\r\n")
+            .await;
+        client
+            .expect("FETCH", &format!("* 1 FETCH ({envelope})"))
+            .await;
+        client.expect("FETCH", "f OK FETCH completed").await;
+        client
+            .expect("UID FETCH", &format!("* 1 FETCH (UID 3 {envelope})"))
+            .await;
+        client.expect("UID FETCH", "u OK FETCH completed").await;
+    }
+
+    let db = setjoin_conformance::harness::Db::for_case("imap-fetch-envelope")
+        .expect("disposable PostgreSQL");
+    serial().await;
+    let owner = db.connect().await.unwrap();
+    let cleanup = include_str!("../oracle/messages-cleanup.sql");
+    let running = start(server(&db, "plain")).await;
+    let result = AssertUnwindSafe(async {
+        for sql in [cleanup, include_str!("../oracle/messages-seed.sql")] {
+            owner.batch_execute(sql).await.unwrap();
+        }
+        // Use SMTP's decoded projection of an all-ASCII message. The expected
+        // RFC 2047 B words below are independent of these Q-encoded inputs.
+        const HEADERS: &[u8] = b"Subject: =?UTF-8?Q?Caf=C3=A9?=\r\n\
+            To: =?UTF-8?Q?Zo=C3=AB?= <zoe@to.test>, legacy@to.test\r\n\
+            Cc: copy@cc.test, =?UTF-8?Q?Li=2C_=E6=98=8E?= <li@cc.test>\r\n\r\n";
+        let subject =
+            String::from_utf8(setjoin_mime::checked_header(HEADERS, "Subject").unwrap()).unwrap();
+        let recipients =
+            |field| setjoin_mime::parse_address_list(&setjoin_mime::header_value(HEADERS, field));
+        let updated = owner
+            .execute(
+                "UPDATE messages SET subject = $1, to_addrs = $2::text::jsonb,
+                        cc_addrs = $3::text::jsonb
+                  WHERE id = 9344101 AND mailbox_id = 9344021",
+                &[&subject, &recipients("To"), &recipients("Cc")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        let rev1 = [
+            "=?UTF-8?B?Q2Fmw6k=?=",
+            "=?UTF-8?B?Wm/Dqw==?=",
+            "=?UTF-8?B?TGksIOaYjg==?=",
+        ];
+        let rev2 = ["Café", "Zoë", "Li, 明"];
+        let mut first = connect(running.addr).await;
+        fetch(&mut first, rev1).await;
+        first.send("c UNSELECT\r\n").await;
+        first.expect("unselect", peer::CLOSED).await;
+        first.expect("unselect", "c OK UNSELECT completed").await;
+        first.send("e ENABLE IMAP4rev2\r\n").await;
+        first.expect("enabled", "* ENABLED IMAP4rev2").await;
+        first.expect("enable", "e OK ENABLE completed").await;
+        select(&mut first).await;
+        fetch(&mut first, rev2).await;
+
+        let mut other = connect(running.addr).await;
+        fetch(&mut other, rev1).await;
+        fetch(&mut first, rev2).await;
+        first.send("z LOGOUT\r\n").await;
+        first.expect("logout", "* BYE Logging out").await;
+        first.expect("logout", "z OK LOGOUT completed").await;
+        first.eof("logout").await;
+        let mut reconnected = connect(running.addr).await;
+        fetch(&mut reconnected, rev1).await;
+    })
+    .catch_unwind()
+    .await;
+    running.finish().await;
+    owner.batch_execute(cleanup).await.unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
 /// Wave 5A (#227): verifies FETCH item filtering + BODY.PEEK[] / BODY[TEXT] /
 /// RFC822 / non-PEEK \Seen marking + zero trailing space, real mailbox sequence
 /// numbers in non-UID SEARCH (including SEARCH DELETED), boolean/date/size/UID/

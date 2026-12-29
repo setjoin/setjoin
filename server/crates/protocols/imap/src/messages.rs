@@ -474,18 +474,52 @@ struct Recipient {
     name: String,
 }
 
-fn address_tuples(addrs: &[Recipient]) -> String {
+// Only phrase and text fields can carry RFC 2047 encoded words. IMAP4rev1
+// quoted strings are seven-bit, even when storage holds decoded UTF-8.
+fn envelope_text(value: &str, rev2_enabled: bool) -> String {
+    if rev2_enabled || value.is_ascii() {
+        return quote(value);
+    }
+    let clean = value.replace(['\r', '\n'], " ");
+    let mut rest = clean.as_str();
+    let mut encoded = String::from("\"");
+    while !rest.is_empty() {
+        // RFC 2047 §§2 and 5 limit a word to 75 characters and forbid
+        // splitting a character. 45 octets give 60 Base64 bytes plus 12
+        // delimiters and charset bytes. Unfold adjacent words with one SP.
+        let (word, tail) = rest.split_at(rest.floor_char_boundary(45));
+        encoded.push_str("=?UTF-8?B?");
+        STANDARD.encode_string(word, &mut encoded);
+        encoded.push_str("?=");
+        if !tail.is_empty() {
+            encoded.push(' ');
+        }
+        rest = tail;
+    }
+    encoded.push('"');
+    encoded
+}
+
+fn envelope_address(name: &str, email: &str, rev2_enabled: bool) -> String {
+    let (local, host) = split_address(email);
+    format!(
+        "({} NIL {} {})",
+        envelope_text(name, rev2_enabled),
+        quote(local),
+        quote(host)
+    )
+}
+
+fn address_tuples(addrs: &[Recipient], rev2_enabled: bool) -> String {
     if addrs.is_empty() {
         return "NIL".into();
     }
-    let parts: Vec<String> = addrs
-        .iter()
-        .map(|a| {
-            let (local, host) = split_address(&a.email);
-            format!("({} NIL {} {})", quote(&a.name), quote(local), quote(host))
-        })
-        .collect();
-    format!("({})", parts.join(" "))
+    let mut out = String::from("(");
+    for addr in addrs {
+        out.push_str(&envelope_address(&addr.name, &addr.email, rev2_enabled));
+    }
+    out.push(')');
+    out
 }
 
 // Cache-only messages have always used bare addresses in their synthetic
@@ -1416,7 +1450,7 @@ impl Session {
             req.wants_modseq || req.changed_since.is_some() || self.condstore_enabled;
         // Prepare *every* byte before the implicit write. During preparation a
         // pending MODSEQ gets its maximum decimal width, compacted after commit.
-        let mut reply = FetchReply::new(MAX_FETCH);
+        let mut reply = FetchReply::new(MAX_FETCH, self.rev2_enabled);
         if let Some(hms) = highest {
             reply.append(format!("* OK [HIGHESTMODSEQ {hms}] Highest\r\n").as_bytes());
         }
@@ -2593,7 +2627,7 @@ impl NestedEnvelope {
         ))
     }
 
-    fn addresses(value: &str) -> String {
+    fn addresses(value: &str, rev2_enabled: bool) -> String {
         let Ok(list) = setjoin_mime::parse_address_list_raw(value.as_bytes()) else {
             return "NIL".into();
         };
@@ -2602,13 +2636,10 @@ impl NestedEnvelope {
         }
         let mut out = String::from("(");
         for addr in list {
-            let address = String::from_utf8_lossy(&addr.address);
-            let (local, host) = split_address(&address);
-            out.push_str(&format!(
-                "({} NIL {} {})",
-                quote(&String::from_utf8_lossy(&addr.name)),
-                quote(local),
-                quote(host)
+            out.push_str(&envelope_address(
+                &String::from_utf8_lossy(&addr.name),
+                &String::from_utf8_lossy(&addr.address),
+                rev2_enabled,
             ));
         }
         out.push(')');
@@ -2617,11 +2648,11 @@ impl NestedEnvelope {
 
     fn render(&self, out: &mut FetchReply) {
         let [date, subject, from, sender, reply, to, cc, bcc, parent, id] = &self.0;
-        let from = Self::addresses(from);
+        let from = Self::addresses(from, out.rev2_enabled);
         out.append(b"(");
         out.append(quote(date).as_bytes());
         out.append(b" ");
-        out.append(quote(subject).as_bytes());
+        out.append(envelope_text(subject, out.rev2_enabled).as_bytes());
         out.append(b" ");
         out.append(from.as_bytes());
         for field in [sender, reply] {
@@ -2629,12 +2660,12 @@ impl NestedEnvelope {
             if field.is_empty() {
                 out.append(from.as_bytes());
             } else {
-                out.append(Self::addresses(field).as_bytes());
+                out.append(Self::addresses(field, out.rev2_enabled).as_bytes());
             }
         }
         for field in [to, cc, bcc] {
             out.append(b" ");
-            out.append(Self::addresses(field).as_bytes());
+            out.append(Self::addresses(field, out.rev2_enabled).as_bytes());
         }
         out.append(b" ");
         out.append(quote(parent).as_bytes());
@@ -2982,17 +3013,19 @@ struct FetchReply {
     pending: Vec<(usize, i64)>,
     limit: usize,
     overflow: bool,
+    rev2_enabled: bool,
 }
 
 impl FetchReply {
     const SLOT: usize = 19; // i64::MAX
 
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, rev2_enabled: bool) -> Self {
         Self {
             bytes: Vec::new(),
             pending: Vec::new(),
             limit,
             overflow: false,
+            rev2_enabled,
         }
     }
 
@@ -3096,10 +3129,7 @@ fn render_fetch_item(out: &mut FetchReply, target: &Msg, row: &FetchRow, item: &
             } else {
                 address_tuple(&row.reply_to)
             };
-            let to = match address_tuples(&row.to) {
-                t if t == "NIL" => "NIL".to_string(),
-                t => t,
-            };
+            let to = address_tuples(&row.to, out.rev2_enabled);
             let date = if row.date.is_empty() {
                 "NIL".to_string()
             } else {
@@ -3110,8 +3140,8 @@ fn render_fetch_item(out: &mut FetchReply, target: &Msg, row: &FetchRow, item: &
             out.append(
                 format!(
                     "ENVELOPE ({date} {} {from} {sender} {reply_to} {to} {} NIL {in_reply_to} {message_id})",
-                    quote(&row.subject),
-                    address_tuples(&row.cc),
+                    envelope_text(&row.subject, out.rev2_enabled),
+                    address_tuples(&row.cc, out.rev2_enabled),
                 )
                 .as_bytes(),
             );
@@ -3904,7 +3934,7 @@ mod tests {
     }
 
     fn fetch_item(row: &FetchRow, item: FetchItem) -> String {
-        let mut out = FetchReply::new(MAX_FETCH);
+        let mut out = FetchReply::new(MAX_FETCH, false);
         render_fetch_item(&mut out, &row.msg, row, &item);
         assert!(!out.overflow);
         String::from_utf8(out.bytes).unwrap()
@@ -3947,7 +3977,7 @@ mod tests {
             row.install_wire(wire, 1).unwrap();
             assert_eq!(row.wire, RAW);
             let section = parse_fetch_items("BODY.PEEK[2]").unwrap().remove(0);
-            let mut reply = FetchReply::new(MAX_FETCH);
+            let mut reply = FetchReply::new(MAX_FETCH, false);
             render_fetch_item(&mut reply, &row.msg, &row, &section);
             assert_eq!(reply.bytes, b"BODY[2] {3}\r\n\xff\0\x80");
             assert!(fetch_item(&row, FetchItem::BodyStructure).contains("\"BINARY\" 3"));
@@ -4128,7 +4158,7 @@ mod tests {
             r#"BODYSTRUCTURE ({message} ({leaf} NIL NIL) 17 NIL ("ATTACHMENT" ("FILENAME" "note.eml")))"#
         );
         assert_eq!(fetch_item(&row, FetchItem::BodyStructure), structure);
-        let mut under = FetchReply::new(structure.len() - 1);
+        let mut under = FetchReply::new(structure.len() - 1, false);
         render_fetch_item(&mut under, &row.msg, &row, &FetchItem::BodyStructure);
         assert!(under.finish(&Default::default()).is_none());
         for (label, expected) in [
@@ -4302,7 +4332,7 @@ mod tests {
             ("BODY.PEEK[1.2]<3.1>", b"BODY[1.2]<3> NIL"),
         ] {
             let item = parse_fetch_items(request).unwrap().remove(0);
-            let mut reply = FetchReply::new(expected.len());
+            let mut reply = FetchReply::new(expected.len(), false);
             render_fetch_item(&mut reply, &row.msg, &row, &item);
             assert_eq!(reply.finish(&Default::default()).unwrap(), expected);
         }
@@ -4523,12 +4553,12 @@ mod tests {
             .is_err());
         let one = parse_fetch_items("BODY[]").unwrap();
         let twice = parse_fetch_items("(BODY[] BODY[])").unwrap();
-        let mut exact = FetchReply::new(MAX_FETCH);
+        let mut exact = FetchReply::new(MAX_FETCH, false);
         exact.row(&row, &one, true, false).unwrap();
-        let mut refused = FetchReply::new(exact.bytes.len());
+        let mut refused = FetchReply::new(exact.bytes.len(), false);
         assert!(refused.row(&row, &twice, true, false).is_err());
         assert!(refused.finish(&Default::default()).is_none());
-        let mut framed = FetchReply::new(exact.bytes.len());
+        let mut framed = FetchReply::new(exact.bytes.len(), false);
         framed.row(&row, &one, true, false).unwrap();
         framed.append(b"tag OK FETCH completed\r\n");
         assert!(framed.finish(&Default::default()).is_none());
@@ -4555,7 +4585,7 @@ mod tests {
         row.prepare_wire(None, None, "\r\nbody", false, 0, MAX_WIRE)
             .unwrap();
         let items = parse_fetch_items("(MODSEQ BODY[TEXT] MODSEQ)").unwrap();
-        let mut reply = FetchReply::new(MAX_FETCH);
+        let mut reply = FetchReply::new(MAX_FETCH, false);
         reply.row(&row, &items, true, true).unwrap();
         reply.append(b"done\r\n");
         let seen = std::collections::HashMap::from([(
@@ -4891,7 +4921,7 @@ mod tests {
         assert_eq!(address_tuple(""), "NIL");
         assert_eq!(address_tuple("nohost"), "((NIL NIL \"nohost\" NIL))");
         assert_eq!(address_tuple("a@b@c"), "((NIL NIL \"a@b\" \"c\"))");
-        assert_eq!(address_tuples(&[]), "NIL");
+        assert_eq!(address_tuples(&[], false), "NIL");
         let unnamed = |email: &str| Recipient {
             email: email.into(),
             name: String::new(),
