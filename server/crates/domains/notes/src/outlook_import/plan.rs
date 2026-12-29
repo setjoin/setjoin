@@ -364,10 +364,9 @@ impl Ledger {
             .and_then(Value::as_array)
             .ok_or(Error::InvalidPackage)?;
         let mut rows = Vec::with_capacity(items.len());
-        let mut bytes = 0usize;
+        let bytes = body.to_string().len();
         for raw in items {
             let size = raw.to_string().len();
-            bytes = bytes.checked_add(size).ok_or(Error::InvalidPackage)?;
             let state = match normalize(raw) {
                 Ok(note) => State::Ready(Box::new(note)),
                 Err(reason) => State::Failed(reason),
