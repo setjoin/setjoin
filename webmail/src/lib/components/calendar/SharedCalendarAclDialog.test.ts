@@ -64,6 +64,25 @@ describe('SharedCalendarAclDialog', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
+	it('withholds ambiguous grants and preserves a pending edit across an invalid refresh', async () => {
+		const grant = { email: alex, role: 'read' } as const;
+		const { rerender, onSave } = setup(true, [grant, { email: alex, role: 'write' }]);
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar access changed');
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Add' })).toBeNull();
+
+		await rerender({ entries: [grant] });
+		await addPerson(sam);
+		await rerender({ entries: [grant, { email: alex.toUpperCase(), role: 'delegate' }] });
+		expect(screen.getByRole('status')).not.toHaveTextContent(sam);
+		expect(button('Save changes')).toBeDisabled();
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).not.toHaveBeenCalled();
+		await rerender({ entries: [grant] });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([grant, { email: sam, role: 'free_busy' }]);
+	});
+
 	it('adds a person at the selected level, resets to free/busy and blocks draft duplicates', async () => {
 		const { onSave } = setup(true, []);
 		expect(screen.getByText('Not shared with anyone yet.')).toBeInTheDocument();

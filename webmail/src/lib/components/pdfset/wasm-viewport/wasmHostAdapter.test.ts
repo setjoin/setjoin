@@ -593,11 +593,11 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it('skips dispatch if clearing the pixel buffer consumes the render budget', async () => {
+	it.each([true, false])('skips dispatch at the deadline with copyPixels=%s', async copyPixels => {
 		const host = createWasmHostAdapter(options);
 		const dispatch = vi.fn(success);
 		vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(options.budget.timeoutMs);
-		await expect(host.render(input, extent, dispatch, { copyPixels: true })).rejects.toThrow('Timeout');
+		await expect(host.render(input, extent, dispatch, { copyPixels })).rejects.toThrow('Timeout');
 		expect(dispatch).not.toHaveBeenCalled();
 		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Closed');
 		expect(vi.getTimerCount()).toBe(0);

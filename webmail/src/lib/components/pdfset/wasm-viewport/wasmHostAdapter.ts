@@ -150,10 +150,8 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 					reject(error);
 					controller.abort(error);
 				};
-				if (output) {
-					output.fill(0);
-					checkDeadline();
-				}
+				output?.fill(0);
+				checkDeadline();
 				dispatch({ ...assets, memory, request, signal, deadline }).then(resolve, reject);
 			}).then(reply => ({ reply }), (error: unknown) => ({ error }));
 			// A busy event loop can deliver a reply or failure before an overdue timer.

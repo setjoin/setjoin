@@ -65,6 +65,13 @@ describe('RoomFinder', () => {
 		expect(screen.queryByRole('button', { name: 'Select' })).toBeNull();
 	});
 
+	it('reports a missing resource list as a lookup failure', async () => {
+		vi.mocked(listResources).mockResolvedValueOnce(null as unknown as Awaited<ReturnType<typeof listResources>>);
+		render(RoomFinder, { open: true, onPick: vi.fn(), onClose: vi.fn() });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load rooms.');
+		expect(screen.queryByRole('button', { name: 'Select' })).toBeNull();
+	});
+
 	it('never counts equipment units as room seats, even without a minimum', async () => {
 		vi.mocked(listResources).mockResolvedValueOnce([
 			{ id: 'e1', name: 'Projectors', email: 'av@example.test', resourceType: 'equipment', capacity: 20, bookingPolicy: 'auto-accept' },
@@ -128,6 +135,8 @@ describe('RoomFinder', () => {
 		const room = { id: 'oak', name: 'Oak', email: 'oak@example.test', resourceType: 'room', capacity: 8, bookingPolicy: 'manual' } as const;
 		vi.mocked(listResources).mockResolvedValueOnce([
 			{ ...room, id: 'list', email: 'elm@example.test,ash@example.test' },
+			{ ...room, id: 'uri', email: 'mailto:oak@example.test' },
+			{ ...room, id: 'port', email: 'oak@example.test:25' },
 			{ ...room, id: 'elm@example.test', email: '' },
 			{ ...room, id: 'ash', email: 'ash@example.test', capacity: 2_147_483_648 },
 			room

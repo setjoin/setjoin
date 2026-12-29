@@ -37,16 +37,24 @@ export function envelopeModel(props: EnvelopeProps = {}): EnvelopeState {
 	const fields = [
 		'result', 'truncated', 'signatureVerified', 'signedSha256', 'unwrappedSha256',
 		'signedByteLength', 'unwrappedByteLength'
-	];
+	] as const;
 	if (fields.some(key => key in evidence && !Object.hasOwn(evidence, key))) {
 		return blocked('signature_unverified');
 	}
 
-	const { result, truncated } = evidence;
+	// A live digest getter can change which fields the receipt owns between reads.
+	const read = <K extends keyof EnvelopeEvidence>(key: K) =>
+		Object.hasOwn(evidence, key) ? evidence[key] : undefined;
+
+	const result = read('result');
+	const truncated = read('truncated');
 	if (result === 'wrong_key') return blocked('wrong_key');
 	if (result === 'tampered' || truncated === true) return blocked('tampered');
 
-	const { signedSha256, unwrappedSha256, signedByteLength, unwrappedByteLength } = evidence;
+	const signedSha256 = read('signedSha256');
+	const unwrappedSha256 = read('unwrappedSha256');
+	const signedByteLength = read('signedByteLength');
+	const unwrappedByteLength = read('unwrappedByteLength');
 	if (signedSha256 != null && unwrappedSha256 != null && signedSha256 !== unwrappedSha256) {
 		return blocked('tampered');
 	}
@@ -55,11 +63,20 @@ export function envelopeModel(props: EnvelopeProps = {}): EnvelopeState {
 	}
 	// An intact encrypted frame alone says nothing about the signature on its contents.
 	if (result === 'encrypted_outer_intact') return blocked('encrypted_outer_intact');
-	if (result !== 'unwrapped' || truncated !== false || evidence.signatureVerified !== true
+	if (result !== 'unwrapped' || truncated !== false || read('signatureVerified') !== true
 		|| !isSha256(signedSha256) || !isSha256(unwrappedSha256)
 		|| typeof signedByteLength !== 'number' || !Number.isSafeInteger(signedByteLength)
 		|| signedByteLength <= 0 || unwrappedByteLength == null) {
 		return blocked('signature_unverified');
+	}
+	const verified = {
+		result, truncated, signatureVerified: true, signedSha256, unwrappedSha256, signedByteLength, unwrappedByteLength
+	};
+	for (const key of fields) {
+		const field = Object.getOwnPropertyDescriptor(evidence, key);
+		if (!field || (Object.hasOwn(field, 'value') && field.value !== verified[key])) {
+			return blocked('signature_unverified');
+		}
 	}
 	return { status: 'unwrapped_verified', canExport: true, signedSha256 };
 }

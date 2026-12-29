@@ -95,6 +95,18 @@ describe('RoomListHierarchyPicker', () => {
 		expect(onSelect).toHaveBeenCalledExactlyOnceWith(cedar);
 	});
 
+	it('withholds choices until all room lists can be checked for duplicate IDs', async () => {
+		const { results, rerender, onSelect } = setup();
+		for (const site of [null, { floors: null }, { floors: [null] }, { floors: [{ rooms: null }] }]) {
+			await rerender({ buildings: [buildings[0], site] as unknown as RoomBuilding[] });
+			expect(results.queryByRole('button')).toBeNull();
+			expect(screen.getByRole('status')).toHaveTextContent('Could not load rooms.');
+		}
+		await rerender({ buildings });
+		await fireEvent.click(results.getByRole('button', { name: /Cedar/ }));
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith(cedar);
+	});
+
 	it('omits available rooms without a usable resource ID', () => {
 		const { results } = setup([{
 			...buildings[0],

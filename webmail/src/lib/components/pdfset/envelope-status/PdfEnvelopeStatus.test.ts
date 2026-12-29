@@ -41,6 +41,37 @@ describe('envelopeModel', () => {
 		expect(read).not.toHaveBeenCalled();
 	});
 
+	it('blocks inherited verification exposed while reading the opened digest', () => {
+		const read = vi.fn(() => true);
+		const evidence = {
+			...opened,
+			signatureVerified: false,
+			get unwrappedSha256() {
+				Reflect.deleteProperty(this, 'signatureVerified');
+				return digest;
+			}
+		};
+		Object.setPrototypeOf(evidence, Object.defineProperty({}, 'signatureVerified', { get: read }));
+		expect(envelopeModel({ featureEnabled: true, evidence })).toEqual({
+			status: 'signature_unverified', canExport: false
+		});
+		expect(read).not.toHaveBeenCalled();
+	});
+
+	it('blocks export if reading the digest invalidates the earlier truncation check', () => {
+		const evidence = {
+			...opened,
+			truncated: false,
+			get unwrappedSha256() {
+				this.truncated = true;
+				return digest;
+			}
+		};
+		expect(envelopeModel({ featureEnabled: true, evidence })).toEqual({
+			status: 'signature_unverified', canExport: false
+		});
+	});
+
 	it('returns the exact signed digest only after verifying the opened copy', () => {
 		expect(evaluate({})).toEqual({
 			status: 'unwrapped_verified', canExport: true, signedSha256: digest

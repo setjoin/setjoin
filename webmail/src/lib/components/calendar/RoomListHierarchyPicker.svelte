@@ -27,7 +27,7 @@
 	import { normalize } from '$lib/validation';
 	import { MAX_QUANTITY, validId } from './room-booking/roomBooking';
 
-	let { buildings, onSelect }: {
+	let { buildings: directory, onSelect }: {
 		buildings: readonly RoomBuilding[];
 		onSelect: (room: Room) => void;
 	} = $props();
@@ -71,7 +71,17 @@
 		return items.filter(item => counts.get(item.id) === 1);
 	}
 
-	const sites = $derived(uniqueLocations(buildings).map(site => ({
+	const buildings = $derived.by((): readonly RoomBuilding[] | null => {
+		if (!Array.isArray(directory)) return null;
+		for (const site of directory) {
+			if (!Array.isArray(site?.floors)) return null;
+			for (const floor of site.floors) {
+				if (!Array.isArray(floor?.rooms)) return null;
+			}
+		}
+		return directory;
+	});
+	const sites = $derived(uniqueLocations(buildings ?? []).map(site => ({
 		...site, floors: uniqueLocations(site.floors)
 	})));
 	const building = $derived(sites.find((item) => item.id === buildingId));
@@ -80,7 +90,7 @@
 	const term = $derived(normalize(query).toLowerCase());
 	const roomCounts = $derived.by(() => {
 		const counts = new SvelteMap<string, number>();
-		for (const site of buildings) {
+		for (const site of buildings ?? []) {
 			for (const floor of site.floors) {
 				for (const room of floor.rooms) {
 					if (validId(room?.id)) counts.set(room.id, (counts.get(room.id) ?? 0) + 1);
@@ -227,7 +237,9 @@
 	</fieldset>
 	<p role="status" aria-live="polite" aria-atomic="true">
 		{#if !invalid}
-			{#if rooms.length}
+			{#if !buildings}
+				{label('Could not load rooms.', '无法加载会议室。', 'Räume konnten nicht geladen werden.')}
+			{:else if rooms.length}
 				{label('Rooms', '会议室', 'Räume')} ({rooms.length})
 			{:else if !buildings.some((site) => site.floors.some((floor) => floor.rooms.length))}
 				{label('No rooms listed.', '暂无会议室。', 'Keine Räume eingetragen.')}

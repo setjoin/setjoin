@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { SvelteMap } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Button, Dialog, Input, Select } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { isEmail } from '$lib/validation';
@@ -66,6 +66,18 @@
 	const options = $derived(Object.entries(labels).map(([value, label]) => ({ value, label })));
 	const title = $derived([t('calendar.share.title'), calendarName].filter(Boolean).join(' — '));
 	const validateEmail = isEmail();
+	const validEntries = $derived.by(() => {
+		if (!open) return true;
+		if (!Array.isArray(entries)) return false;
+		const recipients = new SvelteSet<string>();
+		for (const entry of entries) {
+			if (typeof entry?.email !== 'string' || typeof entry.role !== 'string' || !isRole(entry.role)) return false;
+			const address = entry.email.trim().toLowerCase();
+			if (!address || recipients.has(address)) return false;
+			recipients.add(address);
+		}
+		return true;
+	});
 
 	let baseline = $state.raw<CalendarAclEntry[]>([]);
 	let draft = $state.raw<CalendarAclEntry[]>([]);
@@ -84,7 +96,7 @@
 	const dirty = $derived(
 		draft.length !== baseline.length || draft.some(entry => savedRoles.get(entry.email) !== entry.role)
 	);
-	const editable = $derived(open && canManage && !saving && !removal && !discarding);
+	const editable = $derived(open && canManage && validEntries && !saving && !removal && !discarding);
 	const emailError = $derived(issue === 'duplicate' ? copy.duplicate
 		: issue === 'invalid' ? t('contacts.editor.emailError') : '');
 
@@ -94,10 +106,14 @@
 	$effect(() => {
 		const starting = !session || session.open !== open
 			|| session.calendarName !== calendarName || session.canManage !== canManage;
-		const incoming = open ? entries.map(entry => ({ ...entry })) : [];
+		const incoming = open && validEntries ? entries.map(entry => ({ ...entry })) : [];
+		if (!validEntries) {
+			removal = null;
+			announcement = '';
+		}
 		// Refresh clean rows without replaying parent data when a save finishes.
 		if (!starting && untrack(() => dirty || saving || discarding)) {
-			deferred = { baseline: untrack(() => baseline), entries: incoming };
+			if (validEntries) deferred = { baseline: untrack(() => baseline), entries: incoming };
 			return;
 		}
 		deferred = undefined;
@@ -163,7 +179,7 @@
 	}
 
 	async function confirmRemoval() {
-		if (!open || !canManage || saving || !removal) return;
+		if (!open || !canManage || !validEntries || saving || !removal) return;
 		draft = draft.filter(entry => entry.email !== removal);
 		announcement = `${copy.removed} — ${removal}`;
 		removal = null;
@@ -217,7 +233,9 @@
 
 <Dialog {open} {title} wide focusableBody={!canManage} onClose={requestClose}>
 	<div class="acl">
-		{#if canManage}
+		{#if !validEntries}
+			<p role="alert">{copy.conflict}</p>
+		{:else if canManage}
 			<form bind:this={addForm} novalidate onsubmit={add}>
 				<div aria-live="polite">
 					<Input
@@ -243,8 +261,8 @@
 			<p>{t('calendar.open_shared.readonly')}</p>
 		{/if}
 
-		<h3>{t('calendar.share.existing')} ({draft.length})</h3>
-		{#if draft.length}
+		{#if validEntries}<h3>{t('calendar.share.existing')} ({draft.length})</h3>{/if}
+		{#if validEntries && draft.length}
 			<ul>
 				{#each draft as entry (entry.email)}
 					<li>
@@ -271,7 +289,7 @@
 					</li>
 				{/each}
 			</ul>
-		{:else}
+		{:else if validEntries}
 			<p>{t('calendar.share.empty')}</p>
 		{/if}
 	</div>
@@ -290,7 +308,7 @@
 			{#if canManage && dirty}
 				<span>{t('common.unsaved_title')}</span>
 				<Button variant="secondary" disabled={saving} onclick={requestClose}>{t('common.cancel')}</Button>
-				<Button disabled={saving} onclick={save}>{t('calendar.save')}</Button>
+				<Button disabled={saving || !validEntries} onclick={save}>{t('calendar.save')}</Button>
 			{:else}
 				<Button variant="secondary" onclick={requestClose}>{t('common.close')}</Button>
 			{/if}

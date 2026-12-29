@@ -307,6 +307,25 @@ describe('ShareCalendarDialog', () => {
 		expect(screen.getByRole('alert')).toBeVisible();
 	});
 
+	it.each([
+		{ id: '5', depth: 0 }, { id: '6', depth: -1 }, { id: '6', depth: 2 }
+	])('withholds a department tree with duplicate IDs or invalid depth %#', async invalid => {
+		const department = { id: '5', name: 'Engineering', parentId: null, path: '/eng', depth: 0, memberCount: 3, hasManagers: false };
+		directoryTree.mockResolvedValueOnce([
+			department,
+			{ ...department, name: 'Research', ...invalid }
+		]);
+		getSharingOverview.mockResolvedValueOnce({
+			...OVERVIEW_OFF, defaultsEnabled: true,
+			myDefaults: [{ id: 3, ownerScope: 'user', audience: 'ou', audienceRef: 5, level: 'read' }]
+		});
+		render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		expect(await screen.findByRole('alert')).toBeVisible();
+		expect(screen.queryByRole('option', { name: 'Engineering' })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		expect(setMyDefault).not.toHaveBeenCalled();
+	});
+
 	it('saves only a listed department whose numeric ID preserves the selection', async () => {
 		const department = { name: 'Engineering', parentId: null, path: '/eng', depth: 0, memberCount: 3, hasManagers: false };
 		directoryTree.mockResolvedValueOnce([

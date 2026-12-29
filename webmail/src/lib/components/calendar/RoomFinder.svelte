@@ -45,7 +45,11 @@
 		loading = true;
 		failed = false;
 		listResources()
-			.then((result) => { if (lookup === current) rooms = result; })
+			.then((result) => {
+				if (lookup !== current) return;
+				if (Array.isArray(result)) rooms = result;
+				else failed = true;
+			})
 			.catch(() => { if (lookup === current) failed = true; })
 			.finally(() => { if (lookup === current) loading = false; });
 	});
@@ -64,7 +68,7 @@
 			if (validId(email)) addresses.set(email.toLowerCase(), (addresses.get(email.toLowerCase()) ?? 0) + 1);
 		}
 		return rooms.filter(room => room?.resourceType === 'room' && ids.get(room.id) === 1 &&
-			validId(address(room)) && /^[^\s@,;<>]+@[^\s@,;<>]+$/.test(address(room)) &&
+			validId(address(room)) && /^[^\s@,;:<>]+@[^\s@,;:<>]+$/.test(address(room)) &&
 			addresses.get(address(room).toLowerCase()) === 1);
 	});
 	const visibleRooms = $derived(

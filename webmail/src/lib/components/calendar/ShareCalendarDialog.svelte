@@ -143,7 +143,21 @@
 			let active = true;
 			setDirectoryAccountId('-1');
 			directoryTree()
-				.then((nodes) => { if (active) departments = nodes; })
+				.then((nodes) => {
+					if (!active) return;
+					const ids = new SvelteSet<string>();
+					if (!Array.isArray(nodes) || nodes.some(node => {
+						if (typeof node?.id !== 'string' || !node.id.trim() || ids.has(node.id) ||
+							typeof node.name !== 'string' || !node.name.trim() ||
+							!Number.isInteger(node.depth) || node.depth < 0 || node.depth >= nodes.length) return true;
+						ids.add(node.id);
+						return false;
+					})) {
+						defError = t('sharing.departments_failed');
+						return;
+					}
+					departments = nodes;
+				})
 				.catch(() => { if (active) defError = t('sharing.departments_failed'); });
 			return () => { active = false; };
 		}
