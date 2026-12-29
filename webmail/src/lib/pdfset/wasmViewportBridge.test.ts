@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { describe, expect, it } from 'vitest';
 import {
 	DEFAULT_VIEWPORT_MODE, nextViewportSequence, openWasmViewport,
@@ -95,6 +96,21 @@ describe('PdfSet offline viewport qualification', () => {
 		expect(() => nextViewportSequence(last)).toThrow('SequenceExhausted');
 	});
 
+	it('rejects malformed sequence fields without consuming a different request', () => {
+		const view = open();
+		const { sequence } = view.begin(render, extent);
+		const invalid = [0, -1, 1.5, NaN, Infinity, 2 ** 32, '1', null];
+		for (const token of invalid) {
+			expect(() => view.finish({ kind: 'tile', sequence: token, tile }, usage)).toThrow('InvalidReply');
+		}
+		expect(view.finish(success(sequence), usage)).toEqual(tile);
+		for (const token of invalid) {
+			expect(() => view.validate({ kind: 'selectionHitTest', sequence: token, point: extent }))
+				.toThrow('InvalidMessage');
+		}
+		view.validate({ kind: 'selectionHitTest', sequence, point: extent });
+	});
+
 	it('supersedes every render, rejects replay and cancels pending or ready frames', () => {
 		const view = open();
 		const first = view.begin(render, extent);
@@ -156,7 +172,7 @@ describe('PdfSet offline viewport qualification', () => {
 
 	it('uses the same values for validation, tile output and copy verification', () => {
 		function singleRead<T extends object>(value: T): T {
-			const seen = new Set<PropertyKey>();
+			const seen = new SvelteSet<PropertyKey>();
 			return new Proxy(value, {
 				get(target, key) {
 					if (seen.has(key)) throw new Error(`Repeated read of ${String(key)}`);

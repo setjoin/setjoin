@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpRequest } from '$lib/http';
+import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	v030CompanyTx,
 	V030RequestError,
@@ -49,6 +50,11 @@ function expectPost(reducer: keyof V030Routes, body: object) {
 }
 
 describe('V030 CompanyTx contracts', () => {
+	it('maps the gateway path gap for V030', async () => {
+		await expectGatewayPathGap(30, routes, 'erp_current_company_roles',
+			bindings => v030CompanyTx(bindings, session).currentCompanyRoles(), send);
+	});
+
 	it('reads nullable live roles with an empty DTO and keeps the session out of the body', async () => {
 		const { signal } = new AbortController();
 		const client = v030CompanyTx(routes, { ...session, signal });

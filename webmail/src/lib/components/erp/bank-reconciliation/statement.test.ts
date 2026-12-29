@@ -5,6 +5,8 @@ const csv = 'id,date,amount,currency';
 const transaction = '<STMTTRN><DTPOSTED>20240229230000.000[-5:EST]<TRNAMT>-12.30<FITID>T1<REFNUM>R8<NAME>Books</STMTTRN>';
 const ofx = 'OFXHEADER:100\nDATA:OFXSGML\n\n<OFX><STMTRS><CURDEF>USD<BANKACCTFROM><ACCTID>A1</BANKACCTFROM>'
 	+ '<BANKTRANLIST>' + transaction + '</BANKTRANLIST></STMTRS></OFX>';
+const xmlTransaction = '<STMTTRN><DTPOSTED>20261201</DTPOSTED><TRNAMT>17</TRNAMT><FITID>A1</FITID></STMTTRN>';
+const xmlOfx = '<OFX><STMTRS><CURDEF>CNY</CURDEF><BANKTRANLIST>' + xmlTransaction + '</BANKTRANLIST></STMTRS></OFX>';
 const entry = `<Ntry>
 	<NtryRef>T1</NtryRef><Amt Ccy="EUR">12.30</Amt><CdtDbtInd>DBIT</CdtDbtInd>
 	<Sts><Cd>BOOK</Cd></Sts><BookgDt><DtTm>2024-02-29T23:55:00-05:00</DtTm></BookgDt>
@@ -30,6 +32,54 @@ describe('statement parser', () => {
 	it('uses the currency exponent without floating point rounding', () => {
 		const result = parseStatement('CSV', csv + '\nA,2026-01-01,1.15,USD\nB,2026-01-02,15,JPY\nC,2026-01-03,-1.005,KWD');
 		expect(result.ok && result.lines.map(line => line.amountMinor)).toEqual([115n, 15n, -1005n]);
+	});
+
+	it('escapes CSV descriptions after unquoting without changing signed amounts or quoted keys', () => {
+		const text = [
+			csv + ',reference,description',
+			'"A,1",2026-01-01,"-0.010",USD,"R,1"," \t=SUM(1,2)"',
+			'B,2026-01-02,+1.000,JPY,,+2+3',
+			'C,2026-01-03,-0.001,KWD,,-1+2',
+			'D,2026-01-04,1,EUR,,"\u200B @SUM(1)"',
+			"E,2026-01-05,2,EUR,,'=1+2"
+		].join('\r\n');
+		const result = parseStatement('CSV', text);
+		expect(result.ok && result.lines.map(({ id, reference, description, amountMinor }) =>
+			[id, reference, description, amountMinor])).toEqual([
+			['A,1', 'R,1', "'=SUM(1,2)", -1n],
+			['B', '', "'+2+3", 1n],
+			['C', '', "'-1+2", -1n],
+			['D', '', "'\u200B @SUM(1)", 100n],
+			['E', '', "'=1+2", 200n]
+		]);
+	});
+
+	it.each([
+		['"=SUM(1,2)",2026-01-02,1,USD,R2', 'structure'],
+		['B,2026-01-02,1,USD,"\t@SUM(1)"', 'structure'],
+		['B,2026-01-02,1,USD,R,2', 'structure'],
+		['B;2026-01-02;1;USD;R2', 'structure'],
+		['B,2026-01-02,1,USD,"R2"x', 'structure'],
+		['""', 'structure'],
+		['B,2026-01-02,"1,25",USD,R2', 'amount'],
+		['B,2026-01-02,"1,000.00",USD,R2', 'amount'],
+		['B,2026-01-02,(1.25),USD,R2', 'amount'],
+		['B,2026-01-02,1.25-,USD,R2', 'amount'],
+		['B,2026-01-02,--1.25,USD,R2', 'amount'],
+		['B,2026-01-02,-1+2,USD,R2', 'amount'],
+		['B,2026-01-02,-0.000,USD,R2', 'amount'],
+		['B,2026-01-02,-1.001,USD,R2', 'amount'],
+		['B,2026-01-02,1,usd,R2', 'currency']
+	])('rejects the entire CSV at the invalid second movement %#', (invalid, error) => {
+		const text = [
+			csv + ',reference', 'A,2026-01-01,1,USD,"R,1"', '', invalid, 'C,2026-01-03,3,USD,R3'
+		].join('\r\n');
+		expect(parseStatement('CSV', text)).toStrictEqual({ ok: false, error, row: 2 });
+	});
+
+	it('rejects a description that would exceed its limit after formula escaping', () => {
+		const text = csv + ',description\nA,2026-01-01,1,USD,=' + '1'.repeat(1023);
+		expect(parseStatement('CSV', text)).toStrictEqual({ ok: false, error: 'structure', row: 1 });
 	});
 
 	it('applies the import bound to significant minor units', () => {
@@ -71,17 +121,70 @@ describe('statement parser', () => {
 				reference: 'R8', description: 'Books'
 			}]
 		});
-		expect(parseStatement('OFX', ofx.replace(transaction, transaction.repeat(2))))
-			.toMatchObject({ ok: false, error: 'duplicate' });
 	});
 
+	it.each([transaction, transaction.replace('T1', ' T1 ').replace('-12.30', '+1.00')])(
+		'rejects a repeated OFX FITID on the second movement %#', second => {
+			expect(parseStatement('OFX', ofx.replace(transaction, transaction + second)))
+				.toEqual({ ok: false, error: 'duplicate', row: 2 });
+		}
+	);
+
 	it('reads XML OFX and rejects conflicting amounts', () => {
-		const xml = `<?xml version="1.0"?><OFX><STMTRS><CURDEF>CNY</CURDEF><BANKTRANLIST>
-			<STMTTRN><DTPOSTED>20261201</DTPOSTED><TRNAMT>17</TRNAMT><FITID>A1</FITID></STMTTRN>
-		</BANKTRANLIST></STMTRS></OFX>`;
+		const xml = '<?xml version="1.0" encoding="UTF-8"?>' + xmlOfx;
 		expect(parseStatement('OFX', xml)).toMatchObject({ ok: true, lines: [{ amountMinor: 1700n }] });
 		expect(parseStatement('OFX', xml.replace('</TRNAMT>', '</TRNAMT><TRNAMT>4</TRNAMT>')))
 			.toMatchObject({ ok: false, error: 'structure' });
+	});
+
+	it('preserves decoded OFX text with a BOM, CRLF headers and escaped characters', () => {
+		const input = '\uFEFF' + ofx.replace('OFXSGML', 'OFXSGML\nENCODING:USASCII\nCHARSET:1252')
+			.replaceAll('\n', '\r\n').replace('Books', 'Café &amp; Bücher');
+		expect(parseStatement('OFX', input)).toMatchObject({
+			ok: true, lines: [{ id: 'T1', description: 'Café & Bücher' }]
+		});
+	});
+
+	it('uses the signed OFX amount without applying the transaction type a second time', () => {
+		const debit = transaction.replace('<DTPOSTED>', '<TRNTYPE>DEBIT<DTPOSTED>').replace('-12.30', '-0.01');
+		const credit = debit.replace('DEBIT', 'CREDIT').replace('-0.01', '+0.01').replace('T1', 'T2');
+		const headerless = ofx.slice(ofx.indexOf('<OFX>')).replace(transaction, debit + credit);
+		expect(parseStatement('OFX', headerless)).toMatchObject({
+			ok: true, lines: [{ id: 'T1', amountMinor: -1n }, { id: 'T2', amountMinor: 1n }]
+		});
+	});
+
+	it.each(['--1', '+-1', '-+1', '1-', '- 1', '−1', '(1)', '-0.00', '+0', '-0.001', '1e2'])(
+		'rejects the entire OFX statement on invalid second amount %s', amount => {
+			const second = xmlTransaction.replace('A1', 'A2').replace('17', amount);
+			expect(parseStatement('OFX', xmlOfx.replace(xmlTransaction, xmlTransaction + second)))
+				.toEqual({ ok: false, error: 'amount', row: 2 });
+		}
+	);
+
+	it.each([
+		ofx.replace('T1', 'T\uFFFD'), xmlOfx.replace('A1', 'A\uD800'), ofx.replace('Books', 'B\0ooks'),
+		xmlOfx.replace('A1', 'A&#xFFFD;'), ofx.replace('OFXSGML', 'OFXSGML\nENCODING:US\0ASCII'),
+		ofx.replace('OFXHEADER:100', 'OFXHEADER:200'), ofx.replace('OFXSGML', 'OFXXML'),
+		ofx.replace('OFXSGML', 'OFXSGML\nENCODING:USASCII\nencoding:UNICODE'),
+		ofx.replace('<OFX>', '<!DOCTYPE OFX><OFX>'), ofx.replace('</STMTTRN>', ''),
+		ofx.replace('<FITID>T1', '<FITID>T1<FITID>T2'), xmlOfx.replace('<FITID>A1</FITID>', ''),
+		xmlOfx.replace('</TRNAMT>', ''), xmlOfx.replace('</DTPOSTED>', '</FITID>'),
+		xmlOfx.replace('</STMTTRN>', xmlTransaction + '</STMTTRN>'),
+		xmlOfx.replace('</BANKTRANLIST>', '</BANKTRANLIST>' + xmlTransaction),
+		'<!DOCTYPE OFX [<!ENTITY id "A1">]>' + xmlOfx.replace('A1', '&id;')
+	])('rejects malformed OFX without returning partial movements %#', input => {
+		expect(parseStatement('OFX', input)).toMatchObject({ ok: false, error: 'structure' });
+	});
+
+	it('bounds SGML input before trimming and counts movements before duplicate checks', () => {
+		const rows = Array.from({ length: 250 }, (_, index) => transaction.replace('T1', 'T' + index)).join('');
+		const input = ofx.replace(transaction, rows).padEnd(256_000);
+		const result = parseStatement('OFX', input);
+		expect(result.ok && result.lines.length).toBe(250);
+		expect(parseStatement('OFX', input + ' ')).toEqual({ ok: false, error: 'limit' });
+		expect(parseStatement('OFX', ofx.replace(transaction, rows + transaction)))
+			.toEqual({ ok: false, error: 'limit' });
 	});
 
 	it('reads namespaced CAMT.053 credits and debits as separate booked entries', () => {

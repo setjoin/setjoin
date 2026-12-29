@@ -402,8 +402,14 @@ mod tests {
         let auth = gateway.clone().with_auth_routes();
         let reply = send(&auth, request(Method::POST, &path)).await;
         assert_eq!(reply.status(), StatusCode::NOT_FOUND);
-        let reply = send(&gateway, request(Method::POST, &format!("/api{path}"))).await;
-        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        for contract in ERP_API_CONTRACTS {
+            let alias = format!("/api/erp/{}", contract.reducer);
+            let reply = send(&gateway, request(Method::POST, &alias)).await;
+            assert_eq!(reply.status(), StatusCode::NOT_FOUND, "{alias}");
+            assert!(!reply.headers().contains_key(header::LOCATION));
+            assert!(!reply.headers().contains_key(header::ALLOW));
+            assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
+        }
         let mut req = request(Method::POST, &path);
         for name in [
             "x-device-id",

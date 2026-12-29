@@ -196,6 +196,83 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it('keeps page numbers within the document and the unsigned worker field before dispatch', async () => {
+		const pageCount = 0xffff_ffff;
+		const document = { ...options.document, pageCount };
+		expect(() => createWasmHostAdapter({ ...options, document: { ...document, pageCount: pageCount + 1 } }))
+			.toThrow('InvalidPage');
+		const host = createWasmHostAdapter({ ...options, document });
+		const createWorker = vi.fn(() => { throw new Error('UnexpectedWorker'); });
+		for (const page of [pageCount + 1, pageCount + 2, Number.MAX_SAFE_INTEGER, 2 ** 53, Infinity]) {
+			await expect(renderWorkerTile(host, { input: { ...input, page }, extent, createWorker }))
+				.rejects.toThrow('InvalidPage');
+		}
+		expect(createWorker).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+		const dispatch = vi.fn(success);
+		await host.render({ ...input, page: pageCount }, extent, dispatch);
+		expect(dispatch.mock.calls[0][0].request).toEqual({ kind: 'render', ...input, page: pageCount, sequence: 1 });
+		host.close();
+	});
+
+	it('rejects a thenable envelope without reading it or accepting a substitute tile', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const pending = renderWorkerTile(host, { input, extent, createWorker: () => worker });
+		const reply = { kind: 'tile', sequence: 1, tile };
+		const read = vi.fn(() => (resolve: (value: unknown) => void) => resolve(reply));
+		const data = Object.defineProperty({ ...reply }, 'then', { get: read });
+		worker.dispatchEvent(new MessageEvent('message', { data }));
+		await expect(pending).rejects.toThrow('InvalidReply');
+		expect(read).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(() => host.validate({ kind: 'selectionHitTest', sequence: 1, point: extent })).toThrow('Stale');
+		host.close();
+	});
+
+	it.each(['create', 'error', 'messageerror', 'terminate'])('retires a worker on %s failure', async failure => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const createWorker = () => {
+			if (failure === 'create') throw new Error('Startup');
+			return worker;
+		};
+		const pending = renderWorkerTile(host, { input, extent, createWorker });
+		const late = new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } });
+		if (failure === 'terminate') {
+			worker.terminate.mockImplementation(() => { throw new Error('Shutdown'); });
+		} else if (failure !== 'create') {
+			const event = new Event(failure, { cancelable: true });
+			worker.dispatchEvent(event);
+			expect(event.defaultPrevented).toBe(true);
+		}
+		worker.dispatchEvent(late);
+		await expect(pending).rejects.toThrow('Trap');
+		expect(worker.terminate).toHaveBeenCalledTimes(failure === 'create' ? 0 : 1);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(() => host.validate({ kind: 'imeCaret', sequence: 1, rect })).toThrow('Stale');
+		host.close();
+	});
+
+	it('refuses to copy a validated tile when the channel closes before delivery', async () => {
+		const host = createWasmHostAdapter(options);
+		const closingHost = {
+			...host,
+			async render(...args: Parameters<typeof host.render>) {
+				const result = await host.render(...args);
+				host.close();
+				return result;
+			}
+		};
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const pending = renderWorkerTile(closingHost, { input, extent, createWorker: () => worker });
+		worker.dispatchEvent(new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } }));
+		await expect(pending).rejects.toThrow('Cancelled');
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('aborts at the original deadline and discards a non-cooperative late reply', async () => {
 		const budget = { ...options.budget };
 		const host = createWasmHostAdapter({ ...options, budget });
@@ -245,6 +322,19 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		await expect(result).rejects.toThrow('Cancelled');
 		expect(dispatch.mock.calls[0][0].signal.aborted).toBe(true);
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('handles a dispatcher rejection after cancellation has already settled', async () => {
+		const host = createWasmHostAdapter(options);
+		let crash!: (error: Error) => void;
+		const dispatch = new Promise<never>((_, reject) => { crash = reject; });
+		const pending = host.render(input, extent, () => dispatch);
+		host.close();
+		await expect(pending).rejects.toThrow('Cancelled');
+		crash(new Error('Trap'));
+		await vi.advanceTimersByTimeAsync(options.budget.timeoutMs);
+		expect(vi.getTimerCount()).toBe(0);
+		await expect(host.render(input, extent, success)).rejects.toThrow('Closed');
 	});
 
 	it('rejects invalid requests, dispatcher failures and forged replies', async () => {

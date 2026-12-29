@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import {
 	openWasmViewport, type Budget, type CopyAudit, type Point, type Render, type ViewportDocument
 } from '$lib/pdfset/wasmViewportBridge';
@@ -5,7 +6,7 @@ import { pdfAdmissionState, type PdfAdmissionVersion } from '../../office/pdf-ad
 import { viewportModel, type Tile, type ViewportProps } from './viewportModel';
 
 const PAGE_BYTES = 65_536;
-const DENY_DIRECTIVES = new Set([
+const DENY_DIRECTIVES = new SvelteSet([
 	'default-src', 'connect-src', 'base-uri', 'object-src', 'frame-ancestors', 'form-action',
 	'script-src', 'worker-src', 'style-src', 'img-src', 'font-src', 'media-src', 'frame-src',
 	'manifest-src', 'child-src'
@@ -36,15 +37,15 @@ export interface WasmRenderContext {
 // Reject duplicate directives, source exceptions and additional policies.
 function zeroEgress(policy: string | undefined): boolean {
 	if (typeof policy !== 'string' || /[^\t\x20-\x7e]/.test(policy)) return false;
-	const seen = new Set<string>();
+	const seen: string[] = [];
 	for (const directive of policy.toLowerCase().split(';')) {
 		const value = directive.trim();
 		if (!value) continue;
 		const [name, source, extra] = value.split(/\s+/);
-		if (!DENY_DIRECTIVES.has(name) || seen.has(name) || source !== "'none'" || extra) return false;
-		seen.add(name);
+		if (!DENY_DIRECTIVES.has(name) || seen.includes(name) || source !== "'none'" || extra) return false;
+		seen.push(name);
 	}
-	return seen.has('default-src') && seen.has('connect-src');
+	return seen.includes('default-src') && seen.includes('connect-src');
 }
 
 /**
@@ -109,10 +110,13 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 			if ('error' in outcome) throw outcome.error;
 			const result = bridge.finish(outcome.reply, { elapsedMs, peakPages: memory.buffer.byteLength / PAGE_BYTES });
 			if (result.width !== size.width || result.height !== size.height) {
-				bridge.cancel(request.sequence);
 				throw new Error('InvalidTile');
 			}
 			return { sequence: request.sequence, tile: result };
+		} catch (error) {
+			// A failed dispatcher or an unidentifiable reply cannot consume its own token.
+			bridge.retire(request.sequence);
+			throw error;
 		} finally {
 			if (!signal.aborted) clearTimeout(timer);
 			abortRender = undefined;

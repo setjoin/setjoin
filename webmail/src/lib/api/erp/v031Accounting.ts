@@ -2,10 +2,12 @@ import { ProblemError, problemFromResponse, typedFetch, type HttpOptions } from 
 import {
 	assertErpEnabled,
 	buildCompanyHeaders,
+	isErpApiPath,
 	redactProblemDetails,
 	validateCompanyId,
 	validateIdempotencyKey,
 	validateTenantId,
+	type ErpApiPath,
 	type ErpProblemDetails
 } from './shared-types';
 
@@ -79,7 +81,7 @@ type Reducer =
 	| 'erp_journal_entry_reverse';
 
 /** The reducer catalog defines no HTTP paths. Supply the host's registered routes. */
-export type V031AccountingRoutes = Readonly<Record<Reducer, `/api/${string}`>>;
+export type V031AccountingRoutes = Readonly<Record<Reducer, ErpApiPath>>;
 
 export interface AccountingOptions extends Pick<HttpOptions, 'signal' | 'stillCurrent'> {
 	enabled?: boolean;
@@ -171,9 +173,7 @@ export function createV031AccountingClient(routes: V031AccountingRoutes) {
 		return async (input: T, options: AccountingOptions = {}): Promise<R> => {
 			assertErpEnabled(options.enabled);
 			const path = routes[reducer];
-			if (!/^\/api\/[\w-]+(?:\/[\w-]+)*$/.test(path)) {
-				throw new TypeError('Invalid accounting route');
-			}
+			if (!isErpApiPath(path)) throw new TypeError('Invalid accounting route');
 			const tenantId = text(input.tenantId);
 			validateTenantId(tenantId);
 			const companyId = text(input.companyId);

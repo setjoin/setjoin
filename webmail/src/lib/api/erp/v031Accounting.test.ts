@@ -1,5 +1,6 @@
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { problemFromResponse, typedFetch } from '$lib/http';
+import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	AccountingError,
 	createV031AccountingClient,
@@ -63,6 +64,11 @@ function expectCommand(path: string, input: typeof scope) {
 }
 
 describe('V031 reducer requests and scalar results', () => {
+	it('maps the gateway path gap for V031', async () => {
+		await expectGatewayPathGap(31, routes, 'erp_sequence_next',
+			bindings => createV031AccountingClient(bindings).sequenceNext(sequence, enabled), send);
+	});
+
 	it('creates an account with small decimal IDs and returns the bare generated ID', async () => {
 		const input = { ...account, tenantId: '1', companyId: '2', name: 'Cash "A"\nreserve' };
 		send.mockResolvedValueOnce(maxId);

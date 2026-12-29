@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpRequest, ProblemError } from '$lib/http';
+import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	createV033OpsCnClient,
 	V033ProblemError,
@@ -71,6 +72,11 @@ beforeEach(() => {
 });
 
 describe('V033 reducer contracts', () => {
+	it('maps the gateway path gap for V033', async () => {
+		await expectGatewayPathGap(33, routes, 'erp_bom_edge_add',
+			bindings => createV033OpsCnClient(bindings).bomEdgeAdd(bom, enabled), send);
+	});
+
 	it.each(cases)('posts only the $reducer DTO and reads its scalar result', async ({ reducer, request, result, run }) => {
 		const signal = new AbortController().signal;
 		const stillCurrent = () => true;
@@ -128,6 +134,23 @@ describe('V033 reducer contracts', () => {
 });
 
 describe('V033 request validation', () => {
+	it('rejects malformed contract digests without normalizing the seal evidence', async () => {
+		for (const contractDigestSha256 of [
+			'', digest.slice(1), digest + '0', digest.toUpperCase(), 'g'.repeat(64), digest + '\n'
+		]) {
+			await expect(api.cnSealRecord({ ...seal, contractDigestSha256 }, enabled)).rejects.toThrow(TypeError);
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('rejects percentages and unsupported VAT basis points before red-letter issuance', async () => {
+		for (const vatRateBp of [-600, 6, 9, 13, 500, 600.5, 1301]) {
+			const request = { ...invoice, isRedLetter: true, vatRateBp };
+			await expect(api.cnEinvoiceIssue(request, enabled)).rejects.toThrow(TypeError);
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it.each(['', '0', '03', '-1', '1.0', '9223372036854775808', '1\n'])(
 		'rejects noncanonical scope, required and optional IDs %j before dispatch', async value => {
 			await expect(api.expenseClaimApprove({ ...approval, tenantId: value }, enabled)).rejects.toThrow(TypeError);

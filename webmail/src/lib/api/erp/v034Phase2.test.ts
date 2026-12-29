@@ -1,5 +1,6 @@
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpRequest, problemFromResponse } from '$lib/http';
+import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	createV034Phase2Client,
 	V034RequestError,
@@ -82,6 +83,11 @@ function contract<R extends V034Reducer, Result>(
 }
 
 describe('V034 CompanyTx wire contracts', () => {
+	it('maps the gateway path gap for V034', async () => {
+		await expectGatewayPathGap(34, routes, 'erp_migration_batch_create',
+			bindings => createV034Phase2Client(bindings).migrationBatchCreate(batch, options), send);
+	});
+
 	contract('erp_migration_batch_create', client.migrationBatchCreate, batch, maxId);
 	contract('erp_migration_mapping_add', client.migrationMappingAdd, mapping, '7');
 	contract('erp_migration_batch_transition', client.migrationBatchTransition,

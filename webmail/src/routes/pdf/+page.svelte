@@ -37,8 +37,11 @@
 	let { data }: { data?: PdfPageData } = $props();
 	const phaseAEnabled = $derived(data != null && Object.hasOwn(data, 'pdfPhaseAEnabled') &&
 		data.pdfPhaseAEnabled === true);
-	const wasmEnabled = $derived(data != null && Object.hasOwn(data, 'pdfWasmEnabled') &&
-		data.pdfWasmEnabled === true);
+	const wasmEnabled = $derived.by(() => {
+		if (!data) return false;
+		const flag = Object.getOwnPropertyDescriptor(data, 'pdfWasmEnabled');
+		return !!flag && 'value' in flag && data.pdfWasmEnabled === true;
+	});
 	const copy = $derived(pageLabels[$locale]);
 	const actions: PdfAction[] = ['exportCopy', 'commitCopy', 'overwrite', 'deleteVersion'];
 
@@ -142,12 +145,13 @@
 			viewport = 'loading';
 			const unavailable = () => {
 				if (retired) return;
+				retired = true;
 				host.close();
 				viewport = undefined;
 			};
 			void renderWorkerTile(host, wasm.qualification).then(pixels => {
 				if (!retired) viewport = { ...props, pixels, onPaintError: unavailable };
-			}, unavailable);
+			}).catch(unavailable);
 		}
 		return () => {
 			retired = true;

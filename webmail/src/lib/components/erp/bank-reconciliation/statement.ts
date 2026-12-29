@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export type StatementFormat = 'CSV' | 'OFX' | 'CAMT';
 export type StatementError = 'empty' | 'limit' | 'structure' | 'date' | 'amount' | 'currency' | 'duplicate';
 
@@ -15,7 +17,7 @@ export type StatementResult =
 	| { ok: false; error: StatementError; row?: number };
 
 const maxRows = 250;
-const currencies = new Set(Intl.supportedValuesOf('currency'));
+const currencies = new SvelteSet(Intl.supportedValuesOf('currency'));
 
 export function fractionDigits(currency: string): number {
 	return new Intl.NumberFormat(undefined, { style: 'currency', currency })
@@ -25,7 +27,7 @@ export function fractionDigits(currency: string): number {
 export function validDate(date: string): boolean {
 	if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date)) return false;
 	const day = Date.parse(date);
-	return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === date;
+	return Number.isFinite(day) && new SvelteDate(day).toISOString().slice(0, 10) === date;
 }
 
 export function validId(id: string): boolean {
@@ -78,13 +80,15 @@ function csvRows(source: string): string[][] {
 			}
 		} else if (char === ',' || char === '\n' || char === '\r') {
 			row.push(field.trim());
+			if (char !== ',') {
+				// A quoted empty field is a record and must pass the column count check.
+				if (closed || row.length > 1 || row[0]) rows.push(row);
+				if (rows.length > maxRows + 1) throw new InvalidStatement('limit');
+				row = [];
+				if (char === '\r' && source[i + 1] === '\n') i++;
+			}
 			field = '';
 			closed = false;
-			if (char === ',') continue;
-			if (row.length > 1 || row[0]) rows.push(row);
-			if (rows.length > maxRows + 1) throw new InvalidStatement('limit');
-			row = [];
-			if (char === '\r' && source[i + 1] === '\n') i++;
 		} else if (closed || (char === '"' && field)) {
 			throw new InvalidStatement('structure', rows.length);
 		} else if (char === '"') quoted = true;
@@ -94,21 +98,30 @@ function csvRows(source: string): string[][] {
 	return rows;
 }
 
+const formulaPrefix = /^[\s\p{Cc}\p{Cf}]*[=+@-]/u;
+
 function csv(source: string) {
 	const [header, ...records] = csvRows(source);
 	if (!header) throw new InvalidStatement('structure');
 	const names = header.map(name => name.toLowerCase());
 	const required = ['id', 'date', 'amount', 'currency'];
-	if (new Set(names).size !== names.length || required.some(key => !names.includes(key))
+	if (new SvelteSet(names).size !== names.length || required.some(key => !names.includes(key))
 		|| names.some(name => ![...required, 'reference', 'description'].includes(name))) {
 		throw new InvalidStatement('structure');
 	}
 	const rows = records.map((fields, index) => {
 		if (fields.length !== names.length) throw new InvalidStatement('structure', index + 1);
 		const get = (name: string) => fields[names.indexOf(name)] ?? '';
+		const id = get('id');
+		const reference = get('reference');
+		const description = get('description');
+		// Escaping a key could change which transaction matches. Only escape free text.
+		if (formulaPrefix.test(id) || formulaPrefix.test(reference)) {
+			throw new InvalidStatement('structure', index + 1);
+		}
 		return {
-			id: get('id'), date: get('date'), amount: get('amount'), currency: get('currency'),
-			reference: get('reference'), description: get('description')
+			id, date: get('date'), amount: get('amount'), currency: get('currency'), reference,
+			description: formulaPrefix.test(description) ? "'" + description : description
 		};
 	});
 	return { rows, accountId: '' };
@@ -135,33 +148,59 @@ function child(parent: Element, name: string): Element | undefined {
 	return found[0];
 }
 
-function value(parent: Element | undefined, name: string): string {
+function optionalValue(parent: Element | undefined, name: string): string | undefined {
 	const node = parent && child(parent, name);
 	if (node?.childElementCount) throw new InvalidStatement('structure');
-	return node?.textContent?.trim() ?? '';
+	return node?.textContent?.trim();
+}
+
+function value(parent: Element | undefined, name: string): string {
+	return optionalValue(parent, name) ?? '';
+}
+
+function ofxBody(source: string): string {
+	if (/^OFXHEADER:/i.test(source)) {
+		// The first markup after the headers must be the OFX root.
+		const start = source.indexOf('<');
+		if (start < 0 || !/^<OFX>/i.test(source.slice(start))) throw new InvalidStatement('structure');
+		const headers = new SvelteMap<string, string>();
+		for (const line of source.slice(0, start).trim().split(/\r\n?|\n/)) {
+			const field = /^([A-Z]+):[ \t]*([A-Z0-9._{}-]+)$/.exec(line.trim().toUpperCase());
+			if (!field || headers.has(field[1])) throw new InvalidStatement('structure');
+			headers.set(field[1], field[2]);
+		}
+		if (headers.get('OFXHEADER') !== '100' || (headers.has('DATA') && headers.get('DATA') !== 'OFXSGML')) {
+			throw new InvalidStatement('structure');
+		}
+		source = source.slice(start);
+	} else if (!/^<OFX>/i.test(source) || /<\/(?:CURDEF|DTPOSTED|TRNAMT|FITID)\s*>/i.test(source)) {
+		// Only infer headerless SGML when all required leaves omit their closing tags.
+		return source;
+	}
+	source = source.replace(/<(\/?[\w.]+)>/g, tag => tag.toUpperCase());
+	return source.replace(/<([\w.]+)>([^<]+)/g,
+		(whole: string, tag: string, text: string, offset: number) => {
+			if (!text.trim() || source.startsWith('</' + tag + '>', offset + whole.length)) return whole;
+			return whole + '</' + tag + '>';
+		});
 }
 
 function ofx(source: string) {
-	// OFX 1.x uses SGML headers and omits end tags for leaf values.
-	const start = source.search(/<OFX>/i);
-	if (start >= 0 && (/^OFXHEADER:/i.test(source) || !/<\/TRNAMT>/i.test(source))) {
-		if (start && !/^OFXHEADER:/i.test(source)) throw new InvalidStatement('structure');
-		source = source.slice(start).replace(/<(\/?[\w.]+)>/g, tag => tag.toUpperCase());
-		source = source.replace(/<([\w.]+)>([^<]+)/g,
-			(whole: string, tag: string, text: string, offset: number) => {
-				if (!text.trim() || source.startsWith('</' + tag + '>', offset + whole.length)) return whole;
-				return whole + '</' + tag + '>';
-			});
-	}
-	const root = xml(source, 'OFX');
+	// Pasted text is already decoded. Reject damaged input before using bank identifiers.
+	if (source.includes('\0') || /[\p{Cs}\uFFFD]/u.test(source)) throw new InvalidStatement('structure');
+	const root = xml(ofxBody(source), 'OFX');
+	// XML character references can also introduce a replacement character.
+	if (root.textContent?.includes('\uFFFD')) throw new InvalidStatement('structure');
 	const statements = root.getElementsByTagNameNS(root.namespaceURI, 'STMTRS');
 	if (statements.length !== 1) throw new InvalidStatement('structure');
 	const statement = statements[0];
 	const currency = value(statement, 'CURDEF');
 	const list = child(statement, 'BANKTRANLIST');
 	if (!list) throw new InvalidStatement('structure');
+	const count = root.getElementsByTagNameNS('*', 'STMTTRN').length;
+	if (count > maxRows) throw new InvalidStatement('limit');
 	const transactions = children(list, 'STMTTRN');
-	if (transactions.length > maxRows) throw new InvalidStatement('limit');
+	if (transactions.length !== count) throw new InvalidStatement('structure');
 	const rows = transactions.map((transaction, index) => {
 		const posted = value(transaction, 'DTPOSTED');
 		const date = /^(\d{4})(\d{2})(\d{2})(?:(?:[01]\d|2[0-3])[0-5]\d[0-5]\d(?:\.\d+)?(?:\[[^\]]+\])?)?$/.exec(posted);
@@ -187,6 +226,8 @@ function camt(source: string) {
 	const accountId = value(identifier, 'IBAN') || value(identifier && child(identifier, 'Othr'), 'Id');
 	const entries = children(statement, 'Ntry');
 	if (entries.length > maxRows) throw new InvalidStatement('limit');
+	// Only an omitted account currency allows the first booking to establish it.
+	let statementCurrency = optionalValue(account, 'Ccy');
 	const rows = entries.map((entry, index) => {
 		const amount = child(entry, 'Amt');
 		const direction = value(entry, 'CdtDbtInd');
@@ -203,6 +244,10 @@ function camt(source: string) {
 		if (!/^(CRDT|DBIT)$/.test(direction) || !/^\d/.test(text)) {
 			throw new InvalidStatement('amount', index + 1);
 		}
+		const currency = amount?.getAttribute('Ccy') ?? '';
+		if (!currencies.has(currency)) throw new InvalidStatement('currency', index + 1);
+		statementCurrency ??= currency;
+		if (currency !== statementCurrency) throw new InvalidStatement('currency', index + 1);
 		// One entry is one bank movement. Do not attribute a batch to its first transaction.
 		const details = children(entry, 'NtryDtls').flatMap(detail => children(detail, 'TxDtls'));
 		const tx = details.length === 1 ? details[0] : undefined;
@@ -211,7 +256,7 @@ function camt(source: string) {
 		return {
 			id: value(entry, 'NtryRef') || value(entry, 'AcctSvcrRef') || value(refs, 'AcctSvcrRef'),
 			date: date || dateTime.split('T')[0],
-			currency: amount?.getAttribute('Ccy') ?? '', amount: (direction === 'DBIT' ? '-' : '') + text,
+			currency, amount: (direction === 'DBIT' ? '-' : '') + text,
 			reference: reference === 'NOTPROVIDED' ? '' : reference,
 			description: value(entry, 'AddtlNtryInf') || value(tx && child(tx, 'RmtInf'), 'Ustrd')
 		};
@@ -227,7 +272,7 @@ export function parseStatement(format: StatementFormat, input: string): Statemen
 	try {
 		const { rows, accountId } = { CSV: csv, CAMT: camt, OFX: ofx }[format](source);
 		if (!rows.length) throw new InvalidStatement('empty');
-		const ids = new Set<string>();
+		const ids = new SvelteSet<string>();
 		const lines = rows.map(({ amount, ...line }, index) => {
 			const row = index + 1;
 			if (!validId(line.id) || line.reference.length > 256 || line.description.length > 1024) {

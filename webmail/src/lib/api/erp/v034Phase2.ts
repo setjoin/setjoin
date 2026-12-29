@@ -2,10 +2,12 @@ import { httpRequest, problemFromResponse } from '$lib/http';
 import {
 	assertErpEnabled,
 	buildCompanyHeaders,
+	isErpApiPath,
 	redactProblemDetails,
 	validateCompanyId,
 	validateIdempotencyKey,
 	validateTenantId,
+	type ErpApiPath,
 	type ErpProblemDetails
 } from './shared-types';
 
@@ -97,7 +99,7 @@ const fields = {
 };
 
 export type V034Reducer = keyof typeof fields;
-export type V034Routes = Readonly<Record<V034Reducer, `/api/${string}`>>;
+export type V034Routes = Readonly<Record<V034Reducer, ErpApiPath>>;
 
 interface CompanyRequest {
 	tenantId: string;
@@ -164,7 +166,7 @@ export function createV034Phase2Client(routes: V034Routes) {
 		return async (request: V034Request<R>, options: V034Options = {}): Promise<T> => {
 			assertErpEnabled(options.enabled);
 			const path = routes[reducer];
-			if (!/^\/api\/[\w-]+(?:\/[\w-]+)*$/.test(path)) throw new TypeError('Invalid ERP route');
+			if (!isErpApiPath(path)) throw new TypeError('Invalid ERP route');
 			const { headers: company, body } = encode(reducer, request);
 			const headers: Record<string, string> = { ...company, 'content-type': 'application/json' };
 			if (reducer !== 'erp_group_consolidation_totals' && options.idempotencyKey !== undefined) {

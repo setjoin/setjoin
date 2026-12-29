@@ -2,9 +2,11 @@ import { httpRequest, ProblemError, problemFromResponse, type HttpOptions } from
 import {
 	assertErpEnabled,
 	buildCompanyHeaders,
+	isErpApiPath,
 	redactProblemDetails,
 	validateIdempotencyKey,
 	validateTenantId,
+	type ErpApiPath,
 	type ErpProblemDetails
 } from './shared-types';
 
@@ -73,7 +75,7 @@ const fields = {
 };
 
 type Reducer = keyof typeof fields;
-export type V032TradeRoutes = Readonly<Record<Reducer, `/api/${string}`>>;
+export type V032TradeRoutes = Readonly<Record<Reducer, ErpApiPath>>;
 
 type FieldValidator = (value: unknown) => string | boolean | number | bigint | null | undefined;
 
@@ -137,7 +139,7 @@ export function createV032TradeClient(routes: V032TradeRoutes) {
 		return async (request: TradeRequest<R>, options: TradeOptions): Promise<T> => {
 			assertErpEnabled(options.enabled);
 			const path = routes[reducer];
-			if (!path?.startsWith('/api/')) throw new TypeError('Invalid ERP route');
+			if (!isErpApiPath(path)) throw new TypeError('Invalid ERP route');
 			const { tenantId, companyId, ...input } = request;
 			const headers = {
 				'Content-Type': 'application/json',
