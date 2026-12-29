@@ -165,10 +165,62 @@ describe('/erp/shell live access', () => {
 		expect(screen.queryByRole('navigation')).toBeNull();
 	});
 
+	it.each([
+		{ key: 'accountant', label: 'accountant', buttons: ['Accounting', 'Financial reports'] },
+		{ key: 'sales', label: 'sales', buttons: ['CRM', 'Sales'] },
+		{ key: 'purchasing', label: 'buyer', buttons: ['Purchasing'] },
+		{ key: 'inventory', label: 'warehouse', buttons: ['Inventory'] },
+		{ key: 'hr', label: 'hr', buttons: ['Human resources', 'Expenses'] },
+		{ key: 'group_consolidation_readonly', label: 'group-consolidation', buttons: ['Consolidation'] }
+	])('matches V030 $key only to the current company preview', async ({ key, label, buttons }) => {
+		const liveClient = client();
+		liveClient.companyTxEnter.mockResolvedValue([key]);
+		const bindings = [
+			{ ...north.bindings[0], role: label },
+			// Keep the second snapshot valid so it also goes through CompanyTx.
+			{ ...south.bindings[0], role: 'employee' }
+		];
+		const data = { enabled: true, liveClient, snapshot: { ...north, bindings } };
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(await screen.findByText('North')).toBeVisible();
+		expect(screen.getAllByRole('button').map(button => button.textContent?.trim())).toEqual(buttons);
+		if (key === 'group_consolidation_readonly') {
+			await fireEvent.click(screen.getByRole('button', { name: 'Consolidation' }));
+			expect(screen.getByRole('status')).toHaveTextContent('Read-only group financial statements.');
+			expect(container.querySelector('form, input, select, textarea, [contenteditable]')).toBeNull();
+		}
+
+		await rerender({ data: { ...data, snapshot: { ...south, bindings } } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(screen.queryByRole('navigation')).toBeNull();
+		expect(container).not.toHaveTextContent(/North|South|group financial statements/);
+		expect(liveClient.companyTxEnter.mock.calls).toEqual([
+			[{ tenantId, companyId: north.session.companyId }],
+			[{ tenantId, companyId: south.session.companyId }]
+		]);
+	});
+
+	it.each([
+		{ kind: 'unmapped keys', roles: ['viewer', 'approver', 'company_admin'] },
+		{ kind: 'preview labels', roles: ['buyer', 'warehouse', 'group-consolidation', 'cfo', 'production', 'employee'] },
+		{ kind: 'inexact keys', roles: ['Sales', 'inventory ', 'group_consolidation'] }
+	])('grants no live previews for $kind', async ({ roles }) => {
+		const liveClient = client();
+		liveClient.companyTxEnter.mockResolvedValue(roles);
+		const labels = ['buyer', 'warehouse', 'group-consolidation', 'cfo', 'production', 'employee', 'hr'];
+		const bindings = labels.map(role => ({ ...north.bindings[0], role }));
+		const snapshot = { ...north, bindings: [...north.bindings, ...bindings] };
+		const data = { enabled: true, liveClient, snapshot };
+		render(Page, { props: { data } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(screen.queryByRole('navigation')).toBeNull();
+		expect(screen.queryByText('North')).toBeNull();
+	});
+
 	it('hides the snapshot on failure, redacts details and retries with exact company IDs', async () => {
 		const liveClient = client();
 		liveClient.companyTxEnter.mockRejectedValueOnce(new Error('private detail'))
-			.mockResolvedValueOnce(['sales', 'buyer']);
+			.mockResolvedValueOnce(['sales', 'purchasing']);
 		const data = { enabled: true, liveClient, snapshot: north };
 		const { container } = render(Page, { props: { data } });
 		expect(await screen.findByRole('alert')).toHaveTextContent('Request failed');

@@ -47,16 +47,17 @@ pub struct CompanyTx<'a> {
 }
 
 const CONSOLIDATION: &str = "group_consolidation_readonly";
-const ROLES: &[&str] = &[
-    "viewer",
-    "accountant",
-    "sales",
-    "purchasing",
-    "inventory",
-    "hr",
-    "approver",
-    "company_admin",
-    CONSOLIDATION,
+// V030 membership key and optional preview label, aligned with /erp/shell.
+const ROLES: &[(&str, Option<&str>)] = &[
+    ("viewer", None),
+    ("accountant", Some("accountant")),
+    ("sales", Some("sales")),
+    ("purchasing", Some("buyer")),
+    ("inventory", Some("warehouse")),
+    ("hr", Some("hr")),
+    ("approver", None),
+    ("company_admin", None),
+    (CONSOLIDATION, Some("group-consolidation")),
 ];
 
 impl CompanyTx<'_> {
@@ -71,7 +72,18 @@ impl CompanyTx<'_> {
             return false;
         }
         for (index, role) in self.live_roles.iter().enumerate() {
-            if !ROLES.contains(role) || self.live_roles[..index].contains(role) {
+            let known = ROLES.iter().any(|(key, _)| key == role);
+            if !known || self.live_roles[..index].contains(role) {
+                return false;
+            }
+        }
+        for binding in self.bindings {
+            if binding.scope == scope
+                && binding.active
+                && !ROLES.iter().any(|(key, label)| {
+                    *label == Some(binding.role) && self.live_roles.contains(key)
+                })
+            {
                 return false;
             }
         }
@@ -551,6 +563,53 @@ mod tests {
     }
 
     #[test]
+    fn shell_requires_the_matching_v030_role_in_this_company() -> Result<(), InvalidId> {
+        let req = get(ERP_SHELL_PATH);
+        let check = |tx: &CompanyTx<'_>| ON.erp_shell(&req, Some(SESSION), Some(tx), NOW);
+        for (key, role, modules) in [
+            ("accountant", "accountant", vec!["accounting", "reports"]),
+            ("sales", "sales", vec!["crm", "sales"]),
+            ("purchasing", "buyer", vec!["purchasing"]),
+            ("inventory", "warehouse", vec!["inventory"]),
+            ("hr", "hr", vec!["hr", "expenses"]),
+            (CONSOLIDATION, "group-consolidation", vec!["consolidation"]),
+        ] {
+            let binding = ShellBinding { role, ..SALES };
+            let tx = CompanyTx {
+                selected_role: key,
+                live_roles: &[key],
+                transaction_read_only: true,
+                bindings: &[binding],
+                ..company()?
+            };
+            assert_eq!(check(&tx), Ok(modules));
+            let foreign = ShellBinding {
+                scope: CompanyScope {
+                    company_id: 23,
+                    ..SESSION.scope
+                },
+                ..binding
+            };
+            assert_eq!(
+                check(&CompanyTx {
+                    bindings: &[foreign],
+                    ..tx
+                }),
+                Err(StatusCode::FORBIDDEN)
+            );
+            assert_eq!(
+                check(&CompanyTx {
+                    selected_role: "company_admin",
+                    live_roles: &["viewer", "approver", "company_admin"],
+                    ..tx
+                }),
+                Err(StatusCode::FORBIDDEN)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn consolidation_requires_a_live_read_only_role() -> Result<(), InvalidId> {
         let tx = CompanyTx {
             bindings: &[ShellBinding {
@@ -569,10 +628,11 @@ mod tests {
             Err(StatusCode::FORBIDDEN)
         );
         let mut tx = CompanyTx {
-            selected_role: CONSOLIDATION,
             live_roles: &["sales", CONSOLIDATION],
             ..tx
         };
+        assert_eq!(check(&tx), Err(StatusCode::FORBIDDEN));
+        tx.selected_role = CONSOLIDATION;
         assert_eq!(check(&tx), Err(StatusCode::FORBIDDEN));
         tx.transaction_read_only = true;
         assert_eq!(check(&tx), Ok(vec!["consolidation"]));
