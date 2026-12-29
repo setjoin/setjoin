@@ -393,12 +393,8 @@ impl Submission {
         }
         match mech.to_ascii_uppercase().as_str() {
             mechanism @ ("XOAUTH2" | "OAUTHBEARER") if self.oauth.is_some() => {
-                let encoded = match response {
-                    Some(text) => Some(text.to_owned()),
-                    None => c.continuation("").await?,
-                };
-                let Some(data) = encoded.and_then(|s| STANDARD.decode(s).ok()) else {
-                    return c.reply(501, "Invalid base64").await;
+                let Some(data) = c.initial_response(response).await? else {
+                    return Ok(());
                 };
                 let Some(bearer) = Bearer::parse(mechanism, &data) else {
                     return c.reply(501, "Invalid bearer response").await;
@@ -418,12 +414,8 @@ impl Submission {
     }
 
     async fn auth_plain(&self, c: &mut State, response: Option<&str>) -> io::Result<()> {
-        let encoded = match response {
-            Some(text) => Some(text.to_string()),
-            None => c.continuation("").await?,
-        };
-        let Some(data) = encoded.and_then(|s| STANDARD.decode(s).ok()) else {
-            return c.reply(501, "Invalid base64").await;
+        let Some(data) = c.initial_response(response).await? else {
+            return Ok(());
         };
         // RFC 4616: optional authzid, non-empty authcid and non-empty password.
         let Ok(data) = std::str::from_utf8(&data) else {
@@ -447,10 +439,10 @@ impl Submission {
 
     async fn auth_login(&self, c: &mut State) -> io::Result<()> {
         let Some(username) = c.login_field("VXNlcm5hbWU6").await? else {
-            return c.reply(501, "Invalid LOGIN response").await;
+            return Ok(());
         };
         let Some(password) = c.login_field("UGFzc3dvcmQ6").await? else {
-            return c.reply(501, "Invalid LOGIN response").await;
+            return Ok(());
         };
         self.authenticate(c, &username, Credential::Password(&password))
             .await
@@ -1383,11 +1375,15 @@ impl State {
             };
             // RFC 7628 and XOAUTH2 finish the failed SASL exchange with one
             // client response. Never dispatch that line as an SMTP command.
-            let ack = self.continuation(&STANDARD.encode(json)).await?;
-            match (mechanism, ack.as_deref()) {
-                (BearerMechanism::OAuthBearer, Some("AQ=="))
-                | (BearerMechanism::XOAuth2, Some("")) => {}
-                (_, Some("*")) => return self.reply(501, "Authentication cancelled").await,
+            let Some(ack) = self
+                .continuation(&STANDARD.encode(json), "Invalid bearer acknowledgement")
+                .await?
+            else {
+                return Ok(());
+            };
+            match (mechanism, ack.as_str()) {
+                (BearerMechanism::OAuthBearer, "AQ==") | (BearerMechanism::XOAuth2, "") => {}
+                (_, "*") => return self.reply(501, "Authentication cancelled").await,
                 _ => return self.reply(501, "Invalid bearer acknowledgement").await,
             }
         }
@@ -1400,27 +1396,56 @@ impl State {
         self.reply(535, reason).await
     }
 
-    /// Continuations use the same command bound and framing as AUTH.
-    async fn continuation(&mut self, challenge: &str) -> io::Result<Option<String>> {
+    /// None means the exchange already received its final error reply.
+    async fn continuation(&mut self, challenge: &str, invalid: &str) -> io::Result<Option<String>> {
         self.reply(334, challenge).await?;
         match tokio::time::timeout(COMMAND_TIMEOUT, framing::command(&mut self.io)).await {
-            Ok(Ok(framing::Line::Command(line))) => Ok(Some(line)),
-            Ok(Ok(
-                framing::Line::TooLong | framing::Line::Invalid | framing::Line::InvalidBdat,
-            )) => Ok(None),
-            Ok(Ok(framing::Line::Eof)) => Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+            Ok(Ok(framing::Line::Command(line))) => return Ok(Some(line)),
+            Ok(Ok(framing::Line::TooLong)) => {
+                self.reply(500, "5.5.6 Authentication exchange line is too long")
+                    .await?;
+            }
+            Ok(Ok(framing::Line::Invalid | framing::Line::InvalidBdat)) => {
+                self.reply(501, invalid).await?;
+            }
+            Ok(Ok(framing::Line::Eof)) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(io::ErrorKind::TimedOut.into()),
         }
+        Ok(None)
+    }
+
+    async fn initial_response(&mut self, response: Option<&str>) -> io::Result<Option<Vec<u8>>> {
+        let encoded = match response {
+            Some(text) => text.to_owned(),
+            None => match self.continuation("", "Invalid base64").await? {
+                Some(line) => line,
+                None => return Ok(None),
+            },
+        };
+        let Ok(data) = STANDARD.decode(encoded) else {
+            self.reply(501, "Invalid base64").await?;
+            return Ok(None);
+        };
+        Ok(Some(data))
     }
 
     async fn login_field(&mut self, challenge: &str) -> io::Result<Option<String>> {
-        Ok(self
-            .continuation(challenge)
+        let Some(line) = self
+            .continuation(challenge, "Invalid LOGIN response")
             .await?
-            .and_then(|s| STANDARD.decode(s).ok())
+        else {
+            return Ok(None);
+        };
+        let field = STANDARD
+            .decode(line)
+            .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .filter(|s| !s.is_empty() && !s.contains('\0')))
+            .filter(|s| !s.is_empty() && !s.contains('\0'));
+        if field.is_none() {
+            self.reply(501, "Invalid LOGIN response").await?;
+        }
+        Ok(field)
     }
 
     /// Worker-pool query helper for pre-auth and submission bookkeeping.
@@ -1764,6 +1789,71 @@ mod tests {
             assert!(matches!(framing::command(&mut state.io).await.unwrap(),
                 framing::Line::Command(command) if command == "NOOP"));
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_auth_continuations_reject_once_and_preserve_noop() {
+        for (auth, challenges, invalid) in [
+            ("AUTH PLAIN\r\n", "334 \r\n", "Invalid base64"),
+            (
+                "AUTH LOGIN\r\n",
+                "334 VXNlcm5hbWU6\r\n",
+                "Invalid LOGIN response",
+            ),
+            (
+                "AUTH LOGIN\r\ndQ==\r\n",
+                "334 VXNlcm5hbWU6\r\n334 UGFzc3dvcmQ6\r\n",
+                "Invalid LOGIN response",
+            ),
+        ] {
+            let (server, mut state, mut peer) = authenticated_stream();
+            let input = format!(
+                "{auth}{}\r\n{auth}{}\r\nNOOP\r\nQUIT\r\n",
+                "!".repeat(4096),
+                "A".repeat(4097)
+            );
+            let (result, sent) = tokio::join!(
+                server.commands(&mut state),
+                peer.write_all(input.as_bytes())
+            );
+            sent.unwrap();
+            result.unwrap();
+            assert!(!state.authed);
+            drop(state);
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            assert_eq!(
+                replies,
+                format!(
+                    "220 mailserver ESMTP submission ready\r\n{challenges}501 {invalid}\r\n\
+                     {challenges}500 5.5.6 Authentication exchange line is too long\r\n\
+                     250 OK\r\n221 Bye\r\n"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_bearer_ack_ends_the_exchange_without_a_second_reply() {
+        let (_, mut state, mut peer) = authenticated_stream();
+        let input = format!("{}\r\nNOOP\r\n", "A".repeat(4097));
+        let (result, sent) = tokio::join!(
+            state.reject_auth(Some(BearerMechanism::OAuthBearer), "Authentication failed"),
+            peer.write_all(input.as_bytes())
+        );
+        sent.unwrap();
+        result.unwrap();
+        assert!(matches!(framing::command(&mut state.io).await.unwrap(),
+            framing::Line::Command(command) if command == "NOOP"));
+        drop(state);
+        let mut replies = String::new();
+        peer.read_to_string(&mut replies).await.unwrap();
+        let (challenge, reply) = replies.split_once("\r\n").unwrap();
+        assert!(challenge.starts_with("334 "));
+        assert_eq!(
+            reply,
+            "500 5.5.6 Authentication exchange line is too long\r\n"
+        );
     }
 
     #[tokio::test]
