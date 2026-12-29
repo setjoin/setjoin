@@ -361,6 +361,46 @@ async fn erp_v030_creation_and_company_isolation() {
 }
 
 #[tokio::test]
+async fn erp_v030_caught_membership_refusal_rolls_back_prior_grant() {
+    with_companies("erp_v030_membership_rollback", async |fx, a, _| {
+        let target = fx.reader.actor().get();
+        let admin = fx.admin.actor().get();
+        for (revoke, reason) in [
+            (false, "invalid company scope or role"),
+            (true, "self membership change denied"),
+        ] {
+            let cmd = envelope(fx.admin.authority(), ());
+            let result = fx
+                .pool
+                .run_user_write(&cmd, &fx.admin, deadline(), async |tx| {
+                    erp_company_grant_membership(tx, fx.tenant, a, target, "viewer").await?;
+                    let refused = if revoke {
+                        erp_company_revoke_membership(tx, fx.tenant, a, admin, "company_admin")
+                            .await
+                    } else {
+                        erp_company_grant_membership(tx, fx.tenant, a, target, "Viewer").await
+                    };
+                    assert!(refused.unwrap_err().message.contains(reason));
+                    Ok::<_, StatementFailure>(())
+                })
+                .await;
+            assert!(matches!(
+                result,
+                CommandOutcome::RolledBack(Rejection::Statement(error))
+                    if error.sqlstate.is_none() && error.message.contains(reason)
+            ));
+            let mut reader = fx.pool.begin_user_read(&fx.reader).await.unwrap();
+            denied(
+                erp_company_tx_enter(&mut reader, fx.tenant, a, "viewer")
+                    .await
+                    .unwrap_err(),
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn erp_v030_live_revocation_and_readonly_consolidation() {
     with_companies(
         "erp_v030_live_revocation_and_readonly_consolidation",

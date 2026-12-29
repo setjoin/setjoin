@@ -206,13 +206,15 @@ pub fn validate_password(
 /// `passwordContainsEmail`: case-insensitive containment of the address's
 /// local part (quoted-string unwrapped) or domain, split on the last '@'.
 fn contains_email(password: &str, email: &str) -> bool {
-    let password = password.to_lowercase();
-    let mut address = email.trim().to_lowercase();
+    // A final sigma in the address can be medial in the surrounding password.
+    let fold = |text: &str| text.to_lowercase().replace('ς', "σ");
+    let password = fold(password);
+    let mut address = fold(email.trim());
     if let Ok(list) = mailparse::addrparse(&address) {
         if list.len() == 1 {
             if let mailparse::MailAddr::Single(a) = &list[0] {
                 if !a.addr.is_empty() {
-                    address = a.addr.to_lowercase();
+                    address = fold(&a.addr);
                 }
             }
         }
@@ -240,7 +242,7 @@ pub fn validate_display_name(name: &str) -> Result<(), &'static str> {
     if name.len() > 128 {
         return Err("display name exceeds 128 characters");
     }
-    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if name.chars().any(char::is_control) {
         return Err("display name contains control character");
     }
     Ok(())
@@ -664,6 +666,13 @@ mod tests {
     }
 
     #[test]
+    fn email_containment_is_independent_of_sigma_position() {
+        assert!(contains_email("aΟΣb", "ΟΣ@example.test"));
+        assert!(contains_email("aοςb", "οσ@example.test"));
+        assert!(!contains_email("aΟΤb", "ΟΣ@example.test"));
+    }
+
+    #[test]
     fn password_with_nul_byte_is_rejected_with_validation_error() {
         let p = policy();
         assert_eq!(
@@ -684,6 +693,10 @@ mod tests {
         );
         assert_eq!(
             validate_display_name("a\nb"),
+            Err("display name contains control character")
+        );
+        assert_eq!(
+            validate_display_name("a\u{0085}b"),
             Err("display name contains control character")
         );
         assert_eq!(validate_display_name("Alice"), Ok(()));

@@ -197,11 +197,11 @@ pub fn resource_name_problem(raw: &str) -> Option<&'static str> {
     if name.len() > 128 {
         return Some("resource name exceeds 128 characters");
     }
-    for byte in name.bytes() {
-        if byte == b'/' || byte == b'\\' || byte == 0 {
+    for ch in name.chars() {
+        if matches!(ch, '/' | '\\' | '\0') {
             return Some("resource name contains forbidden character");
         }
-        if byte < 0x20 || byte == 0x7f {
+        if ch.is_control() {
             return Some("resource name contains control character");
         }
     }
@@ -854,6 +854,10 @@ mod tests {
         );
         assert_eq!(
             resource_name_problem("a\tb"),
+            Some("resource name contains control character")
+        );
+        assert_eq!(
+            resource_name_problem("a\u{0085}b"),
             Some("resource name contains control character")
         );
         assert_eq!(

@@ -1240,6 +1240,11 @@ impl UserTx<ReadOnly> {
 }
 
 impl UserTx<ReadWrite> {
+    pub(crate) fn record_statement_failure(&mut self, error: &StatementFailure) {
+        self.failure
+            .get_or_insert_with(|| TxFailure::Statement(error.clone()));
+    }
+
     pub async fn query(
         &mut self,
         sql: &str,
@@ -1323,9 +1328,7 @@ impl UserTx<ReadWrite> {
                     }
                 }
                 let f = err.into_failure();
-                if self.failure.is_none() {
-                    self.failure = Some(TxFailure::Statement(f.clone()));
-                }
+                self.record_statement_failure(&f);
                 Err(f)
             }
         }

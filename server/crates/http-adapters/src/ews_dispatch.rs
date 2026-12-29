@@ -6,7 +6,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal, MutateCapability};
@@ -461,7 +461,7 @@ async fn get_items<F: Future<Output = Response<Body>>>(
                 StatusCode::OK => {}
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(reply.status()),
                 // finish validates and preserves bounded operation errors.
-                _ => return Ok(reply),
+                _ => return Ok(reply.map(|body| Limited::new(body, remaining).boxed())),
             }
             let bytes = input::read_body(&mut Request::new(reply.into_body()), remaining)
                 .await
@@ -1010,6 +1010,40 @@ mod tests {
             let xml = std::str::from_utf8(&bytes)?;
             assert!(xml.contains("ErrorInternalServerError"));
             assert!(!xml.contains("NoError") && !xml.contains("ItemId"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_item_charges_late_errors_to_the_batch_budget() -> Result<(), BoxError> {
+        let request = sample("GetItem").replace("</m:ItemIds>", "<t:ItemId Id='b'/></m:ItemIds>");
+        let found = get_item_reply(FOUND);
+        let mut busy = ews_soap::response_envelope(Operation::GetItem, "ErrorServerBusy", None)
+            .map_err(|_| "invalid SOAP error fixture")?;
+        busy.push_str(&" ".repeat(wire::MAX_BODY_BYTES - found.len() - busy.len()));
+        for over in [false, true] {
+            if over {
+                busy.push(' ');
+            }
+            let first = Cell::new(true);
+            let reply = dispatch_get_item(request.clone(), |_| {
+                let (xml, status) = if first.replace(false) {
+                    (found.clone(), StatusCode::OK)
+                } else {
+                    (busy.clone(), StatusCode::SERVICE_UNAVAILABLE)
+                };
+                response::plain_response(xml, status, "https", REQUEST_ID)
+            })
+            .await?;
+            check(&reply, StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = reply.into_body().collect().await?.to_bytes();
+            let xml = std::str::from_utf8(&bytes)?;
+            if over {
+                assert!(xml.contains("ErrorInternalServerError"));
+                assert!(!xml.contains("ErrorServerBusy"));
+            } else {
+                assert_eq!(xml, busy);
+            }
         }
         Ok(())
     }

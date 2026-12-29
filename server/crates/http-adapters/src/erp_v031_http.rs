@@ -162,9 +162,9 @@ fn json_body(request: &Request<Bytes>) -> Result<&[u8], Error> {
         || !parts
             .next()
             .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
-        || parts
-            .next()
-            .is_some_and(|v| !v.eq_ignore_ascii_case("charset=utf-8"))
+        || parts.next().is_some_and(|v| {
+            !v.eq_ignore_ascii_case("charset=utf-8") && !v.eq_ignore_ascii_case("charset=\"utf-8\"")
+        })
         || parts.next().is_some()
     {
         return Err(Error::MediaType);
@@ -767,6 +767,25 @@ mod tests {
         };
         assert_eq!(period.reason.as_deref(), Some("Correction"));
         assert_eq!(encode(&period, ()).unwrap(), "null");
+    }
+
+    #[test]
+    fn accepts_quoted_utf8_charset() {
+        let mut req = request("{}");
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=\"UTF-8\""),
+        );
+        assert_eq!(json_body(&req), Ok(&b"{}"[..]));
+        for media in [
+            "application/json; charset=\"UTF-16\"",
+            "application/json; charset=\"UTF-8",
+            "application/json; charset=\"UTF-8\"; charset=utf-8",
+        ] {
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
+            assert_eq!(json_body(&req), Err(Error::MediaType));
+        }
     }
 
     #[test]

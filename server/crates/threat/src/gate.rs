@@ -64,12 +64,24 @@ impl RateLimitedLog {
     }
 
     fn emit(&self, msg: &str, sqlstate: &str) {
-        if let Some(suppressed) = self.try_emit_at(monotonic_ms()) {
-            if suppressed > 0 {
-                eprintln!("threat gate: {msg} (sqlstate={sqlstate}, suppressed={suppressed})");
-            } else {
-                eprintln!("threat gate: {msg} (sqlstate={sqlstate})");
-            }
+        self.emit_at(monotonic_ms(), std::io::stderr(), msg, sqlstate);
+    }
+
+    fn emit_at(&self, now_ms: u64, mut out: impl std::io::Write, msg: &str, sqlstate: &str) {
+        let Some(suppressed) = self.try_emit_at(now_ms) else {
+            return;
+        };
+        let written = if suppressed > 0 {
+            writeln!(
+                out,
+                "threat gate: {msg} (sqlstate={sqlstate}, suppressed={suppressed})"
+            )
+        } else {
+            writeln!(out, "threat gate: {msg} (sqlstate={sqlstate})")
+        };
+        if written.is_err() {
+            self.suppressed
+                .fetch_add(suppressed.saturating_add(1), Ordering::Relaxed);
         }
     }
 }
@@ -1467,5 +1479,23 @@ mod tests {
         assert_eq!(log.try_emit_at(4_999), None);
         assert_eq!(log.try_emit_at(5_000), Some(2));
         assert_eq!(log.try_emit_at(10_000), Some(0));
+    }
+
+    #[test]
+    fn rate_limited_log_preserves_counts_and_throttles_after_write_failure() {
+        let log = RateLimitedLog::new(5_000);
+        let mut full: &mut [u8] = &mut [];
+        let mut out = Vec::new();
+        log.emit_at(0, &mut full, "rate limit unavailable", "timeout");
+        log.emit_at(1, &mut out, "rate limit unavailable", "timeout");
+        log.emit_at(5_000, &mut full, "rate limit unavailable", "timeout");
+        log.emit_at(9_999, &mut out, "rate limit unavailable", "timeout");
+        assert!(out.is_empty());
+        log.emit_at(10_000, &mut out, "rate limit unavailable", "timeout");
+        assert_eq!(
+            out.as_slice(),
+            b"threat gate: rate limit unavailable (sqlstate=timeout, suppressed=4)\n"
+        );
+        assert_eq!(log.try_emit_at(15_000), Some(0));
     }
 }

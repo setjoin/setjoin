@@ -143,7 +143,9 @@ impl DirectListener {
 
     pub async fn close(mut self) -> Result<(), Error> {
         drop(self.client.take());
-        self.driver.take().expect("live listener").await??;
+        // Keep the handle in self so Drop can abort a cancelled close.
+        let driver = self.driver.as_mut().ok_or("missing listener driver")?;
+        driver.await??;
         Ok(())
     }
 }
@@ -159,6 +161,26 @@ impl Drop for DirectListener {
 #[cfg(test)]
 mod disconnect_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_close_aborts_the_pending_driver() {
+        use futures_util::FutureExt;
+
+        let (mut stalled, wait) = tokio::sync::oneshot::channel::<()>();
+        let driver = tokio::spawn(async move {
+            let _ = wait.await;
+            Ok(())
+        });
+        let listener = DirectListener {
+            client: None,
+            notifications: mpsc::unbounded_channel().1,
+            driver: Some(driver),
+        };
+        assert!(listener.close().now_or_never().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), stalled.closed())
+            .await
+            .expect("cancelled close detached the listener driver");
+    }
 
     #[test]
     fn terminal_poll_excludes_publishers_until_invalidation() {
