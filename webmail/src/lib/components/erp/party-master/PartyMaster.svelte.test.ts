@@ -81,8 +81,16 @@ describe('PartyMaster', () => {
 
 	it.each([
 		['\u200B', props.identityId],
-		[props.companyId, '\u2060']
-	])('hides matching records for a visually blank scope (%j, %j)', (companyId, identityId) => {
+		[props.companyId, '\u2060'],
+		['\u0301', props.identityId],
+		[props.companyId, '\u0301'],
+		['no\u0000rth', props.identityId],
+		[props.companyId, 'member-\u202Ea'],
+		['no\uD800rth', props.identityId],
+		[props.companyId, 'member-\u2028a'],
+		['no\u2029rth', props.identityId],
+		[props.companyId, 'member-\u2800a']
+	])('hides matching records for an invalid scope (%j, %j)', (companyId, identityId) => {
 		const { container } = render(PartyMaster, {
 			...props, companyId, identityId, membership: { ...membership, companyId, identityId },
 			party: { ...party, companyId }, sequence: { ...sequence, companyId }
@@ -91,6 +99,17 @@ describe('PartyMaster', () => {
 		expect(screen.queryByRole('textbox')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(container.innerHTML).not.toMatch(/Linden|DE123456789|INV/);
+	});
+
+	it('keeps combining marks attached to visible scope, name and series text', async () => {
+		const companyId = 'Cafe\u0301';
+		render(PartyMaster, {
+			...props, companyId, membership: { ...membership, companyId },
+			party: { ...party, companyId, name: 'Rene\u0301' },
+			sequence: { ...sequence, companyId, series: 'RE\u0301' }
+		});
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('RE\u0301-42');
 	});
 
 	it('discards the entire draft and preview on partner replacement without allowing rollback', async () => {
@@ -233,6 +252,7 @@ describe('PartyMaster', () => {
 		Reflect.deleteProperty(missingSeries, 'series');
 		for (const invalid of [
 			missingSeries,
+			{ ...sequence, series: '\u0301' },
 			{ ...sequence, series: ' Hidden ', lastNumber: 90 },
 			{ ...sequence, series: 'INV\u200B', lastNumber: 40 },
 			{ ...sequence, series: 'IN\u2060V', lastNumber: 40 },
@@ -342,10 +362,12 @@ describe('PartyMaster', () => {
 		const status = screen.getByRole('status');
 		await fireEvent.click(button);
 		expect(status).toHaveTextContent('INV-42');
-		await fireEvent.input(name, { target: { value: ' \u200B\u2800\uFE0F ' } });
-		expect(status).toHaveTextContent('Please enter the partner’s name.');
-		expect(button).toBeDisabled();
-		await fireEvent.click(button);
+		for (const value of [' \u200B\u2800\uFE0F ', '\u0301']) {
+			await fireEvent.input(name, { target: { value } });
+			expect(status).toHaveTextContent('Please enter the partner’s name.');
+			expect(button).toBeDisabled();
+			await fireEvent.click(button);
+		}
 		await fireEvent.input(name, { target: { value: 'نیک\u200Cنام' } });
 		await fireEvent.click(button);
 		expect(status).toHaveTextContent('INV-43');
