@@ -61,6 +61,37 @@ describe('Studio schema validation', () => {
 		expect(validateSchema([field, { ...field, type: 'text' }])).toEqual({ ok: false, error: 'duplicateKey' });
 	});
 
+	it('accepts a row and nested workflow wrapped lazily on their first read', () => {
+		const workflow = new Proxy(field.workflow, {});
+		const row = new Proxy({ ...field }, {
+			get(target, key) {
+				if (key === 'workflow') target.workflow = workflow;
+				return Reflect.get(target, key);
+			}
+		});
+		const input = new Proxy([field], {
+			get(target, key) {
+				if (key === '0') target[0] = row;
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema(input)).toStrictEqual({ ok: true, fields: [field] });
+	});
+
+	it.each(['label', 'workflow'] as const)(
+		'rejects a primitive or null %s replaced during the first read',
+		(property) => {
+			const initial = property === 'label' ? '' : null;
+			const row = new Proxy({ ...field, [property]: initial }, {
+				get(target, key) {
+					if (key === property) Reflect.set(target, key, field[property]);
+					return Reflect.get(target, key);
+				}
+			});
+			expect(validateSchema([row])).toStrictEqual({ ok: false, error: 'invalidField' });
+		}
+	);
+
 	it('rejects an indexed row that disagrees with its data descriptor', () => {
 		const input = new Proxy([field], {
 			get: (target, key) => key === '0' ? { ...field, key: 'company_id' } : Reflect.get(target, key)
