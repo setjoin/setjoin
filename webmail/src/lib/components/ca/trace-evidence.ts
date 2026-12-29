@@ -244,6 +244,7 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	if (new SvelteSet(trace.map((row) => row.policy_id)).size !== trace.length) return null;
 	if (matchedPolicyId === null) {
 		const deciding = trace.find((row) => row.outcome.startsWith('would_'));
+		if (deciding?.matched === false) return null;
 		if (trace.some((row) => row.matched && row !== deciding)) return null;
 	}
 	const matchedRow = trace.find((row) => row.policy_id === matchedPolicyId);

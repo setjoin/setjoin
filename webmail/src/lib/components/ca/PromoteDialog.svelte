@@ -179,9 +179,13 @@
 	// enforce a report_only policy. The preview now loads ONLY from the explicit
 	// "Check impact" action; this effect just resets to a clean idle slate.
 	let prevKey: string | null = null;
+	function targetKey() {
+		return open ? JSON.stringify([policyId, policyName, effectiveActorAddress]) : null;
+	}
+
 	$effect(() => {
 		// A preview and its acknowledgements belong only to this target and actor.
-		const key = open ? JSON.stringify([policyId, policyName, effectiveActorAddress]) : null;
+		const key = targetKey();
 		if (key === prevKey) return;
 		prevKey = key;
 		resetToIdle();
@@ -201,7 +205,7 @@
 	}
 
 	async function loadPreview() {
-		if (!open || promoting) return;
+		if (!open || promoting || targetKey() !== prevKey) return;
 		resetToIdle();
 		const generation = previewGeneration;
 		loadState = 'loading';
@@ -264,7 +268,7 @@
 	}
 
 	async function confirmPromote() {
-		if (!canConfirm || confirmBlocked) return;
+		if (!canConfirm || confirmBlocked || targetKey() !== prevKey) return;
 		const generation = previewGeneration;
 		promoting = true;
 		// A lost response can still mean the promotion committed.
@@ -277,7 +281,7 @@
 				body: JSON.stringify({ confirm: true }),
 				onError: promoteProblemOnError,
 			});
-			if (generation !== previewGeneration) return;
+			if (generation !== previewGeneration || targetKey() !== prevKey) return;
 			if (res.status !== 200 && res.status !== 204) {
 				promoteError = t('admin.ca.error.save', { status: String(res.status) });
 				return;

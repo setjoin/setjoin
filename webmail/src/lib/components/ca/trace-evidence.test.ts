@@ -245,6 +245,8 @@ describe('trace-evidence', () => {
 		const skipped = { policy_id: 1, name: 'Skipped', priority: 1, outcome: 'skipped', matched: true };
 		const first = { policy_id: 2, name: 'First', priority: 2, outcome: 'would_block' };
 		const later = { policy_id: 3, name: 'Later', priority: 3, outcome: 'would_notify', matched: true };
+		expect(readSimulateEvidence({ ...result, evaluated: [{ ...first, matched: false }] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [first, { ...later, matched: false }] })?.reportOnly?.policyId).toBe(2);
 		expect(readSimulateEvidence({ ...result, evaluated: [skipped, first] })).toBeNull();
 		expect(readSimulateEvidence({ ...result, evaluated: [first, later] })).toBeNull();
 		expect(readSimulateEvidence({ ...result, evaluated: [{ ...first, matched: true }, later] })).toBeNull();

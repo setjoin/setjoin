@@ -200,6 +200,53 @@ describe('PromoteDialog impact gate', () => {
 			expect.objectContaining({ body: JSON.stringify({ confirm: false }) }));
 	});
 
+	it.each(['preview', 'submission', 'completion'])('guards %s when the policy changes before the reset effect runs', async (phase) => {
+		let complete!: (res: Response) => void;
+		const pending = new Promise<Response>((resolve) => { complete = resolve; });
+		request.mockResolvedValueOnce(response(preview)).mockReturnValueOnce(pending);
+		const props = dialogProps();
+		const policy = writable(props.policyId);
+		const selected = fromStore(policy);
+		const dialog = mount(PromoteDialog, {
+			target: document.body,
+			props: { ...props, get policyId() { return selected.current; } }
+		});
+		try {
+			await tick();
+			const check = screen.getByTestId('promote-check-impact');
+			if (phase === 'preview') {
+				policy.set(9);
+				check.click();
+				await tick();
+				expect(request).not.toHaveBeenCalled();
+				expect(confirmButton().disabled).toBe(true);
+				return;
+			}
+			check.click();
+			await screen.findByTestId('promote-safe-banner');
+			const confirm = confirmButton();
+			expect(confirm.disabled).toBe(false);
+			if (phase === 'submission') {
+				policy.set(9);
+				confirm.click();
+				expect(request).toHaveBeenCalledTimes(1);
+			} else {
+				confirm.click();
+				await tick();
+				expect(request).toHaveBeenCalledTimes(2);
+				complete(new Response(null, { status: 204 }));
+				policy.set(9);
+				await pending;
+			}
+			await tick();
+			expect(props.onEnforced).not.toHaveBeenCalled();
+			expect(screen.getByTestId('promote-idle')).toBeTruthy();
+			expect(confirmButton().disabled).toBe(true);
+		} finally {
+			await unmount(dialog);
+		}
+	});
+
 	it('shows the uncapped admin list even when the blocked user sample is empty', async () => {
 		request.mockResolvedValueOnce(response({ ...danger, blocked_users: [], shown: 0 }, 409));
 		render(PromoteDialog, { props: dialogProps() });
