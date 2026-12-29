@@ -367,6 +367,7 @@ impl Forward<'_> {
 // Received is normal. Mailbox trace fields are singletons in this profile.
 const LOOP_MARKERS: &[&str] = &[
     "X-Loop",
+    crate::transport_redirect_loop_hdr_guard::HEADER,
     "X-Setjoin-Loop",
     "X-Setjoin-Forward-Loop",
     "X-Setjoin-Forwarding-Loop",
@@ -1033,6 +1034,10 @@ mod tests {
 
     #[test]
     fn loop_markers_and_duplicate_or_ambiguous_fields_are_denied() {
+        assert_eq!(
+            check_headers_only(&[("x-Setjoin-Loop-Hop", "opaque")]),
+            Err(LoopMarker)
+        );
         for field in LOOP_MARKERS {
             assert_eq!(
                 check_headers_only(&[(&field.to_ascii_lowercase(), "opaque")]),
