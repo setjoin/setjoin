@@ -164,6 +164,21 @@ describe('OnDemandSyncControls', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Offline · Sync enabled');
 	});
 
+	it('keeps a newer host resume when an earlier pause finishes late', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onPausedChange = vi.fn(() => pending.promise);
+		const { rerender } = setup({ onPausedChange });
+		await fireEvent.click(screen.getByRole('button', { name: 'Pause sync' }));
+		expect(onPausedChange).toHaveBeenCalledWith(true);
+		await rerender({ paused: true });
+		expect(screen.getByRole('status')).toHaveTextContent('Paused');
+		await rerender({ paused: false });
+		pending.resolve();
+		await screen.findByText('Settings saved');
+		expect(screen.getByRole('status')).toHaveTextContent('Sync enabled');
+		expect(screen.getByRole('button', { name: 'Pause sync' })).toBeEnabled();
+	});
+
 	it('keeps edits across status refreshes and accepts changed host settings', async () => {
 		const { rerender } = setup();
 		const upload = screen.getByRole('spinbutton', { name: 'Upload (KB/s)' });

@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button } from '$lib/components/ui';
 	import { formatNumber, locale, type Locale } from '$lib/i18n';
 	import { formatBytes } from '$lib/utils/display';
@@ -66,10 +67,10 @@
 	function validBranches(rows: Props['branches']): rows is NonNullable<Props['branches']> {
 		if (!Array.isArray(rows)) return false;
 		for (const branch of rows) {
-			if (typeof branch?.name !== 'string' || !branch.name.trim()
+			if (typeof branch?.name !== 'string' || !branch.name || /[\p{White_Space}\p{Cc}\p{Cf}\p{Cs}]/u.test(branch.name)
 				|| typeof branch.protected !== 'boolean') return false;
 		}
-		return new Set(rows.map(branch => branch.name)).size === rows.length;
+		return new SvelteSet(rows.map(branch => branch.name)).size === rows.length;
 	}
 
 	const branchList = $derived(validBranches(branches) ? branches : null);

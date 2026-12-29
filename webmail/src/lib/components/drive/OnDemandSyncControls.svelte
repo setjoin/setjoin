@@ -91,7 +91,8 @@
 	let rows = $derived(incomingFolders.map(folder => ({
 		...folder, sourceName: folder.name, name: folder.name.split(/[\\/]/).pop() || '—'
 	})));
-	let isPaused = $derived(incomingPause);
+	const pauseSnapshot = $derived({ paused: incomingPause });
+	let isPaused = $derived(pauseSnapshot.paused);
 	let upload = $derived(String(incomingUpload));
 	let download = $derived(String(incomingDownload));
 	let feedback = $state<'busy' | 'failed' | 'saved' | 'cleared' | null>(null);
@@ -118,10 +119,11 @@
 	}
 
 	function togglePause() {
+		const source = pauseSnapshot;
 		const next = !isPaused;
 		void run(async () => {
 			await onPausedChange(next);
-			isPaused = next;
+			if (source === pauseSnapshot) isPaused = next;
 		});
 	}
 

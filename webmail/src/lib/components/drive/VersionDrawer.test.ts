@@ -416,6 +416,30 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		} finally { submit.mockRestore(); }
 	});
 
+	it.each([21, undefined])('discards a pending online launch when the main head becomes %s', async headVersionId => {
+		listBranches.mockResolvedValue([]);
+		officeChoices.mockResolvedValue({ choices: [{ providerId: 'Writer', available: true }] });
+		const launch = { editorUrl: 'https://office.test/editor', accessToken: 'fixture', expiresAt: '2030-01-01T00:00:00Z' };
+		const pending = Promise.withResolvers<typeof launch>();
+		officeLaunch.mockReturnValueOnce(pending.promise);
+		const submit = vi.spyOn(HTMLFormElement.prototype, 'submit').mockClear().mockImplementation(() => undefined);
+		try {
+			const { rerender } = render(VersionDrawer, {
+				node: node(), spaceId: 8, versions: [version()], loading: false, classification: 'regular', canWrite: true,
+				onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+			});
+			const edit = await screen.findByRole('button', { name: 'Edit in Writer' });
+			await fireEvent.click(edit);
+			expect(officeLaunch).toHaveBeenCalledWith(5, expect.objectContaining({ baseVersionId: 20 }));
+			await rerender({ node: node({ headVersionId }), versions: headVersionId ? [version({ id: headVersionId })] : [] });
+			pending.resolve(launch);
+			await pending.promise;
+			await tick();
+			expect(submit).not.toHaveBeenCalled();
+			expect(edit).toHaveAttribute('aria-disabled', String(!headVersionId));
+		} finally { submit.mockRestore(); }
+	});
+
 	it('explains why editing is unavailable without a head or a write grant', async () => {
 		listBranches.mockResolvedValue([]);
 		history.mockRejectedValue({ status: 404 });

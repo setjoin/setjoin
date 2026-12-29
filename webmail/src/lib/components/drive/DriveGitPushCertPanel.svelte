@@ -68,7 +68,7 @@
 	// Match the Drive Git wire limits before showing a branch policy decision.
 	function validBranch(value: string): string | null {
 		// Reject whitespace before cleaning can trim or strip it from the ref.
-		if (/[\p{White_Space}\uFEFF]/u.test(value)) return null;
+		if (/[\p{White_Space}\p{Cs}\uFEFF]/u.test(value)) return null;
 		const ref = clean(value);
 		const prefix = 'refs/heads/';
 		if (!ref.startsWith(prefix) || new TextEncoder().encode(ref).length > 4096) return null;

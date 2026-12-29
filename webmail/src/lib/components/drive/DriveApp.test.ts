@@ -87,6 +87,17 @@ describe('DriveApp', () => {
 		} finally { await view.unmount(); }
 	});
 
+	it('does not offer the newest branch version as the base when the main head is missing', async () => {
+		h.tree.mockResolvedValue([{ ...file, headVersionId: undefined }]);
+		h.listVersions.mockResolvedValue([{ ...version, id: 25, branchId: 3 }, version]);
+		render(DriveApp);
+		await fireEvent.click(await screen.findByText(file.name));
+		await screen.findByLabelText('Version 25');
+		await fireEvent.click(screen.getByRole('button', { name: 'Branches' }));
+		await fireEvent.input(screen.getByLabelText('Branch name'), { target: { value: 'Review' } });
+		expect(screen.getByRole('button', { name: 'New branch from this version' })).toBeDisabled();
+	});
+
 	it('keeps a branch draft when sync replaces the selected file with a fresh row', async () => {
 		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
 		const view = render(DriveApp);
@@ -340,6 +351,32 @@ describe('DriveApp', () => {
 			expect(h.showToast).not.toHaveBeenCalled();
 			expect(screen.queryByText(/Roadmap\.docx/)).toBeNull();
 		} finally { await view.close(); }
+	});
+
+	it.each(['file', 'folder'])('never adopts unrelated folder permissions from a %s search result', async kind => {
+		h.listSpaces.mockResolvedValue([{ ...space, rootCapabilities: [] }]);
+		h.searchNodes.mockResolvedValue({ items: [
+			kind === 'folder' ? folder : { ...file, parentId: folder.id, sizeBytes: file.size },
+		] });
+		h.getNodeAccess.mockResolvedValue({
+			nodeId: kind === 'folder' ? '99' : String(folder.id), spaceId: kind === 'folder' ? '7' : '8',
+			nodeName: 'Unrelated folder', capabilities: ['create_child'],
+		});
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.input(screen.getByRole('searchbox', { name: 'Search files' }), {
+			target: { value: kind === 'folder' ? 'plans' : 'road' },
+		});
+		await vi.waitFor(() => expect(document.querySelector('.drive-app__search-row')).toBeTruthy());
+		h.tree.mockResolvedValue([{ ...file, parentId: folder.id, name: 'Folder child' }]);
+		await fireEvent.click(document.querySelector('.drive-app__search-row')!);
+		expect(h.getNodeAccess).toHaveBeenCalledWith(folder.id);
+		if (kind === 'folder') await screen.findByText('Folder child');
+		else await screen.findByRole('alert');
+		expect(screen.queryByText('Unrelated folder')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
+		expect(h.listVersions).not.toHaveBeenCalled();
 	});
 
 	it.each(['folder', 'file'])('stops a pending %s search navigation before reading a folder under another login', async kind => {
@@ -649,6 +686,47 @@ describe('DriveApp', () => {
 			expect(h.listVersions).not.toHaveBeenCalled();
 		},
 	);
+
+	it('returns to My requests after opening a granted request', async () => {
+		h.listSpaces.mockResolvedValue([{ ...space, accessGovernanceEnabled: true }]);
+		h.listDriveQuickView.mockResolvedValue([{
+			kind: 'request', requestId: '90', grantId: '31', nodeId: '32', spaceId: '7',
+			name: 'Design', spaceName: space.name, nodeKind: 'folder', status: 'approved',
+		}]);
+		h.getNodeAccess.mockResolvedValue({ nodeId: '32', spaceId: '7', capabilities: [] });
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'My requests' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /Design/ }));
+		await screen.findByText('My requests › Design');
+		await fireEvent.click(screen.getByRole('button', { name: t('drive.quick.back') }));
+		expect(h.listDriveQuickView).toHaveBeenLastCalledWith('requests');
+	});
+
+	it('keeps a late trash receipt from replacing a pending shared folder with root rows', async () => {
+		const trash = Promise.withResolvers<void>();
+		const access = Promise.withResolvers<unknown>();
+		h.trashNode.mockReturnValueOnce(trash.promise);
+		h.listDriveQuickView.mockResolvedValue([{
+			kind: 'shared', nodeId: '32', spaceId: '7', name: 'Design', spaceName: space.name, nodeKind: 'folder',
+		}]);
+		h.getNodeAccess.mockReturnValueOnce(access.promise);
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getAllByLabelText('Move to trash')[1]);
+		expect(h.trashNode).toHaveBeenCalledWith(file.id);
+		await fireEvent.click(screen.getByRole('button', { name: 'Shared with me' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /Design/ }));
+		expect(h.getNodeAccess).toHaveBeenCalledWith(32);
+		h.tree.mockClear();
+		trash.resolve();
+		await trash.promise;
+		await tick();
+		expect(h.tree).not.toHaveBeenCalled();
+		h.tree.mockResolvedValueOnce([{ ...file, parentId: 32, name: 'Shared child' }]);
+		access.resolve({ nodeId: '32', spaceId: '7', capabilities: [] });
+		await screen.findByText('Shared child');
+		expect(h.tree).toHaveBeenLastCalledWith(7, { parent: 32, deleted: false });
+	});
 
 	it('keeps root sync rows out while shared folder access is pending', async () => {
 		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');

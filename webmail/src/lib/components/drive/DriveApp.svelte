@@ -65,6 +65,7 @@
 	let quickLoading = $state(false);
 	let quickError = $state('');
 	let virtualAnchor = $state<api.DriveQuickViewItem | null>(null);
+	const anchorView = $derived(virtualAnchor?.kind === 'share' ? 'shares' : virtualAnchor?.kind === 'request' ? 'requests' : 'shared');
 
 	let currentFolderId = $state<number | null>(null);
 	let currentFolderCapabilities = $state<api.DriveCapability[]>([]);
@@ -186,6 +187,14 @@
 		bannerError = t('drive.errors.sessionExpired');
 	}
 
+	async function folderAccess(spaceId: number, nodeId: number) {
+		const detail = await api.getNodeAccess(nodeId);
+		if (detail.nodeId !== String(nodeId) || detail.spaceId !== String(spaceId)) {
+			throw new Error(t('drive.quick.invalidItem'));
+		}
+		return detail;
+	}
+
 	async function openSearchResult(item: DriveSearchItem) {
 		fileTrigger = null;
 		virtualAnchor = null;
@@ -228,7 +237,7 @@
 			} else {
 				listingLoading = true;
 				const targetSpaceId = item.spaceId;
-				const parentAccess = item.parentId === null ? null : await api.getNodeAccess(item.parentId);
+				const parentAccess = item.parentId === null ? null : await folderAccess(targetSpaceId, item.parentId);
 				if (isStale()) return;
 				const nextCaps = item.parentId === null
 					? (spaces.find((s) => s.id === targetSpaceId)?.rootCapabilities ?? [])
@@ -468,6 +477,7 @@
 	}
 
 	function selectQuickView(view: 'shared' | 'shares' | 'requests') {
+		accessGeneration++;
 		fileTrigger = null;
 		listingGen++;
 		exitAsOf();
@@ -507,9 +517,8 @@
 		deletedView = false;
 		try {
 			if (item.nodeKind === 'folder') {
-				const detail = await api.getNodeAccess(nodeId);
+				const detail = await folderAccess(spaceId, nodeId);
 				if (stale()) return;
-				if (detail.nodeId !== item.nodeId || detail.spaceId !== item.spaceId) throw new Error(t('drive.quick.invalidItem'));
 				currentFolderId = nodeId;
 				confirmedFolderTrail = [{ id: nodeId, name: detail.nodeName || item.name }];
 				currentFolderCapabilities = detail.capabilities;
@@ -526,7 +535,7 @@
 		} catch (e) {
 			if (stale()) return;
 			if (isUnauthorizedError(e)) return handleSessionExpired();
-			quickView = item.kind === 'share' ? 'shares' : item.kind === 'request' ? 'requests' : 'shared';
+			quickView = anchorView;
 			virtualAnchor = null;
 			quickError = driveErrorMessage(e);
 		}
@@ -623,7 +632,7 @@
 				nextCaps = knownCaps;
 			} else {
 				try {
-					const nodeAccess = await api.getNodeAccess(id);
+					const nodeAccess = await folderAccess(targetSpaceId, id);
 					if (isStale()) return;
 					nextCaps = nodeAccess.capabilities;
 					if (nodeAccess.nodeName) {
@@ -1388,8 +1397,8 @@
 			{#if selectedSpace}
 				<div class="drive-app__main">
 					<div class="drive-app__toolbar">
-						<span class="drive-app__space-name">{quickView ? t(`drive.quick.${quickView}`) : virtualAnchor ? `${t('drive.quick.shared')} › ${sharedFolderName ?? virtualAnchor.name}` : selectedSpace.name}</span>
-						{#if virtualAnchor}<Button data-drive-back variant="ghost" size="sm" onclick={() => selectQuickView(virtualAnchor?.kind === 'share' ? 'shares' : 'shared')}><Icon name="ArrowLeft" size={14} />{t('drive.quick.back')}</Button>{/if}
+						<span class="drive-app__space-name">{quickView ? t(`drive.quick.${quickView}`) : virtualAnchor ? `${t(`drive.quick.${anchorView}`)} › ${sharedFolderName ?? virtualAnchor.name}` : selectedSpace.name}</span>
+						{#if virtualAnchor}<Button data-drive-back variant="ghost" size="sm" onclick={() => selectQuickView(anchorView)}><Icon name="ArrowLeft" size={14} />{t('drive.quick.back')}</Button>{/if}
 						{#if !quickView}<div class="drive-app__search">
 							<Input
 								type="search"
@@ -1627,7 +1636,7 @@
 								<BranchPanel
 									open={branchDrawerOpen}
 									nodeId={selectedFile.id}
-									fromVersionId={selectedFile.headVersionId ?? versions[0]?.id ?? 0}
+									fromVersionId={selectedFile.headVersionId ?? 0}
 									canWrite={selectedCanModify}
 									fileName={selectedFile.name}
 									onClose={() => (branchDrawerOpen = false)}

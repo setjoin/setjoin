@@ -371,7 +371,8 @@
 		if (!access?.canManage || !access.writesEnabled || preview.nodeId !== String(id) || preview.spaceId !== access.spaceId ||
 			preview.epoch !== access.epoch || preview.requestedBreak !== requestedBreak ||
 			preview.currentBreak !== access.inheritanceBroken || requestedBreak === access.inheritanceBroken ||
-			preview.changed !== true || ![preview.affectedNodeCount, preview.affectedPrincipalCount]
+			preview.changed !== true || typeof preview.mayRemoveOfflineContent !== 'boolean' ||
+			![preview.affectedNodeCount, preview.affectedPrincipalCount]
 				.every(count => Number.isSafeInteger(count) && count >= 0)) {
 			throw new Error(t('drive.access.changedWhileEditing'));
 		}

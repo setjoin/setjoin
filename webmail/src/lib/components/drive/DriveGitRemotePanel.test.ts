@@ -60,7 +60,7 @@ describe('DriveGitRemotePanel', () => {
 		'https://git..example.org/team/design.git',
 		'https://git.example.org:0/team/design.git',
 		'https://git.example.org:99999/team/design.git',
-	])('rejects unsafe URL %s without echoing it', (url) => {
+	])('rejects invalid URL %s without echoing it', (url) => {
 		const { container } = render(DriveGitRemotePanel, { ...props, remoteUrl: url, ghCompatible: true });
 		expect(screen.getByRole('status')).toHaveTextContent('No valid HTTPS remote');
 		expect(screen.getByRole('button')).toBeDisabled();
@@ -152,6 +152,9 @@ describe('DriveGitRemotePanel', () => {
 		{ reason: 'missing row', value: [props.branches[0], null] },
 		{ reason: 'blank name', value: [{ name: ' ', protected: true }] },
 		{ reason: 'duplicate name', value: [...props.branches, { name: 'main', protected: false }] },
+		{ reason: 'trailing space', value: [...props.branches, { name: 'main ', protected: false }] },
+		{ reason: 'invisible separator', value: [...props.branches, { name: 'ma\u200bin', protected: false }] },
+		{ reason: 'unpaired surrogate', value: [{ name: 'main\ud800', protected: true }] },
 		{ reason: 'non-boolean protection', value: [{ name: 'main', protected: 'false' }] }
 	])('withdraws branch protection for $reason without disabling the remote', async ({ value }) => {
 		const { rerender } = render(DriveGitRemotePanel, props);

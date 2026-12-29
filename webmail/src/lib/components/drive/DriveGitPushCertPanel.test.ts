@@ -120,7 +120,7 @@ describe('DriveGitPushCertPanel', () => {
 	});
 
 	it('keeps ordinary Unicode branch names with embedded @ and HEAD', () => {
-		const refName = 'refs/heads/版本/HEAD@team';
+		const refName = 'refs/heads/版本/HEAD@team🚀';
 		render(DriveGitPushCertPanel, { receipts: [{ ...receipt, refName }] });
 		expect(screen.getByRole('heading', { name: refName })).toBeVisible();
 		expect(screen.getByRole('listitem')).toHaveTextContent('Protected branch · Allowed');
@@ -134,6 +134,8 @@ describe('DriveGitPushCertPanel', () => {
 		{ reason: 'tag', value: [{ ...receipt, refName: 'refs/tags/release' }] },
 		{ reason: 'invalid ref component', value: [{ ...receipt, refName: 'refs/heads/topic/../main' }] },
 		{ reason: 'lock file suffix', value: [{ ...receipt, refName: 'refs/heads/main.lock' }] },
+		{ reason: 'unpaired high surrogate', value: [{ ...receipt, refName: 'refs/heads/main\ud800' }] },
+		{ reason: 'unpaired low surrogate', value: [{ ...receipt, refName: 'refs/heads/main\udc00' }] },
 		{ reason: 'ref over the byte limit', value: [{ ...receipt, refName: 'refs/heads/' + '分'.repeat(1400) }] },
 		{ reason: 'short ID', value: [{ ...receipt, certificateOid: '0123456789ab' }] },
 		{ reason: 'zero ID', value: [{ ...receipt, certificateOid: '0'.repeat(40) }] },

@@ -524,11 +524,12 @@ describe('NodeAccessDrawer', () => {
 
 	it.each([
 		{ nodeId: '13' }, { epoch: '12' }, { currentBreak: true }, { changed: false },
+		{ mayRemoveOfflineContent: undefined }, { mayRemoveOfflineContent: 0 },
 		{ affectedNodeCount: -1 }, { affectedPrincipalCount: 1.5 }, { affectedNodeCount: Number.MAX_SAFE_INTEGER + 1 }
 	])('rejects a stale or invalid inheritance preview %o', async (override) => {
 		h.previewInheritance.mockResolvedValueOnce({
 			nodeId: '12', spaceId: '7', requestedBreak: true, epoch: '8', currentBreak: false,
-			changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, ...override
+			changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, mayRemoveOfflineContent: true, ...override
 		});
 		render(NodeAccessDrawer, { node, onClose: vi.fn() });
 		await fireEvent.click(await screen.findByRole('button', { name: 'Stop inheriting' }));

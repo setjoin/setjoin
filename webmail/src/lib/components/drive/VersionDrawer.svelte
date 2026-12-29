@@ -4,6 +4,7 @@
 	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
 	import type { VersionStatus } from '$lib/drive/versionSave.svelte';
 	import { onDestroy, tick, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import type { DriveNode, DriveVersion, DriveBranch } from '$lib/drive/api';
 	import * as api from '$lib/drive/api';
 	import { contentUrl } from '$lib/drive/api';
@@ -150,14 +151,16 @@
 		if (!open || !canWrite || !node.headVersionId || officeLoading) return;
 		officeLoading = true;
 		const request = officeRequestSeq;
+		const baseVersionId = node.headVersionId;
+		const current = () => request === officeRequestSeq && open && canWrite && node.headVersionId === baseVersionId;
 		try {
 			const launch = await api.officeLaunch(node.id, {
-				baseVersionId: node.headVersionId,
+				baseVersionId,
 				providerId: choice.providerId,
 				deviceId: crypto.randomUUID(),
 				cohortKey: `file-${node.id}`,
 			});
-			if (request !== officeRequestSeq || !open || !canWrite) return;
+			if (!current()) return;
 			const form = document.createElement('form');
 			form.method = 'POST';
 			form.action = launch.editorUrl;
@@ -177,7 +180,7 @@
 				form.remove();
 			}
 		} catch (e) {
-			if (request === officeRequestSeq) {
+			if (current()) {
 				launchError = { action: 'online-' + choice.providerId, message: editorErrorKey(e) };
 			}
 		} finally {
@@ -250,7 +253,7 @@
 	}
 
 	let lanes = $derived.by((): Lane[] => {
-		const byBranch = new Map<number | null, DriveVersion[]>();
+		const byBranch = new SvelteMap<number | null, DriveVersion[]>();
 		for (const v of versions) {
 			const key = v.branchId;
 			const list = byBranch.get(key);

@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
-import { setLocale } from '$lib/i18n';
+import { setLocale, t } from '$lib/i18n';
 import type { DriveMirrorStatus } from '$lib/native/types';
 import SelectiveSyncSheet from './SelectiveSyncSheet.svelte';
+import SyncStatusPill from './SyncStatusPill.svelte';
 
 const apiMocks = vi.hoisted(() => ({ listSpaces: vi.fn(), tree: vi.fn() }));
 const bridge = await vi.hoisted(async () => {
@@ -14,6 +15,8 @@ const bridge = await vi.hoisted(async () => {
 		get status() { return status.current; },
 		set status(value: DriveMirrorStatus) { status.current = value; },
 		configure: vi.fn(),
+		startPolling: vi.fn(),
+		stopPolling: vi.fn(),
 		openRoot: vi.fn(),
 		resync: vi.fn(),
 		setPaused: vi.fn(),
@@ -40,6 +43,21 @@ describe('SelectiveSyncSheet behavior', () => {
 			}],
 			issues: [{ code: 'name-collision', relPath: 'Design/plan.docx', detail: '', atMs: 1 }],
 		};
+	});
+
+	it('shows a policy block in the toolbar even while another space syncs', async () => {
+		const initial = bridge.status;
+		const blocked = { ...initial.perSpace[0], spaceId: 2, name: 'Archive', state: 'policy-blocked' as const };
+		bridge.status = { ...initial, perSpace: [blocked] };
+		render(SyncStatusPill, { onclick: vi.fn() });
+		const pill = screen.getByRole('button');
+		expect(pill).toHaveTextContent(t('drive.sync.status.policyBlocked'));
+		bridge.status = { ...initial, perSpace: [...initial.perSpace, blocked] };
+		await tick();
+		expect(pill).toHaveTextContent(t('drive.sync.status.policyBlocked'));
+		bridge.status = initial;
+		await tick();
+		expect(pill).toHaveTextContent(t('drive.sync.status.syncing'));
 	});
 
 	it('loads configured spaces, exposes status/issues, and saves folder exclusions', async () => {
