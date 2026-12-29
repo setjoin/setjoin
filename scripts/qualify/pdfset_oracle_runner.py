@@ -42,13 +42,12 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import stat
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import time
-
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ENGINES = ("pdfcraft", "pdf24", "stirling-pdf", "acrobat-pro")
 ENVELOPES = ("SignedBytePreservation", "EncryptionEnvelope")
