@@ -114,12 +114,23 @@ fn invalid_endpoint_components_never_reach_transport() {
             "https://192.0.2.1/chan\nnel",
             "https://192.0.2.1/chan\\nel",
             "https://192.0.2.1/channel ",
+            "https://192.0.2.1/a/./channel",
+            "https://192.0.2.1/a/../channel",
+            "https://192.0.2.1/a/%2E/channel",
+            "https://192.0.2.1/a/.%2e/channel",
+            "https://192.0.2.1/a/%2E./channel",
+            "https://192.0.2.1/a/%2e%2E/channel",
         ] {
             assert_eq!(
                 refusal(&mut set, &subscription(endpoint), b"").await,
                 "webpush send: invalid endpoint"
             );
         }
+        let device = subscription("https://192.0.2.1/a%2eb/channel?next=/../");
+        assert_eq!(
+            refusal(&mut set, &device, b"").await,
+            "webpush send: Post \"https://192.0.2.1/[redacted]\": URL is not allowed (must be http/https to a public host)"
+        );
     });
 }
 
