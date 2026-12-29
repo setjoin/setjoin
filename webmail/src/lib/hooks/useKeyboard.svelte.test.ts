@@ -145,7 +145,7 @@ it('skips shortcuts without throwing when storage is blocked and retries on the 
 	const archive = vi.fn();
 	cleanups.push(registerShortcut('e', archive));
 	const onError = vi.fn();
-	const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+	const read = vi.spyOn(localStorage, 'getItem').mockImplementationOnce(() => {
 		throw new DOMException('Storage blocked', 'SecurityError');
 	});
 	window.addEventListener('error', onError);

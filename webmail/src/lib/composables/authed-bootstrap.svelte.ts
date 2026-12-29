@@ -58,9 +58,27 @@ export interface AuthedBootstrapOptions {
  */
 async function probeSession() {
 	const before = get(jmapSession);
-	await loadSessionStore();
+	let sawInitial = false;
+	let firstFresh: typeof before = null;
+	let superseded = false;
+	const stop = jmapSession.subscribe((value) => {
+		if (!sawInitial) {
+			sawInitial = true;
+			return;
+		}
+		if (!firstFresh && value && value !== before) {
+			firstFresh = value;
+		} else {
+			superseded = true;
+		}
+	});
+	try {
+		await loadSessionStore();
+	} finally {
+		stop();
+	}
 	const after = get(jmapSession);
-	return after !== before ? after : null;
+	return !superseded && firstFresh && after === firstFresh ? firstFresh : null;
 }
 
 /**

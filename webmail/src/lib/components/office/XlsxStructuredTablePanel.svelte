@@ -184,6 +184,7 @@
 	let attempted = $state(false);
 	let failure = $state('');
 	let notice = $state.raw<{ entries: readonly XlsxEntry[]; text: string }>();
+	const statusText = $derived(revoked ? 'Workbook access revoked.' : readOnly ? 'Read-only workbook.' : notice?.text ?? '');
 	const locked = $derived(readOnly || revoked);
 	const creating = $derived(editor?.index === -1);
 	const dialogTitle = $derived(deleting ? 'Delete ' + tab.noun : creating ? tab.add : 'Edit ' + tab.noun);
@@ -333,9 +334,7 @@
 </script>
 
 <section class="panel" aria-label="Workbook structure">
-	<p role="status" aria-live="polite" aria-atomic="true">
-		{revoked ? 'Workbook access revoked.' : readOnly ? 'Read-only workbook.' : notice?.text}
-	</p>
+	<p role="status" aria-live="polite" aria-atomic="true">{#if statusText}{statusText}{/if}</p>
 	{#if !revoked}
 		<div class="tabs" role="tablist" aria-label="Workbook tools">
 			{#each tabs as item, index (item.kind)}

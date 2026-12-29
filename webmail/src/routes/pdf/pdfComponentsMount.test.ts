@@ -345,8 +345,7 @@ describe('PDF page component opt-ins', () => {
 		expect(save()).toBeDisabled();
 		expect(audited()).toBeDisabled();
 		second.fail();
-		await tick();
-		expect(screen.getByText(failure)).toBeVisible();
+		expect(await screen.findByText(failure)).toBeVisible();
 		expect(audited()).toBeEnabled();
 		await fireEvent.click(audited());
 		expect(second.handler).toHaveBeenCalledTimes(2);
@@ -369,8 +368,7 @@ describe('PDF page component opt-ins', () => {
 		expect(button).toBeDisabled();
 		expect(screen.getByRole('button', { name: 'Save new copy' })).toBeEnabled();
 		held.fail();
-		await tick();
-		expect(screen.getByText(failure)).toBeVisible();
+		expect(await screen.findByText(failure)).toBeVisible();
 		expect(screen.queryByText(/Host failure/)).toBeNull();
 		expect(button).toBeEnabled();
 		await fireEvent.click(button);

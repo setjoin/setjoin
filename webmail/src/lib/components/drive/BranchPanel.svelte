@@ -53,17 +53,23 @@
 	let resolvingBranch = $state<DriveBranch | null>(null);
 	const canCreate = $derived(canWrite && !saving && Number.isSafeInteger(fromVersionId) && fromVersionId > 0 && newBranchName.trim().length > 0);
 
+	let prevOpen: boolean | undefined;
+	let prevNodeId: number | undefined;
+	let prevCanWrite: boolean | undefined;
 	$effect(() => {
-		open;
-		nodeId;
-		canWrite;
-		renamingId = null;
-		renameValue = '';
-		newBranchName = '';
-		resolvingBranch = null;
-		saving = false;
-		return () => { generation++; };
+		if (prevOpen !== undefined && (open !== prevOpen || nodeId !== prevNodeId || canWrite !== prevCanWrite)) {
+			renamingId = null;
+			renameValue = '';
+			newBranchName = '';
+			resolvingBranch = null;
+			saving = false;
+			generation++;
+		}
+		prevOpen = open;
+		prevNodeId = nodeId;
+		prevCanWrite = canWrite;
 	});
+	$effect(() => () => { generation++; });
 
 	async function load() {
 		const request = ++listRequest;
