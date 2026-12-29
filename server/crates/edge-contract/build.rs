@@ -42,6 +42,15 @@ fn main() -> io::Result<()> {
         bindings,
         &format!("#[serde(deserialize_with = \"crate::wire::unique_rule_map\")]\n    {bindings}"),
     )?;
+    let preferences = "pub extra: BTreeMap<String, serde_json::Value>";
+    replace_once(
+        &mut source,
+        preferences,
+        &format!(
+            "#[serde(deserialize_with = \"crate::wire::unique_rule_map\", \
+             serialize_with = \"crate::wire::preference_extras\")]\n    {preferences}"
+        ),
+    )?;
     replace_once(
         &mut source,
         "deserialize_with = \"deserialize_optional_non_null\"\n    )]\n    pub params:",

@@ -1614,6 +1614,17 @@ fn local_name(raw: &[u8]) -> &[u8] {
 }
 
 fn attributes(element: &BytesStart<'_>) -> Result<HashMap<String, String>, ()> {
+    read_attributes(element, &[])
+}
+
+fn relationship_attributes(element: &BytesStart<'_>) -> Result<HashMap<String, String>, ()> {
+    read_attributes(element, &["Id", "Type", "Target", "TargetMode"])
+}
+
+fn read_attributes(
+    element: &BytesStart<'_>,
+    exact_names: &[&str],
+) -> Result<HashMap<String, String>, ()> {
     let mut out = HashMap::new();
     for attribute in element.attributes() {
         let attribute = attribute.map_err(|_| ())?;
@@ -1626,6 +1637,12 @@ fn attributes(element: &BytesStart<'_>) -> Result<HashMap<String, String>, ()> {
         let raw = attribute.key.as_ref();
         if raw == b"xmlns" || raw.starts_with(b"xmlns:") {
             continue;
+        }
+        if exact_names
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name) && raw != name.as_bytes())
+        {
+            return Err(());
         }
         if out
             .insert(key.to_ascii_lowercase(), value.into_owned())
@@ -1768,7 +1785,7 @@ fn parse_content_types(xml: &[u8]) -> Result<ContentTypes, ()> {
             root_seen = true;
         }
         if local == b"Override" {
-            let attrs = attributes(element)?;
+            let attrs = read_attributes(element, &["PartName", "ContentType"])?;
             let part = attr(&attrs, "partname").ok_or(())?;
             let content_type = attr(&attrs, "contenttype").ok_or(())?;
             let key = part
@@ -1785,7 +1802,7 @@ fn parse_content_types(xml: &[u8]) -> Result<ContentTypes, ()> {
                 return Err(());
             }
         } else if local == b"Default" {
-            let attrs = attributes(element)?;
+            let attrs = read_attributes(element, &["Extension", "ContentType"])?;
             let extension = attr(&attrs, "extension").ok_or(())?;
             let content_type = attr(&attrs, "contenttype").ok_or(())?;
             let key = extension
@@ -1822,7 +1839,7 @@ fn office_document_target(xml: &[u8]) -> Result<Option<String>, ()> {
         if local != b"Relationship" {
             return Ok(());
         }
-        let attrs = attributes(element)?;
+        let attrs = relationship_attributes(element)?;
         let relationship_type = attr(&attrs, "type").ok_or(())?;
         if !matches!(
             relationship_type,
@@ -2431,7 +2448,7 @@ fn scan_rels_xml(xml: &[u8], part: &str, active: &mut Vec<ActiveContentFinding>)
         if local != b"Relationship" {
             return Ok(());
         }
-        let attrs = attributes(element)?;
+        let attrs = relationship_attributes(element)?;
         let id = attr(&attrs, "id").ok_or(())?.trim();
         let relationship_type = attr(&attrs, "type").ok_or(())?.trim();
         let mode = attr(&attrs, "targetmode").unwrap_or("Internal");
@@ -2459,8 +2476,15 @@ fn scan_rels_xml(xml: &[u8], part: &str, active: &mut Vec<ActiveContentFinding>)
             return Ok(());
         }
         if matches!(
-            suffix.as_str(),
-            "hyperlink" | "image" | "audio" | "video" | "media"
+            relationship_type.rsplit_once('/'),
+            Some((
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                    | "http://purl.oclc.org/ooxml/officeDocument/relationships",
+                "hyperlink" | "image" | "audio" | "video" | "media"
+            )) | Some((
+                "http://schemas.microsoft.com/office/2007/relationships",
+                "media"
+            ))
         ) {
             return Ok(());
         }
@@ -2509,7 +2533,10 @@ fn valid_entry_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains('\0') {
         return false;
     }
-    name.split('/').all(|segment| segment != "..")
+    name.strip_suffix('/')
+        .unwrap_or(name)
+        .split('/')
+        .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
 fn find_entry<'a>(names: &'a [String], key_lower: &str) -> Option<&'a str> {

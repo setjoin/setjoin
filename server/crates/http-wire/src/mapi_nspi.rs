@@ -1177,7 +1177,7 @@ impl Pending {
             if ids.len() > self.limit {
                 return Err(Error::LimitExceeded);
             }
-            if *error_code == 0 && minimal_ids.is_some() && ids.len() != self.limit {
+            if *error_code == 0 && ids.len() != self.limit {
                 return Err(Error::InvalidRow);
             }
             if ids.iter().filter(|&&id| id > 1).count()
@@ -2005,6 +2005,37 @@ mod tests {
     }
 
     #[test]
+    fn missing_resolution_ids_are_valid_only_for_errors_or_empty_requests() -> Result<(), Error> {
+        let ctx = context();
+        let mut server = bound();
+        let mut client = bound();
+        let reply = |error_code| {
+            frame(Response::ResolveNames {
+                error_code,
+                code_page: 1252,
+                minimal_ids: None,
+                rows: None,
+            })
+        };
+        let empty = client.encode_request(ctx, &frame(resolve(vec![])))?;
+        server.parse_request(ctx, ResolveNames, &empty)?;
+        let missing = server.encode_response(ctx, &reply(0))?;
+        assert_eq!(client.parse_response(ctx, &missing)?, reply(0));
+
+        let request = server.parse_request(ctx, ResolveNames, RESOLVE)?;
+        client.encode_request(ctx, &request)?;
+        assert_eq!(
+            server.encode_response(ctx, &reply(0)),
+            Err(Error::InvalidRow)
+        );
+        assert_eq!(client.parse_response(ctx, &missing), Err(Error::InvalidRow));
+
+        let failure = server.encode_response(ctx, &reply(0x8000_4005))?;
+        assert_eq!(client.parse_response(ctx, &failure)?, reply(0x8000_4005));
+        Ok(())
+    }
+
+    #[test]
     fn partial_resolution_lists_leave_both_sides_pending() -> Result<(), Error> {
         let ctx = context();
         let mut server = bound();
@@ -2505,9 +2536,12 @@ mod tests {
             client.parse_response(ctx, RESOLVE_REPLY),
             Err(Error::LimitExceeded)
         );
-        let prefix = [0; 14]; // success, CodePage, absent IDs, absent rows
-        let good = [prefix.as_slice(), &[0; 4]].concat();
-        let mut bad = good.clone();
+        let good = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0xe4, 4, 0, 0, // success, code page 1252
+            0xff, 1, 0, 0, 0, 0, 0, 0, 0, // one unresolved name
+            0, 0, 0, 0, 0, // absent rows, empty auxiliary buffer
+        ];
+        let mut bad = good.to_vec();
         bad.push(0);
         assert_eq!(client.parse_response(ctx, &bad), Err(Error::TrailingBytes));
         assert!(client.parse_response(ctx, &good).is_ok());

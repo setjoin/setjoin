@@ -1548,6 +1548,34 @@ fn active_content_dominates_read_only_and_keeps_protection_evidence() {
 }
 
 #[test]
+fn passive_external_relationships_require_a_recognized_type_uri() {
+    let assess = |kind: &str| {
+        let rels = external_relationship(kind, "https://example.invalid/reference");
+        let bytes = docx_with(&[("word/_rels/document.xml.rels", &rels)]);
+        run("links.docx", &bytes)
+    };
+    for kind in [
+        "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+        "http://schemas.microsoft.com/office/2007/relationships/media",
+    ] {
+        assert_eq!(assess(kind).outcome, AdmissionOutcome::Editable);
+    }
+    for kind in [
+        "urn:unrelated/hyperlink",
+        "https://example.invalid/image",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/Hyperlink",
+    ] {
+        let report = assess(kind);
+        assert_external(&report, AdmissionReason::ActiveContentPresent);
+        assert!(report
+            .active_content
+            .iter()
+            .any(|finding| finding.kind == ActiveContentKind::ExternalReference));
+    }
+}
+
+#[test]
 fn passive_external_hyperlinks_do_not_make_a_file_active() {
     let hyperlink = external_relationship(
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
@@ -2413,6 +2441,23 @@ fn duplicate_content_type_defaults_cannot_hide_active_content() {
 }
 
 #[test]
+fn content_type_attributes_must_be_unqualified_and_case_sensitive() {
+    for mapping in [
+        format!(r#"<Override x:PartName="/word/document.xml" ContentType="{WORD_CT}"/>"#),
+        format!(r#"<Override PartName="/word/document.xml" contentType="{WORD_CT}"/>"#),
+        format!(r#"<Default x:Extension="xml" ContentType="{WORD_CT}"/>"#),
+    ] {
+        let types = format!(r#"<Types xmlns="{CT_NS}" xmlns:x="urn:other">{mapping}</Types>"#);
+        let bytes = zip(&[
+            ("[Content_Types].xml".to_owned(), types.into_bytes()),
+            ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        assert_blocked(&run("types.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
 fn content_type_overrides_require_absolute_part_names() {
     for part in [
         "word/document.xml",
@@ -2465,6 +2510,12 @@ fn main_part_requires_one_recognized_internal_office_relationship() {
         &assess(&link(1, REL_NS, "Unknown"), word_document()),
         AdmissionReason::InvalidXml,
     );
+    let wrong_target =
+        link(1, REL_NS, "Internal").replace("Target=", r#"xmlns:x="urn:other" x:Target="#);
+    assert_blocked(
+        &assess(&wrong_target, word_document()),
+        AdmissionReason::InvalidXml,
+    );
     let duplicate = link(1, REL_NS, "Internal") + &link(2, REL_NS, "Internal");
     assert_blocked(
         &assess(&duplicate, word_document()),
@@ -2500,6 +2551,10 @@ fn relationships_require_complete_fields_and_unique_ids_per_part() {
     for invalid in [
         link.replace("rId2", "rId1"),
         link.replace("rId2", "rId&#49;"),
+        link.replace("Id=", "id="),
+        link.replace("Type=", r#"xmlns:x="urn:other" x:Type="#),
+        link.replace("Target=", "target="),
+        link.replace("TargetMode=", r#"xmlns:x="urn:other" x:TargetMode="#),
         link.replace(r#"Id="rId2""#, ""),
         link.replace("rId2", " "),
         link.replace(&format!(r#"Type="{REL_NS}/hyperlink""#), ""),
@@ -2561,6 +2616,33 @@ fn main_part_target_edges_and_empty_zip_fail_closed() {
 }
 
 // ── Bounds ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn zip_part_aliases_cannot_duplicate_the_main_document() {
+    let types = content_types(&[("word/document.xml", WORD_CT)]);
+    let rels = root_rels("word/document.xml");
+    let main = word_document();
+    let assess = |name: &str, data: &[u8]| {
+        let bytes = raw_stored_zip(&[
+            ("[Content_Types].xml", &types),
+            ("_rels/.rels", &rels),
+            ("word/document.xml", &main),
+            (name, data),
+        ]);
+        run("parts.docx", &bytes)
+    };
+    assert_eq!(assess("word/", b"").outcome, AdmissionOutcome::Editable);
+    for alias in [
+        "word/./document.xml",
+        "word//document.xml",
+        "./word/document.xml",
+    ] {
+        assert_blocked(
+            &assess(alias, b"<other/>"),
+            AdmissionReason::ZipUnsafeEntryName,
+        );
+    }
+}
 
 #[test]
 fn size_and_zip_bounds_fail_closed_without_large_inputs() {
