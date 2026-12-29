@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { MapContext } from '$lib/contacts/orgAddressMap';
 import { parseVCard } from '$lib/contacts/vcardExchange';
-import { reviewAddressMap, sanitizeVCard } from './preview';
+import { isValidPostalAddress, reviewAddressMap, sanitizeVCard } from './preview';
 
 const mime = 'text/vcard';
 const photo = 'https://images.example.test/lee.jpg';
@@ -78,7 +78,7 @@ describe('vCard preview and exchange boundary', () => {
 		'PHOTO:http://images.example.test/lee.jpg',
 		'PHOTO:' + photo + '\r\nPHOTO:' + photo,
 		'PHOTO:https://images.example.test/../lee.jpg'
-	])('fails closed on an unsafe or ambiguous photo %#', (line) => {
+	])('fails closed on a disallowed or ambiguous photo %#', (line) => {
 		expect(sanitizeVCard(card('FN:Lee\r\n' + line), mime)).toEqual({ kind: 'invalid' });
 	});
 
@@ -136,7 +136,7 @@ describe('postal location disclosure', () => {
 		'https://maps.example.test/{address}', 'https://maps.example.test/?q={address}#fragment',
 		'https://maps.example.test/?q={address}&q=second', 'https://maps.example.test/?q={address}&p={lat},{lon}',
 		'https://maps.example.test\\other/?q={address}', 'https://intranet/?q={address}'
-	])('rejects unsafe or non-exact destinations %#', (template) => {
+	])('rejects disallowed or non-exact destinations %#', (template) => {
 		const policy = { ...config, template, allowedHosts: [...config.allowedHosts, '*.example.test', 'intranet'] };
 		expect(reviewAddressMap(location, { ...ready, config: policy })?.kind).toBe('copy-only');
 	});
@@ -155,7 +155,14 @@ describe('postal location disclosure', () => {
 		});
 	});
 
-	it.each(['', ' ', 'A\u0000B', '\uD800', '\u202Eroad', 'a'.repeat(1025)])(
+	it('validates Unicode before removing postal line breaks and counts them toward the limit', () => {
+		const address = 'a'.repeat(1020) + '\r\n\uD840\uDC00';
+		expect(isValidPostalAddress(address)).toBe(true);
+		expect(isValidPostalAddress(address + 'b')).toBe(false);
+		expect(isValidPostalAddress('\uD840\r\n\uDC00')).toBe(false);
+	});
+
+	it.each(['', ' ', 'A\u0000B', 'A\rB', '\uD800', '\uD840\n\uDC00', '\u202Eroad', '\uFFFD', 'a'.repeat(1025)])(
 		'rejects unusable postal data %#', (address) => {
 			expect(reviewAddressMap({ address }, ready)).toBeNull();
 		}
