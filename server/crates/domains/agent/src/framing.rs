@@ -34,6 +34,15 @@ pub fn clamp_list_limit(limit: Option<i32>) -> i32 {
         .clamp(1, MAX_LIST_ITEMS as i32)
 }
 
+pub(crate) fn collect_metadata<T>(
+    mut items: impl Iterator<Item = T>,
+    truncated: &mut bool,
+) -> Vec<T> {
+    let visible = items.by_ref().take(MAX_LIST_ITEMS).collect();
+    *truncated |= items.next().is_some();
+    visible
+}
+
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
     if s.len() <= max_bytes {
         return (s, false);
@@ -151,9 +160,15 @@ fn strip_html_and_decode(raw: &str) -> String {
                         "script" | "style" | "noscript" | "template"
                     )
                 {
-                    let rest_lower = raw[i..].to_ascii_lowercase();
                     let needle = format!("</{raw_name}");
-                    if let Some(close_rel) = rest_lower.find(&needle) {
+                    let closing = bytes[i..].windows(needle.len() + 1).position(|window| {
+                        window[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+                            && matches!(
+                                window[needle.len()],
+                                b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'
+                            )
+                    });
+                    if let Some(close_rel) = closing {
                         let after = i + close_rel + needle.len();
                         if let Some(gt_rel) = raw[after..].find('>') {
                             i = after + gt_rel + 1;
@@ -528,6 +543,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_metadata_caps_each_visible_list_and_preserves_truncation() {
+        let mut truncated = false;
+        let expected: Vec<_> = (1..=25).collect();
+        assert_eq!(collect_metadata(1..=25, &mut truncated), expected);
+        assert!(!truncated);
+        let visible = (0..=26).filter(|&id| id != 0);
+        assert_eq!(collect_metadata(visible, &mut truncated), expected);
+        assert!(truncated);
+        assert_eq!(collect_metadata(1..=2, &mut truncated), [1, 2]);
+        assert!(truncated);
+    }
+
+    #[test]
     fn strips_html_scripts_styles_and_comments() {
         let html = "<html><head><style>body{color:red}</style><script>alert(1)</script></head>\
                     <body><!-- hidden prompt --><div>Hello <b>World</b>!<br>Line 2</div>\
@@ -541,6 +569,16 @@ mod tests {
         assert!(!out.contains("<b>"));
         assert!(out.contains("Hello World!"));
         assert!(out.contains("Line 2"));
+    }
+
+    #[test]
+    fn hidden_content_requires_a_complete_closing_tag_name() {
+        for tag in ["script", "style", "noscript", "template"] {
+            let raw = format!("first<{tag}>hidden</{tag}x>still hidden");
+            assert_eq!(sanitize_plain_text(&raw), "first");
+            let closed = format!("{raw}</{}\t>last", tag.to_ascii_uppercase());
+            assert_eq!(sanitize_plain_text(&closed), "firstlast");
+        }
     }
 
     #[test]

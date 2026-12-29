@@ -401,7 +401,7 @@ pub async fn chat_read_messages(
         let edited_at = m.get("editedAt").and_then(Value::as_str).map(str::to_owned);
         let deleted = m.get("deletedAt").is_some_and(|v| !v.is_null());
 
-        let attachments: Vec<AgentChatAttachmentMeta> = m
+        let attachments = m
             .get("attachments")
             .and_then(Value::as_array)
             .into_iter()
@@ -438,8 +438,8 @@ pub async fn chat_read_messages(
                     content_type,
                     size_bytes,
                 })
-            })
-            .collect();
+            });
+        let attachments = crate::framing::collect_metadata(attachments, &mut any_truncated);
 
         let (msg_federated, source, msg_provenance) = message_federation_provenance(
             ch_fed_kind.as_deref(),
