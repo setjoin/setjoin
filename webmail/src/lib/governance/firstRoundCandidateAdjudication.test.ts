@@ -208,8 +208,8 @@ describe('J01 first-round candidate review', () => {
 		for (const gap of gaps) {
 			expect(result(signed(gap))).toMatchObject({ verdict: null, disposition: 'needs-decision' });
 		}
-		const unsafe = result(signed({ sourceUrl: 'https://user@example.invalid/', evidenceUrl: 'file:///fixture' }));
-		expect(unsafe.candidate).toMatchObject({ sourceUrl: null, evidenceUrl: null });
+		const invalidLinks = result(signed({ sourceUrl: 'https://user@example.invalid/', evidenceUrl: 'file:///fixture' }));
+		expect(invalidLinks.candidate).toMatchObject({ sourceUrl: null, evidenceUrl: null });
 		expect(result(signed(), '2024-02-30').blockers).toContain('invalid-source');
 	});
 
@@ -222,6 +222,54 @@ describe('J01 first-round candidate review', () => {
 		expect(result(signed({ deviceCheck: 'required', minimumSample }))).toMatchObject({
 			candidate: { app: 'Excel', minimumSample }, blockers: ['device-check-pending'], verdict: null
 		});
+	});
+
+	it('keeps a matched signed roster incomplete on weak evidence', () => {
+		const control = { roster: originals, reviews: submissions() };
+		function adjudicate(batch: typeof control) {
+			const before = structuredClone(batch);
+			const report = adjudicateFirstRound(batch.reviews, asOf, batch.roster);
+			expect(batch).toEqual(before);
+			return report;
+		}
+
+		const baseline = adjudicate(control);
+		expect(baseline).toMatchObject({
+			rosterStatus: 'matched', missingOriginalIds: [], missing: 0,
+			reviewed: 68, complete: true, comparison: 'untested', rolloutEnabled: false
+		});
+		const counts = (report: typeof baseline) =>
+			report.byApp.map(({ app, candidates, pending }) => [app, candidates.length, pending]);
+		const otherRows = (report: typeof baseline) =>
+			report.byApp.flatMap(({ candidates }) => candidates.filter(row => row.candidate.originalId !== 'fixture-1'));
+		expect(counts(baseline)).toEqual([['Excel', 34, 0], ['Word', 34, 0]]);
+		const unchanged = otherRows(baseline);
+		expect(unchanged).toHaveLength(67);
+
+		for (const basis of ['installation', 'screenshot', 'simulation'] as const) {
+			const batch = structuredClone(control);
+			batch.roster[0] = { ...original, basis };
+			batch.reviews[0] = signed({ basis });
+			const pending = adjudicate(batch);
+			expect(pending, basis).toMatchObject({
+				rosterStatus: 'matched', missingOriginalIds: [], missing: 0,
+				reviewed: 67, complete: false, comparison: 'untested', rolloutEnabled: false
+			});
+			expect(counts(pending), basis).toEqual([['Excel', 34, 1], ['Word', 34, 0]]);
+			const excel = pending.byApp.find(group => group.app === 'Excel');
+			const row = excel?.candidates.find(item => item.candidate.originalId === 'fixture-1');
+			expect(row?.blockers, basis).toEqual(['insufficient-evidence']);
+			expect(row, basis).toMatchObject({
+				candidate: { ...candidate, basis }, ownerId: 'owner-1', signedOn: asOf,
+				verdict: null, disposition: 'needs-decision', adopted: false, canAssignImplementation: false
+			});
+			expect(otherRows(pending), basis).toEqual(unchanged);
+
+			batch.roster[0] = original;
+			batch.reviews[0] = control.reviews[0];
+			expect(adjudicate(batch), basis).toEqual(baseline);
+			expect(pending.reviewed, basis).toBe(67);
+		}
 	});
 
 	it('clears both sign-off fields when the owner ID or signing date is invalid', () => {
