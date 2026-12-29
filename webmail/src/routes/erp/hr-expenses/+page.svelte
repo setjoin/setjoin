@@ -12,6 +12,7 @@
 	import type { TimesheetProject, TimesheetScope } from '$lib/components/erp/project-timesheets/timesheet';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { documentIdentity } from '../documentIdentity.svelte';
 	import { routeEnabled } from '../ownData';
 
 	// The host supplies a separately authorized payroll action with its original session
@@ -75,13 +76,6 @@
 		'tenantId', 'companyId', 'requesterId', 'canSubmit', 'receipts', 'approvers') : null);
 	const scope = $derived(enabled ? withOwnFields(own(data, 'scope'),
 		'companyId', 'identityId', 'scopeKey', 'capabilityKey') : null);
-	const project = $derived.by(() => {
-		const value = enabled ? withOwnFields(own(data, 'project'), 'id', 'name', 'tasks') : null;
-		if (!value) return null;
-		const { id, name, tasks } = value;
-		const billableCap = own(value, 'billableCap');
-		return billableCap === undefined ? { id, name, tasks } : { id, name, tasks, billableCap };
-	});
 	const snapshot = $derived(enabled ? withOwnFields(own(data, 'snapshot'), 'scopeKey', 'employees') : null);
 
 	// Standalone previews are valid, but a partial company or identity switch invalidates both drafts.
@@ -92,13 +86,36 @@
 	const directoryOwners = new SvelteMap<string, string>();
 	const directoryOwner = $derived.by(() => {
 		if (!previewsAgree) return null;
-		return JSON.stringify([context?.tenantId, context?.companyId ?? scope?.companyId,
-			context?.requesterId ?? scope?.identityId, scope?.scopeKey, scope?.capabilityKey]);
+		const keys = [context?.tenantId, context?.companyId ?? scope?.companyId,
+			context?.requesterId ?? scope?.identityId, scope?.scopeKey, scope?.capabilityKey];
+		return keys.every(key => key === undefined || typeof key === 'string') ? JSON.stringify(keys) : null;
+	});
+	const projectOwners = new WeakMap<object, string>();
+	const sourceProject = $derived(enabled ? withOwnFields(own(data, 'project'), 'id', 'name', 'tasks') : null);
+	const projectRecords = $derived.by(() => {
+		if (!sourceProject || !Array.isArray(sourceProject.tasks)) return [];
+		const records = [documentIdentity(sourceProject)];
+		for (let i = 0; i < sourceProject.tasks.length; i++) {
+			const task = own(sourceProject.tasks, i);
+			records.push(task ? documentIdentity(task) : undefined);
+		}
+		return records;
 	});
 	$effect.pre(() => {
 		if (snapshot && directoryOwner && !directoryOwners.has(snapshot.scopeKey)) {
 			directoryOwners.set(snapshot.scopeKey, directoryOwner);
 		}
+		if (!scope || !directoryOwner) return;
+		for (const key of projectRecords) {
+			if (key && !projectOwners.has(key)) projectOwners.set(key, directoryOwner);
+		}
+	});
+	const project = $derived.by(() => {
+		if (!sourceProject || !scope || !directoryOwner || !projectRecords.length ||
+			projectRecords.some(key => !key || (projectOwners.has(key) && projectOwners.get(key) !== directoryOwner))) return null;
+		const { id, name, tasks } = sourceProject;
+		const billableCap = own(sourceProject, 'billableCap');
+		return billableCap === undefined ? { id, name, tasks } : { id, name, tasks, billableCap };
 	});
 	const directory = $derived.by(() => {
 		if (!snapshot || !directoryOwner) return null;
@@ -204,7 +221,9 @@
 		{/if}
 		<HrLeavePreview enabled snapshot={directory} />
 		<ExpenseClaimPreview enabled context={previewsAgree ? context : null} />
-		<ProjectTimesheets enabled scope={previewsAgree ? scope : null} project={previewsAgree ? project : null} />
+		{#key directoryOwner}
+			<ProjectTimesheets enabled scope={directoryOwner ? scope : null} {project} />
+		{/key}
 	</div>
 {/if}
 

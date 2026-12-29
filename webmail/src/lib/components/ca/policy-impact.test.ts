@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { adminFetch } from '$lib/admin/client';
+import { t } from '$lib/i18n';
 import ImpactCard from './ImpactCard.svelte';
 import PromoteDialog from './PromoteDialog.svelte';
 
@@ -125,6 +126,31 @@ describe('PromoteDialog impact gate', () => {
 		expect(request).toHaveBeenCalledTimes(1);
 	});
 
+	it('does not enforce when Enter commits an IME composition in the confirmation field', async () => {
+		request.mockResolvedValueOnce(response(danger, 409))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		const props = dialogProps();
+		render(PromoteDialog, { props });
+		screen.getByTestId('promote-check-impact').click();
+		(await screen.findByRole('checkbox')).click();
+		const input = screen.getByRole('textbox') as HTMLInputElement;
+		input.value = props.policyName;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await tick();
+		expect(confirmButton().disabled).toBe(false);
+
+		const enter = { key: 'Enter', bubbles: true, cancelable: true };
+		const composing = new KeyboardEvent('keydown', { ...enter, isComposing: true });
+		input.dispatchEvent(composing);
+		expect(composing.defaultPrevented).toBe(false);
+		expect(request).toHaveBeenCalledTimes(1);
+
+		input.dispatchEvent(new KeyboardEvent('keydown', enter));
+		await tick();
+		expect(request).toHaveBeenCalledTimes(2);
+		expect(props.onEnforced).toHaveBeenCalledTimes(1);
+	});
+
 	it('requires a fresh check for a new policy and accepts a structured lockout preview', async () => {
 		request.mockResolvedValueOnce(response(preview)).mockResolvedValueOnce(response(danger, 409));
 		const props = dialogProps();
@@ -151,7 +177,22 @@ describe('PromoteDialog impact gate', () => {
 		expect(request).not.toHaveBeenCalled();
 		screen.getByTestId('promote-check-impact').click();
 		expect((await screen.findByTestId('promote-admin-user')).textContent).toContain(admin.address);
+		expect(screen.queryByTestId('promote-overflow')).toBeNull();
 		expect(confirmButton().disabled).toBe(true);
+	});
+
+	it('counts visible admins outside the sample without counting overlapping admins twice', async () => {
+		request.mockResolvedValueOnce(response({
+			...danger, would_block_users: 4, total: 4, would_block_admins: 2, shown: 2,
+			admin_users: [admin, { ...admin, id: 2, address: 'second@example.test' }],
+			blocked_users: [admin, { id: 3, address: 'user@example.test', is_admin: false }]
+		}, 409));
+		render(PromoteDialog, { props: dialogProps() });
+		screen.getByTestId('promote-check-impact').click();
+		const overflow = await screen.findByTestId('promote-overflow');
+		expect(screen.getAllByTestId('promote-admin-user')).toHaveLength(2);
+		expect(screen.getAllByTestId('promote-blocked-user')).toHaveLength(1);
+		expect(overflow.textContent).toContain(t('admin.ca.promote.showing_n_of_total', { shown: '3', total: '4' }));
 	});
 
 	it.each([200, 202, 204])('consumes the preview once and distinguishes HTTP %i', async (status) => {

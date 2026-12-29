@@ -32,8 +32,15 @@
 
 	// Keep the latest queue authoritative. A rejection can only reveal its
 	// own request, and only if that request is still pending in this meeting.
-	const decisions = $derived({ meetingId, hidden: new SvelteSet<number>() });
-	const rows = $derived(pendingRequests.filter((r) => !decisions.hidden.has(r.requestId)));
+	let decisionsMeetingId = $state(meetingId);
+	const hiddenDecisions = new SvelteSet<number>();
+	$effect(() => {
+		if (decisionsMeetingId !== meetingId) {
+			decisionsMeetingId = meetingId;
+			hiddenDecisions.clear();
+		}
+	});
+	const rows = $derived(pendingRequests.filter((r) => !hiddenDecisions.has(r.requestId)));
 
 	const access = $derived({ meetingId, guestAllowed });
 	let guestAllowedState = $derived(access.guestAllowed);
@@ -41,14 +48,14 @@
 	const togglingGuestAccess = $derived(toggle?.meetingId === meetingId);
 
 	async function decide(requestId: number, action: 'admit' | 'deny'): Promise<void> {
-		const current = decisions;
-		if (current.hidden.has(requestId)) return;
-		current.hidden.add(requestId);
+		const targetMeetingId = meetingId;
+		if (hiddenDecisions.has(requestId)) return;
+		hiddenDecisions.add(requestId);
 		try {
-			await meetApi.decideRequest(current.meetingId, requestId, action);
+			await meetApi.decideRequest(targetMeetingId, requestId, action);
 		} catch (err) {
-			if (decisions !== current) return;
-			current.hidden.delete(requestId);
+			if (decisionsMeetingId !== targetMeetingId) return;
+			hiddenDecisions.delete(requestId);
 			// D-3: BZ199 (guest admit blocked while recording) gets its own
 			// toast so the host learns WHY the admit bounced — every other
 			// error keeps the existing silent row-restore.

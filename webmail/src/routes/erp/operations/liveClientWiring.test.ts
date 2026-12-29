@@ -122,6 +122,16 @@ describe('ERP operations live subscription', () => {
 		expect(subscriptionTransition).not.toHaveBeenCalled();
 	});
 
+	it('rejects a non-string scope key before serializing the live context', () => {
+		const host = { ...data };
+		Reflect.set(host, 'scopeKey', 42n);
+		const { container } = render(Page, { props: { data: host } });
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
 	it('withholds subscription details if the client method is not callable', () => {
 		const client = { ...liveClient };
 		Reflect.set(client, 'subscriptionTransition', { call: subscriptionTransition });

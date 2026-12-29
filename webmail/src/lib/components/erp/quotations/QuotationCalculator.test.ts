@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import QuotationCalculator from './QuotationCalculator.svelte';
@@ -427,8 +427,7 @@ describe('QuotationCalculator', () => {
 		expect(status()).toHaveTextContent('Opening Approvals');
 		expect(button('Request approval')).toBeDisabled();
 		fail();
-		await tick();
-		expect(status()).toHaveTextContent('could not be confirmed');
+		await waitFor(() => expect(status()).toHaveTextContent('could not be confirmed'));
 		expect(button('Request approval')).toBeEnabled();
 		await fireEvent.click(button('Request approval'));
 		expect(onRequestApproval).toHaveBeenCalledTimes(3);

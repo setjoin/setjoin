@@ -546,6 +546,32 @@ async fn lock_watch_requires_the_nodes_space(a: &Client, b: &Client, owner: i64)
     assert_eq!(watcher.get::<_, i64>(0), owner);
 }
 
+async fn watch_list_after_revocation(a: &Client, b: &Client, owner: i64, member: i64) {
+    use setjoin_drive::sql;
+    let f = acl_file(a, owner).await;
+    run(
+        a,
+        (
+            "SELECT drive_member_grant($1,$2,$3,'editor')",
+            &[owner, f.space, member],
+        ),
+    )
+    .await;
+    let ops: Option<Vec<String>> = None;
+    checked(a.query(sql::WATCH_PUT.sql, &[&member, &f.node, &ops]).await);
+    let watched = checked(b.query_one(sql::WATCHES_LIST.sql, &[&member]).await);
+    assert_eq!(watched.get::<_, i64>(0), f.node);
+    run(
+        a,
+        (
+            "SELECT drive_member_revoke($1,$2,$3)",
+            &[owner, f.space, member],
+        ),
+    )
+    .await;
+    assert!(checked(b.query(sql::WATCHES_LIST.sql, &[&member]).await).is_empty());
+}
+
 async fn age_sibling(a: &Client, owner: i64, space: i64) -> i64 {
     let sibling = id(
         a,
@@ -1576,6 +1602,7 @@ async fn exercise(config: Config) {
     restore_and_worm_races(&a, &b, owner, member).await;
     mixed_chat_worm_races(&a, &b, owner).await;
     lock_watch_requires_the_nodes_space(&a, &b, owner).await;
+    watch_list_after_revocation(&a, &b, owner, member).await;
 }
 
 #[tokio::test]

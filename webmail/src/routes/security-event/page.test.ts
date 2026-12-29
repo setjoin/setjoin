@@ -11,7 +11,7 @@
  * 6. Sign-in navigation ignores repeated clicks and can be retried on failure.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render } from '@testing-library/svelte/svelte5';
+import { render, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
@@ -75,7 +75,7 @@ describe('security-event screen', () => {
 		await tick();
 		expect(goto).toHaveBeenCalledTimes(2);
 		expect(goto).toHaveBeenLastCalledWith('/', { replaceState: true });
-		expect(button.hasAttribute('disabled')).toBe(false);
+		await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false));
 	});
 
 	it('does NOT use an alarming error role (expected flow, not a fault)', () => {

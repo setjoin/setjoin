@@ -40,7 +40,7 @@
 	function writeKey({ tenantId, mailboxId, jobId, sourceManifestSha256, checkpointSha256 }: PstCommand | PstLedger) {
 		return JSON.stringify([tenantId, mailboxId, jobId, sourceManifestSha256, checkpointSha256]).toLowerCase();
 	}
-	const session = $derived(report?.command && !readOnly && onBatch
+	const session = $derived(ledger && report?.command && !readOnly && onBatch
 		? { ledger, report, command: report.command, key: writeKey(report.command), run: onBatch } : null);
 
 	type Phase = 'previewing' | 'review' | 'previewFailed' | 'applying' | 'requested' | 'uncertain';
@@ -51,9 +51,15 @@
 	};
 	let request = $state.raw<Request | null>(null);
 	const applying = new SvelteMap<string, Request>();
-	const submitted = $derived(request?.phase === 'requested' || request?.phase === 'uncertain');
-	const current = $derived((session && applying.get(session.key)) ??
-		((submitted ? request?.owner.ledger === ledger : request?.owner === session) ? request : null));
+	const submitted = new WeakMap<PstLedger, 'requested' | 'uncertain'>();
+	const current = $derived.by((): Request | null => {
+		if (!session) return null;
+		const pending = applying.get(session.key);
+		if (pending) return pending;
+		const phase = submitted.get(session.ledger);
+		if (phase) return { owner: session, phase };
+		return request?.owner === session ? request : null;
+	});
 	const locked = $derived(current !== null && current.phase !== 'review' && current.phase !== 'previewFailed');
 
 	async function run(dryRun: boolean) {
@@ -70,12 +76,11 @@
 			} catch {
 				phase = 'uncertain';
 			}
-			applying.delete(owner.key);
+			submitted.set(owner.ledger, phase);
 			if (ledger && writeKey(ledger) === owner.key) {
-				request = { owner: { ...owner, ledger }, phase };
-			} else if (request.owner === owner) {
-				request = { owner, phase };
+				submitted.set(ledger, phase);
 			}
+			applying.delete(owner.key);
 			return;
 		}
 		request = { owner, phase: 'previewing' };

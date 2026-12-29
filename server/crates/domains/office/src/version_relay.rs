@@ -377,7 +377,7 @@ impl VersionRelay {
             || receipt.branch_id.is_some() != conflict
             || receipt.branch_id.is_some_and(|id| id <= 0)
             || confirmed.main_after != next
-            || receipt.saved.id == self.initial.id
+            || receipt.saved.id <= edit.base.id
             || self.records.iter().any(|r| {
                 r.receipt.saved.id == receipt.saved.id
                     || (conflict && r.receipt.branch_id == receipt.branch_id)

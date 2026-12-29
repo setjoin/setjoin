@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PdfRedactionAuditGate from './PdfRedactionAuditGate.svelte';
@@ -197,9 +197,8 @@ describe('PdfRedactionAuditGate', () => {
 		expect(onSave).toHaveBeenCalledOnce();
 
 		fail(new Error('Previous save failed'));
-		await tick();
+		await waitFor(() => expect(button).toBeEnabled());
 		expect(screen.getByRole('alert')).toHaveTextContent(/^$/);
-		expect(button).toBeEnabled();
 		expect(button).not.toHaveAccessibleDescription(/Waiting/);
 		await fireEvent.click(button);
 		expect(onSave).toHaveBeenNthCalledWith(2, revision);

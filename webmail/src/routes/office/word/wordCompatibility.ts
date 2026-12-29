@@ -37,6 +37,7 @@ export function versionProtection(
 	const { deleteProtected, legalHoldActive, wormActive, effectiveDeleteProtected } = matches[0];
 	const flags = [deleteProtected, legalHoldActive, wormActive, effectiveDeleteProtected];
 	if (flags.includes(true)) return 'protected';
+	if (matches[0].branchId !== null) return 'unknown';
 	return flags.every(flag => flag === false) ? 'clear' : 'unknown';
 }
 

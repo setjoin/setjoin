@@ -23,6 +23,7 @@ export async function readProtection(pin: OpenVersion, signal: AbortSignal): Pro
 	const row = matches[0];
 	const flags = [row.deleteProtected, row.legalHoldActive, row.wormActive, row.effectiveDeleteProtected];
 	if (flags.includes(true)) return 'protected';
+	if (pin.family === 'xlsx' && row.branchId !== null) return 'unknown';
 	return flags.every(flag => flag === false) ? 'clear' : 'unknown';
 }
 

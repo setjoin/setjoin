@@ -52,6 +52,7 @@
 
 	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? own(data, 'liveClient') : undefined);
+	const transition = $derived(own(client, 'fiscalPeriodTransition'));
 	const tenantId = $derived(enabled ? own(data, 'tenantId') : undefined);
 	// V031 has no access probe. Keep denials for this mount across client and snapshot refreshes.
 	const deniedScopes = new SvelteSet<string>();
@@ -112,7 +113,7 @@
 		if (!snapshot || typeof tenantId !== 'string' || !tenantId || !actorId ||
 			own(snapshot, 'tenantId') !== tenantId || own(snapshot, 'actorId') !== actorId ||
 			!hasFields(membership, 'companyId', 'actorId', 'revoked') ||
-			(client && typeof own(client, 'fiscalPeriodTransition') !== 'function')) return null;
+			(client && typeof transition !== 'function')) return null;
 
 		const period = own(snapshot, 'period');
 		const fx = own(snapshot, 'fx');
@@ -154,6 +155,7 @@
 	$effect.pre(() => {
 		void context;
 		void client;
+		void transition;
 		lifetime = getAbortSignal();
 		status = 'idle';
 	});
@@ -162,12 +164,12 @@
 	async function startClosing() {
 		const sender = client;
 		const send = own(sender, 'fiscalPeriodTransition');
-		if (!sender || typeof send !== 'function' || !context || !tenantId || !view?.scopeKey ||
+		if (!sender || typeof send !== 'function' || send !== transition || !context || !tenantId || !view?.scopeKey ||
 			view.period.state !== 'open' || (status !== 'idle' && status !== 'error')) return;
 		const scopeKey = view.scopeKey;
 		const source = context;
 		const signal = lifetime;
-		const stillCurrent = () => !signal.aborted && client === sender && context === source;
+		const stillCurrent = () => !signal.aborted && client === sender && transition === send && context === source;
 		const request: FiscalPeriodTransitionRequest = {
 			tenantId, companyId: view.period.companyId, periodId: view.period.id, state: 'closing'
 		};

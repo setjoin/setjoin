@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick, type ComponentProps } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
@@ -115,8 +115,7 @@ describe('Outlook import batches', () => {
 		expect(button('Cancel import')).toBeDisabled();
 		expect(button('Apply update')).toBeDisabled();
 		pending.resolve();
-		await tick();
-		expect(screen.getByRole('status')).toHaveTextContent('Request accepted');
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Request accepted'));
 		expect(onSubmit).toHaveBeenCalledOnce();
 	});
 

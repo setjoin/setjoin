@@ -239,6 +239,23 @@ describe('PdfSet Phase A', () => {
 		expect(second).toHaveAccessibleName(/Source page 2\s+0°/);
 	});
 
+	it('does not delete a page through a stale Restore button after same-turn Undo', async () => {
+		openShell();
+		const [first] = railButtons();
+		await fireEvent.click(action('Delete page'));
+		const restore = action('Restore page');
+		action('Undo').click();
+		restore.click();
+		await tick();
+		expect(first).not.toHaveTextContent('Deleted');
+		expect(action('Undo')).toBeDisabled();
+		expect(action('Redo')).toBeEnabled();
+		await fireEvent.click(action('Redo'));
+		expect(first).toHaveTextContent('Deleted');
+		await fireEvent.click(action('Restore page'));
+		expect(first).not.toHaveTextContent('Deleted');
+	});
+
 	it('leaves IME and canceled arrow keys out of thumbnail selection and history', async () => {
 		openShell();
 		const [first, second, third] = railButtons();

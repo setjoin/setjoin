@@ -51,6 +51,27 @@ fn unlock_matrix_is_fail_closed_and_replaces_derived_engine() {
 }
 
 #[test]
+fn wiping_an_open_vault_blocks_guard_and_offline_access() {
+    for cache_offline in [false, true] {
+        let mut session = CapabilitySession::default();
+        session
+            .open_keystore(":memory:".into(), &FakeSecureStore::new(), "open")
+            .unwrap();
+        assert!(session.is_unlocked());
+        if cache_offline {
+            session.offline_core().unwrap();
+        }
+        session.guard_core().unwrap().mark_wiped().unwrap();
+
+        assert!(!session.is_unlocked());
+        assert!(session.guard_core_if_unlocked().is_none());
+        assert!(matches!(session.guard_core(), Err(SessionError::Locked)));
+        assert_eq!(session.secure_get("k".into()).unwrap(), None);
+        assert!(matches!(session.offline_core(), Err(SessionError::Locked)));
+    }
+}
+
+#[test]
 fn secure_kv_preserves_locked_null_and_error_semantics() {
     let dir = tempfile::tempdir().unwrap();
     let (guard_path, _) = paths(&dir);

@@ -145,6 +145,27 @@ describe('Accounting live client', () => {
 		expect(start()).toBeEnabled();
 	});
 
+	it('retires the pending transition when the same client replaces its method in place', async () => {
+		const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
+		const client = proxy({ ...liveClient });
+		const pending = Promise.withResolvers<null>();
+		fiscalPeriodTransition.mockReturnValueOnce(pending.promise);
+		render(Page, { props: { data: { ...data, liveClient: client } } });
+		await fireEvent.click(start());
+		const options = fiscalPeriodTransition.mock.calls[0][1];
+		const replacement = vi.fn<Client['fiscalPeriodTransition']>().mockResolvedValueOnce(null);
+		client.fiscalPeriodTransition = replacement;
+		await tick();
+		expect(options?.signal?.aborted).toBe(true);
+		expect(options?.stillCurrent?.()).toBe(false);
+		pending.reject(new AccountingError({ status: 403 }));
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Open');
+		await fireEvent.click(start());
+		expect(replacement).toHaveBeenCalledOnce();
+		expect(screen.getByRole('status')).toHaveTextContent('Closing started.');
+	});
+
 	it('reports an unconfirmed change safely and hides the period on access denial', async () => {
 		fiscalPeriodTransition.mockRejectedValueOnce(new Error('internal detail'))
 			.mockRejectedValueOnce(new AccountingError({ status: 403 }));

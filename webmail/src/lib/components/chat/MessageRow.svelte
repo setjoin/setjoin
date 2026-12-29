@@ -754,12 +754,12 @@
 								</button>
 							{/if}
 							{#if canEdit}
-								<button type="button" class="mrow__more-item" role="menuitem" disabled={mutationPending} onclick={() => { startEdit(); moreOpen = false; }}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={mutationPending} onclick={() => { if (mutationPending) return; startEdit(); moreOpen = false; }}>
 									{t('common.edit')}
 								</button>
 							{/if}
 							{#if canDelete}
-								<button type="button" class="mrow__more-item" role="menuitem" disabled={mutationPending} onclick={() => { moreOpen = false; requestDelete(); }}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={mutationPending} onclick={() => { if (mutationPending) return; moreOpen = false; requestDelete(); }}>
 									{t('common.delete')}
 								</button>
 							{/if}

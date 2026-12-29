@@ -320,7 +320,7 @@ describe('AccessReviewCampaign (behavioral)', () => {
 		expect(mockGetAccessReview).toHaveBeenCalledTimes(2);
 		expect(container.textContent).toContain(ITEMS[1].userEmail);
 		expect(container.textContent).not.toContain(ITEMS[0].userEmail);
-		expect(panel.getByRole('button', { name: 'Close review' })).toBeEnabled();
+		await waitFor(() => expect(panel.getByRole('button', { name: 'Close review' })).toBeEnabled());
 	});
 
 	it('blocks closure and bulk decisions until an optimistic row decision rolls back', async () => {

@@ -35,6 +35,18 @@ describe('ActiveSync partnership evidence', () => {
 		expect(reconcile(ambiguous).rows).toBeNull();
 	});
 
+	it('rejects a conflicting enrollment appended while reading the wipe grant', () => {
+		const devices: EasDevice[] = [{
+			...phone,
+			get canWipe() {
+				devices.push({ ...phone, revoked: true });
+				return true;
+			}
+		}];
+
+		expect(reconcile(devices).rows).toBeNull();
+	});
+
 	it('rejects an inherited wipe grant exposed while reading the device', () => {
 		const device = {
 			...phone,

@@ -1638,7 +1638,7 @@ pub const FOLDER_ADMINS: SqlContract = SqlContract {
 pub const WATCHES_LIST: SqlContract = SqlContract {
     id: "drive.watches_list",
     domain: "drive",
-    sql: "SELECT w.node_id,n.name,n.kind,w.ops FROM drive_watches w JOIN drive_nodes n ON n.id=w.node_id WHERE w.user_id=$1 ORDER BY w.created_at DESC",
+    sql: "SELECT w.node_id,n.name,n.kind,w.ops FROM drive_watches w JOIN drive_nodes n ON n.id=w.node_id WHERE w.user_id=$1 AND drive_runtime_has_node_capability($1,n.id,'read_metadata') ORDER BY w.created_at DESC",
     params: &[Type::INT8],
     columns: &[
         ColumnSpec::named("node_id", Type::INT8),

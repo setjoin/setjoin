@@ -226,6 +226,8 @@ impl Deck {
             || base.shape_revision > shape.revision
             || base.shape_revision > base.slide_revision
             || base.slide_revision > base.version.revision
+            || shape.revision - base.shape_revision > slide.revision - base.slide_revision
+            || slide.revision - base.slide_revision > version.revision - base.version.revision
         {
             return Err(Error::InvalidRevision);
         }
@@ -419,6 +421,41 @@ mod tests {
         assert_eq!(deck.check_version(current), Ok(()));
         let head = title(&deck).revision;
         assert_eq!((head.slide_revision, head.shape_revision), (2, 1));
+    }
+
+    #[test]
+    fn impossible_revision_deltas_leave_independent_edits_available() {
+        let mut deck = deck();
+        let initial = title(&deck).revision;
+        let sibling = deck.shape(scope(), SLIDE, ObjectId(3)).unwrap().revision;
+        assert!(matches!(
+            deck.edit_shape(edit(sibling, 1, "updated")),
+            Ok(EditOutcome::Applied(_))
+        ));
+        let current = title(&deck);
+        let mismatched = ShapeRevision {
+            version: current.revision.version,
+            ..initial
+        };
+        assert_eq!(
+            deck.edit_shape(edit(mismatched, 2, "bad")),
+            Err(Error::InvalidRevision)
+        );
+        assert_eq!(title(&deck), current);
+        assert!(matches!(
+            deck.edit_shape(edit(initial, 2, "independent")),
+            Ok(EditOutcome::Applied(_))
+        ));
+        let updated = title(&deck);
+        let mismatched = ShapeRevision {
+            shape_revision: initial.shape_revision,
+            ..updated.revision
+        };
+        assert_eq!(
+            deck.edit_shape(edit(mismatched, 1, "bad")),
+            Err(Error::InvalidRevision)
+        );
+        assert_eq!(title(&deck), updated);
     }
 
     #[test]

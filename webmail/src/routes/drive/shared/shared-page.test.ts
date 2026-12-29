@@ -30,6 +30,7 @@ beforeEach(() => {
 	stores.user.set({ accountType: 'member', userId: 1 });
 	stores.sessionResolved.set(true);
 	stores.authGeneration.set(1);
+	stores.discoveryRevision.set(2);
 	stores.isGuestSession.set(false);
 	stores.effectiveCaps.set({ enabledApps: ['drive'] });
 	api.listDriveQuickView.mockReset();
@@ -128,7 +129,7 @@ describe('/drive/shared', () => {
 	});
 
 	it('retires a pending resend and selection when the login changes', async () => {
-		const { resend } = mount();
+		const { feed, snapshot, resend } = mount();
 		const pending = Promise.withResolvers<ShareRef>();
 		resend.mockReturnValueOnce(pending.promise);
 		await openReview();
@@ -144,6 +145,38 @@ describe('/drive/shared', () => {
 		expect(screen.queryByText('Report')).toBeNull();
 		expect(screen.queryByText(copy.en.sent)).toBeNull();
 		expect(screen.getByText(copy.en.unavailable)).toBeVisible();
+		feed.set({ ...snapshot, authGeneration: 2 });
+		await fireEvent.click(button(copy.en.shares));
+		expect(button(/Review recipients/)).toBeVisible();
+	});
+
+	it('keeps an interrupted resend blocked when discovery republishes the same link revision', async () => {
+		const { feed, snapshot, node, sharing, resend } = mount();
+		const pending = Promise.withResolvers<ShareRef>();
+		resend.mockReturnValueOnce(pending.promise);
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button(copy.en.resend));
+
+		stores.discoveryRevision.set(3);
+		await tick();
+		expect(resend.mock.calls[0][1].aborted).toBe(true);
+		const refreshed = { ...snapshot, discoveryRevision: 3 };
+		feed.set(refreshed);
+		await fireEvent.click(button(copy.en.shares));
+		const next = { ...ref, revision: 5 };
+		pending.resolve(next);
+		await pending.promise;
+		await tick();
+		expect(screen.getByText(copy.en.unknown)).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+
+		feed.set({ ...refreshed, nodes: [{ ...node, sharing: {
+			...sharing, expected: next, current: { ...sharing.current, ref: next }
+		} }] });
+		await tick();
+		expect(button(/Review recipients/)).toBeVisible();
+		expect(resend).toHaveBeenCalledOnce();
 	});
 
 	it('keeps an unverified receipt distinct from successful delivery', async () => {

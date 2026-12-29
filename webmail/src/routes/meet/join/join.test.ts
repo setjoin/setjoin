@@ -672,6 +672,31 @@ describe('guest waiting controls (#897)', () => {
 		expect(guestPoll).toHaveBeenCalledTimes(2);
 	});
 
+	it('reports a failed guest connection and shows progress only during the requested retry', async () => {
+		const retry = Promise.withResolvers<typeof admission>();
+		guestJoinRequest.mockResolvedValueOnce(request(1));
+		guestPoll.mockResolvedValueOnce(admission).mockReturnValueOnce(retry.promise);
+		roomState.onCreate = room => room.connect.mockRejectedValueOnce(new Error('Connection failed'));
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('common.error'));
+		expect(screen.queryByText(t('meet.guestJoin.reconnecting'))).toBeNull();
+		expect(roomState.lastRoom?.disconnect).toHaveBeenCalledOnce();
+		expect(guestPoll).toHaveBeenCalledOnce();
+
+		roomState.onCreate = undefined;
+		const button = screen.getByRole('button', { name: 'Retry' });
+		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByText(t('meet.guestJoin.reconnecting'))).toHaveAttribute('role', 'status');
+		retry.resolve(admission);
+		await screen.findByTestId('leave');
+		expect(screen.queryByText(t('meet.guestJoin.reconnecting'))).toBeNull();
+		expect(guestJoinRequest).toHaveBeenCalledOnce();
+		expect(guestPoll).toHaveBeenCalledTimes(2);
+	});
+
 	it('retires a room disconnected during camera startup before retrying admission', async () => {
 		const waiting = await submitGuestPreview();
 		const camera = Promise.withResolvers<undefined>();

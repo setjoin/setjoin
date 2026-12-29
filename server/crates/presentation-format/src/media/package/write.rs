@@ -54,7 +54,7 @@ impl MediaDeck<'_> {
         };
         let object = id.object.get();
         let Bounds { x, y, w, h } = bounds;
-        if object == 0 || w <= 0 || h <= 0 || bounds.right().is_err() || bounds.bottom().is_err() {
+        if object == 0 || w == 0 || h == 0 || !crate::ooxml::valid_drawing_transform(x, y, w, h) {
             return Err(InvalidPresentation);
         }
         let file = format!("media{}-{object}.{ext}", id.slide);
