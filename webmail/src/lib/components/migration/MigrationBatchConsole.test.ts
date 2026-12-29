@@ -238,6 +238,39 @@ describe('MigrationBatchConsole', () => {
 		expect(onAction).not.toHaveBeenCalled();
 	});
 
+	it('requires a fresh confirmation when the host replaces the action handler for the same batch', async () => {
+		const onAction = vi.fn();
+		const replacement = vi.fn();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(button('Freeze Finance'));
+		await rerender({ onAction: replacement });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(replacement).not.toHaveBeenCalled();
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		expect(replacement).toHaveBeenCalledExactlyOnceWith({ batchId: 'finance', revision: 'r4', action: 'freeze' });
+		expect(screen.getByText('Freeze requested for Finance.')).toBeVisible();
+		await rerender({ onAction });
+		expect(screen.queryByText(/requested for Finance/)).toBeNull();
+		expect(onAction).not.toHaveBeenCalled();
+	});
+
+	it('invalidates silent acknowledgement when warnings change without a revision bump', async () => {
+		const onAction = vi.fn();
+		const row = (warning: string) => ({ ...failed, preflight: { blockers: [], warnings: [warning] } });
+		const { rerender } = render(MigrationBatchConsole, { batches: [row('Full scan required')], onAction });
+		await fireEvent.click(button('Retry failed Archive'));
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await rerender({ batches: [row('Full scan required')] });
+		expect(screen.getByRole('checkbox')).toBeChecked();
+		await rerender({ batches: [row('Large version history')] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await fireEvent.click(button('Retry failed Archive'));
+		expect(screen.getByRole('dialog')).toHaveTextContent('Large version history');
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		expect(onAction).not.toHaveBeenCalled();
+	});
+
 	it('prevents duplicate submissions and permits recovery without exposing raw failures', async () => {
 		let reject!: (error: Error) => void;
 		const pending = new Promise<void>((_, fail) => { reject = fail; });
