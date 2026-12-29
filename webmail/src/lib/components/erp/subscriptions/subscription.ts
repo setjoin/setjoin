@@ -1,4 +1,6 @@
 // ARCH-049. This is a local projection only. CompanyTx and reducers own authorization and billing.
+import { SvelteDate } from 'svelte/reactivity';
+
 interface SubscriptionIdentity {
 	readonly tenantId: string;
 	readonly companyId: string;
@@ -28,7 +30,9 @@ export interface SubscriptionSnapshot extends SubscriptionIdentity {
 	readonly pauseAfter: number;
 }
 
-export interface Subscription extends Omit<SubscriptionSnapshot, keyof SubscriptionIdentity | 'revoked'> {
+type BillingTerms = Omit<SubscriptionSnapshot, keyof SubscriptionIdentity | 'revoked'>;
+
+export interface Subscription extends BillingTerms {
 	readonly periodStart: string;
 	readonly periodEnd: string;
 	readonly priceSince: string;
@@ -50,21 +54,27 @@ export type PreviewEvent = { action: LifecycleAction; next: Subscription } | Pri
 function validDay(day: string): boolean {
 	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0000')) return false;
 	const time = Date.parse(day);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 10) === day;
 }
 
 // Clamp each boundary independently. A February renewal must not move the March anchor.
 function period(anchor: string, cadence: Subscription['cadence'], index: number) {
-	const date = new Date(anchor);
+	const date = new SvelteDate(anchor);
 	const day = date.getUTCDate();
 	const month = date.getUTCMonth();
 	const step = cadence === 'monthly' ? 1 : 12;
 	function boundary(i: number) {
-		const end = new Date(anchor);
-		end.setUTCMonth(month + i * step + 1, 0);
-		if (!Number.isFinite(end.getTime()) || end.getUTCFullYear() > 9999) return null;
-		end.setUTCDate(Math.min(day, end.getUTCDate()));
-		return end.toISOString().slice(0, 10);
+		const offset = month + i * step;
+		const year = date.getUTCFullYear() + Math.floor(offset / 12);
+		if (year > 9999) return null;
+		const billingMonth = offset % 12 + 1;
+		// Date.UTC maps years 1–99 into the 1900s. Month lengths repeat every 400 years.
+		const lastDay = new SvelteDate(Date.UTC(year + 400, billingMonth, 0)).getUTCDate();
+		return [
+			String(year).padStart(4, '0'),
+			String(billingMonth).padStart(2, '0'),
+			String(Math.min(day, lastDay)).padStart(2, '0')
+		].join('-');
 	}
 	const periodStart = boundary(index);
 	const periodEnd = boundary(index + 1);
@@ -86,7 +96,10 @@ export function validateSubscription(
 	// A revocation can arrive while the previous billing snapshot is still in memory.
 	if (scope.revoked === true || row.revoked === true) return 'revoked';
 	if (scope.revoked !== false || row.revoked !== false) return null;
+	return projectBilling(row);
+}
 
+function projectBilling(row: BillingTerms): Subscription | null {
 	const { status, cadence, anchor, periodIndex, currency, priceMinor, failedPayments, pauseAfter } = row;
 	if (!['draft', 'active', 'paused', 'cancelled'].includes(status) ||
 		(cadence !== 'monthly' && cadence !== 'yearly') || !validDay(anchor) ||
@@ -106,6 +119,14 @@ export function validateSubscription(
 	};
 }
 
+// A preview can change the price date, but never the boundaries derived from the anchor.
+function validCurrentPeriod(state: Subscription): boolean {
+	const expected = projectBilling(state);
+	return expected !== null && state.status === expected.status &&
+		state.periodStart === expected.periodStart && state.periodEnd === expected.periodEnd &&
+		validDay(state.priceSince) && state.priceSince >= state.periodStart && state.priceSince <= state.periodEnd;
+}
+
 export function dunningHold(state: Subscription): boolean {
 	return state.failedPayments >= state.pauseAfter;
 }
@@ -113,7 +134,7 @@ export function dunningHold(state: Subscription): boolean {
 /** Payment recovery clears the hold. Resumption always takes a separate explicit action. */
 export function transition(state: Subscription, action: LifecycleAction): Subscription | null {
 	const { status, anchor, cadence, periodIndex, failedPayments, pauseAfter } = state;
-	if (status === 'cancelled') return null;
+	if (status === 'cancelled' || !validCurrentPeriod(state)) return null;
 	if (action === 'cancel') return { ...state, status: 'cancelled' };
 	if (status === 'draft') return action === 'activate' ? { ...state, status: 'active' } : null;
 	if (action === 'settle' && failedPayments > 0) return { ...state, failedPayments: 0 };
@@ -146,10 +167,7 @@ export function validPrice(price: string): boolean {
  * this period. Round once to the nearest minor unit, ties away from zero.
  */
 export function prorate(state: Subscription, price: string, effectiveOn: string): Proration | null {
-	if (state.status !== 'active' || dunningHold(state) ||
-		typeof state.priceMinor !== 'bigint' || state.priceMinor < 0n || !validPrice(price) ||
-		!validDay(state.periodStart) || !validDay(state.periodEnd) || state.periodStart >= state.periodEnd ||
-		!validDay(state.priceSince) || state.priceSince < state.periodStart ||
+	if (state.status !== 'active' || !validCurrentPeriod(state) || !validPrice(price) ||
 		!validDay(effectiveOn) || effectiveOn < state.priceSince || effectiveOn > state.periodEnd
 	) return null;
 
