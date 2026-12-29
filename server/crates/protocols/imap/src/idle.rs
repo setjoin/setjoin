@@ -78,7 +78,9 @@ async fn wait(
         tokio::select! {
             biased;
             line = conn.read_line() => {
-                if line?.trim_ascii().eq_ignore_ascii_case(b"DONE") {
+                if line?.strip_suffix(b"\r\n").is_some_and(|text| {
+                    text.trim_ascii().eq_ignore_ascii_case(b"DONE")
+                }) {
                     break;
                 }
             }
@@ -299,7 +301,7 @@ mod tests {
         let (mut conn, mut client) = pair().await;
         client
             .get_mut()
-            .write_all(b"done later\r\ndone\r\nx NOOP\r\n")
+            .write_all(b"done later\r\nDONE\ndone\r\nx NOOP\r\n")
             .await
             .unwrap();
         client.get_mut().shutdown().await.unwrap();

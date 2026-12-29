@@ -26,6 +26,25 @@ pub(crate) struct Range {
     pub(crate) hi: i64,
 }
 
+pub(crate) fn valid_uid(value: i64) -> bool {
+    (1..=i64::from(u32::MAX)).contains(&value)
+}
+
+/// IMAP nz-number excludes signs and leading zeroes even in a range.
+pub(crate) fn parse_nz_u32(token: &str) -> Option<i64> {
+    if token.starts_with('0') || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse::<u32>().ok().map(i64::from)
+}
+
+pub(crate) fn parse_number64(token: &str) -> Option<i64> {
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse().ok()
+}
+
 /// All commands share one sequence-set grammar. Rejecting the entire
 /// selection prevents partial STORE, MOVE or COPY on malformed input.
 pub(crate) fn parse_seq_set(seq: &str) -> Vec<Range> {
@@ -95,38 +114,10 @@ pub(crate) fn format_uid_set(uids: &[i64]) -> String {
 /// Strict sequence-set parser forbidding `*` and rejecting any malformed token
 /// (RFC 7162 §3.2.5.2 `known-uids` / `seq-match-data`).
 pub(crate) fn parse_uid_set_strict_no_star(seq: &str) -> Option<Vec<Range>> {
-    let seq = seq.trim();
-    if seq.is_empty() {
+    if seq.contains('*') {
         return None;
     }
-    let mut out = Vec::new();
-    for part in seq.split(',') {
-        let part = part.trim();
-        if part.is_empty() || part.contains('*') {
-            return None;
-        }
-        match part.split_once(':') {
-            None => {
-                let n = part.parse::<i64>().ok()?;
-                if n < 1 {
-                    return None;
-                }
-                out.push(Range { lo: n, hi: n });
-            }
-            Some((lo_s, hi_s)) => {
-                if hi_s.contains(':') {
-                    return None;
-                }
-                let lo = lo_s.trim().parse::<i64>().ok()?;
-                let hi = hi_s.trim().parse::<i64>().ok()?;
-                if lo < 1 || hi < 1 {
-                    return None;
-                }
-                out.push(Range { lo, hi });
-            }
-        }
-    }
-    (!out.is_empty()).then_some(out)
+    sequence_set(seq)
 }
 
 /// RFC 7162 §3.2.5.2 strict ascending sequence/UID set parser (no `*`):
@@ -134,48 +125,18 @@ pub(crate) fn parse_uid_set_strict_no_star(seq: &str) -> Option<Vec<Range>> {
 /// values `1 <= lo <= hi`, items must be strictly ascending (`lo > prev_hi`),
 /// and returns `(ranges, exact_cardinality)`.
 pub(crate) fn parse_strict_ascending_set_no_star(s: &str) -> Option<(Vec<Range>, u64)> {
-    let parse_nz_u32 = |tok: &str| -> Option<i64> {
-        if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let n = tok.parse::<u32>().ok()?;
-        (n >= 1).then_some(i64::from(n))
-    };
-    let s = s.trim();
-    if s.is_empty() || s.contains('*') {
-        return None;
-    }
-    let mut out = Vec::new();
+    let out = parse_uid_set_strict_no_star(s)?;
     let mut prev_hi: i64 = 0;
     let mut total: u64 = 0;
-    for part in s.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            return None;
-        }
-        let (lo, hi) = match part.split_once(':') {
-            None => {
-                let n = parse_nz_u32(part)?;
-                (n, n)
-            }
-            Some((lo_s, hi_s)) => {
-                if hi_s.contains(':') {
-                    return None;
-                }
-                let lo = parse_nz_u32(lo_s.trim())?;
-                let hi = parse_nz_u32(hi_s.trim())?;
-                (lo, hi)
-            }
-        };
-        if lo < 1 || hi < lo || lo <= prev_hi {
+    for &Range { lo, hi } in &out {
+        if hi < lo || lo <= prev_hi {
             return None;
         }
         let span = u64::try_from(hi.checked_sub(lo)?).ok()?.checked_add(1)?;
         total = total.checked_add(span)?;
         prev_hi = hi;
-        out.push(Range { lo, hi });
     }
-    (!out.is_empty()).then_some((out, total))
+    Some((out, total))
 }
 
 /// RFC 7162 §3.2.5.2 `seq-match-data` lower-UID bounding: walks `(seq, uid)`
@@ -714,11 +675,7 @@ fn sequence_set(raw: &str) -> Option<Vec<Range>> {
         if s == "*" {
             return Some(STAR);
         }
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let n = s.parse::<i64>().ok()?;
-        (n >= 1).then_some(n)
+        parse_nz_u32(s)
     };
     let mut out = Vec::new();
     for part in raw.split(',') {
@@ -1018,12 +975,9 @@ impl SearchParser {
                     }
                     "LARGER" | "SMALLER" => {
                         let raw = self.next_string()?;
-                        let Ok(sz) = raw.parse::<i64>() else {
+                        let Some(sz) = parse_number64(&raw) else {
                             return Err("BAD Invalid size in SEARCH");
                         };
-                        if sz < 0 {
-                            return Err("BAD Invalid size in SEARCH");
-                        }
                         let n = self.push_param(sz.to_string());
                         let op = if key == "LARGER" { ">" } else { "<" };
                         Ok(format!("COALESCE(m.size_bytes, 0) {op} ${n}::bigint"))
@@ -1060,19 +1014,16 @@ impl SearchParser {
                     "MODSEQ" => {
                         // RFC 7162 §3.1.5: MODSEQ [<entry-name> <entry-type-req>] <mod-sequence-valzer>
                         self.has_modseq = true;
-                        let first_arg = self.next_string()?;
-                        let val = if let Ok(v) = first_arg.parse::<i64>() {
-                            v
-                        } else {
-                            let _entry_type = self.next_string()?;
-                            let val_s = self.next_string()?;
-                            val_s
-                                .parse::<i64>()
-                                .map_err(|_| "BAD Invalid MODSEQ value in SEARCH")?
-                        };
-                        if val < 0 {
-                            return Err("BAD Invalid MODSEQ value in SEARCH");
+                        if matches!(self.tokens.get(self.pos), Some(SearchTok::Quoted(_))) {
+                            self.pos += 1;
+                            let kind = self.next_string()?.to_ascii_uppercase();
+                            if !matches!(kind.as_str(), "ALL" | "PRIV" | "SHARED") {
+                                return Err("BAD Invalid MODSEQ entry type");
+                            }
                         }
+                        let Some(val) = parse_number64(&self.next_string()?) else {
+                            return Err("BAD Invalid MODSEQ value in SEARCH");
+                        };
                         let n = self.push_param(val.to_string());
                         Ok(format!("COALESCE(m.imap_modseq, 1) >= ${n}::bigint"))
                     }
@@ -3462,7 +3413,7 @@ fn parse_fetch_args(args: &str, is_uid: bool) -> Result<FetchRequest, &'static s
                         let Some(raw_val) = mods.get(idx + 1) else {
                             return Err("BAD Invalid CHANGEDSINCE modifier");
                         };
-                        let Ok(val) = raw_val.parse::<i64>() else {
+                        let Some(val) = parse_number64(raw_val) else {
                             return Err("BAD Invalid CHANGEDSINCE modifier");
                         };
                         // RFC 7162 §3.1.4: mod-sequence-value MUST be >= 1.
@@ -3539,15 +3490,13 @@ fn parse_store_args(args: &str) -> Result<StoreRequest, &'static str> {
         if !closed {
             return Err("BAD Invalid STORE modifier");
         }
-        let inner = combined.trim_matches(|c| c == '(' || c == ')').trim();
+        let inner = combined
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or("BAD Invalid STORE modifier")?;
         let mod_parts: Vec<&str> = inner.split_whitespace().collect();
         if mod_parts.len() == 2 && mod_parts[0].eq_ignore_ascii_case("UNCHANGEDSINCE") {
-            let Ok(val) = mod_parts[1].parse::<i64>() else {
-                return Err("BAD Invalid UNCHANGEDSINCE modifier");
-            };
-            if val < 0 {
-                return Err("BAD Invalid UNCHANGEDSINCE modifier");
-            }
+            let val = parse_number64(mod_parts[1]).ok_or("BAD Invalid UNCHANGEDSINCE modifier")?;
             unchanged_since = Some(val);
         } else {
             return Err("BAD Invalid STORE modifier");
@@ -4679,6 +4628,33 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn numeric_arguments_reject_invalid_members_and_signed_cursors() {
+        for set in ["01", "3,05", "1:02", "1,4294967296", "4294967296:*", "3,+5"] {
+            assert!(parse_seq_set(set).is_empty(), "{set}");
+            assert!(parse_fetch_args(&format!("{set} FLAGS"), true).is_err());
+            assert!(parse_search_query(&format!("UID {set}"), 3).is_err());
+        }
+        assert_eq!(
+            parse_seq_set("4294967295:1,*"),
+            [r(4294967295, 1), r(STAR, STAR)]
+        );
+        for token in ["+1", "-0", "9223372036854775808"] {
+            let fetch = format!("1 FLAGS (CHANGEDSINCE {token})");
+            let store = format!("1 (UNCHANGEDSINCE {token}) FLAGS ()");
+            assert!(parse_fetch_args(&fetch, true).is_err());
+            assert!(parse_store_args(&store).is_err());
+            assert!(parse_search_query(&format!("MODSEQ {token}"), 3).is_err());
+            assert!(parse_search_query(&format!("LARGER {token}"), 3).is_err());
+        }
+        assert!(parse_store_args("1 ((UNCHANGEDSINCE 1)) FLAGS ()").is_err());
+        assert!(parse_store_args("1 (UNCHANGEDSINCE 1)) FLAGS ()").is_err());
+        assert!(parse_store_args("1 (UNCHANGEDSINCE 0) FLAGS ()").is_ok());
+        assert!(parse_search_query("MODSEQ 0", 3).is_ok());
+        assert!(parse_search_query("MODSEQ bogus all 1", 3).is_err());
+        assert!(parse_search_query("MODSEQ \"/flags/test\" invalid 1", 3).is_err());
     }
 
     #[test]

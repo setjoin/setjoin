@@ -3,7 +3,7 @@ use crate::{
     auth,
     conn::{Conn, Io, LineError, READ_TIMEOUT},
     hierarchy::{mailbox_name, Folder, Tree, COUNTS_SQL},
-    messages::{operation_id, FetchRow, Range},
+    messages::{operation_id, parse_number64, parse_nz_u32, valid_uid, FetchRow, Range},
     registry::SessionRelease,
     tracker::UserSlot,
     Server, TlsMode,
@@ -18,11 +18,7 @@ use setjoin_contracts::{
 };
 use setjoin_pg::{MailboxTx, ReadOnly, StatementFailure, Type};
 use sha2::{Digest as _, Sha256};
-use std::{
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{sync::watch, time::timeout};
 
 const HANDSHAKE: Duration = Duration::from_secs(30);
@@ -484,6 +480,9 @@ impl Session {
                         return;
                     }
                 }
+                "IDLE" if self.authed && !args.is_empty() => {
+                    self.reply(tag, "BAD Invalid arguments");
+                }
                 "IDLE" => {
                     if !self.idle(tag).await {
                         return;
@@ -767,7 +766,7 @@ impl Session {
             };
             let meta_rows = tx.query(
                 "SELECT t.imap_uid_next, \
-                        CASE WHEN $4 THEN (imap_membership_uid_readiness(t.id)->>'ready')::boolean ELSE FALSE END, \
+                        CASE WHEN $4 OR t.imap_uid_next = 0 THEN (imap_membership_uid_readiness(t.id)->>'ready')::boolean ELSE FALSE END, \
                         (COALESCE(m.jmap_email_state, 0) + 1)::bigint, \
                         CASE WHEN $5 THEN GREATEST( \
                           COALESCE((SELECT MAX(t2.imap_uid_next) FROM tags t2 WHERE t2.mailbox_id = m.id), 1) - 1, \
@@ -787,16 +786,12 @@ impl Session {
             let bad = |_| crate::messages::failure("metadata scan failed");
             let total = counts.try_get(0).map_err(bad)?;
             let unread = counts.try_get(1).map_err(bad)?;
-            let mut uid_validity = folder.validity;
+            let uid_validity = folder.validity;
             let mut next_uid: i64 = meta.try_get(0).map_err(bad)?;
             let use_membership_uid: bool = meta.try_get(1).map_err(bad)?;
             let highest_modseq = meta.try_get::<_, i64>(2).map_err(bad)?.max(1);
             let mailbox_max_uid = meta.try_get::<_, i64>(3).map_err(bad)?.max(0);
-            if selection.is_none() {
-                uid_validity = uid_validity.max(1);
-                next_uid = next_uid.max(1);
-            }
-            if next_uid < 1 {
+            if next_uid == 0 {
                 let fb = tx.query(
                     "SELECT COALESCE(MAX(CASE WHEN $3 THEN mt.imap_uid ELSE m.imap_uid END), 0) + 1 \
                        FROM messages m JOIN message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at) \
@@ -806,8 +801,9 @@ impl Session {
                 next_uid = fb.first().and_then(|r| r.try_get(0).ok())
                     .ok_or_else(|| crate::messages::failure("invalid fallback UID"))?;
             }
-            if uid_validity == 0 {
-                uid_validity = fallback_uid_validity();
+            // A generated value cannot identify the same UID epoch on reselect.
+            if selection.is_some() && (!valid_uid(uid_validity) || !valid_uid(next_uid)) {
+                return Err(crate::messages::failure("invalid IMAP UID metadata"));
             }
 
             let delta = if let Some(qr) = qr.filter(|qr| qr.uid_validity == uid_validity) {
@@ -899,19 +895,6 @@ impl Session {
     }
 }
 
-fn fallback_uid_validity() -> i64 {
-    // Non-security jitter on the microsecond clock.
-    let micros = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0);
-    let jitter = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() % 1_000_000)
-        .unwrap_or(0);
-    micros + i64::from(jitter)
-}
-
 const VANISHED_SQL: &str = "\
     SELECT CASE WHEN octet_length(value) <= 4194304 THEN value END \
     FROM (WITH delta AS MATERIALIZED ( \
@@ -970,7 +953,7 @@ pub(crate) async fn query_vanished_uids_in_tx(
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| crate::messages::failure("missing vanished array in vanished payload"))?
         .iter()
-        .map(|value| value.as_i64().filter(|uid| *uid > 0))
+        .map(|value| value.as_i64().filter(|uid| valid_uid(*uid)))
         .collect::<Option<_>>()
         .ok_or_else(|| crate::messages::failure("invalid UID in vanished payload"))?;
     if let Some(ranges) = known_ranges {
@@ -1119,16 +1102,12 @@ pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static st
             if tokens.len() < 2 || tokens.len() > 3 {
                 return Err("BAD Invalid QRESYNC parameters");
             }
-            let Ok(uid_validity) = tokens[0].parse::<i64>() else {
+            let Some(uid_validity) = parse_nz_u32(tokens[0]) else {
                 return Err("BAD Invalid QRESYNC UIDVALIDITY");
             };
-            let Ok(last_modseq) = tokens[1].parse::<i64>() else {
+            let Some(last_modseq) = parse_number64(tokens[1]).filter(|n| *n > 0) else {
                 return Err("BAD Invalid QRESYNC MODSEQ");
             };
-            // RFC 7162 §3.2.5.2: both uidvalidity and mod-sequence-value MUST be >= 1.
-            if uid_validity <= 0 || last_modseq <= 0 {
-                return Err("BAD Invalid QRESYNC parameters");
-            }
             let known_uids = if let Some(uid_spec) = tokens.get(2) {
                 let Some(parsed) = crate::messages::parse_uid_set_strict_no_star(uid_spec) else {
                     return Err("BAD Invalid QRESYNC known UID set");
@@ -1374,6 +1353,26 @@ mod tests {
         for name in ["Sent", "sent", "INBOX-Archive", ""] {
             assert_eq!(canonical_mailbox(name), name);
         }
+    }
+
+    #[test]
+    fn qresync_checks_uidvalidity_known_uids_and_both_anchor_sets() {
+        for params in [
+            "+1 2",
+            "01 2",
+            "4294967296 2",
+            "1 +2",
+            "1 2 1,+2",
+            "1 2 3:04",
+            "1 2 1:4294967296",
+            "1 2 (01 3)",
+            "1 2 (1 03)",
+        ] {
+            let args = format!("Inbox (QRESYNC ({params}))");
+            assert!(matches!(parse_select_args(&args), Err(e) if e.starts_with("BAD ")));
+        }
+        let max = "Inbox (QRESYNC (4294967295 9223372036854775807 4294967295:1))";
+        assert!(parse_select_args(max).is_ok());
     }
 
     #[test]

@@ -8,7 +8,6 @@ use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, StatementFailure, Type};
 use std::time::{Duration, Instant};
 
 const APPEND_DEADLINE: Duration = Duration::from_secs(60);
-const MAX_LITERAL: i64 = 50_000_000;
 
 enum Abort {
     OverQuota,
@@ -205,22 +204,19 @@ impl Session {
             self.reply(tag, "BAD Expected literal size");
             return true;
         }
-        let brace = args.rfind('{');
-        let size_text = match brace {
-            Some(i) => &args[i + 1..args.len() - 1],
-            None => &args[..args.len() - 1],
-        };
-        let size = match size_text.parse::<i64>().ok() {
-            Some(n) if n > 0 && n <= MAX_LITERAL => n,
-            _ => {
-                self.reply(tag, "BAD Invalid literal size");
-                return true;
-            }
-        };
-        let Some(brace) = brace else {
+        let Some(brace) = args.rfind('{') else {
             self.reply(tag, "BAD Invalid literal size");
             return true;
         };
+        let Ok(size) = crate::append_literal_cap_guard::literal_size(&args[brace..]) else {
+            self.reply(tag, "BAD Invalid literal size");
+            return true;
+        };
+        if size > crate::connection_budget::MAX_LITERAL_BYTES {
+            self.reply(tag, "BAD Invalid literal size");
+            return true;
+        }
+        let size = size as i64;
         let prefix = &args[..brace];
         if prefix.trim().is_empty() {
             self.reply(tag, "BAD mailbox required");
@@ -398,7 +394,7 @@ impl Session {
                     )
                     .await?;
                     let membership = tx.query(
-                        "SELECT mt.imap_uid FROM message_tags mt \
+                        "SELECT mt.imap_uid, t.imap_uid_next FROM message_tags mt \
                          JOIN tags t ON t.id = mt.tag_id \
                          WHERE mt.message_id = $1 AND mt.received_at = $2::text::timestamptz \
                            AND mt.tag_id = $3 AND t.mailbox_id = $4 AND mt.is_primary",
@@ -410,10 +406,22 @@ impl Session {
                         ],
                     )
                     .await?;
-                    let membership=membership.first().ok_or(Abort::Failed)?;
-                    let uid=if membership_mode {
-                        membership.try_get::<_,i64>(0).map_err(|_|Abort::Failed)?
-                    } else {next};
+                    let [membership] = membership.as_slice() else {
+                        return Err(Abort::Failed);
+                    };
+                    let uid = if membership_mode {
+                        membership.try_get::<_, i64>(0).map_err(|_| Abort::Failed)?
+                    } else {
+                        next
+                    };
+                    let uid_next = membership.try_get::<_, i64>(1).map_err(|_| Abort::Failed)?;
+                    if !crate::messages::valid_uid(dest.validity)
+                        || !crate::messages::valid_uid(uid)
+                        || !crate::messages::valid_uid(uid_next)
+                        || uid_next <= uid
+                    {
+                        return Err(Abort::Failed);
+                    }
                     let count = if self.tag_id == dest.id && self.mailbox_id == dest.mailbox {
                         tx.query(COUNTS_SQL, &[(&dest.id, Type::INT8), (&dest.mailbox, Type::INT8)])
                             .await?.first().and_then(|r| r.try_get::<_, i64>(0).ok())

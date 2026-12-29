@@ -106,30 +106,42 @@ async fn no_command_answers_a_serverbug_and_unknown_stays_bad() {
 }
 
 #[tokio::test]
-async fn zero_uid_validity_is_a_fresh_clock_seeded_value() {
-    // Missing UID validity gets a fresh fallback, UIDNEXT comes from the tag.
+async fn invalid_uid_metadata_never_publishes_a_snapshot() {
     let (db, owner) = fixture("imap-zero-validity").await;
     let running = start(server(&db, "plain")).await;
     let mut socket = TcpStream::connect(running.addr).await.unwrap();
     say(&mut socket, LOGIN, "l1 ").await;
-    let reply = say(&mut socket, "a1 SELECT Zero\r\n", "a1 ").await;
-    let line = reply.lines().find(|l| l.contains("UIDVALIDITY")).unwrap();
-    let value: i64 = line
-        .split("UIDVALIDITY ")
-        .nth(1)
-        .and_then(|rest| rest.split(']').next())
-        .unwrap()
-        .parse()
-        .unwrap();
-    let micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as i64;
-    assert!(
-        (micros - 5_000_000..=micros + 5_000_000).contains(&value),
-        "{value} vs {micros}"
+    assert_eq!(
+        say(&mut socket, "g STATUS Gap (UIDNEXT)\r\n", "g ").await,
+        "* STATUS \"Gap\" (UIDNEXT 1)\r\ng OK STATUS completed\r\n"
     );
-    assert!(reply.contains("[UIDNEXT 5]"));
+    for (validity, next, item) in [
+        (0_i64, 5_i64, "UIDVALIDITY"),
+        (4294967296, 5, "UIDVALIDITY"),
+        (1, 4294967296, "UIDNEXT"),
+    ] {
+        owner
+            .execute(
+                "UPDATE tags SET imap_uid_validity = $1, imap_uid_next = $2 \
+                 WHERE mailbox_id = 9343021 AND name = 'Zero'",
+                &[&validity, &next],
+            )
+            .await
+            .unwrap();
+        let status = format!("a STATUS Zero (MESSAGES {item})\r\n");
+        assert_eq!(
+            say(&mut socket, &status, "a ").await,
+            "a NO Server error\r\n"
+        );
+        assert_eq!(
+            say(&mut socket, "b SELECT Zero\r\n", "b ").await,
+            "b NO Server error\r\n"
+        );
+        assert_eq!(
+            say(&mut socket, "c UID FETCH 1 FLAGS\r\n", "c ").await,
+            "c NO No mailbox selected\r\n"
+        );
+    }
     drop(socket);
     running.finish().await;
     cleanup(&owner).await;
@@ -768,6 +780,16 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
         // 7: uid=20 (Unseen, 10B)
         // 8: uid=NULL (Unseen, 300B)
 
+        // A malformed range must not clear the first message's flags.
+        for request in [
+            "x UID STORE 3,4294967296 FLAGS ()\r\n",
+            "x STORE 1:02 FLAGS ()\r\n",
+        ] {
+            assert_eq!(
+                say(&mut s, request, "x ").await,
+                "x BAD Invalid sequence number\r\n"
+            );
+        }
         // 1. FETCH honors requested items only and has no trailing space before CRLF.
         let f_flags = say(&mut s, "f1 FETCH 1 (FLAGS)\r\n", "f1 ").await;
         assert_eq!(
@@ -997,6 +1019,13 @@ async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
         assert!(bad1.starts_with("a1 BAD "), "{bad1}");
         let bad2 = say(&mut s, "a2 APPEND Inbox ) ( {3}\r\n", "a2 ").await;
         assert!(bad2.starts_with("a2 BAD "), "{bad2}");
+        for marker in ["{+5}", "{00000000005}"] {
+            let request = format!("x APPEND Inbox {marker}\r\n");
+            assert_eq!(
+                say(&mut s, &request, "x ").await,
+                "x BAD Invalid literal size\r\n"
+            );
+        }
         // Connection is still alive!
         assert_eq!(
             say(&mut s, "a3 NOOP\r\n", "a3 ").await,
@@ -1298,6 +1327,12 @@ mod bearer_idle {
         peer.expect("complete", "u OK IDLE completed").await;
         peer.expect_all("selected", peer::selected("s", false, 0, 1111, 7))
             .await;
+        peer.send("b IDLE extra\r\nn NOOP\r\n").await;
+        peer.expect("no continuation", "b BAD Invalid arguments")
+            .await;
+        peer.expect("still in command mode", "n OK NOOP completed")
+            .await;
+        assert_eq!(tx.receiver_count(), 0);
         peer.send("i IDLE\r\n").await;
         peer.expect("subscribed", "+ idling").await;
         assert_eq!(tx.send(MailboxChange::Exists(4)).unwrap(), 1);
