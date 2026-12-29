@@ -504,12 +504,13 @@ describe('/settings/approval-delegation', () => {
 
 	it('clears delegate and dates after a saved revocation so re-enabling requires explicit input', async () => {
 		const puts: Array<Record<string, unknown>> = [];
+		const pending = Promise.withResolvers<Response>();
 		vi.stubGlobal(
 			'fetch',
 			vi.fn(async (_url: string, opts?: RequestInit) => {
 				if (opts?.method === 'PUT') {
 					puts.push(JSON.parse(String(opts.body)));
-					return jsonResponse({ status: 'saved' });
+					return pending.promise;
 				}
 				return jsonResponse(delegationWithAlice());
 			})
@@ -528,7 +529,12 @@ describe('/settings/approval-delegation', () => {
 			starts_at: null,
 			ends_at: null
 		});
+		expect(sw).toBeDisabled();
+		(sw as HTMLInputElement).click();
+		expect(sw).not.toBeChecked();
+		pending.resolve(jsonResponse({ status: 'saved' }));
 		await waitFor(() => expect(screen.getByTestId('ad-save')).not.toBeDisabled());
+		expect(sw).toBeEnabled();
 		expect(sw).not.toBeChecked();
 
 		await fireEvent.click(sw);

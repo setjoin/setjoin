@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { Action } from './migrationChoices';
 import { filesProblem, isTerminal, legalActions, sourceList } from './migrationChoices';
 import type { LatestReceipt } from './latestReceipt';
@@ -48,6 +49,7 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	let stale = $state(false);
 	let busy = $state(false);
 	let priorTerminalId = '';
+	const terminalIds = new SvelteSet<string>();
 	let attached = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let request: AbortController | undefined;
@@ -68,6 +70,7 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 		stale = false;
 		createdId = '';
 		priorTerminalId = '';
+		terminalIds.clear();
 		uploadIssue = false;
 		notice = '';
 		job = null;
@@ -93,6 +96,7 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	}
 
 	function display(current: JobReceipt) {
+		if (isTerminal(current.status)) terminalIds.add(current.id);
 		job = current;
 		step = 'job';
 		stale = false;
@@ -197,6 +201,11 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 				return;
 			}
 			if (signal.aborted) return;
+			if (terminalIds.has(id)) {
+				priorTerminalId = id;
+				block(N.unknown);
+				return;
+			}
 			createdId = id;
 			// Only ID and pending were acknowledged by the 201. No counts until the read.
 			display({ projection: 'latest', id, status: 'pending', sources: [], progress: {} });

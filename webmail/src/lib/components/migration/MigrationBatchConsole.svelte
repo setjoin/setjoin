@@ -64,7 +64,10 @@
 	let risk = $state<Risk>('All batches');
 	let status = $state('');
 	const tabs = $state<HTMLButtonElement[]>([]);
-	type Review = BatchCommand & Pick<MigrationBatch, 'name' | 'status' | 'silentNotifications'>;
+	type Review = BatchCommand & Pick<MigrationBatch, 'name' | 'status' | 'silentNotifications'> & {
+		handler: NonNullable<typeof onAction>;
+		warnings: readonly string[];
+	};
 	let review = $state.raw<Review | null>(null);
 	let acknowledged = $state(false);
 	let invalid = $state(false);
@@ -148,28 +151,39 @@
 
 	function begin(batch: MigrationBatch) {
 		const action = statuses[batch.status].action;
-		if (!action || !canBegin(batch) || review) return;
+		if (!action || !onAction || !batch.preflight || !canBegin(batch) || review) return;
 		notice = null;
 		invalid = false;
 		failed = false;
 		acknowledged = false;
 		const { batchId, revision, name, status, silentNotifications } = batch;
-		review = { batchId, revision, name, status, silentNotifications, action };
+		review = {
+			batchId, revision, name, status, silentNotifications, action,
+			handler: onAction, warnings: [...batch.preflight.warnings]
+		};
 	}
 
 	function matches(batch: MigrationBatch, target: Review) {
-		return batch.batchId === target.batchId && batch.revision === target.revision &&
+		return onAction === target.handler && batch.batchId === target.batchId && batch.revision === target.revision &&
 			batch.status === target.status && batch.name === target.name &&
-			batch.silentNotifications === target.silentNotifications;
+			batch.silentNotifications === target.silentNotifications && batch.preflight?.blockers.length === 0 &&
+			batch.preflight.warnings.length === target.warnings.length &&
+			batch.preflight.warnings.every((warning, index) => warning === target.warnings[index]);
 	}
 
 	const current = $derived(review && visible.find(batch => batch.batchId === review?.batchId));
 	const valid = $derived(review && current && allowed(current) && matches(current, review));
 
+	let prevKey: object | null = null;
 	$effect(() => {
 		const target = notice?.target;
-		if (!canManage || (target && !batches.some(batch => matches(batch, target)))) notice = null;
-		if (review && !valid) {
+		const staleNotice = !canManage || (target && !batches.some(batch => matches(batch, target))) ? notice : null;
+		const staleReview = review && !valid ? review : null;
+		const key = staleReview ?? staleNotice;
+		if (key === prevKey) return;
+		prevKey = key;
+		if (staleNotice) notice = null;
+		if (staleReview) {
 			review = null;
 			if (canManage) notice = { message: 'Batch changed. Review the latest details before trying again.' };
 		}

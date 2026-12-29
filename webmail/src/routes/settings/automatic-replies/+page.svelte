@@ -53,6 +53,7 @@
 
 	let enabled = $state(false);
 	let duration = $state<Duration>('indefinite');
+	let durationRevision = 0;
 	let subject = $state('');
 	let bodyInternal = $state('');
 	let bodyExternal = $state('');
@@ -76,17 +77,17 @@
 	let savedSnapshot = $state<string | null>(null);
 	const lifecycle = new AbortController();
 
-	function snapshot(): string {
+	function snapshot(choice: Duration = duration): string {
 		return JSON.stringify({
 			enabled,
-			duration,
+			duration: choice,
 			subject,
 			bodyInternal,
 			bodyExternal,
 			// Dates only define the saved settings while the range mode is selected;
 			// hidden leftovers from a previous mode must not keep the form dirty.
-			startDate: duration === 'range' ? startDate : '',
-			endDate: duration === 'range' ? endDate : '',
+			startDate: choice === 'range' ? startDate : '',
+			endDate: choice === 'range' ? endDate : '',
 			audience,
 		});
 	}
@@ -194,7 +195,9 @@
 		}
 
 		showErrors = false;
-		submittedSnapshot = snapshot();
+		const revision = durationRevision;
+		const resetDuration = !enabled && duration === 'indefinite';
+		submittedSnapshot = snapshot(resetDuration ? '' : duration);
 		const target = externalAudience(enabled, audience);
 		const body: AutoReplyWire = {
 			enabled,
@@ -220,6 +223,7 @@
 				}
 			});
 			if (lifecycle.signal.aborted) return;
+			if (resetDuration && revision === durationRevision) duration = '';
 			savedSnapshot = submittedSnapshot;
 			needsReview = false;
 			showToast(t('autoReply.saved'));
@@ -265,6 +269,7 @@
 					options={durationOptions}
 					value={duration}
 					onchange={(e) => {
+						durationRevision++;
 						duration = coerceDuration((e.currentTarget as HTMLSelectElement).value);
 						showErrors = false;
 					}}

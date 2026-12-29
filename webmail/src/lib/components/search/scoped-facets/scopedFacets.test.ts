@@ -121,6 +121,27 @@ describe('projectScopedFacets', () => {
 		}
 	});
 
+	it.each([
+		{ field: 'grants', aclChange: { grants: [{ ...grant(file), canReadTitle: false }] }, pageChange: {} },
+		{ field: 'search permission', aclChange: { canSearch: false }, pageChange: {} },
+		{ field: 'ACL scope', aclChange: { scopeKey: 'other' }, pageChange: {} },
+		{ field: 'page scope', aclChange: {}, pageChange: { scopeKey: 'other' } },
+		{ field: 'hits', aclChange: {}, pageChange: { hits: [] } },
+	])('does not read titles if $field changes during permission evaluation', ({ aclChange, pageChange }) => {
+		const hit = { ...file, get title(): never { throw new Error('Read revoked title'); } };
+		const response = { scopeKey, hits: [hit] };
+		const snapshot = { ...acl, grants: [grant(file)] };
+		snapshot.grants[0] = {
+			...grant(file),
+			get canReadTitle() {
+				Object.assign(snapshot, aclChange);
+				Object.assign(response, pageChange);
+				return true;
+			},
+		};
+		expect(projectScopedFacets(scopeKey, response, snapshot)).toStrictEqual(empty);
+	});
+
 	it('fails closed when reading an identity removes or adds a denial', () => {
 		const deny = { ...grant(file), canReadTitle: false };
 		for (const hasDenial of [true, false]) {
@@ -233,6 +254,28 @@ describe('projectScopedFacets', () => {
 				expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
 			}
 		}
+	});
+
+	it('rejects an inherited hit id exposed while reading the kind', () => {
+		const hit = {
+			...file, id: 'unlisted',
+			get kind() { Reflect.deleteProperty(this, 'id'); return file.kind; },
+			get title(): never { throw new Error('Read unlisted title'); },
+		};
+		Object.setPrototypeOf(hit, { id: file.id });
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+	});
+
+	it('rejects an inherited grant id even if its getter installs an own id', () => {
+		const decision = grant(file);
+		Reflect.deleteProperty(decision, 'id');
+		Object.setPrototypeOf(decision, {
+			get id() {
+				Object.defineProperty(decision, 'id', { value: 'other' });
+				return file.id;
+			},
+		});
+		expect(projectScopedFacets(scopeKey, page, { ...acl, grants: [decision] })).toStrictEqual(empty);
 	});
 
 	it('omits inherited titles and previews even when the matching grant allows both', () => {

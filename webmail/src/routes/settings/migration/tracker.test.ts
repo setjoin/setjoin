@@ -317,6 +317,27 @@ describe('createReceiptTracker', () => {
     await tracker.start({ source_type: 'imap|ics' }, file, null, () => true);
     expect(post).toHaveBeenCalledTimes(1);
   });
+  it.each([job('completed', '42'), none])('never uploads to a reused terminal ID after a $status read', async latest => {
+    const { tracker } = makeTracker();
+    const previous = job('completed', '42');
+    await attachWith(tracker, previous);
+    read.mockResolvedValue(latest);
+    await tracker.another();
+    post.mockResolvedValueOnce('42');
+    const file = new File(['ics'], 'calendar.ics', { type: 'text/calendar' });
+    await tracker.start({ source_type: 'imap|ics' }, file, null, () => true);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(upload).not.toHaveBeenCalled();
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(tracker.notice).toBe('settings.migration_receipt.track_create_unknown');
+    expect(tracker.createdId).toBe('');
+    expect(tracker.job).toBeNull();
+    read.mockResolvedValueOnce(previous);
+    await tracker.check();
+    expect(tracker.notice).toBe('settings.migration_receipt.track_previous');
+    expect(tracker.job).toEqual(previous);
+  });
   it('ignores a stale previous terminal response after fresh setup and a new create', async () => {
     const { tracker } = makeTracker();
     await attachWith(tracker, job('completed', '42'));

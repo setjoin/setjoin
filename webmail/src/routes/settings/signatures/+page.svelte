@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Card, Button, Input, Textarea, Dialog, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -16,13 +17,27 @@
 	};
 	type DraftIntent = { kind: 'new' } | { kind: 'edit'; sig: Sig } | { kind: 'delete'; sig: Sig };
 
+	function validSignatures(rows: Sig[] | null): boolean {
+		if (!Array.isArray(rows)) return false;
+		const ids = new SvelteSet<number>();
+		for (const row of rows) {
+			if (!row || !Number.isSafeInteger(row.id) || row.id <= 0 || ids.has(row.id)
+				|| typeof row.alias_email !== 'string' || !row.alias_email.trim()
+				|| typeof row.signature_text !== 'string' || typeof row.signature_html !== 'string'
+				|| !['new', 'reply', 'both', 'none'].includes(row.default_for)) return false;
+			ids.add(row.id);
+		}
+		return true;
+	}
+
 	// Load + saves run through the shared settings-resource composable, which
 	// wraps the $lib/http seam (timeout/abort/401 redirect/typed errors) with
 	// per-instance pending/error state, supersede protection and unmount abort.
 	const sigsRes = createSettingsResource<Sig[]>({
 		load: { url: '/api/settings/signatures-list', method: 'GET' },
 	});
-	const sigs = $derived(sigsRes.data ?? []);
+	let loadFailed = $state(false);
+	const sigs = $derived(loadFailed ? [] : sigsRes.data ?? []);
 	let editing = $state<Sig | null>(null);
 	let originalAlias = $state('');
 	let originalText = $state('');
@@ -39,7 +54,7 @@
 	let draftTrigger: HTMLElement | null = null;
 	let disposed = false;
 	const unsavedGuard = useUnsavedGuard(isDirty);
-	const canSave = $derived(proven && !loading && !sigsRes.error && !sigsRes.saving);
+	const canSave = $derived(proven && !loading && !loadFailed && !sigsRes.saving);
 
 	async function load(signal?: AbortSignal) {
 		if (disposed) return;
@@ -47,8 +62,9 @@
 		loading = true;
 		const result = await sigsRes.load(signal ? { signal } : undefined);
 		if (disposed || seq !== loadSeq) return;
+		loadFailed = !!sigsRes.error || !validSignatures(result);
 		loading = false;
-		if (result === null && sigsRes.error && !signal?.aborted) {
+		if (loadFailed && !signal?.aborted) {
 			showToast(t('settings.signatures.loadError'));
 		}
 	}
@@ -220,7 +236,7 @@
 				const savedRow = sigs.find((s) => s.alias_email.trim() === alias);
 				if (savedRow) editing.id = savedRow.id;
 			}
-			if (!sigsRes.error) showToast(t('settings.signatures.saved'));
+			if (!loadFailed) showToast(t('settings.signatures.saved'));
 		} else {
 			editError = t('settings.signatures.saveError');
 			showToast(t('settings.signatures.saveError'));
@@ -241,7 +257,7 @@
 	// Toggle one role for a signature. The two roles are independent choices:
 	// removing new from both leaves reply, removing reply leaves new.
 	async function setDefault(s: Sig, role: 'new' | 'reply') {
-		if (!proven || sigsRes.saving) return;
+		if (!canSave) return;
 		const next = nextRole(s.default_for, role);
 		const result = await sigsRes.save({
 			url: '/api/settings/signatures', method: 'PUT',
@@ -289,7 +305,7 @@
 		void restoreDeleteFocus();
 	}
 	async function confirmDelete() {
-		if (!deleteTarget || deleting || !proven || sigsRes.saving) return;
+		if (!deleteTarget || deleting || !canSave) return;
 		const target = deleteTarget;
 		deleting = true;
 		deleteError = '';
@@ -309,7 +325,7 @@
 			await tick();
 			if (disposed) return;
 			document.querySelector<HTMLElement>(
-				sigsRes.error ? '[data-testid="sig-retry-btn"]' : '[data-testid="sig-new-btn"]'
+				loadFailed ? '[data-testid="sig-retry-btn"]' : '[data-testid="sig-new-btn"]'
 			)?.focus();
 		} else {
 			deleteError = t('settings.signatures.deleteError');
@@ -321,7 +337,7 @@
 <div class="sj-sig-page">
 	<Card title={t('settings.signatures.title')} headingLevel={1}>
 		{#snippet actions()}
-			{#if proven && !loading && !sigsRes.error}
+			{#if proven && !loading && !loadFailed}
 				<Button size="sm" variant="primary" data-testid="sig-new-btn" disabled={sigsRes.saving}
 					onclick={(e) => requestDraft({ kind: 'new' }, e.currentTarget)}>
 					<Icon name="Plus" size={14} />{t('settings.signatures.new')}
@@ -331,7 +347,7 @@
 		{#snippet children()}
 			{#if loading}
 				<p class="sj-sig-loading" role="status">{t('settings.signatures.loading')}</p>
-			{:else if sigsRes.error}
+			{:else if loadFailed}
 				{#if proven}
 					<div class="sj-sig-read-error" role="alert">
 						<p class="sj-sig-error">{t('settings.signatures.loadError')}</p>

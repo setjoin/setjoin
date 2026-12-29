@@ -4,6 +4,7 @@ import { flushSync, tick } from 'svelte';
 import { goto } from '$app/navigation';
 import { setLocale } from '$lib/i18n';
 import { createHistory } from '$lib/pdf/operations';
+import type { PageCommand, PdfPages } from '$lib/pdf/types';
 import { user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import type { JmapSession } from '$lib/types/jmap';
@@ -157,6 +158,28 @@ describe('PdfSet Phase A', () => {
 		first.blur();
 		await tick();
 		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(document.body).toHaveFocus();
+	});
+
+	it('respects an explicit blur inside the keyboard move callback', async () => {
+		const pages: PdfPages = [
+			{ id: 'a', sourceIndex: 0, rotationDeg: 0, deleted: false },
+			{ id: 'b', sourceIndex: 1, rotationDeg: 0, deleted: false }
+		];
+		const onCommand = vi.fn<(command: PageCommand, index: number) => void>(() => {
+			railButtons()[0].blur();
+		});
+		const { rerender } = render(PdfSetPageRail, {
+			pages, selectedId: 'a', onSelect: vi.fn(), onCommand
+		});
+		const [first] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		expect(onCommand).toHaveBeenCalledWith('moveLater', 0);
+		await rerender({ pages: [pages[1], pages[0]] });
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveAttribute('aria-current', 'page');
 		expect(document.body).toHaveFocus();
 	});
 

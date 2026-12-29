@@ -57,13 +57,13 @@
 			const next = pages[index + step];
 			if (!next) return;
 			const targetId = shiftKey ? id : next.id;
+			const request = { button, targetId, reordering: false };
+			pendingFocus = request;
 			if (shiftKey) {
 				onCommand(step === -1 ? 'moveEarlier' : 'moveLater', index);
 			} else {
 				onSelect(next.id);
 			}
-			const request = { button, targetId, reordering: false };
-			pendingFocus = request;
 			// Reinsertion can drop focus to the body. Respect a newer selection or focus change.
 			void tick().then(() => {
 				if (pendingFocus !== request) return;

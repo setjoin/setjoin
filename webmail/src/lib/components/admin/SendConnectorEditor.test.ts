@@ -116,7 +116,7 @@ describe('SendConnectorEditor', () => {
 		await select('Routing mode', 'smart_host');
 		for (const host of ['', 'relay.example.org', 'relay..org:25', 'smtp://relay.example.org:25',
 			'*.example.org:25', 'relay.example.org:0', 'relay.example.org:65536',
-			'relay.example.org:2.5', 'relay.example.org:25/path', '[::::]:25']) {
+			'relay.example.org:2.5', 'relay.example.org:25/path', '[::::]:25', '[relay]@example.org:25']) {
 			await input(hostLabel, host);
 			await save();
 			expect(screen.getByRole('alert')).toHaveTextContent('host and port');

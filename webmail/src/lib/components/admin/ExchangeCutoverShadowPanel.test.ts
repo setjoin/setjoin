@@ -154,6 +154,33 @@ describe('Exchange shadow migration', () => {
 		expect(review()).toBeEnabled();
 	});
 
+	it('rejects a snapshot seen before the submission poll, including across successive fence changes', async () => {
+		const { onFenceChange, rerender } = setup();
+		const earlier: MigrationSnapshot = { ...snapshot };
+		const control = screen.getByRole('switch', { name: 'DAV' });
+		await rerender({ snapshot: earlier });
+		await rerender({ snapshot: { ...snapshot } });
+		await fireEvent.click(control);
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Refresh the run'));
+
+		await rerender({ snapshot: earlier });
+		expect(review()).toBeDisabled();
+		expect(control).toBeDisabled();
+
+		const refreshed: MigrationSnapshot = { ...snapshot, writeFences: { ...snapshot.writeFences, DAV: false } };
+		await rerender({ snapshot: refreshed });
+		expect(control).toBeEnabled();
+		await rerender({ snapshot: { ...refreshed } });
+		await fireEvent.click(control);
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Refresh the run'));
+		await rerender({ snapshot: refreshed });
+		expect(control).toBeDisabled();
+		expect(onFenceChange).toHaveBeenCalledTimes(2);
+
+		await rerender({ snapshot: { ...snapshot } });
+		expect(review()).toBeEnabled();
+	});
+
 	it('blocks cutover while a fence removal is unconfirmed', async () => {
 		const { onFenceChange } = setup();
 		onFenceChange.mockRejectedValueOnce(new Error('private detail'));
