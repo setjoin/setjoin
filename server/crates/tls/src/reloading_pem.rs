@@ -140,6 +140,19 @@ fn validate_chain_tail(chain: &[CertificateDer<'_>]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
+    let mut keys = PrivateKeyDer::pem_slice_iter(pem);
+    let key = keys
+        .next()
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no private key".to_owned())?;
+    if keys.next().is_some() {
+        return Err("additional private key or malformed trailing PEM".into());
+    }
+    Ok(key)
+}
+
 /// Validate a nonempty, parseable PEM chain and matching private key in memory (#322).
 pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>, String> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
@@ -149,8 +162,7 @@ pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Certifie
         return Err("certificate PEM contains no certificate".into());
     }
     validate_chain_tail(&chain)?;
-    let key = PrivateKeyDer::from_pem_slice(key_pem)
-        .map_err(|e| format!("invalid private key PEM: {e}"))?;
+    let key = parse_private_key(key_pem).map_err(|e| format!("invalid private key PEM: {e}"))?;
     let certified = CertifiedKey::from_der(chain, key, &crate::policy::base_provider())
         .map_err(|e| format!("invalid certificate/key pair: {e}"))?;
     certified
@@ -177,7 +189,7 @@ fn load_pair(
     }
     validate_chain_tail(&chain)?;
     let key_bytes = read_bounded_pem(key_path, "TLS key", key_sig)?;
-    let key = PrivateKeyDer::from_pem_slice(&key_bytes)
+    let key = parse_private_key(&key_bytes)
         .map_err(|e| format!("TLS key {}: {e}", key_path.display()))?;
     let certified = CertifiedKey::from_der(chain, key, &crate::policy::base_provider())
         .map_err(|e| format!("TLS certificate/key pair: {e}"))?;
