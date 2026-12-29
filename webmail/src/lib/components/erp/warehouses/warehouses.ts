@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 type CompanyRecord = Readonly<{ tenantId: string; companyId: string; revoked: boolean }>;
 
 /** The host binds snapshots to the actor and advances the version when grants change. */
@@ -49,12 +51,12 @@ function inCompany(scope: CompanyScope, row: CompanyRecord): boolean {
 	return row.tenantId === scope.tenantId && row.companyId === scope.companyId;
 }
 
-type Graph = Map<string, Set<string>>;
+type Graph = SvelteMap<string, SvelteSet<string>>;
 
 function connect(graph: Graph, from: string, to: string): boolean {
 	let targets = graph.get(from);
 	if (!targets) {
-		targets = new Set();
+		targets = new SvelteSet<string>();
 		graph.set(from, targets);
 	}
 	if (targets.has(to)) return false;
@@ -64,7 +66,7 @@ function connect(graph: Graph, from: string, to: string): boolean {
 
 // Kahn's algorithm also covers disconnected components and deep, unordered input.
 function cyclic(graph: Graph): boolean {
-	const incoming = new Map<string, number>();
+	const incoming = new SvelteMap<string, number>();
 	for (const [from, targets] of graph) {
 		if (!incoming.has(from)) incoming.set(from, 0);
 		for (const to of targets) incoming.set(to, (incoming.get(to) ?? 0) + 1);
@@ -97,27 +99,31 @@ export function validateWarehouses(
 	if (!inCompany(scope, snapshot)) return 'outsideCompany';
 
 	const { warehouses, locations, routes } = snapshot;
-	if (![warehouses, locations, routes].every(Array.isArray)) return 'invalidData';
-	const allRoutes = proposed === undefined ? routes : [...routes, proposed];
 	// A single revoked link hides the whole graph, including diagnostics about its structure.
+	let malformed = false;
 	let outsideCompany = false;
-	for (const rows of [warehouses, locations, allRoutes]) {
+	for (const rows of [warehouses, locations, routes, proposed === undefined ? [] : [proposed]]) {
+		if (!Array.isArray(rows)) {
+			malformed = true;
+			continue;
+		}
 		for (const row of rows) {
 			if (row?.revoked !== false) return 'revoked';
 			if (!inCompany(scope, row)) outsideCompany = true;
 		}
 	}
+	if (malformed) return 'invalidData';
 	if (outsideCompany) return 'outsideCompany';
 	if (!Number.isSafeInteger(snapshot.asOfMs) || Math.abs(snapshot.asOfMs) > 8.64e15) return 'invalidData';
 
-	const sites = new Set<string>();
-	const bins = new Map<string, StorageLocation>();
+	const sites = new SvelteSet<string>();
+	const bins = new SvelteMap<string, StorageLocation>();
 	for (const row of warehouses) {
 		if (!validText(row.id) || !validText(row.name)) return 'invalidData';
 		if (sites.has(row.id)) return 'duplicateId';
 		sites.add(row.id);
 	}
-	const warehouseParents: Graph = new Map();
+	const warehouseParents: Graph = new SvelteMap();
 	for (const { id, parentId } of warehouses) {
 		if (parentId === null) continue;
 		if (!sites.has(parentId)) return 'warehouseParent';
@@ -131,7 +137,7 @@ export function validateWarehouses(
 		if (!sites.has(row.warehouseId)) return 'locationParent';
 		bins.set(row.id, row);
 	}
-	const locationParents: Graph = new Map();
+	const locationParents: Graph = new SvelteMap();
 	for (const { id, parentId, warehouseId } of locations) {
 		if (parentId === null) continue;
 		if (bins.get(parentId)?.warehouseId !== warehouseId) return 'locationParent';
@@ -139,8 +145,9 @@ export function validateWarehouses(
 	}
 	if (cyclic(locationParents)) return 'locationCycle';
 
-	const transfers: Graph = new Map();
-	const replenishment: Graph = new Map();
+	const transfers: Graph = new SvelteMap();
+	const replenishment: Graph = new SvelteMap();
+	const allRoutes = proposed === undefined ? routes : [...routes, proposed];
 	for (const route of allRoutes) {
 		const from = bins.get(route.fromLocationId);
 		const to = bins.get(route.toLocationId);
@@ -156,9 +163,9 @@ export function validateWarehouses(
 }
 
 // Walk validated chains once, including when children arrive before their parents.
-function paths(rows: readonly HierarchyNode[]): Map<string, string> {
-	const index = new Map(rows.map(row => [row.id, row]));
-	const labels = new Map<string, string>();
+function paths(rows: readonly HierarchyNode[]): SvelteMap<string, string> {
+	const index = new SvelteMap(rows.map((row): [string, HierarchyNode] => [row.id, row]));
+	const labels = new SvelteMap<string, string>();
 	for (const row of rows) {
 		const branch: HierarchyNode[] = [];
 		let node: HierarchyNode | undefined = row;
@@ -181,8 +188,8 @@ export function warehousePreview(scope: CompanyScope, snapshot: WarehouseSnapsho
 
 	const sites = paths(snapshot.warehouses);
 	const bins = paths(snapshot.locations);
-	const labels = new Map<string, string>();
-	const groups = new Map<string, string[]>();
+	const labels = new SvelteMap<string, string>();
+	const groups = new SvelteMap<string, string[]>();
 	for (const { id } of snapshot.warehouses) groups.set(id, []);
 	for (const { id, warehouseId } of snapshot.locations) {
 		groups.get(warehouseId)?.push(id);
