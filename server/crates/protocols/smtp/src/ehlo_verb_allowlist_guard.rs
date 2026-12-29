@@ -313,7 +313,7 @@ fn forbidden(c: char) -> bool {
 
 // HELO offers neither SMTPUTF8 nor envelope parameters. Allow spaces inside
 // a bracketed path. The transaction parser still validates FROM/TO and path syntax.
-fn basic_path(args: &str) -> bool {
+pub(super) fn basic_path(args: &str) -> bool {
     let Some((_, path)) = args.split_once(':') else {
         return false;
     };

@@ -529,6 +529,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
     let mut io = BufReader::new(stream);
     io.get_mut().write_all(b"220 mailserver ESMTP\r\n").await?;
     let mut phase = Phase::Greeting;
+    let mut esmtp = false;
     let mut envelope = Envelope::default();
     let mut proxies = ProxyBatch::default();
     let mut partial = None;
@@ -592,6 +593,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
         let reply = match command {
             "EHLO" | "HELO" => {
                 phase = Phase::Ehlo;
+                esmtp = command == "EHLO";
                 envelope = Envelope::default();
                 proxies = ProxyBatch::default();
                 partial = None;
@@ -608,7 +610,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     bytes_received,
                 )
                 .await;
-                if command == "EHLO" {
+                if esmtp {
                     let capabilities = framing::ehlo(
                         !upgraded && server.has_starttls(),
                         framing::AuthCapabilities::None,
@@ -623,6 +625,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     "530 5.7.0 Must issue STARTTLS first\r\n"
                 } else if phase != Phase::Ehlo {
                     "503 Send EHLO/HELO first\r\n"
+                } else if !esmtp && !ehlo_verb_allowlist_guard::basic_path(arg) {
+                    "501 Syntax error\r\n"
                 } else {
                     envelope = match Envelope::mail(arg) {
                         Ok(mail) => mail,
@@ -657,6 +661,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     "501 Syntax error\r\n"
                 } else if phase != Phase::Mail && phase != Phase::Rcpt {
                     "503 Bad sequence of commands\r\n"
+                } else if !esmtp && !ehlo_verb_allowlist_guard::basic_path(arg) {
+                    "501 Syntax error\r\n"
                 } else {
                     // #271 item 1: RFC 5321 §4.5.5 allows an empty reverse path
                     // (`MAIL FROM:<>`) for bounces/DSNs; `phase` already enforces
@@ -711,6 +717,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     .and_then(|transfer| {
                         if phase != Phase::Rcpt && partial.is_none() {
                             Err("503 Need MAIL and RCPT before DATA\r\n")
+                        } else if command == "BDAT" && !esmtp {
+                            Err(framing::SEQUENCE)
                         } else if envelope.to.is_empty() {
                             Err("554 5.5.1 No valid recipients\r\n")
                         } else {
@@ -841,6 +849,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     // #271 item 4: RFC 3207 §4.2 requires discarding all prior
                     // SMTP session state (including EHLO/HELO) after STARTTLS.
                     phase = Phase::Greeting;
+                    esmtp = false;
                     helo.clear();
                     envelope = Envelope::default();
                     proxies = ProxyBatch::default();

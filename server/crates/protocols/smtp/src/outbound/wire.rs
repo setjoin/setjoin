@@ -142,6 +142,8 @@ impl Transfer {
                 .or_else(|| line.strip_suffix(b"\n"))
                 .unwrap_or(line);
             transfer.binary |= text.len() > 998 || text.contains(&0) || text.contains(&b'\r');
+            // MIME part headers are also octets of the outer message body.
+            transfer.eight_bit |= header_start != Some(0) && !text.is_ascii();
             if let Some(first) = header_start {
                 if text.is_empty() {
                     transfer.inspect_headers(&raw[first..start], &mut boundaries)?;
@@ -149,7 +151,6 @@ impl Transfer {
                 }
                 continue;
             }
-            transfer.eight_bit |= !text.is_ascii();
             let Some(boundary) = boundaries.last() else {
                 continue;
             };
@@ -770,6 +771,25 @@ mod tests {
             raw.len()
         );
         assert_eq!(delivered_bytes(&raw, replies).await, expected.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn utf8_part_header_requires_both_smtputf8_and_8bitmime() {
+        let raw = "Content-Type: multipart/mixed; boundary=part\r\n\r\n\
+                   --part\r\nContent-Description: café\r\n\r\ntext\r\n--part--\r\n";
+        let (mut session, peer) = scripted(b"250-mx\r\n250 SMTPUTF8\r\n").await;
+        session.ehlo("mail.test").await.unwrap();
+        let result = session.send("", "b@mx.test", raw.as_bytes()).await;
+        assert!(matches!(result, Err(e) if e.error.contains("8BITMIME")));
+        assert_eq!(sent(session, peer).await, b"EHLO mail.test\r\n");
+
+        let replies = b"250-mx\r\n250-SMTPUTF8\r\n250 8BITMIME\r\n\
+                        250 ok\r\n250 ok\r\n354 go\r\n250 done\r\n";
+        let expected = format!(
+            "EHLO mail.test\r\nMAIL FROM:<> SMTPUTF8 BODY=8BITMIME\r\n\
+             RCPT TO:<b@mx.test>\r\nDATA\r\n{raw}.\r\n"
+        );
+        assert_eq!(delivered_bytes(raw, replies).await, expected.as_bytes());
     }
 
     #[tokio::test]
