@@ -418,12 +418,22 @@ describe('MeetApp signed-in join lifetime', () => {
 		if (exit === 'leave') await fireEvent.click(screen.getByTestId('leave'));
 		if (exit === 'kick') live.emit('disconnected', 4);
 		if (exit === 'account switch') user.set({ ...member, userId: 2, email: 'bob@example.test' });
-		if (exit === 'meeting end') capturedHandler!({ event: {
-			event: 'meeting_state', meetingId: m.meetingId, payload: { state: 'ended' },
-		} });
+		// The end event retires playback before refreshing the summary.
+		const summary = exit === 'meeting end' ? Promise.withResolvers<Meeting>() : null;
+		if (summary) {
+			getMeeting.mockReturnValueOnce(summary.promise);
+			capturedHandler!({ event: {
+				event: 'meeting_state', meetingId: m.meetingId, payload: { state: 'ended' },
+			} });
+			expect(getMeeting).toHaveBeenCalledExactlyOnceWith(m.meetingId);
+		}
 		await flushUI();
 		expect(element.isConnected).toBe(false);
 		expect(track.detach).toHaveBeenCalledExactlyOnceWith(element);
+		if (summary) {
+			summary.resolve({ ...m, state: 'ended' });
+			await screen.findByText('This meeting has ended');
+		}
 		live.emit('participantConnected', peer);
 		live.emit('trackSubscribed', track, pub, peer);
 		await flushUI();
