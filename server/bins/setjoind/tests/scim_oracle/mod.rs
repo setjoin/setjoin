@@ -442,6 +442,29 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
 
     let result = async {
         let case = spec(action, label, &world);
+        if (action, label) == ("users-list", "success") {
+            // Exercise teardown with a local authority that has no source_id to sweep.
+            owner
+                .execute(
+                    "INSERT INTO identity_attribute_authority(user_id,field,authority_kind) \
+                     VALUES ($1,'manager_id','local')",
+                    &[&alice],
+                )
+                .await?;
+        }
+        // Groups use the primary domain or the first local domain, independent of user emails.
+        let group_domain: Option<String> = if action == "groups-create" && case.status == 201 {
+            owner
+                .query_one(
+                    "SELECT COALESCE((SELECT name FROM domains WHERE is_primary), \
+                                     (SELECT name FROM domains WHERE is_local LIMIT 1))",
+                    &[],
+                )
+                .await?
+                .try_get(0)?
+        } else {
+            None
+        };
         let calls: Arc<Mutex<Vec<Value>>> = Arc::default();
         let sink = calls.clone();
         let authserver = common::fake_upstream(move |req| {
@@ -720,8 +743,15 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                         } else {
                             json!(["ext-alice"])
                         };
-                        let row = json!({"id":id,"display":if label=="rls-members"{"T"}else{"New <Team>"},"email":format!("new-team-s{src_a}@{}",w.domain),
-                            "external":"new-team","members":members,"source":src_a});
+                        let domain = group_domain.as_deref().ok_or("missing SCIM group domain")?;
+                        let row = json!({
+                            "id": id,
+                            "display": if label == "rls-members" { "T" } else { "New <Team>" },
+                            "email": format!("new-team-s{src_a}@{domain}"),
+                            "external": "new-team",
+                            "members": members,
+                            "source": src_a
+                        });
                         if again {
                             check::same(
                                 "repeated group",
@@ -922,6 +952,7 @@ async fn cleanup(
         .batch_execute(&format!(
             "BEGIN; DELETE FROM message_trace WHERE details->>'mailbox_id' IN (SELECT id::text FROM mailboxes WHERE user_id=ANY(ARRAY[{users}]::bigint[])); \
              DELETE FROM mailboxes WHERE user_id=ANY(ARRAY[{users}]::bigint[]); \
+             DELETE FROM identity_attribute_authority WHERE user_id=ANY(ARRAY[{users}]::bigint[]); \
              DELETE FROM users WHERE id=ANY(ARRAY[{users}]::bigint[]); COMMIT;",
             users = users
                 .iter()

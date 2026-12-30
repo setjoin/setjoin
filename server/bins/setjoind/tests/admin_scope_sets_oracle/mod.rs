@@ -459,8 +459,20 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             } else {
                 match action {
                     "list" => {
+                        // The database collation determines where the leading quote sorts.
+                        let ids = vec![ALPHA, BETA, QUOTED, USED];
+                        let ordered = owner
+                            .query(
+                                "SELECT id FROM admin_scope_sets WHERE id = ANY($1) ORDER BY name",
+                                &[&ids],
+                            )
+                            .await?;
+                        if ordered.len() != ids.len() {
+                            return Err("missing scope set fixture".into());
+                        }
                         let mut sets = vec![];
-                        for id in [ALPHA, BETA, QUOTED, USED] {
+                        for fixture in ordered {
+                            let id: i64 = fixture.try_get(0)?;
                             let row = check::row_mut(&mut expected["sets"], "id", &json!(id))?;
                             if scope.is_none_or(|domain| row["domain_id"] == domain) {
                                 sets.push(set_view(row));

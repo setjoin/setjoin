@@ -603,9 +603,18 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                             if scope.is_some() {
                                 group["effectiveScope"] = json!(t.domain);
                             }
-                            json!({"permissions":["users.read","queue.read"],"domainScope":t.domain,
-                            "sources":[{"roleGroupId":scoped_role,"roleName":"admin2-domain-role","permissions":["queue.read"],"effectiveScope":t.domain},group],
-                            "consoles":["mail","auth"]})
+                            // Permissions follow first occurrence in role-name order.
+                            json!({
+                                "permissions": ["queue.read", "users.read"],
+                                "domainScope": t.domain,
+                                "sources": [{
+                                    "roleGroupId": scoped_role,
+                                    "roleName": "admin2-domain-role",
+                                    "permissions": ["queue.read"],
+                                    "effectiveScope": t.domain
+                                }, group],
+                                "consoles": ["mail", "auth"]
+                            })
                         };
                         reply.expect(200, &outcome)?;
                     }
