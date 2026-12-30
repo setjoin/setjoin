@@ -240,7 +240,7 @@ impl Call<'_> {
                     json!({
                         "id":id,"occurred_at":self.window.generated(&row["occurred_at"])?,
                         "user_id":f.other,"scope_kind":"channel","scope_id":channel,
-                        "subtree_anchor_id":null,"reason":"member_removed"
+                        "subtree_anchor_id":null,"reason":"member_removed","notes_acl_version":null
                     }),
                 )?;
                 self.effects.revoked.push(id.to_string());
