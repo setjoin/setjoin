@@ -457,11 +457,13 @@ impl Case {
     fn head(&mut self, path: &str) {
         self.calls.push(format!("HEAD {path}"));
     }
-    fn copy(&mut self, bytes: &[u8], destination: String) {
+    fn verify_backup(&mut self, bytes: &[u8]) {
         let source = backup(bytes);
         self.head(&source);
-        self.read(&source); // verification
-        self.read(&source); // copy
+        self.read(&source);
+    }
+    fn copy(&mut self, bytes: &[u8], destination: String) {
+        self.read(&backup(bytes));
         self.calls.push(format!("PUT {destination}"));
         self.read(&destination); // committed contents
         self.writes.insert(destination, bytes.to_vec());
@@ -1006,6 +1008,8 @@ impl Fixture {
         full.read(MANIFEST);
         full.head(&primary(A));
         full.head(&primary(B));
+        full.verify_backup(A);
+        full.verify_backup(B);
         full.copy(A, primary(A));
         full.copy(B, primary(B));
         self.check(socket, full).await?;
@@ -1023,6 +1027,7 @@ impl Fixture {
         present.head(&primary(A));
         present.read(&primary(A));
         present.head(&primary(B));
+        present.verify_backup(B);
         present.copy(B, primary(B));
         self.check(socket, present).await?;
 
@@ -1043,6 +1048,7 @@ impl Fixture {
         repair.read(&primary(A));
         repair.head(&primary(B));
         repair.read(&primary(B));
+        repair.verify_backup(A);
         repair.copy(A, primary(A));
         self.check(socket, repair).await?;
 
@@ -1067,7 +1073,6 @@ impl Fixture {
             "control-restore-blobs-corrupt-source",
             endpoint,
             Job {
-                blobs: 1,
                 errors: vec![format!(
                     "blob {}: backup verification: sha-256 mismatch (got {})",
                     sha(B),
@@ -1080,9 +1085,8 @@ impl Fixture {
         corrupt.read(MANIFEST);
         corrupt.head(&primary(A));
         corrupt.head(&primary(B));
-        corrupt.copy(A, primary(A));
-        corrupt.head(&backup(B));
-        corrupt.read(&backup(B));
+        corrupt.verify_backup(A);
+        corrupt.verify_backup(B);
         self.check(socket, corrupt).await?;
 
         let mut hashes = request_body(endpoint, "blobs");
@@ -1091,7 +1095,6 @@ impl Fixture {
             "control-restore-explicit-hashes",
             endpoint,
             Job {
-                blobs: 1,
                 errors: vec![
                     "blob \"invalid-digest\": not a canonical sha-256 hash \u{2014} rejected"
                         .into(),
@@ -1100,7 +1103,7 @@ impl Fixture {
             },
         );
         selected.body = hashes.to_string().into_bytes();
-        selected.copy(A, primary(A));
+        selected.verify_backup(A);
         self.check(socket, selected).await?;
 
         let hash = sha(A);
@@ -1121,6 +1124,7 @@ impl Fixture {
         );
         hashes["hashes"] = json!([hash]);
         bare.body = hashes.to_string().into_bytes();
+        bare.verify_backup(A);
         bare.copy(A, format!("/mailblobs/{hash}"));
         let result = self.check(socket, bare).await;
         self.owner

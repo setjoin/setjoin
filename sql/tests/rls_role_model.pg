@@ -236,6 +236,7 @@ WITH expected(signature, app_entry) AS (VALUES
   ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
   ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false),
   ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)', true),
+  ('public.jmap_calendar_share_set(bigint,bigint,jsonb,jsonb)', true),
   ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
   ('public.meeting_join_request_create(text,text,bigint)', true),
   ('public.meeting_join_request_poll(text,bigint,text)', true),

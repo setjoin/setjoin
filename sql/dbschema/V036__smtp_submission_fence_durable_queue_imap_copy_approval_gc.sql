@@ -172,6 +172,7 @@ BEGIN
     ('public.jmap_email_set_destroy(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, false, false, false, NULL),
     ('public.set_message_location(bigint,timestamptz,text,bigint,text)', true, true, false, false, false, NULL),
+    ('public.jmap_calendar_share_set(bigint,bigint,jsonb,jsonb)', true, true, true, true, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
@@ -17583,6 +17584,150 @@ BEGIN
     PERFORM public.tag_message(p_message_id, p_received_at, p_tag_name, p_mailbox_id, p_added_by, TRUE);
 END;
 $$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
+
+-- Source: sql/reducers/calendar_sharing.sql
+
+CREATE OR REPLACE FUNCTION jmap_calendar_share_set(
+  p_mailbox_id  BIGINT,
+  p_calendar_id BIGINT,
+  p_grants      JSONB DEFAULT '[]'::JSONB,
+  p_revokes     JSONB DEFAULT '[]'::JSONB
+) RETURNS JSONB AS $$
+DECLARE
+  v_owner_mbox  BIGINT;
+  v_owner_uid   BIGINT;
+  v_caller_uid  BIGINT;
+  v_is_owner    BOOLEAN := FALSE;
+  v_is_admin    BOOLEAN := FALSE;
+  v_changes     JSONB;
+  v_target_uid  BIGINT;
+  v_target_uids BIGINT[];
+  v_locked_uids BIGINT[];
+  v_locked_mboxes BIGINT[];
+  v_level       TEXT;
+  v_prev_level  TEXT;
+BEGIN
+  IF NOT public.rls_caller_is_privileged() THEN
+    IF NOT public.rls_mailbox_in_scope(p_mailbox_id) THEN
+      RAISE EXCEPTION 'Not authorized to manage shares on this calendar'
+        USING ERRCODE = 'BZ001',
+              HINT = '{"type":"forbidden","calendar_id":"' || p_calendar_id || '"}';
+    END IF;
+  END IF;
+
+  SELECT mailbox_id INTO v_owner_mbox FROM public.calendars WHERE id = p_calendar_id;
+  IF v_owner_mbox IS NULL THEN
+    RAISE EXCEPTION 'Calendar not found'
+      USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
+  END IF;
+
+  -- Canonical lock order: users (ORDER BY id) -> mailboxes (ORDER BY id) -> calendars.
+  -- Resolve aliases once for both locking and mutation. Last valid grant
+  -- wins for each user, then an explicit revoke takes precedence.
+  SELECT array_agg(DISTINCT ri.user_id ORDER BY ri.user_id),
+         jsonb_object_agg(ri.user_id::text, req.level ORDER BY req.revoking, req.ord)
+    INTO v_target_uids, v_changes
+  FROM (
+    SELECT g->>'userEmail' AS email, g->>'level' AS level, false AS revoking, ord
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_grants) = 'array' THEN p_grants ELSE '[]'::JSONB END)
+           WITH ORDINALITY AS grants(g, ord)
+     WHERE g->>'level' IN ('freebusy', 'read', 'write', 'admin')
+    UNION ALL
+    SELECT r->>'userEmail', NULL::text, true, ord
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_revokes) = 'array' THEN p_revokes ELSE '[]'::JSONB END)
+           WITH ORDINALITY AS revokes(r, ord)
+  ) req
+  CROSS JOIN LATERAL public.resolve_identity(req.email) ri
+  WHERE ri.user_id IS NOT NULL;
+
+  -- A delete can win after identity resolution. Treat a missing target
+  -- like an unresolved address and apply changes only to users we locked.
+  v_locked_uids := ARRAY(
+    SELECT id FROM public.users WHERE id = ANY(v_target_uids) ORDER BY id FOR KEY SHARE
+  );
+
+  v_locked_mboxes := ARRAY(
+    SELECT id FROM public.mailboxes WHERE id IN (p_mailbox_id, v_owner_mbox) ORDER BY id FOR KEY SHARE
+  );
+  IF (p_mailbox_id = ANY(v_locked_mboxes) AND v_owner_mbox = ANY(v_locked_mboxes)) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Calendar not found'
+      USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
+  END IF;
+
+  PERFORM 1 FROM public.calendars
+   WHERE id = p_calendar_id AND mailbox_id = v_owner_mbox FOR NO KEY UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Calendar not found'
+      USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
+  END IF;
+
+  -- Owner = the account's mailbox owns the calendar. Re-checked under lock.
+  v_is_owner := (v_owner_mbox = p_mailbox_id);
+
+  -- Admin grantee: the caller's user holds an 'admin' grant on this calendar.
+  -- Resolve the user behind the caller's mailbox via the one resolver seam
+  -- (ADR-003), not a hand-join of `mailboxes`. NULL (shared mailbox) → no admin
+  -- grant, identical to the prior hand-join.
+  SELECT user_id INTO v_owner_uid FROM public.mailboxes WHERE id = v_owner_mbox;
+  SELECT user_id INTO v_caller_uid FROM account_scope(p_mailbox_id);
+  IF v_caller_uid IS NOT NULL THEN
+    v_is_admin := EXISTS (
+      SELECT 1 FROM public.calendar_acls
+      WHERE calendar_id = p_calendar_id AND user_id = v_caller_uid AND permission = 'admin'
+    );
+  END IF;
+
+  IF (v_is_owner OR v_is_admin) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Not authorized to manage shares on this calendar'
+      USING ERRCODE = 'BZ001',
+            HINT = '{"type":"forbidden","calendar_id":"' || p_calendar_id || '"}';
+  END IF;
+
+  -- emit_scope_revoked checks live admin authority. Process the caller
+  -- last across BOTH input arrays, including a grant followed by a revoke.
+  FOR v_target_uid, v_level IN
+    SELECT u.id, v_changes ->> u.id::text
+      FROM unnest(v_locked_uids) AS u(id)
+     ORDER BY (u.id = v_caller_uid), u.id
+  LOOP
+    SELECT permission INTO v_prev_level
+      FROM public.calendar_acls
+     WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
+    IF v_prev_level IS NOT NULL AND v_target_uid IS DISTINCT FROM v_owner_uid
+       AND (v_level IS NULL OR
+            array_position(ARRAY['freebusy','read','write','admin'], v_level)
+            < array_position(ARRAY['freebusy','read','write','admin'], v_prev_level)) THEN
+      PERFORM public.emit_scope_revoked(
+        v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
+      );
+    END IF;
+    IF v_level IS NULL THEN
+      DELETE FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
+    ELSE
+      INSERT INTO public.calendar_acls (calendar_id, user_id, permission)
+      VALUES (p_calendar_id, v_target_uid, v_level)
+      ON CONFLICT (calendar_id, user_id) DO UPDATE SET permission = EXCLUDED.permission;
+    END IF;
+  END LOOP;
+
+  -- Reflect whether any grant remains on is_shared (the business UPDATE); the
+  -- jmap_state bump + push route through the calendar seam (no event) below.
+  UPDATE public.calendars
+  SET is_shared = EXISTS (SELECT 1 FROM public.calendar_acls WHERE calendar_id = p_calendar_id),
+      updated_at = now()
+  WHERE id = p_calendar_id AND mailbox_id = v_owner_mbox;
+
+  -- Bump calendars.jmap_state (scoped to the owner mailbox) + push
+  -- {event:'calendar_shared', calendar_id} on calendar:{owner_mailbox_id}.
+  PERFORM notify_calendar_state(v_owner_mbox, NULL, p_calendar_id, 'calendar_shared');
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'calendarId', p_calendar_id::TEXT,
+    'newState', (SELECT jmap_state FROM public.calendars WHERE id = p_calendar_id)::TEXT
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 -- End V036 canonical reducers.
 

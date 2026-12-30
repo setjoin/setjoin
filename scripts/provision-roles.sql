@@ -246,6 +246,7 @@ BEGIN
     ('public.jmap_email_set_destroy(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, false, false, false, NULL),
     ('public.set_message_location(bigint,timestamptz,text,bigint,text)', true, true, false, false, false, NULL),
+    ('public.jmap_calendar_share_set(bigint,bigint,jsonb,jsonb)', true, true, true, true, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),

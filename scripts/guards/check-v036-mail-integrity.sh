@@ -507,7 +507,7 @@ def check(files):
             "drive_member_grant", "drive_share_approval_decide", "drive_space_members_list", "drive_worm_pending",
             "erp_bank_statement_import", "erp_intercompany_elimination_post",
             "guest_set_status", "identity_source_batch_begin", "imap_batch_copy", "meeting_join_request_create",
-            "jmap_calendar_event_set_occurrence",
+            "jmap_calendar_event_set_occurrence", "jmap_calendar_share_set",
             "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event",
             "migration_apply_mail_object_v2", "migration_apply_mail_object",
             "trg_drive_vc_refcount_inc_fn", "trg_drive_worm_policy_fn"}, "unexpected worker definer inventory")
