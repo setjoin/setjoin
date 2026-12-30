@@ -47,10 +47,9 @@ describe('ScopeSetEditor', () => {
 		expect(api.remove).not.toHaveBeenCalled();
 	});
 
-	it('locks a pending creation and retries only outstanding memberships on the same set', async () => {
+	it('submits all initial members once and retries the whole create after rejection', async () => {
 		const pending = Promise.withResolvers<{ id: number }>();
-		api.create.mockReturnValueOnce(pending.promise);
-		api.add.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('West unavailable'));
+		api.create.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ id: set.id });
 		render(ScopeSetEditor, props);
 		await fireEvent.input(screen.getByRole('textbox', { name: /name/i }), { target: { value: set.name } });
 		await fireEvent.click(screen.getByRole('tab', { name: t('admin.scope_sets.tab_groups') }));
@@ -62,18 +61,37 @@ describe('ScopeSetEditor', () => {
 		submit.click();
 		await tick();
 		expect(api.create).toHaveBeenCalledOnce();
+		const request = {
+			name: set.name, description: undefined,
+			members: [member, { ...member, memberId: 2 }]
+		};
+		expect(api.create.mock.calls).toStrictEqual([[request, undefined]]);
 		expect(screen.getByRole('button', { name: 'Remove East' })).toBeDisabled();
-		pending.resolve({ id: set.id });
+		pending.reject(new Error('West unavailable'));
 		await screen.findByText('West unavailable');
 		expect(props.onSaved).not.toHaveBeenCalled();
+		expect(props.onClose).not.toHaveBeenCalled();
 		await fireEvent.click(screen.getByRole('button', save));
 		await waitFor(() => expect(props.onSaved).toHaveBeenCalledOnce());
-		expect(api.create).toHaveBeenCalledOnce();
-		expect(api.add.mock.calls).toEqual([
-			[set.id, member, undefined],
-			[set.id, { ...member, memberId: 2 }, undefined],
-			[set.id, { ...member, memberId: 2 }, undefined]
-		]);
+		expect(props.onClose).toHaveBeenCalledOnce();
+		expect(api.create.mock.calls).toStrictEqual([[request, undefined], [request, undefined]]);
+		expect(api.update).not.toHaveBeenCalled();
+		expect(api.add).not.toHaveBeenCalled();
+		expect(api.remove).not.toHaveBeenCalled();
+	});
+
+	it('applies membership changes separately when editing an existing set', async () => {
+		api.get.mockResolvedValueOnce({ ...set, members: [member] });
+		render(ScopeSetEditor, { ...props, set });
+		await fireEvent.click(await screen.findByRole('tab', { name: t('admin.scope_sets.tab_groups') }));
+		await fireEvent.click(await screen.findByRole('button', { name: t('admin.scope_sets.add') }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove East' }));
+		await fireEvent.click(screen.getByRole('button', save));
+		await waitFor(() => expect(props.onSaved).toHaveBeenCalledOnce());
+		expect(api.create).not.toHaveBeenCalled();
+		expect(api.update).toHaveBeenCalledWith(set.id, { name: set.name, description: '' }, undefined);
+		expect(api.add.mock.calls).toEqual([[set.id, { ...member, memberId: 2 }, undefined]]);
+		expect(api.remove.mock.calls).toEqual([[set.id, member, undefined]]);
 	});
 
 	it('never offers a late people result for a newer search', async () => {

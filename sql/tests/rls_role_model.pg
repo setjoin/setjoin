@@ -239,6 +239,7 @@ WITH expected(signature, app_entry) AS (VALUES
   ('public.calendar_lock_rsvp_grant(bigint,bigint)', true),
   ('public.jmap_calendar_share_set(bigint,bigint,jsonb,jsonb)', true),
   ('public.mail_draft_replace(bigint,bigint,uuid,uuid,bigint,bigint,jsonb,text)', true),
+  ('public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)', false),
   ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
   ('public.meeting_join_request_create(text,text,bigint)', true),
   ('public.meeting_join_request_poll(text,bigint,text)', true),

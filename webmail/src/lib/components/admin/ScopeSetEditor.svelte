@@ -49,7 +49,6 @@
 	let description = $state(initial?.description ?? '');
 	let members = $state<ScopeChipMember[]>([]);
 	const originalKeys = new SvelteSet<string>();
-	let savedId = initial?.id;
 	let ready = $state(!editing);
 
 	let nameError = $state('');
@@ -179,31 +178,34 @@
 		const submitted = members;
 		const r = reasonRequired ? reason.trim() || undefined : undefined;
 		try {
-			if (savedId == null) {
+			if (initial == null) {
 				const created = await adminCreateScopeSet(
-					{ name: name.trim(), description: description.trim() || undefined },
+					{
+						name: name.trim(),
+						description: description.trim() || undefined,
+						members: submitted.map(({ memberType, memberId }) => ({ memberType, memberId }))
+					},
 					r
 				);
 				if (!Number.isSafeInteger(created.id) || created.id < 1) {
 					error = t('admin.unavailable.service_unavailable.title');
 					return;
 				}
-				savedId = created.id;
 			} else {
-				await adminUpdateScopeSet(savedId, { name: name.trim(), description: description.trim() }, r);
-			}
-			const curKeys = new SvelteSet(submitted.map(memberKey));
-			for (const m of submitted) {
-				if (!originalKeys.has(memberKey(m))) {
-					await adminAddScopeSetMember(savedId, { memberType: m.memberType, memberId: m.memberId }, r);
-					originalKeys.add(memberKey(m));
+				await adminUpdateScopeSet(initial.id, { name: name.trim(), description: description.trim() }, r);
+				const curKeys = new SvelteSet(submitted.map(memberKey));
+				for (const m of submitted) {
+					if (!originalKeys.has(memberKey(m))) {
+						await adminAddScopeSetMember(initial.id, { memberType: m.memberType, memberId: m.memberId }, r);
+						originalKeys.add(memberKey(m));
+					}
 				}
-			}
-			for (const key of originalKeys) {
-				if (!curKeys.has(key)) {
-					const [mt, mid] = key.split(':');
-					await adminRemoveScopeSetMember(savedId, { memberType: mt as ScopeChipMember['memberType'], memberId: Number(mid) }, r);
-					originalKeys.delete(key);
+				for (const key of originalKeys) {
+					if (!curKeys.has(key)) {
+						const [mt, mid] = key.split(':');
+						await adminRemoveScopeSetMember(initial.id, { memberType: mt as ScopeChipMember['memberType'], memberId: Number(mid) }, r);
+						originalKeys.delete(key);
+					}
 				}
 			}
 			showToast(t('admin.scope_sets.saved'));

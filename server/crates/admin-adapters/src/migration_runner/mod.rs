@@ -14,7 +14,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
 pub mod adaptive_throttle_policy;
@@ -666,6 +666,32 @@ enum Stop {
     Failed(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PauseAction {
+    Paused,
+    Rejected(String),
+    Retry(std::time::Duration),
+    Fail(String),
+}
+
+fn pause_action(attempt: u8, result: Result<String, String>) -> PauseAction {
+    let error = match result {
+        Ok(status) if status == "paused" => return PauseAction::Paused,
+        Ok(status) => format!("unexpected pause status {status:?}"),
+        // Match format_pg_error's suffix. The reducer rejects inactive or missing
+        // jobs, and its unconditional fail transition could overwrite a saved pause.
+        Err(e) if e.ends_with("(SQLSTATE BZ048)") || e.ends_with("(SQLSTATE BZ049)") => {
+            return PauseAction::Rejected(e);
+        }
+        Err(e) => e,
+    };
+    match attempt {
+        1 => PauseAction::Retry(std::time::Duration::from_millis(50)),
+        2 => PauseAction::Retry(std::time::Duration::from_millis(100)),
+        _ => PauseAction::Fail(error),
+    }
+}
+
 impl Orchestrator {
     pub fn new(config: Config) -> Self {
         Self::with_provider_client(config, None)
@@ -688,7 +714,7 @@ impl Orchestrator {
 
     /// `StartJob`: begin a job on a background task.
     pub fn start_job(&self, id: i64) -> Result<(), String> {
-        let mut active = self.0.active.lock().expect("active jobs");
+        let mut active = self.0.active.lock().map_err(|_| "active jobs unavailable")?;
         self.start_job_locked(&mut active, id)
     }
 
@@ -711,7 +737,9 @@ impl Orchestrator {
         let inner = self.0.clone();
         tokio::spawn(async move {
             inner.clone().run_job(id, js.clone()).await;
-            let mut active = inner.active.lock().expect("active jobs");
+            // Cleanup can remove this task even if the lock is poisoned. Admission
+            // and resume still reject a poisoned map.
+            let mut active = inner.active.lock().unwrap_or_else(PoisonError::into_inner);
             if active.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &js)) {
                 active.remove(&id);
             }
@@ -720,7 +748,12 @@ impl Orchestrator {
     }
 
     fn state(&self, id: i64) -> Option<Arc<JobState>> {
-        self.0.active.lock().expect("active jobs").get(&id).cloned()
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
     }
 
     pub fn cancel_job(&self, id: i64) -> Result<(), String> {
@@ -743,7 +776,7 @@ impl Orchestrator {
     /// resume before it leaves `active`; if it is already running normally, acknowledge;
     /// if its task already exited (e.g. paused), start it again (#229, #317).
     pub fn resume_job(&self, id: i64) -> Result<(), String> {
-        let mut active = self.0.active.lock().expect("active jobs");
+        let mut active = self.0.active.lock().map_err(|_| "active jobs unavailable")?;
         match active.get(&id).cloned() {
             Some(js) => {
                 if js.paused() {
@@ -766,7 +799,7 @@ impl Orchestrator {
             .0
             .active
             .lock()
-            .expect("active jobs")
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
@@ -1204,11 +1237,10 @@ impl Inner {
         let _ = self.orchestrate(db, id, "cancel", None).await;
     }
 
-    /// Persist `paused` status, synchronously release the PostgreSQL session advisory
-    /// lock while `id` is still in `active`, and either hand off to a racing resume
-    /// (re-acquiring the lease and returning `true`) or remove `id` from `active` and
-    /// exit cleanly (returning `false`) so an immediate `/resume` or `/retry` can never
-    /// collide with lock teardown (#229, #317).
+    /// Hold the lease through pause retries and any fallback failure write.
+    /// Release it before removing the job from `active` so a new task cannot
+    /// collide with lock teardown. Only a confirmed pause can hand off to a
+    /// racing resume by reacquiring the lease and returning `true` (#229, #317).
     async fn finalize_pause(
         &self,
         db: &Db,
@@ -1216,19 +1248,49 @@ impl Inner {
         js: &Arc<JobState>,
         lease: &mut Option<WorkerSessionLock>,
     ) -> bool {
-        if js.cancelled() {
-            self.finalize_cancel(db, id).await;
-            return false;
-        }
-        let _ = self.orchestrate(db, id, "pause", None).await;
+        let mut attempt = 1;
+        let paused = loop {
+            if js.cancelled() {
+                self.finalize_cancel(db, id).await;
+                return false;
+            }
+            let result = self.orchestrate(db, id, "pause", None).await;
+            match pause_action(attempt, result) {
+                PauseAction::Paused => break true,
+                PauseAction::Rejected(e) => {
+                    eprintln!(
+                        "migration: pause rejected for inactive or missing job_id={id} error={e}"
+                    );
+                    break false;
+                }
+                PauseAction::Retry(delay) => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                PauseAction::Fail(e) => {
+                    eprintln!("migration: pause retries exhausted job_id={id} error={e}");
+                    let patch = json!({"errors": [format!("pause: {e}")]});
+                    if let Err(err) = self.orchestrate(db, id, "fail", Some(patch)).await {
+                        eprintln!(
+                            "migration: failed to record pause failure, releasing lease with \
+                             unknown status job_id={id} error={err}"
+                        );
+                    }
+                    break false;
+                }
+            }
+        };
         Self::release_job_lease(lease).await;
-        let mut active = self.active.lock().expect("active jobs");
+        let Ok(mut active) = self.active.lock() else {
+            eprintln!("migration: active jobs lock poisoned, skipping resume job_id={id}");
+            return false;
+        };
         if js.cancelled() {
             drop(active);
             self.finalize_cancel(db, id).await;
             return false;
         }
-        if js.resume_requested.swap(false, Ordering::SeqCst) {
+        if paused && js.resume_requested.swap(false, Ordering::SeqCst) {
             js.clear_pause();
             drop(active);
             match self.acquire_job_lease(id).await {
@@ -2078,6 +2140,49 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_action_bounds_retries_and_requires_a_confirmed_pause() {
+        use std::time::Duration;
+
+        let transient = || Err("connection lost".to_owned());
+        assert_eq!(
+            pause_action(1, transient()),
+            PauseAction::Retry(Duration::from_millis(50))
+        );
+        assert_eq!(
+            pause_action(2, transient()),
+            PauseAction::Retry(Duration::from_millis(100))
+        );
+        assert_eq!(
+            pause_action(3, transient()),
+            PauseAction::Fail("connection lost".into())
+        );
+        assert_eq!(pause_action(3, Ok("paused".into())), PauseAction::Paused);
+        assert!(matches!(
+            pause_action(3, Ok(String::new())),
+            PauseAction::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn pause_action_preserves_inactive_and_missing_jobs() {
+        for code in ["BZ048", "BZ049"] {
+            let error = format_pg_error(StatementFailure {
+                sqlstate: Some(code.into()),
+                message: "rejected".into(),
+                hint: None,
+            });
+            for attempt in [1, 3] {
+                assert_eq!(
+                    pause_action(attempt, Err(error.clone())),
+                    PauseAction::Rejected(error.clone())
+                );
+            }
+        }
+        let error = "ERROR: BZ048 in message (SQLSTATE 40001)".to_owned();
+        assert_eq!(pause_action(3, Err(error.clone())), PauseAction::Fail(error));
+    }
 
     fn item(uid: u32, version: &str) -> SourceItem {
         SourceItem {

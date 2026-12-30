@@ -3679,7 +3679,12 @@ export async function adminGetScopeSet(id: number): Promise<ScopeSet> {
 }
 
 export async function adminCreateScopeSet(
-  d: { name: string; domainId?: number | null; description?: string },
+  d: {
+    name: string;
+    domainId?: number | null;
+    description?: string;
+    members?: Pick<ScopeSetMember, "memberType" | "memberId">[];
+  },
   reason?: string,
 ): Promise<{ id: number }> {
   const res = await scopeSetFetch(

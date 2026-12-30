@@ -1,12 +1,60 @@
--- Public seam for the F01 scope-set transactions (#279): every refusal is a
--- status (no rows), duplicates raise 23505, data and audit commit together.
+-- Scope-set transactions (#279, #2122). Refused initial members raise 22023,
+-- duplicates raise 23505, data and audit commit together.
 BEGIN;
-SELECT plan(29);
+SELECT plan(43);
 CREATE TEMP TABLE adm3_acc(kind text,mailbox_id bigint,user_id bigint);
 INSERT INTO adm3_acc(kind,mailbox_id) VALUES('admin',mk_account('adm3-admin')),('stranger',mk_account('adm3-stranger')),('target',mk_account('adm3-target'));
 UPDATE adm3_acc a SET user_id=m.user_id FROM mailboxes m WHERE m.id=a.mailbox_id;
 CREATE TEMP TABLE adm3_role AS WITH r AS (INSERT INTO admin_role_groups(name,permissions) VALUES('adm3-role','{scope_sets.manage}') RETURNING id) SELECT id FROM r;
 INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) SELECT a.user_id,(SELECT id FROM adm3_role),a.user_id FROM adm3_acc a WHERE a.kind='admin';
+-- Run the failure first so a missing parent cannot hide a leaked member or audit.
+CREATE TEMP TABLE adm3_batch AS SELECT
+ (SELECT user_id FROM adm3_acc WHERE kind='admin') AS actor,
+ jsonb_build_object('memberType','user','memberId',user_id) AS first_member,
+ jsonb_build_object('memberType','user','memberId',
+  (SELECT user_id FROM adm3_acc WHERE kind='stranger')) AS second_member
+ FROM adm3_acc WHERE kind='target';
+SELECT throws_ok($$
+ SELECT rust_admin_scope_set_create_with_members(actor,'adm3-batch',NULL,'',
+  jsonb_build_array(first_member,jsonb_build_object('memberType','group','memberId',9223372036854775807)), '')
+ FROM adm3_batch
+$$,'22023','initial scope set member rejected','a missing second group aborts the entire create');
+SELECT is((SELECT count(*) FROM admin_scope_sets WHERE created_by=(SELECT actor FROM adm3_batch)),0::bigint,
+ 'no scope set survives a later refusal');
+SELECT is((SELECT count(*) FROM admin_scope_set_members WHERE added_by=(SELECT actor FROM adm3_batch)),0::bigint,
+ 'no earlier member survives a later refusal');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=(SELECT actor FROM adm3_batch)
+ AND target_type='admin_scope_set'),0::bigint,'neither create nor member audit survives');
+SELECT throws_ok($$SELECT rust_admin_scope_set_create_with_members(actor,'adm3-batch',NULL,'','{}','')
+ FROM adm3_batch$$,'22023','initial scope set member rejected','members must be an array');
+SELECT throws_ok($$SELECT rust_admin_scope_set_create_with_members(actor,'adm3-batch',NULL,'',
+ jsonb_build_array(first_member,'{"memberType":"user","memberId":0}'::jsonb),'') FROM adm3_batch$$,
+ '22023','initial scope set member rejected','a nonpositive member id aborts creation');
+SELECT throws_ok($$SELECT rust_admin_scope_set_create_with_members(actor,'adm3-batch',NULL,'',
+ '[{"memberId":1}]','') FROM adm3_batch$$,
+ '22023','initial scope set member rejected','a missing member type is rejected');
+SELECT throws_ok($$SELECT rust_admin_scope_set_create_with_members(actor,'adm3-batch',NULL,'',
+ '[{"memberType":"user","memberId":"1"}]','') FROM adm3_batch$$,
+ '22023','initial scope set member rejected','a string is not a numeric member id');
+SELECT throws_ok($$SELECT rust_admin_scope_set_create_with_members(actor,'adm3-batch',NULL,'',
+ '[{"memberType":"user","memberId":9223372036854775808}]','') FROM adm3_batch$$,
+ '22023','initial scope set member rejected','bigint overflow returns a member problem');
+SELECT is(rust_admin_scope_set_create_with_members((SELECT user_id FROM adm3_acc WHERE kind='stranger'),
+ 'adm3-denied',NULL,'','{}','')->>'status','403','domain denial precedes member validation');
+CREATE TEMP TABLE adm3_created AS SELECT rust_admin_scope_set_create_with_members(actor,'adm3-batch',NULL,'',
+ jsonb_build_array(first_member,second_member,first_member),'') AS result FROM adm3_batch;
+SELECT is((SELECT result->>'status' FROM adm3_created),'201','retry creates the set with initial members');
+SELECT is((SELECT name FROM admin_scope_sets WHERE id=(SELECT (result->>'id')::bigint FROM adm3_created)),
+ 'adm3-batch','the returned id identifies the new set');
+SELECT results_eq($$SELECT member_type,member_id FROM admin_scope_set_members
+ WHERE set_id=(SELECT (result->>'id')::bigint FROM adm3_created) ORDER BY member_id$$,
+ $$SELECT 'user'::text,user_id FROM adm3_acc WHERE kind IN ('target','stranger') ORDER BY user_id$$,
+ 'both distinct initial members are stored');
+SELECT results_eq($$SELECT action,count(*) FROM admin_audit_log WHERE target_type='admin_scope_set'
+ AND target_id=(SELECT (result->>'id')::bigint FROM adm3_created) GROUP BY action ORDER BY action$$,
+ $$VALUES ('scope_set_create'::text,1::bigint),('scope_set_member_add',2::bigint)$$,
+ 'one create audit and one per distinct member are stored');
+
 CREATE TEMP TABLE adm3_set AS SELECT rust_admin_scope_set_create((SELECT user_id FROM adm3_acc WHERE kind='admin'),'adm3-set',NULL,'d','127.0.0.1') AS id;
 SELECT is((SELECT created_by FROM admin_scope_sets WHERE id=(SELECT id FROM adm3_set)),(SELECT user_id FROM adm3_acc WHERE kind='admin'),'create records the actor as owner');
 SELECT is((SELECT count(*)::int FROM admin_audit_log WHERE action='scope_set_create' AND target_id=(SELECT id FROM adm3_set)),1,'create audits in the same transaction');

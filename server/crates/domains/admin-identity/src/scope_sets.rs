@@ -17,12 +17,18 @@ pub fn problem_of(error: &Rejection<StatementFailure>) -> Option<Problem> {
     let (Rejection::Statement(e) | Rejection::Body(e)) = error else {
         return None;
     };
-    if e.sqlstate.is_some() {
+    let text = match e.sqlstate.as_deref() {
+        None => &e.message,
+        Some("22023") if e.message == "initial scope set member rejected" => e.hint.as_ref()?,
+        _ => return None,
+    };
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let status = super::problem_status(&v["status"])?;
+    if e.sqlstate.is_some() && !matches!(status, 400 | 403 | 404) {
         return None;
     }
-    let v: serde_json::Value = serde_json::from_str(&e.message).ok()?;
     Some(Problem {
-        status: super::problem_status(&v["status"])?,
+        status,
         detail: v["detail"].as_str()?.to_owned(),
     })
 }
@@ -153,6 +159,52 @@ pub async fn create(
         .await
 }
 
+fn created_with_members(text: &str, audited: bool) -> Result<i64, StatementFailure> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    match v["status"].as_u64() {
+        Some(201) if audited => v["id"].as_i64().filter(|id| *id > 0).ok_or_else(invalid),
+        Some(403) if v["detail"].is_string() => Err(StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: text.to_owned(),
+        }),
+        _ => Err(invalid()),
+    }
+}
+
+/// Create the set and its initial memberships in one audited command.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_with_members(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    name: &str,
+    domain: Option<i64>,
+    description: &str,
+    members: &str,
+    ip: &str,
+    operation: [u8; 16],
+) -> CommandOutcome<i64, StatementFailure> {
+    let env = envelope(
+        admin.actor(),
+        admin.generation(),
+        operation,
+        &format!("{name}:{domain:?}:{description}:{members}"),
+    );
+    factory
+        .run_admin_audited_reducer_contract(
+            admin,
+            &env,
+            deadline(),
+            &sql::SCOPE_SET_CREATE_WITH_MEMBERS,
+            &[&name, &domain, &description, &members, &ip],
+            |rows, audited| match rows.as_slice() {
+                [row] => created_with_members(row.try_get(0).map_err(|_| invalid())?, audited),
+                _ => Err(invalid()),
+            },
+        )
+        .await
+}
+
 /// `PUT /admin/scope-sets/{id}`: a missing set is Go's 404.
 pub async fn update(
     factory: &TxFactory,
@@ -274,4 +326,48 @@ pub async fn remove_member(
             |rows, _audited| verdict(&rows, &[204]).map(|_| ()),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_members_require_an_audited_creation_and_valid_id() {
+        let created = r#"{"status":201,"id":42}"#;
+        assert_eq!(created_with_members(created, true), Ok(42));
+        assert!(created_with_members(created, false).is_err());
+        assert!(created_with_members(r#"{"status":201,"id":0}"#, true).is_err());
+        assert!(created_with_members(r#"{"status":201}"#, true).is_err());
+        let refusal = r#"{"status":403,"detail":"domain denied"}"#;
+        let err = created_with_members(refusal, false).unwrap_err();
+        assert_eq!(problem_of(&Rejection::Body(err)).map(|p| p.status), Some(403));
+    }
+
+    #[test]
+    fn initial_member_errors_require_the_tagged_sqlstate_and_public_status() {
+        let rejected = |code: &str, message: &str, hint: &str| {
+            problem_of(&Rejection::Statement(StatementFailure {
+                sqlstate: Some(code.into()),
+                message: message.into(),
+                hint: Some(hint.into()),
+            }))
+        };
+        let tag = "initial scope set member rejected";
+        let hint = r#"{"status":404,"detail":"group not found"}"#;
+        assert_eq!(
+            rejected("22023", tag, hint),
+            Some(Problem {
+                status: 404,
+                detail: "group not found".into(),
+            })
+        );
+        assert_eq!(rejected("22023", "unrelated", hint), None);
+        assert_eq!(rejected("XX000", tag, hint), None);
+        assert_eq!(rejected("22023", tag, "malformed"), None);
+        for status in [201, 500, 65_536 + 400] {
+            let hint = serde_json::json!({"status": status, "detail": "internal"}).to_string();
+            assert_eq!(rejected("22023", tag, &hint), None);
+        }
+    }
 }

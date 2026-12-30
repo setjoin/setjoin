@@ -508,6 +508,7 @@ def check(files):
             "erp_bank_statement_import", "erp_intercompany_elimination_post",
             "guest_set_status", "identity_source_batch_begin", "imap_batch_copy", "meeting_join_request_create",
             "calendar_lock_rsvp_grant", "jmap_calendar_event_set_occurrence", "jmap_calendar_share_set", "mail_draft_replace",
+            "mail_draft_submission_authorize",
             "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event",
             "migration_apply_mail_object_v2", "migration_apply_mail_object",
             "trg_drive_vc_refcount_inc_fn", "trg_drive_worm_policy_fn"}, "unexpected worker definer inventory")
@@ -515,6 +516,7 @@ def check(files):
             {*projections, "public.blob_live_catalog()", "public.chat_channel_set_classification(bigint,bigint,text)",
              "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)",
              "public.chat_ediscovery_message_json(bigint)", "public.meeting_local_capture_lease_expire(integer)",
+             "public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)",
              "public.trg_drive_worm_policy_fn()"}, "unexpected app grant on a V036 private definer")
     private = "public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text)"
     require(f"('{private}', false, true, true, false, false, NULL)" in values,

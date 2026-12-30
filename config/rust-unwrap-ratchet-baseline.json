@@ -91,11 +91,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/crates/admin-adapters/src/admin_identity/roles.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/crates/admin-adapters/src/admin_identity_v2.rs": {
       "unwrap": 0,
       "expect": 6,
@@ -114,11 +109,6 @@
     "server/crates/admin-adapters/src/admin_org_policies.rs": {
       "unwrap": 0,
       "expect": 2,
-      "panic": 0
-    },
-    "server/crates/admin-adapters/src/admin_scope_sets.rs": {
-      "unwrap": 0,
-      "expect": 1,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_users_lifecycle.rs": {
@@ -154,11 +144,6 @@
     "server/crates/admin-adapters/src/migration_runner/imap.rs": {
       "unwrap": 0,
       "expect": 4,
-      "panic": 0
-    },
-    "server/crates/admin-adapters/src/migration_runner/mod.rs": {
-      "unwrap": 0,
-      "expect": 6,
       "panic": 0
     },
     "server/crates/admin-adapters/src/offline.rs": {

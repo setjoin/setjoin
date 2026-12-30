@@ -20,7 +20,6 @@
   import { riskRemediation } from '$lib/stores/riskRemediation';
   import { typedFetch } from '$lib/http';
   import TermsAcceptance from '$lib/components/TermsAcceptance.svelte';
-  import RiskRemediation from '$lib/components/RiskRemediation.svelte';
   import { effectiveCaps, firstEnabledApp, jmapSession, sessionResolved } from '$lib/stores/session';
   import { approvalsCount } from '$lib/stores/approvals.svelte';
   import { agentPendingStore } from '$lib/stores/agentPending.svelte';
@@ -41,9 +40,8 @@
   import { Toast, Button, Dialog, Spinner } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
-  import { loadShellOverlays } from '$lib/components/deferredViews';
+  import { loadRemindersWindow, loadRiskRemediation, loadShellOverlays } from '$lib/components/deferredViews';
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
-  import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
   import RouteBoundaryTitle from '$lib/components/RouteBoundaryTitle.svelte';
   import { consumeRequest, requestTour, shouldAutoRequestTour, tourRequest } from '$lib/onboarding/request.svelte';
@@ -104,6 +102,8 @@
   // One request owns the loading dialog and its eventual replacement.
   let overlay = $state<'drawer' | 'palette' | 'shortcuts' | null>(null);
   let overlayAttempt = $state(0);
+  let remindersAttempt = $state(0);
+  let riskAttempt = $state(0);
   let loggingOut = $state(false);
   // Keep the live region mounted when the authenticated shell disappears.
   let hadSession = $state(false);
@@ -467,7 +467,7 @@
         clearPendingLoginReturnTo();
         goto(returnTo, { replaceState: true });
       } else if (continueRaw !== null || returnToRaw !== null || returnInvalid || guestSession) {
-        // An explicit (even unsafe) route target, returnInvalid=1, or a guest
+        // An explicit (even rejected) route target, returnInvalid=1, or a guest
         // session outranks any task remembered for a previous SSO round-trip.
         clearPendingLoginReturnTo();
         if (returnInvalid || (returnToRaw !== null && !returnTo)) {
@@ -1077,7 +1077,16 @@
     <!-- Reminder toasts (event VALARM / task reminder_at / flagged mail) — A6 surface. -->
     {#if !retiringMail}
       {#key $mailLoginGeneration}
-        <RemindersWindow />
+        {#key remindersAttempt}
+          {#await loadRemindersWindow() then Reminders}
+            <Reminders.default />
+          {:catch}
+            <section class="sj-reminders-error" aria-label={t('reminders.title')}>
+              <p role="alert">{t('reminders.title')} — {t('errors.boundary.title')}</p>
+              <Button onclick={() => remindersAttempt++}>{t('common.retry')}</Button>
+            </section>
+          {/await}
+        {/key}
       {/key}
     {/if}
   {/if}
@@ -1087,11 +1096,28 @@
   {/if}
 
   {#if $riskRemediation.pending}
-    <RiskRemediation
-      signals={$riskRemediation.signals}
-      correlationId={$riskRemediation.correlationId}
-      onVerified={onRiskVerified}
-    />
+    <!-- Keep verification mandatory while its module loads or needs a retry. -->
+    {#key riskAttempt}
+      {#await loadRiskRemediation()}
+        <Dialog open title={t('risk_rem.loading')}>
+          <div use:blockDialogShortcuts>
+            <Spinner size={20} label={t('common.loading')} />
+          </div>
+        </Dialog>
+      {:then Risk}
+        <Risk.default
+          signals={$riskRemediation.signals}
+          correlationId={$riskRemediation.correlationId}
+          onVerified={onRiskVerified}
+        />
+      {:catch}
+        <Dialog open title={t('errors.boundary.title')}>
+          <div use:blockDialogShortcuts>
+            <Button onclick={() => riskAttempt++}>{t('common.retry')}</Button>
+          </div>
+        </Dialog>
+      {/await}
+    {/key}
   {/if}
 {:else if $authResolution.state === 'unavailable' && !publicRoute}
   <main class="sj-auth-unavailable" tabindex="-1" aria-live="assertive">
@@ -1294,6 +1320,23 @@
 
   .sj-main-content:focus {
     outline: none;
+  }
+
+  .sj-reminders-error {
+    position: fixed;
+    right: var(--space-4);
+    bottom: var(--space-4);
+    z-index: 800;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+    max-width: calc(100vw - 2 * var(--space-4));
+    padding: var(--space-3);
+    background: var(--surface-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
   }
 
   .sj-unauthenticated-content {

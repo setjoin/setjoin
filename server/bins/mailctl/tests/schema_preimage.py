@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 import urllib.parse
@@ -34,6 +35,63 @@ ROOT = Path(__file__).resolve().parents[4]
 MIGRATIONS = ROOT / "sql/dbschema"
 SCHEMA_GENERATION = "setjoin.schema.v1.771"
 LOCAL_PASS = "-- === SETJOIN_PROVISION_ROLES_DB_LOCAL_PASS ==="
+
+# Gate SQL bodies, signatures and PL/pgSQL declarations resolved at CREATE
+# time. References in deferred PL/pgSQL statements alone don't block replay.
+REDUCER_MIN_VERSION = {
+    # notes_pages and notes_notebooks row types
+    "notes_attachments_list.sql": 12,
+    "notes_publish.sql": 12,
+    "mail_delegation_get.sql": 17,  # mailboxes.delegated_sent_policy
+    # notes_notebook_members
+    "notes_emit_scope_revoked.sql": 18,
+    "notes_member_revoke.sql": 18,
+    "notes_member_set.sql": 18,
+    # Import batch, item and page source row types and SQL readers
+    "notes_import_batch_json.sql": 21,
+    "notes_import_batch_open.sql": 21,
+    "notes_import_batch_run.sql": 21,
+    "notes_import_finish.sql": 21,
+    "notes_import_item_correct.sql": 21,
+    "notes_import_item_open.sql": 21,
+    "notes_import_item_resolve.sql": 21,
+    "notes_import_origin.sql": 21,
+    "mailbox_proxy_addresses.sql": 26,
+    "ex13_17_18_19_routing_abp_journal.sql": 28,
+    "blob_gc.sql": 29,  # blob_live_catalog also reads recoverable_item_versions
+    "ex13_20_21_recoverable_quotas_pst.sql": 29,
+    # All five need erp_company_memberships. Two also declare later row types.
+    "erp_m0_company_tx.sql": 30,
+    "erp_m4_w4_ops_cn_governance.sql": 30,
+    "erp_phase2_migration_consolidation.sql": 30,
+    "erp_m0_accounting_fiscal_parties.sql": 31,  # erp_journal_lines
+    "erp_m1_m3_trade_inventory.sql": 32,  # erp_lots and erp_purchase_orders
+    # V027 introduced the row types, but V036 checks the V035 wipe guard
+    # before adding the enrollment columns used by its replacement.
+    "ex13_09_11_ics_eas.sql": 36,
+}
+
+
+@contextlib.contextmanager
+def reducer_env(dsn, version):
+    env = pg_env(dsn)
+    if version == CATALOG[-1][0] or env.get("REDUCERS_ROOT"):
+        yield env
+        return
+
+    # The dedicated V036 rehearsal supplies a pinned V035 source tree.
+    source = Path(env.get("REDUCERS_ROOT") or ROOT) / "sql/reducers"
+    if source.parent.is_symlink() or source.is_symlink():
+        raise RuntimeError(f"linked reducer directory: {source}")
+    with tempfile.TemporaryDirectory(prefix="gofree-mctl3-reducers-") as tmp:
+        staged = Path(tmp) / "sql/reducers"
+        staged.mkdir(parents=True)
+        for path in source.glob("*.sql"):
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError(f"expected a regular reducer file: {path}")
+            if REDUCER_MIN_VERSION.get(path.name, 1) <= version:
+                shutil.copyfile(path, staged / path.name)
+        yield env | {"REDUCERS_ROOT": tmp}
 
 
 def require_fixture(dsn):
@@ -197,21 +255,22 @@ def load_owned_catalog(
         adapters.bootstrap(dsn)
     if v005_identity and catalog[-1][0] == 5:
         identity.bootstrap(dsn)
-    # Reproduce the fresh install grant phase before the full reducer replay.
+    # Reproduce the fresh install grant phase before reducer replay.
     load("--single-transaction", "--file", "-", stdin=local)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
-    subprocess.run(
-        ["bash", str(ROOT / "scripts/reload-reducers.sh")],
-        env=pg_env(dsn)
-        | {
-            "DB_NAME": urllib.parse.unquote(target.path[1:]),
-            "DB_HOST": target.hostname,
-            "DB_PORT": str(target.port),
-            "DB_USER": urllib.parse.unquote(target.username),
-        },
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
+    with reducer_env(dsn, catalog[-1][0]) as env:
+        subprocess.run(
+            ["bash", str(ROOT / "scripts/reload-reducers.sh")],
+            env=env
+            | {
+                "DB_NAME": urllib.parse.unquote(target.path[1:]),
+                "DB_HOST": target.hostname,
+                "DB_PORT": str(target.port),
+                "DB_USER": urllib.parse.unquote(target.username),
+            },
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
 
     # HEAD replay also replaces helpers on prefixes without a legacy wrapper
     # or SCIM writer. Restore those helpers without reviving retired entry points.
@@ -244,7 +303,7 @@ def load_owned_catalog(
     if v006_retention:
         # Restore V006 grants after the current worker-only provisioning pass.
         load("--single-transaction", "--file", str(retention.PREDECESSOR))
-    if catalog[-1][0] < 19:
+    if catalog[-1][0] < 19 <= CATALOG[-1][0]:
         for definition in scheduling.replay_pre_v019():
             load(stdin=definition)
     if catalog[-1][0] < 36 <= CATALOG[-1][0]:
@@ -536,6 +595,20 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     rule_predecessor=check_rule and historical,
                 )
                 check_catalog(dsn, prefix)
+                if start == 35:
+                    # V035 needs the standalone GC helpers, but must retain
+                    # the old partnership routines until V036 applies.
+                    assert (
+                        sql(
+                            dsn,
+                            """SELECT to_regprocedure('public.blob_gc_lock_key(text)')
+                                      IS NOT NULL AND NOT EXISTS (
+                                SELECT FROM pg_catalog.pg_proc
+                                WHERE pronamespace = 'public'::regnamespace
+                                  AND proname = 'eas_partnership_apply_bound')""",
+                        )
+                        == "t"
+                    ), "V035 reducer replay crossed the V036 boundary"
                 if product:
                     before = mailbox.snapshot(dsn)
                     names = [row[0] for row in before["routines"]]

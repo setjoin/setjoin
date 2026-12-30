@@ -112,6 +112,7 @@ async fn provider_reseed_after_interrupted_cleanup() -> Result<(), BoxError> {
 // Office saves use 4 MiB chunks. Use different bytes on each side of the
 // boundary so a swapped or repeated chunk cannot pass the readback check.
 const CHUNK: usize = 4 << 20;
+const SHARED_CHUNK: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
 
 fn document(case: &str) -> Bytes {
     match case {
@@ -161,6 +162,7 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                 )
                 .await?
                 .get(0);
+            let (a, _) = victim.insert((a, space));
             let node: i64 = c
                 .query_one(
                     "SELECT drive_node_create($1,$2,NULL,'file','victim.docx')",
@@ -168,13 +170,12 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                 )
                 .await?
                 .get(0);
-            let chunk = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
             c.query_one(
                 "SELECT drive_chunk_register($1,$2,$3,10)",
-                &[&a.user, &space, &chunk],
+                &[&a.user, &space, &SHARED_CHUNK],
             )
             .await?;
-            let manifest = json!([{"sha256":chunk,"size":10}]).to_string();
+            let manifest = json!([{"sha256":SHARED_CHUNK,"size":10}]).to_string();
             let raw: String = c
                 .query_one(
                     "SELECT drive_file_put_version($1,$2,repeat('a',64),10,'application/octet-stream',NULL,$3::text::jsonb,'victim','test')::text",
@@ -191,7 +192,6 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
             )
             .await?;
             target = node.to_string();
-            victim = Some((a, space));
         } else if case == "invalid" && route != "lock" {
             target = "invalid".into();
         }
@@ -765,8 +765,12 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
         )
         .await?;
     }
-    office_fixture::cleanup(&c, &seed).await?;
-    if let Some((a, space)) = victim {
+    // Both regular spaces reference the same chunk. Release the victim's
+    // version and any unfinished upload before the seed's only chunk sweep.
+    let victim_cleanup = async {
+        let Some((a, space)) = victim else {
+            return Ok(());
+        };
         office_fixture::cleanup_drive_nodes(&c, a.user, space).await?;
         c.batch_execute(&format!(
             "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id={space}; COMMIT;"
@@ -777,7 +781,24 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
             &[&space, &a.user],
         )
         .await?;
-        common::remove_blob_account(&c, &a).await?;
+        c.execute("DELETE FROM drive_upload_claims WHERE user_id=$1", &[&a.user])
+            .await?;
+        common::remove_blob_account(&c, &a).await
+    }
+    .await;
+    office_fixture::cleanup(&c, &seed).await?;
+    victim_cleanup?;
+    if case == "foreign" {
+        let orphan = c
+            .query_opt(
+                "SELECT 1 FROM drive_chunks ch
+                  WHERE ch.scope_key='g' AND ch.sha256=$1 AND ch.ref_count=0
+                    AND NOT EXISTS (SELECT 1 FROM drive_upload_claims u
+                                     WHERE u.scope_key=ch.scope_key AND u.sha256=ch.sha256)",
+                &[&SHARED_CHUNK],
+            )
+            .await?;
+        assert!(orphan.is_none(), "unclaimed Office chunk survived teardown");
     }
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }

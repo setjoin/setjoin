@@ -673,6 +673,8 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.calendar_lock_rsvp_grant(bigint,bigint)', true, true, true, true, false, NULL),
     ('public.jmap_calendar_event_rsvp(bigint,bigint,text,text,bigint)', true, true, false, false, false, NULL),
     ('public.mail_draft_replace(bigint,bigint,uuid,uuid,bigint,bigint,jsonb,text)', true, true, true, true, false, NULL),
+    ('public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)', false, true, true, true, true, NULL),
+    ('public.rust_admin_scope_set_create_with_members(bigint,text,bigint,text,jsonb,text)', true, true, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),

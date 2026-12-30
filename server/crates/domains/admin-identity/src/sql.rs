@@ -1153,6 +1153,24 @@ pub const SCOPE_SET_CREATE: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
+pub const SCOPE_SET_CREATE_WITH_MEMBERS: SqlContract = SqlContract {
+    id: "admin_identity.scope_set_create_with_members",
+    domain: "admin-identity",
+    sql: "SELECT rust_admin_scope_set_create_with_members($1,$2,$3,$4,$5::text::jsonb,$6)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
 pub const SCOPE_SET_UPDATE: SqlContract = SqlContract {
     id: "admin_identity.scope_set_update",
     domain: "admin-identity",
@@ -2809,6 +2827,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SCOPE_SET_GET_UNSCOPED,
     SCOPE_SET_MEMBERS,
     SCOPE_SET_CREATE,
+    SCOPE_SET_CREATE_WITH_MEMBERS,
     SCOPE_SET_UPDATE,
     SCOPE_SET_DELETE,
     SCOPE_SET_MEMBER_ADD,
