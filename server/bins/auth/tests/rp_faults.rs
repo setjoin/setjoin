@@ -55,14 +55,7 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
     let b = fixture::account(&env.c, "idfed2-foreign").await?;
     let receipts = common::receipt_ids(&env.c).await;
     let normalized = kind == "normalized-mint";
-    let old_mode = env
-        .c
-        .query_opt(
-            "SELECT read_mode FROM identity_sources WHERE provider_key='oidc:idfed2'",
-            &[],
-        )
-        .await?
-        .map(|r| r.get::<_, String>(0));
+    let mut old_mode = None;
     let result=async{
         let email:String=env.c.query_one("SELECT email FROM users WHERE id=$1",&[&a.user]).await?.get(0);
         let other:String=env.c.query_one("SELECT email FROM users WHERE id=$1",&[&b.user]).await?.get(0);
@@ -71,14 +64,32 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 commit fixture')",&[&a.user,&idp::ISSUER]).await?;
         if normalized{
             env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'foreign-subject','oidc:idfed2','IDFED2 foreign control')",&[&b.user,&idp::ISSUER]).await?;
-            env.c.execute("UPDATE identity_sources SET read_mode='normalized' WHERE provider_key='oidc:idfed2'",&[]).await?;
         }
+        // Linking can create the shared source. Capture its mode after the bind so
+        // a first normalized case cannot leave later local cases on the wrong path.
+        let source = env
+            .c
+            .query_one(
+                "SELECT id,read_mode FROM identity_sources WHERE provider_key='oidc:idfed2'",
+                &[],
+            )
+            .await?;
+        let id: i64 = source.try_get(0)?;
+        old_mode = Some((id, source.try_get::<_, String>(1)?));
+        let mode = if normalized { "normalized" } else { "shadow" };
+        env.c
+            .query_one(
+                "UPDATE identity_sources SET read_mode=$2 WHERE id=$1 RETURNING id",
+                &[&id, &mode],
+            )
+            .await?;
         let response=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;let flow=flows::flow(response,"GET",None)?;
         let cookie=flow.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("; ");
         let new_email=format!("changed@{}",email.split_once('@').unwrap().1);
         let code=env.idp.state.code(&flow["oidc_verifier"],&flow["oidc_nonce"],json!({"email":new_email,"email_verified":true}));
         let db=Db::for_case("IDFED2-commit").unwrap();let marker=match kind{"settle"=>"rust_identity_rp_settle(",_=>"rust_identity_rp_mint("};
-        let work=kind=="settle"||normalized;
+        // Both refresh anchors use the request pool. Only settlement uses the worker.
+        let work = kind == "settle";
         let (dsn,task)=wire::multiplex_commit_cut_proxy(if work{db.worker_dsn()}else{db.app_dsn()},cut,marker).await;let mut proxy=Proxy(task);
         let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(if work{dsn.clone()}else{db.worker_dsn().to_owned()});cfg.oidc_rp_enabled=true;
         let duration=std::time::Duration::from_secs(3);
@@ -107,6 +118,8 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
             else {return Err("foreign assertion no longer resolves".into())};
         assert_eq!(owner.user().user(), a.user);
         assert_eq!(other.user().user(), b.user);
+        assert_eq!(owner.normalized(), normalized);
+        assert_eq!(other.normalized(), normalized);
         let committed=cut==wire::CommitCut::AfterCommit;
         let fresh_db=db.connect().await?;
         let row=fresh_db.query_one("SELECT email,
@@ -134,15 +147,13 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         assert!(matches!(disabled,Ok(Lookup::Missing(_))),"disabled assertion still resolved");
         Ok::<(),Err>(())
     }.await;
-    if normalized {
-        if let Some(mode) = &old_mode {
-            env.c
-                .execute(
-                    "UPDATE identity_sources SET read_mode=$1 WHERE provider_key='oidc:idfed2'",
-                    &[&mode],
-                )
-                .await?;
-        }
+    if let Some((id, mode)) = old_mode {
+        env.c
+            .query_one(
+                "UPDATE identity_sources SET read_mode=$2 WHERE id=$1 RETURNING id",
+                &[&id, &mode],
+            )
+            .await?;
     }
     common::assert_receipts_unchanged(&env.c, &receipts).await;
     settlement::cleanup_identity(&env.c, a.user).await?;

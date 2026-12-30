@@ -403,6 +403,28 @@ impl AuthServer {
     }
 }
 
+// After settlement the verified actor is known. Run the definer fence on the
+// same user-scoped transaction as the invoker-rights refresh insert.
+const RP_USER_MINT_FENCE: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+    id: "auth.rp_user_mint_fence",
+    domain: "auth",
+    scope: setjoin_pg::SqlScope::UserScoped,
+    ..setjoin_identity::sql::RP_ACCOUNT_L568
+};
+
+fn rp_mint_result(rows: &[setjoin_pg::Row]) -> Result<Value, setjoin_pg::StatementFailure> {
+    let invalid = || setjoin_pg::StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid SSO mint result".into(),
+    };
+    let [row] = rows else {
+        return Err(invalid());
+    };
+    let raw: &str = row.try_get(0).map_err(|_| invalid())?;
+    serde_json::from_str(raw).map_err(|_| invalid())
+}
+
 impl AuthServer {
     pub(super) async fn rp_complete(
         &self,
@@ -503,16 +525,47 @@ impl AuthServer {
         // passes Session: nil, preserving the legacy SSO sif=None and full-TTL cookie
         // shape while still enforcing CA gates and attaching DeviceClaim.
         let _ = ca_policy_id;
-        let outcome = if resolution.normalized() {
+        let outcome = if let Some(fence) = resolution.fence() {
+            use setjoin_contracts::ids::{ActorId, OperationId};
+            use setjoin_identity::sql::{ECHO_TEXT, RP_ACCOUNT_L449};
+            use setjoin_pg::{ProvenContract, Type};
+            use sha2::{Digest, Sha256};
+
+            let user_id = user.user();
+            let Ok(actor) = ActorId::new(user_id) else {
+                return Self::failure(500, "internal error", path);
+            };
+            let fields = [
+                "source_id",
+                "source_generation",
+                "link_id",
+                "link_generation",
+            ];
+            let [Some(source), Some(source_gen), Some(link), Some(link_gen)] =
+                fields.map(|key| fence[key].as_i64().filter(|v| *v > 0))
+            else {
+                return Self::failure(500, "internal error", path);
+            };
+            let params: [setjoin_pg::Param<'_>; 5] = [
+                (&user_id, Type::INT8),
+                (&source, Type::INT8),
+                (&source_gen, Type::INT8),
+                (&link, Type::INT8),
+                (&link_gen, Type::INT8),
+            ];
+            let family = uuid::Uuid::new_v4();
             boxed(|| {
-                resolution.mint_normalized(
-                    worker,
-                    |family| async {
+                self.app_db.run_user_async_proof_command_contract_with_tail(
+                    actor,
+                    OperationId(*family.as_bytes()),
+                    &RP_USER_MINT_FENCE,
+                    &params,
+                    |_| async {
                         match boxed(|| {
                             self.completion_tokens(
                                 &user,
                                 path,
-                                Some(family),
+                                Some(family.to_string()),
                                 vec!["pwd".into()],
                                 super::totp::GuestMint::Refuse,
                                 risk.clone(),
@@ -526,7 +579,13 @@ impl AuthServer {
                         .await
                         {
                             Ok(tokens) => {
-                                let result = (tokens.refresh.clone(), self.config.refresh_seconds);
+                                let hash = Sha256::digest(tokens.refresh.as_bytes()).to_vec();
+                                let result = ProvenContract::new(&RP_ACCOUNT_L449)
+                                    .bind(user_id, Type::INT8)
+                                    .bind(fence.to_string(), Type::TEXT)
+                                    .bind(hash, Type::BYTEA)
+                                    .bind(self.config.refresh_seconds, Type::INT8)
+                                    .bind(family.to_string(), Type::TEXT);
                                 *prepared
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -538,10 +597,12 @@ impl AuthServer {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                     Some(reply);
-                                Err(json!({"status":"prepare_failed"}))
+                                let status = json!({"status":"prepare_failed"}).to_string();
+                                Ok(ProvenContract::new(&ECHO_TEXT).bind(status, Type::TEXT))
                             }
                         }
                     },
+                    rp_mint_result,
                     |value| {
                         let tokens = if value["status"] == "minted" {
                             prepared

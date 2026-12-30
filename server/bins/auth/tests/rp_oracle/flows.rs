@@ -196,10 +196,34 @@ pub(crate) async fn both(
     for outer in [false, true] {
         let env = Env::configured(outer, idp::ISSUER, extra.clone()).await?;
         let result = run(&env, kind).await;
+        // A failed fixture transaction can leave the owner connection aborted.
+        // Recover it before restoring config and keep the original case error.
+        if let Err(error) = result {
+            let rollback = env.c.batch_execute("ROLLBACK").await;
+            let cleanup = env.close().await;
+            if let Err(rollback) = rollback {
+                return Err(format!("{error:?}; fixture rollback failed: {rollback}").into());
+            }
+            if let Err(cleanup) = cleanup {
+                return Err(format!("{error:?}; fixture cleanup failed: {cleanup}").into());
+            }
+            return Err(error);
+        }
         env.close().await?;
-        result?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn aborted_fixture_preserves_the_first_database_error() {
+    let error = both("aborted-fixture", json!({}), async |env, _| {
+        env.c.batch_execute("BEGIN; SELECT 1 / 0").await?;
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    let cause = error.downcast_ref::<tokio_postgres::Error>().unwrap();
+    assert_eq!(cause.code().map(|code| code.code()), Some("22012"));
 }
 
 pub(crate) fn cookies(headers: &Value) -> std::collections::BTreeMap<String, String> {
