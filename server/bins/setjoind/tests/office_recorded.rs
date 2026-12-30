@@ -77,6 +77,38 @@ case!(put_file_acl_mode, "put", "acl");
 case!(saved_document_streams_just_over_buffer, "put", "stream");
 case!(two_chunk_save_replays_one_version, "put", "split");
 
+#[tokio::test]
+async fn provider_reseed_after_interrupted_cleanup() -> Result<(), BoxError> {
+    let _serial = office_fixture::SERIAL.lock().await;
+    let Some(db) = Db::for_case("office-wopi") else {
+        return Ok(());
+    };
+    // Leave a complete provider, qualification and live launch for the next seed.
+    let (c, stale) = office_fixture::seed(&db).await?;
+    let observed = async {
+        let (next, fresh) = office_fixture::seed(&db).await?;
+        let prior = office_fixture::snapshot(&c, &stale).await;
+        office_fixture::cleanup(&next, &fresh).await?;
+        Ok::<_, BoxError>((prior?, fresh.qualification))
+    }
+    .await;
+    office_fixture::cleanup(&c, &stale).await?;
+    let (prior, qualification) = observed?;
+    assert_eq!(prior["sessions"], json!([]));
+    assert_eq!(prior["launches"], json!([]));
+    assert_eq!(prior["versions"][0]["id"], stale.version);
+    assert_eq!(prior["qualifications"][0]["id"], qualification);
+    assert_ne!(qualification, stale.qualification);
+    assert!(c
+        .query_opt(
+            "SELECT 1 FROM office_provider_policies WHERE provider_id='office1'",
+            &[],
+        )
+        .await?
+        .is_none());
+    Ok(())
+}
+
 // Office saves use 4 MiB chunks. Use different bytes on each side of the
 // boundary so a swapped or repeated chunk cannot pass the readback check.
 const CHUNK: usize = 4 << 20;
@@ -727,17 +759,6 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
         c.batch_execute(&format!("DROP FUNCTION {name}() CASCADE"))
             .await?;
     }
-    if let Some((a, space)) = victim {
-        c.execute("DELETE FROM drive_nodes WHERE space_id=$1", &[&space])
-            .await?;
-        c.batch_execute(&format!(
-            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id={space}; COMMIT;"
-        ))
-        .await?;
-        c.execute("DELETE FROM drive_spaces WHERE id=$1", &[&space])
-            .await?;
-        common::remove_blob_account(&c, &a).await?;
-    }
     if case == "feature-off" {
         c.batch_execute(
             "UPDATE feature_toggles SET enabled=true WHERE key='feature.office_editing'",
@@ -745,6 +766,19 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
         .await?;
     }
     office_fixture::cleanup(&c, &seed).await?;
+    if let Some((a, space)) = victim {
+        office_fixture::cleanup_drive_nodes(&c, a.user, space).await?;
+        c.batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id={space}; COMMIT;"
+        ))
+        .await?;
+        c.execute(
+            "DELETE FROM drive_spaces WHERE id=$1 AND owner_user_id=$2",
+            &[&space, &a.user],
+        )
+        .await?;
+        common::remove_blob_account(&c, &a).await?;
+    }
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 

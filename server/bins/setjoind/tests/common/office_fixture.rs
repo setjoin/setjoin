@@ -10,8 +10,25 @@ pub struct Seed {
     pub qualification: String,
     pub launch: serde_json::Value,
 }
+
+// SERIAL reserves office1 in the disposable DB. A failed setup or teardown can
+// leave the provider behind. Keep FKs active so sessions cascade to launches
+// and WOPI locks, and remove qualifications before their synthetic receipts.
+async fn reset_provider(c: &tokio_postgres::Client) -> Result<(), BoxError> {
+    c.batch_execute(
+        "DELETE FROM office_provider_health_observations WHERE provider_id='office1';
+         DELETE FROM office_provider_qualifications WHERE provider_id='office1';
+         DELETE FROM office_save_receipts WHERE provider_id='office1';
+         DELETE FROM office_editor_sessions WHERE provider_id='office1';
+         DELETE FROM office_provider_policies WHERE provider_id='office1';",
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn seed(db: &Db) -> Result<(tokio_postgres::Client, Seed), BoxError> {
     let c = db.connect().await?;
+    reset_provider(&c).await?;
     let a = fixture::account(&c, "office1-owner").await?;
     let token = format!("office1-fixture-launch-token-{}", a.user);
     let hash = format!("{:x}", Sha256::digest(&token));
@@ -90,24 +107,38 @@ pub async fn seed(db: &Db) -> Result<(tokio_postgres::Client, Seed), BoxError> {
         },
     ))
 }
+
+pub async fn cleanup_drive_nodes(
+    c: &tokio_postgres::Client,
+    owner: i64,
+    space: i64,
+) -> Result<(), BoxError> {
+    // Checkouts can pin versions. Cascade from files while the WORM trigger
+    // can still join each version to its node and space.
+    c.execute(
+        "DELETE FROM drive_file_locks l USING drive_spaces s
+          WHERE l.space_id=s.id AND s.id=$1 AND s.owner_user_id=$2",
+        &[&space, &owner],
+    )
+    .await?;
+    c.execute(
+        "DELETE FROM drive_files f USING drive_spaces s
+          WHERE f.space_id=s.id AND s.id=$1 AND s.owner_user_id=$2",
+        &[&space, &owner],
+    )
+    .await?;
+    c.execute(
+        "DELETE FROM drive_nodes n USING drive_spaces s
+          WHERE n.space_id=s.id AND s.id=$1 AND s.owner_user_id=$2",
+        &[&space, &owner],
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn cleanup(c: &tokio_postgres::Client, seed: &Seed) -> Result<(), BoxError> {
-    c.batch_execute("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM office_provider_health_observations WHERE provider_id='office1'; DELETE FROM office_provider_qualifications WHERE provider_id='office1'; DELETE FROM office_provider_policies WHERE provider_id='office1'; COMMIT;")
-        .await?;
-    c.execute(
-        "DELETE FROM office_save_receipts WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
-        &[&seed.account.user],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM office_editor_sessions WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
-        &[&seed.account.user],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_nodes WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
-        &[&seed.account.user],
-    )
-    .await?;
+    reset_provider(c).await?;
+    cleanup_drive_nodes(c, seed.account.user, seed.space).await?;
     c.batch_execute(&format!(
         "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id={}); COMMIT;",
         seed.account.user

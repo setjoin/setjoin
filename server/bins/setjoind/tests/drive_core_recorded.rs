@@ -758,6 +758,11 @@ async fn patch_space_bad_quota_state() -> Result<(), BoxError> {
 
 #[tokio::test]
 async fn patch_node_move_failure_state() -> Result<(), BoxError> {
+    run("patch_node", "negative-parent-state").await
+}
+
+#[tokio::test]
+async fn patch_node_missing_parent_rolls_back_rename() -> Result<(), BoxError> {
     run("patch_node", "move-failure-state").await
 }
 
@@ -1002,7 +1007,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let case = case.trim_end_matches("-state-v2");
     let db = Db::for_case("drive2").ok_or("Drive requires a disposable database")?;
-    let c = db.connect().await?;
+    let mut c = db.connect().await?;
     let a = fixture::account(&c, "drive2-owner").await?;
     let b = fixture::account(&c, "drive2-foreign").await?;
     let outsider = if route == "revoke_member" && case == "outsider" {
@@ -1044,7 +1049,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             c.query_one("SELECT drive_node_trash($1,$2)", &[&a.user, &node])
                 .await?;
         }
-        let chunk_sha = chunk_sha();
+        // Regular spaces deduplicate globally. A seeded chunk would retain its original
+        // created_at when PUT creates a new claim, even for a different user.
+        let chunk_sha = if route == "put_chunk" {
+            chunk_sha()
+        } else {
+            use sha2::{Digest, Sha256};
+            let mut seed = [0; CHUNK.len()];
+            seed[..8].copy_from_slice(&space.to_be_bytes());
+            format!("{:x}", Sha256::digest(seed))
+        };
         if route == "head_chunk" {
             c.query_one(
                 "SELECT drive_chunk_register($1,$2,$3,$4)",
@@ -1425,7 +1439,15 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             }
             "quota-admin-state" => body = json!({"quotaBytes":1000000}).to_string(),
             "bad-quota-state" => body = json!({"quotaBytes":"bad"}).to_string(),
-            "move-failure-state" => body = json!({"newName":"Must roll back","newParentId":-1}).to_string(),
+            "negative-parent-state" => {
+                body = json!({"newName":"Invalid parent","newParentId":-1}).to_string()
+            }
+            "move-failure-state" => {
+                // A positive, trashed parent reaches the move reducer after the rename.
+                c.query_one("SELECT drive_node_trash($1,$2)", &[&a.user, &destination])
+                    .await?;
+                body = json!({"newName":"Must roll back","newParentId":destination}).to_string()
+            }
             "utf8-id-state" => path = "/api/drive/nodes/%F0%90%80".into(),
             "policy-state" => {
                 body =
@@ -1442,7 +1464,10 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             "range-state" | "bad-range-state" => {}
             "encoded-id-state" => path = path.replace(&node.to_string(), &format!("{node}%2Fignored")),
             "too-many-state" => path = format!("/api/drive/nodes?ids={}", vec![node.to_string(); 501].join(",")),
-            "overflow-state" => body = json!({"name":"Overflow","retentionDays":2147483648i64}).to_string(),
+            "overflow-state" => {
+                let days = i64::from(i32::MAX) + 1;
+                body = json!({"name":"Overflow","retentionDays":days}).to_string()
+            }
             "json-trailer-state" => body.push_str(&" ".repeat(20000)),
             "json-oversize-state" => body = json!({"spaceId":space,"kind":"file","name":"x".repeat(20000)}).to_string(),
             "locale-state" => body = "{".into(),
@@ -1653,7 +1678,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                     end: clock(&c).await?,
                 },
             );
-            let reply = fixture.expected(&mut effects, attempt)?;
+            let reply = match (route, case) {
+                ("create_space", "overflow-state") | ("patch_node", "negative-parent-state") => {
+                    // BZ252 is rejected before the write, but PATCH already took a rate slot.
+                    if route == "patch_node" {
+                        effects.rate(&format!("drive:name-mutation:{}", a.user))?;
+                    }
+                    (400, check::problem(400, &actual_path, "invalidArguments"))
+                }
+                _ => fixture.expected(&mut effects, attempt)?,
+            };
             fixture.reply(&reply, actual, &headers, &bytes)?;
             same_rows(&effects.wanted, &after)?;
             check::same(
@@ -1762,18 +1796,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             &[&a.user, &b.user],
         )
         .await?;
-    for user in [a.user, b.user] {
-        c.execute(
-            "DELETE FROM drive_nodes WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
-            &[&user],
-        )
-        .await?;
-    }
-    c.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id IN({0},{1})) OR user_id IN({0},{1}); DELETE FROM admin_audit_log WHERE user_id IN({0},{1}); COMMIT;", a.user, b.user)).await?;
-    for user in [a.user, b.user] {
-        c.execute("DELETE FROM drive_spaces WHERE owner_user_id=$1", &[&user])
-            .await?;
-    }
+    remove_spaces(&mut c, &[a.user, b.user]).await?;
     c.execute(
         "DELETE FROM drive_upload_authorizations WHERE user_id IN($1,$2)",
         &[&a.user, &b.user],
@@ -1827,6 +1850,40 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         Err(p) => std::panic::resume_unwind(p),
     }
 }
+
+async fn remove_spaces(c: &mut tokio_postgres::Client, owners: &[i64]) -> Result<(), BoxError> {
+    let tx = c.transaction().await?;
+    tx.execute(
+        "DELETE FROM drive_nodes WHERE space_id IN
+         (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
+        &[&owners],
+    )
+    .await?;
+    // Only the fixture's append-only audit rows need triggers suspended.
+    tx.batch_execute("SET LOCAL session_replication_role=replica")
+        .await?;
+    tx.execute(
+        "DELETE FROM drive_audit_log WHERE user_id = ANY($1) OR space_id IN
+         (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
+        &[&owners],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM admin_audit_log WHERE user_id = ANY($1)",
+        &[&owners],
+    )
+    .await?;
+    tx.batch_execute("SET LOCAL session_replication_role=origin")
+        .await?;
+    tx.execute(
+        "DELETE FROM drive_spaces WHERE owner_user_id = ANY($1)",
+        &[&owners],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 fn token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B, Engine};
     use p256::ecdsa::{signature::Signer, SigningKey};
@@ -1938,7 +1995,7 @@ async fn snapshot(c: &tokio_postgres::Client, a: i64, b: i64) -> Result<Value, B
     assert_eq!(invalid, 0, "invalid core audit chain");
     Ok(v)
 }
-const CHUNK: &[u8] = b"drive2 chunk";
+const CHUNK: &[u8] = b"drive core recorded PUT";
 fn chunk_sha() -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(CHUNK))
@@ -2036,10 +2093,8 @@ const PREVIEW: &[u8] = b"%PDF-1.7\nDrive2 preview\n%%EOF\n";
 #[tokio::test]
 async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("drive2-paging") else {
-        return Ok(());
-    };
-    let c = db.connect().await?;
+    let db = Db::for_case("drive2-paging").ok_or("Drive requires a disposable database")?;
+    let mut c = db.connect().await?;
     let a = fixture::account(&c, "drive2-paging-owner").await?;
     let prev_toggle: bool = c
         .query_one(
@@ -2048,6 +2103,7 @@ async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
         )
         .await?
         .get(0);
+    let mut server = None;
     let res = std::panic::AssertUnwindSafe(async {
         c.execute(
             "UPDATE feature_toggles SET enabled=true WHERE key='feature.drive'",
@@ -2097,7 +2153,7 @@ async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let srv = tokio::spawn(gateway.serve(listener));
+        server = Some(tokio::spawn(gateway.serve(listener)));
         let tok = common::recovery_token(a.user);
 
         for (uri, expect_status) in [
@@ -2160,24 +2216,24 @@ async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
                 }
             }
         }
-        srv.abort();
-        let _ = srv.await;
         Ok::<_, BoxError>(())
     })
+    .catch_unwind()
     .await;
 
-    let _ = c
-        .execute(
-            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.drive'",
-            &[&prev_toggle],
-        )
-        .await;
-    let _ = c
-        .execute(
-            "DELETE FROM drive_spaces WHERE owner_user_id=$1",
-            &[&a.user],
-        )
-        .await;
-    let _ = fixture::remove(&c, &a).await;
-    res
+    if let Some(task) = server {
+        task.abort();
+        let _ = task.await;
+    }
+    c.execute(
+        "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.drive'",
+        &[&prev_toggle],
+    )
+    .await?;
+    remove_spaces(&mut c, &[a.user]).await?;
+    fixture::remove(&c, &a).await?;
+    match res {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

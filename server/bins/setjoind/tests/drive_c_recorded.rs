@@ -662,8 +662,7 @@ async fn cleanup(w: &World) -> Result<(), BoxError> {
         c.execute("DELETE FROM approval_policies WHERE id=$1", &[&policy])
             .await?;
     }
-    c.execute("DELETE FROM drive_nodes WHERE space_id=$1", &[&space])
-        .await?;
+    fixture::cleanup_drive_nodes(c, w.owner.user, space).await?;
     c.execute(
         "DELETE FROM drive_upload_authorizations WHERE user_id=$1",
         &[&w.owner.user],
@@ -734,6 +733,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             .await?;
     }
     cleaned?;
+    if matches!(route, "lock_put" | "lock_delete" | "lock_list") {
+        let leftovers = original
+            .query(
+                "SELECT id FROM drive_file_versions
+                  WHERE space_id=$1 AND file_node_id=$2 AND author_user_id=$3",
+                &[&w.space, &w.file, &w.owner.user],
+            )
+            .await?;
+        assert!(leftovers.is_empty(), "lock fixture left a file version");
+    }
     match result {
         Ok(r) => r,
         Err(p) => std::panic::resume_unwind(p),

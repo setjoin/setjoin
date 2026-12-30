@@ -1,6 +1,6 @@
 //! Sharing defaults, delegation and oversight through the running gateway.
 use crate::common;
-use crate::drive_checks::{appended, clock, patch, push, rows, Window};
+use crate::drive_checks::{appended, clock, patch, push, rows, uuid, Window};
 use crate::drive_wire_2 as drive_wire;
 use common::BoxError;
 use futures_util::FutureExt;
@@ -1006,10 +1006,18 @@ impl Sharing<'_> {
                 }
                 let new = appended(wanted, after, "delegates")?;
                 let when = window.time(new, "granted_at")?;
+                let grant = uuid(&new["grant_instance"])?;
                 push(
                     wanted,
                     "delegates",
-                    json!({"mailbox_id":actor.mailbox,"user_id":other.user,"granted_by":actor.user,"permission":"read","granted_at":when}),
+                    json!({
+                        "mailbox_id": actor.mailbox,
+                        "user_id": other.user,
+                        "granted_by": actor.user,
+                        "permission": "read",
+                        "granted_at": when,
+                        "grant_instance": grant,
+                    }),
                 )?;
                 let mut audit = Audit::new(
                     "mailbox_delegate_granted",
@@ -1030,7 +1038,16 @@ impl Sharing<'_> {
                 push(
                     wanted,
                     "revocations",
-                    json!({"id":revocation["id"],"occurred_at":when,"user_id":other.user,"scope_kind":"mailbox","scope_id":actor.mailbox,"subtree_anchor_id":null,"reason":"delegate_revoked"}),
+                    json!({
+                        "id": revocation["id"],
+                        "occurred_at": when,
+                        "user_id": other.user,
+                        "scope_kind": "mailbox",
+                        "scope_id": actor.mailbox,
+                        "subtree_anchor_id": null,
+                        "reason": "delegate_revoked",
+                        "notes_acl_version": null,
+                    }),
                 )?;
                 let mut audit = Audit::new(
                     "mailbox_delegate_revoked",
