@@ -247,6 +247,8 @@ def load_owned_catalog(
     if catalog[-1][0] < 19:
         for definition in scheduling.replay_pre_v019():
             load(stdin=definition)
+    if catalog[-1][0] < 36 <= CATALOG[-1][0]:
+        load(stdin=all_mail.replay_pre_v036())
     if calendar_predecessor:
         load("--single-transaction", "--file", str(scheduling.PREDECESSOR))
     if mail_predecessor:
