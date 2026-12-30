@@ -11,11 +11,9 @@ import { TEST_USERS } from './fixtures/test-data';
  * blob.go Download delegate arm), send-as landing in the SHARED Sent, and
  * the revoked-mid-session danger state.
  *
- * Arrange is API-first per the binding contract ("alice grants the delegate
- * full_access (API arrange)") — the grant UI itself is sharing-delegation
- * .spec.ts's job, not this one's. The read/attachment fixtures are alice
- * COMPOSING to the delegate (real send path, real S3-backed blob — not a
- * raw-SQL attachment stub), per e2e/AGENTS.md rule 5: never repurpose
+ * Alice grants full_access and send_as separately via the API for the Send As
+ * journey. sharing-delegation.spec.ts covers the grant UI. Alice sends the
+ * delegate a real message with an S3-backed attachment. Never repurpose
  * alice's 3 numbered/pile/HTML seeded messages (this spec also marks-as-read
  * whatever it opens — read-on-expand — so touching a shared fixture message
  * would poison another spec's unread-count assertion).
@@ -156,10 +154,12 @@ test.describe('Shared-mailbox use surface @user', () => {
       fileBody: `shared mailbox attachment body ${ts}`,
     });
 
-    // ── Arrange: alice grants admin full_access on HER OWN mailbox (API). ──
+    // Full access permits shared drafts. Submission requires a separate Send As grant.
     const aliceToken = await apiToken(request, TEST_USERS.alice.email, TEST_USERS.alice.password);
     const delegateId = await grantDelegate(request, aliceToken, TEST_USERS.admin.email, 'full_access');
     leakedDelegateId = delegateId;
+    const sendAsDelegateId = await grantDelegate(request, aliceToken, TEST_USERS.admin.email, 'send_as');
+    expect(sendAsDelegateId).toBe(delegateId);
 
     // ── The delegate's session: USING alice's shared mailbox. ──
     await loginAs(page, TEST_USERS.admin.email, TEST_USERS.admin.password);
@@ -188,21 +188,21 @@ test.describe('Shared-mailbox use surface @user', () => {
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe(fileName);
 
-    // Compose send-as: SIGNAL 3 (From Select) presets to alice's address + the
-    // "Sending as" caption; send lands the copy in the SHARED mailbox's Sent
-    // (sending-mailbox semantics — the accountId used for the submission).
+    // The draft-only warning also names Alice. Verify the selected Send As identity.
     await sidebar.getByRole('button', { name: 'Compose' }).click();
-    await expect(page.locator('.cp-from-caption')).toContainText(TEST_USERS.alice.email);
-    await page.getByRole('combobox', { name: 'To' }).fill(TEST_USERS.alice.email); // arbitrary peer (self); keeps this spec bob-free
-    await page.getByRole('textbox', { name: 'Subject' }).fill(sendAsSubject);
-    await page.locator('.ProseMirror').click();
+    const compose = page.getByTestId('compose-screen');
+    const mailboxId = new URL(page.url()).searchParams.get('mbx');
+    await expect(compose.getByRole('combobox', { name: 'From', exact: true })).toHaveValue(`s:${mailboxId}:as`);
+    await expect(compose.locator('.cp-from-caption')).toContainText(TEST_USERS.alice.email);
+    await compose.getByRole('combobox', { name: 'To' }).fill(TEST_USERS.alice.email);
+    await compose.getByRole('textbox', { name: 'Subject' }).fill(sendAsSubject);
+    await compose.locator('.ProseMirror').click();
     await page.keyboard.type('Sending as the shared mailbox.');
-    // Scoped to the compose overlay (see composeAndSend's comment above) — the
-    // already-open message's reading pane keeps its own inline-reply Send
-    // mounted behind the compose overlay.
-    await page.getByTestId('compose-screen').getByRole('button', { name: 'Send', exact: true }).click();
+    const send = compose.getByRole('button', { name: 'Send', exact: true });
+    await expect(send).toBeEnabled();
+    await send.click();
     await expect(page.getByRole('button', { name: /undo/i })).toBeVisible({ timeout: 10000 });
-    await expect(page.getByTestId('compose-screen')).toBeHidden({ timeout: 10000 });
+    await expect(compose).toBeHidden({ timeout: 10000 });
 
     await sidebar.getByRole('button', { name: 'Sent', exact: true }).click();
     await expect(page.getByText(sendAsSubject)).toBeVisible({ timeout: 15000 });

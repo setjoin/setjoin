@@ -304,20 +304,23 @@ pub const AUDIT_POLICY_SET: SqlContract = SqlContract {
 pub const AUDIT_LIST_ROWS: SqlContract = SqlContract {
     id: "compliance.audit_list_rows",
     domain: "compliance",
+    // Admin reads must start with SELECT. Share the filter inside the page subquery.
     sql:
-        "WITH filtered AS NOT MATERIALIZED ( \
-          SELECT al.id,al.occurred_at,al.user_id,al.ip,al.action,al.target_type,al.target_id, \
-                 al.before_state,al.after_state,al.notes FROM admin_audit_log al \
-          WHERE ($1::text = '' OR al.action = $1) \
-            AND (CASE WHEN $2::text = '' THEN TRUE ELSE al.user_id = $2::bigint END) \
-            AND ($3::text = '' OR al.target_type = $3) \
-            AND ($4::text = '' OR al.notes ILIKE $4 OR al.action ILIKE $4)) \
-          SELECT al.id,to_char(al.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+        "SELECT al.id,to_char(al.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
           al.user_id,COALESCE(u.email,'system'),COALESCE(al.ip::text,''),al.action,al.target_type, \
-          al.target_id,al.before_state::text,al.after_state::text,COALESCE(al.notes,''),t.total \
-          FROM (SELECT count(*) AS total FROM filtered) t \
-          LEFT JOIN (SELECT al.* FROM filtered al \
-                     ORDER BY al.occurred_at DESC, al.id DESC LIMIT $5 OFFSET $6) al ON TRUE \
+          al.target_id,al.before_state::text,al.after_state::text,COALESCE(al.notes,''),al.total \
+          FROM ( \
+            WITH filtered AS NOT MATERIALIZED ( \
+              SELECT al.id,al.occurred_at,al.user_id,al.ip,al.action,al.target_type,al.target_id, \
+                     al.before_state,al.after_state,al.notes FROM admin_audit_log al \
+              WHERE ($1::text = '' OR al.action = $1) \
+                AND (CASE WHEN $2::text = '' THEN TRUE ELSE al.user_id = $2::bigint END) \
+                AND ($3::text = '' OR al.target_type = $3) \
+                AND ($4::text = '' OR al.notes ILIKE $4 OR al.action ILIKE $4)) \
+            SELECT al.*,t.total FROM (SELECT count(*) AS total FROM filtered) t \
+            LEFT JOIN (SELECT al.* FROM filtered al \
+                       ORDER BY al.occurred_at DESC, al.id DESC LIMIT $5 OFFSET $6) al ON TRUE \
+          ) al \
           LEFT JOIN users u ON u.id=al.user_id \
           ORDER BY al.occurred_at DESC, al.id DESC",
     params: &[
@@ -781,6 +784,11 @@ mod tests {
                 .sql
                 .contains("ORDER BY m.received_at DESC, m.id DESC LIMIT 500"));
         }
+    }
+
+    #[test]
+    fn audit_list_starts_with_select_for_admin_read_admission() {
+        assert!(AUDIT_LIST_ROWS.sql.starts_with("SELECT "));
     }
 
     #[test]
