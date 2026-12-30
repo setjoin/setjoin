@@ -1,24 +1,28 @@
-# Reopening settings can lose an unresolved wipe
+# Exchange ActiveSync wipe findings
 
-**Suspected integration defect.** This is a source-derived counterexample for `NoBlindRetryOnUncertainOutcome`. It requires a host that still lists the same enrollment as wipeable while the first command is outstanding. A host that durably withholds the grant during uncertainty would exclude this trace. That guarantee is absent from the supplied request contract.
+## Source review at `9c6074047`
 
-## Reproduction
+No new implementation violation was found within the modeled scope. The partnership engine, panel, reducer and cited regression tests are unchanged from `cee7f7a6b`. The prior skill still predicted a retry after remount and could only remount an idle panel. It missed destruction between submission and the first reply.
 
-1. Enroll, accept the temporary offer and activate the device. The first final key is 2. The server permits an admin wipe for this enrollment (`server/crates/domains/devices/src/eas_partnership_wipe_engine.rs:117-130,151-156,236-256,268-274`).
-2. Open settings with this active device and a wipe grant. Review, enter the exact confirmation and submit once (`webmail/src/lib/components/settings/eas-devices/partnership.ts:155-162,174-185`).
-3. Let the host call time out before the server records the command. The panel catches the error and stores an uncertain result. The same panel now hides the wipe action (`EasDevicesPanel.svelte:76-87,102-110` and `partnership.ts:138-152,186-192` in that directory).
-4. Close and reopen settings before the first command settles. The server can still truthfully report the same active device. The new panel calls `reconcile(devices)` without the previous state. Its new map contains no lock. The active row supplies no denial evidence, so review is available again (`EasDevicesPanel.svelte:22-23,44,102-110`, `partnership.ts:50-56,111-115,128-146`).
+The staged model writes the uncertainty fence in `Submit`, before any host result. `Remount` can retire a live flow while preserving the session fence and outstanding call. `Refusal` only clears uncertainty on the current flow. A lost reply and an observed wipe remain distinct.
 
-The same window exists if the handler changes while sending. The old instance remembers uncertainty at `partnership.ts:116-129`. That memory ends with the instance. Aborting cannot recall a submitted command, and the cross-mount contract explicitly requires persistence of revocation (`partnership.ts:28-33`).
+## FIXED in `cee7f7a6b` — same-session retry after remount
 
-## Impact and regression case
+Before the fix the panel kept fences in instance state. A fresh instance could offer another review while the same enrollment's first request could still commit. The shortest source-derived trace for an active row is `Init → OfferPolicy → ApplyPolicy → Refresh → Review → Submit → Remount`. The timeout variant inserts `Timeout` before `Remount`. Both assume the host still lists the device with a wipe grant. A second submission would require confirmation.
 
-A user can initiate another review without learning whether the first wipe succeeded. A second submission still requires confirmation. This trace establishes neither automatic retransmission nor two committed wipes. The server rejects another request once a wipe is pending (`eas_partnership_wipe_engine.rs:141-157`).
+- `webmail/src/lib/components/settings/eas-devices/partnership.ts:190-205,210-225` records uncertainty on submit, checks request identity and binds browser panels to the same enrollment map.
+- `webmail/src/lib/components/settings/eas-devices/EasDevicesPanel.svelte:22-23,30-45,61-88,98-112` uses those bound operations, aborts on destruction and ignores late results. The review button requires eligibility.
+- `webmail/src/lib/components/settings/eas-devices/partnership.ts:96-103,116-159` preserves stronger evidence through list changes and suppresses compliance and review while fenced.
 
-Extend the existing unmount and timeout cases in `EasDevicesPanel.test.ts:295-321` with a second mount using the same enrollment and an outstanding first command. Require the wipe action to remain unavailable and the host call count to stay at one. Check the host's durable handling of unresolved submissions before attributing this to a deployed integration.
+Regression selectors in `webmail/src/lib/components/settings/eas-devices/EasDevicesPanel.test.ts:308-326,329-345,347-371,373-387` cover direct unmount with late refusal, timeout and session reset, stale remounts with a new enrollment, and fresh confirmation after rejection. See also `webmail/src/lib/components/settings/eas-devices/partnership.test.ts:111-124,175-188,209-233` for compliance, stale evidence and request identity.
 
-## W129B Remediation (`cee7f7a6b`)
+## Caller obligations
 
-- `fvh-p2-eas-remount` stores wipe/revocation fences in a browser-session `SvelteMap` (`sessionFences` in `partnership.ts:218-225`), so remounting preserves unresolved/confirmed fences across component lifetimes.
-- Model `Remount` synced (`fence' = IF Evidence > fence THEN Evidence ELSE fence`). Live OpenJDK 21 TLC (`ExchangeEasWipe.cfg`, `MaxKey = 4`): **`RC=0`**, 43,430 generated / 7,227 distinct states, 0 errors.
-- Scratch mutation reverting `fence' = 0` caught **`RC=12`** (`NoBlindRetryOnUncertainOutcome`, 4,961 generated / 1,540 distinct states).
+- `server/crates/domains/devices/src/eas_partnership_wipe_engine.rs:1-5,14-54,88-93,106-139` requires a trusted binding, fresh scoped grant and policy, vacant enrollment slot and correct issuance floor. Serialize revocation through publication. Compare the whole prior checkpoint atomically, commit denied plans and discard results on conflict, encoding failure or uncertain commit.
+- Only `Authorized` admits data. A pending wipe preempts ordinary device processing. Receipt needs committed delivery and a successful acknowledgement. Only the independently authorized confirmation establishes completion (`server/crates/domains/devices/src/eas_partnership_wipe_engine.rs:140-171,195-205,218-234,257-274`).
+- Supply globally unique enrollment IDs, authorized snapshots and server policy verdicts. Recheck authority at commit, persist revocation and return rejection only for definitive refusal. Abort cannot recall a command (`webmail/src/lib/components/settings/eas-devices/partnership.ts:12-33`).
+- The shared map lasts only in the current browser module. Reset replaces it and server rendering uses a separate map (`webmail/src/lib/components/settings/eas-devices/partnership.ts:210-225`). Across resets, reloads or separate contexts, the host must reconcile outstanding commands before restoring wipe eligibility.
+
+## Evidence boundary
+
+The earlier run recorded in `db3dc3f3a` reported 7,227 distinct states for the previous model with `MaxKey = 4`. Its scratch mutation cleared the remount fence and violated `NoBlindRetryOnUncertainOutcome`. This sync is a source review only. The revised model, scratch mutations and application tests await execution.

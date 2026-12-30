@@ -5,19 +5,22 @@ description: Check Meet guest admission, LiveKit revocation and consent-based ca
 
 # Verify Meet lobby and recording
 
-Last confirmed sync commit: `251023b16`
+Last confirmed sync commit: `9c6074047`
 
-Use the pstack `/statechart` skill for the central model check and trace review.
+Use the pstack `/statechart` skill for the central check and trace review.
 Select `model/MeetLobbyRecording.tla`, `model/MeetLobbyRecording.cfg` and
 `model/MeetLobbyRecording.view.mjs` together. Keep deadlock checking enabled.
-Read [the suspected failures](model/FINDINGS.md) before interpreting a run.
-These are source-derived predictions. No successful check is claimed here.
+Read [the findings](model/FINDINGS.md) first. This sync is based on source
+inspection. The open traces are predictions awaiting central verification.
 
 ## What must hold
 
 | Check | Property | User harm if broken |
 | --- | --- | --- |
-| `TypeOK` | Every observation belongs to its declared finite domain. | An unrecognized status can conceal a path that lets someone hear private speech. |
+| `TypeOK` | Every observation belongs to its declared finite domain. | An unrecognized status can hide a loss of protection. |
+| `IndependentLobbyCaps` | Accept the 100th live pending knock and refuse the 101st. Ignore expired rows and the other identity class. | A public queue could crowd out signed-in callers or exceed its limit. |
+| `SafeRtcForwarding` | Filter request Cookie and response Set-Cookie for HTTP and upgrades. Preserve TLS, fail closed on handshake failure and allow plaintext only on loopback. | Signaling could expose browser state or send credentials over plaintext. |
+| `NoLateMintAfterRevoke` | Never sign a participant grant after revocation commits, including during room preparation. | A revoked participant could receive fresh credentials. |
 | `NoUnadmittedGuestMedia` | A public guest with a usable token or live media must have a current approval for this request. | Someone waiting, refused or removed could listen to the room. |
 | `NoRevokedLiveMedia` | From revocation commit, no usable room token or active media may remain, and signing after that point is forbidden. | An excluded participant could keep listening or return after removal. |
 | `NoUnconsentedCaptionExposure` | Show speech only under continuous live permission, retain it only with transcript permission, and exclude withdrawn speech and every overlapping fragment from release. Restrict the entire copy on legal hold. | A viewer could hear or read speech the speaker withheld, including part of a sentence spanning a cut. |
@@ -29,39 +32,90 @@ lawful live delivery.
 
 ## Source map
 
-Expand M, G, R and A in the findings using these repository roots.
-Ranges include the guards and effects represented, with fixed inputs below.
+Paths are relative to the repository. The letter prefixes also apply in
+[the findings](model/FINDINGS.md). Policy modules describe caller obligations.
+The HTTP handlers and reducers establish which checks run in a request.
 
 ### M = `server/crates/domains/meet/src`
 
-- `lobby_guest_policy.rs:25-36,147-169,213-235,238-299,313-381` covers
-  `Identity::media_identity`, `Meeting::admit`, `Meeting::expire` and
+- `lobby_guest_policy.rs:1-4,13-16,22-36,147-171,213-299,313-381` covers
+  `Identity::media_identity`, `Meeting::{admit,expire}` and
   `Lobby::{check,moderated,set_locked,request,request_with_counter,decide,is_admitted,revoke}`.
-  The lobby lock protects the fence and room snapshot. Removal runs outside it.
-- `rtc_session_policy.rs:6-8,24-114,282-330,488-511` covers `Admission::check`
-  and `RtcSessionPolicy::{admit,activate,revoke_global}`. The projection
-  distinguishes a public guest from a user, including a guest account.
-- `lib.rs:298-334,424-460` covers `join`, `kick`, `admit` and `deny`.
-  `http/mod.rs:739-747,828-839,849-859,879-939,989-1008` covers `committed`
-  and `Authed::{commit,grant,mint,dispatch}`. The authenticated join transaction
-  returns before room preparation and signing.
-- `http/mod.rs:25-26,60-85,92-131,1376-1477` covers `handle_public`,
-  `strip_and_mint`, `MintFence::mint` and `MintWindows::issue_at`.
-  The mutex serializes the first successful mint and its time window.
-- `livekit.rs:17-18,228-294,448-460` covers
-  `LiveKit::{sign,registered,mint,evict,remove_participant}`.
-  `rtc.rs:188-225,243-267` covers `serve` forwarding the upgrade.
+  This library has one pending list per meeting. Locking preserves admissions.
+  Revocation clears pending entries and snapshots rooms before removal I/O.
+- `rtc_session_policy.rs:1-8,18-115,244-248,282-330,488-511,939-971` covers
+  `Admission::check` and `RtcSessionPolicy::{admit,activate,revoke_global}`.
+  Global revocation fences new seats and returns removal actions for active
+  and connecting seats. An authenticated guest account uses a user identity.
+- `lib.rs:298-334,424-460,544-614` covers `join`, `kick`, `admit`, `deny`,
+  `MintTarget`, `checked_grant` and `mint_join`. `sql.rs:274-293,306-315`
+  defines `MINT_AUTHORITY` and `PUBLIC_POLL`.
+  `http/mod.rs:739-748,830-841,851-855,875-947,973-1015,1104-1141` covers
+  `committed` and `Authed::{commit,grant,dispatch}`. Join and breakout join
+  prepare the room between two transactions. The second signs the freshly
+  checked spec before commit. Kick commits before requesting removal.
+- `http/mod.rs:25-26,60-134,675-684,708-714,1394-1535` covers
+  `MintFence::mint`, `MintWindows::issue_at`, `failure`, `handle_public`,
+  `poll_reply` and `strip_and_mint`. The poll consumes the grant inside the
+  transaction. The mutex protects a separate local first-success window.
+  See the repoll and identity cases at `http/mod.rs:1660-1678,1745-1777`.
+- `livekit.rs:17-18,61-77,256-322,460-491` covers `valid_sidecar_authority`
+  and `LiveKit::{sign,registered,mint,create_room,evict,remove_participant}`.
+  The kick adapter requires an empty JSON object acknowledgement.
+- `rtc.rs:22-65,146-207,210-335` covers `signal_upstream_from_url`,
+  `signal_origin`, `rewrite_request_headers`, `signal_path`, `send_signal`
+  and `serve`. A secure origin selects the HTTPS-only client. The two
+  header removals surround the send before response branching. See
+  `rtc.rs:780-819,869-970` for transport, handshake and cookie cases.
+- `worker.rs:810-823,846-893` covers `reconcile_breakout_presence`.
+  It checks for changed assignments before removing a misplaced member.
 - `caption_redact_guard.rs:26-46,69-80,91-206` covers
   `Permissions::{allows_live,allows_retention}`, `LiveCaption::for_viewer`
   and `CaptionGuard::{new,update,permissions,push,export}`.
-- `live_caption_policy.rs:1-9,247-301` covers
+- `live_caption_policy.rs:1-9,247-301,643-664` covers
   `LiveCaptionPolicy::{consent,revoke,authorize_audio,line}` as the required
-  permission boundary. `http/b.rs:318-381` covers the start and stop branches
+  permission boundary. `http/b.rs:222-230,318-381` covers the start and stop branches
   of `Authed::dispatch_b`, including the gap before cancellation reaches the bot.
+
+### S = `sql/reducers`
+
+- `meeting_activity_lock.sql:7-20` takes a transaction advisory lock.
+  `meeting_lobby.sql:37-109` covers `meeting_join_request_create` including
+  caller binding, guest switches and the per-meeting pending count split by
+  null versus non-null user ID. `meeting_lobby.sql:426-453,490-530,560-572,576-600`
+  covers `meeting_admit` and `meeting_deny` under the activity lock.
+- `meeting_lobby.sql:118-216,237-315,349-409` covers
+  `meeting_join_request_poll` and `meeting_lobby_mint_fence`. Both admitted
+  branches bind the first mint window to the request. The user branch also
+  checks the ban and calls the identity mint fence.
+- `meeting_breakout.sql:176-274` covers `meeting_breakout_join` lifecycle,
+  meeting, ban, room and identity checks. `meeting_control.sql:239-290,352-353`
+  covers `meeting_kick` resolving the room, banning the participant and
+  denying the public request.
+- `rust_guest_status.sql:3-15` locks the scoped guest.
+  `guest_account.sql:145-189,271-304,342-355,543-622` covers
+  `guest_require_grantable`, `guest_require_meet_ready` and `guest_set_status`.
+  Disable snapshots parent and child targets, revokes sessions, expires
+  requests and bans the user. Recovery checks incomplete reinvite intents.
+
+### C = `server/crates`
+
+- `pg/src/auth_db.rs:157-167,538-559` and `pg/src/capability.rs:3744-3809`
+  cover `AuthDb::{app_only,run_protocol_tx_contract}` and `run_protocol_tx`.
+  The public poll decodes on the request pool before commit.
+- `http-adapters/src/rtc.rs:115-174` covers `RtcRoute::handle` checking
+  configuration and optional guest admission before handing off to Meet.
+- `admin-adapters/src/guests.rs:716-736` attempts a bounded drain after
+  disable commits. `worker-adapters/src/guest_worker.rs:4-38,55-108,145-211`
+  covers `settle_eviction`, `GuestLifecycle::{drain,remove}` and
+  `remove_participant`. This worker accepts a decoded success or absence
+  and can reschedule through the retry horizon.
+- `worker-adapters/src/meet_worker.rs:710-721` selects active, unbanned
+  members in `list_active_breakout_assignments`.
 
 ### G = `server/crates/domains/guests/src`
 
-- `lib.rs:236-268` and `sql.rs:192-199` cover `set_status` and the
+- `lib.rs:236-270` and `sql.rs:192-201` cover `set_status` and the
   `SET_STATUS` contract for a successful account disable. A public knock has
   no such account. Revoking an invitation is outside this transition.
 
@@ -70,7 +124,7 @@ Ranges include the guards and effects represented, with fixed inputs below.
 - `consent_gate.rs:1-6,115-159` covers the expected
   `ConsentGate::{check_participant,set_consent,authorize,worker_token}`
   contract. The worker projection does not assume the library is wired in.
-- `registry.rs:71-93,107-116,191-200` covers `RoomRegistry::{admit,stop}`
+- `registry.rs:71-93,107-116,185-200` covers `RoomRegistry::{admit,stop}`
   and `execute`. Stop cancels under registry and session locks.
   `session.rs:77-85,89-139` covers `Events::on_track_subscribed` and
   `Sessions::run`, including the connected publisher and child cancellation.
@@ -91,21 +145,33 @@ Ranges include the guards and effects represented, with fixed inputs below.
 
 ## Bounds and assumptions
 
-Each initial state selects one of six independent cases. This avoids a product
-of unrelated meetings. At most two people participate in a case, a trusted host
-and one subject. One room, one request, one signing attempt, one removal plus
-one possible retry, one bot worker and at most two permission periods suffice.
-The target is under 15 seconds for the full graph. Timing awaits central verification.
+Each initial state selects one path. The queue and signaling samples each
+take one step before `Done`. The other paths use at most a trusted host and
+one subject, one room, one request, one signing attempt, one removal plus
+one possible retry, one worker and two permission periods. A manual bound
+is 136 states (74 media, 11 buffer, 11 bot, 16 archive, 8 queue and 16
+signaling). Confirm the actual graph centrally.
 
-- **Public guest, member or signed-in guest.** Start after a successful knock
-  or before a direct join. Use valid identities, enabled features, one fresh
-  request, available capacity, live authority and no recording in progress.
-  Only the public request needs the moderator decision. A lock blocks approval
-  while refusal remains possible. A saved positive reply can outlive authority.
-  The first public mint fits the 15-minute window. Expiry abstracts a positive
-  lifetime, capped at 60 seconds for users. Assume a valid signed room grant
-  remains usable until expiry absent an independent LiveKit fence. A removal
-  acknowledgement ends current presence. Failure may leave it unchanged.
+- **Queue capacity.** Try one otherwise eligible public or signed-in knock
+  against both choices of full queue. Each has 99 live pending rows plus
+  one last row. Only the full queue's last row satisfies `expires_at > now()`.
+  A signed-in guest shares the member queue. This models the SQL count
+  separately from the in-memory lobby. `pending` records the resulting
+  live count in the selected queue, with zero before observation.
+- **Signaling.** Use a valid mounted signaling path and passing gateway checks.
+  For HTTP and upgrade, exercise loopback plaintext, rejected remote plaintext,
+  successful TLS and a failed TLS handshake. Include both cookie header names
+  on successful exchanges. The model tracks presence across the boundary,
+  independent of multiplicity. A successful upgrade alone grants no media.
+- **Public guest, member or signed-in guest.** Start after a successful public
+  knock or before a permitted direct user join. Assume enabled features, a
+  live meeting, one fresh request, valid identities, available seats and no
+  recording. Only the visitor case models a decision. The lock and waiting
+  revocation actions are library policy cases. A pending knock has no seat.
+  Use one first poll inside the 15-minute window. The public grant lifetime
+  is 900 to 14400 seconds. The user token cap is 60 seconds. Expiry leaves
+  existing media unchanged. Assume a signed grant remains usable until
+  expiry unless independently invalidated. Removal ends current presence.
 - **Caption buffer.** One verified speaker, authorized host reader, valid
   finalized text and one attempt per permission period. Times are half-open
   milliseconds. Try [1,5), then [19,21) or [20,21) against renewal at 20.
@@ -121,11 +187,9 @@ The target is under 15 seconds for the full graph. Timing awaits central verific
   legal hold fenced through use. Model which text and fragments survive a
   correctly applied plan. A redaction plan withholds the original.
 
-Excluded are reducer internals, actual service configuration, token validation
-inside LiveKit, multi-room enumeration, window exhaustion, retries beyond the
-bound, progress guarantees, translation, raw capture, physical editing, storage
-and downstream delivery of a recording. Library policies and HTTP paths are
-separate evidence. The model cannot establish production wiring or deployment.
+Excluded are deployment configuration, LiveKit token validation, multi-room
+enumeration, window exhaustion, progress guarantees, translation, raw capture,
+physical editing, storage and downstream recording delivery.
 
 ## Review and maintain
 
@@ -138,10 +202,11 @@ separate evidence. The model cannot establish production wiring or deployment.
    the same authority and identity. If an actual fence forbids a step, cite it
    and correct the transition. Keep the invariant intact. Treat unverified
    external behavior as an assumption and record it in the findings.
-3. Confirm witnesses for denial, approval after reopening, successful and
+3. Confirm both cap boundaries, both signaling modes, failed TLS,
+   refusal after room preparation, denial, approval after reopening, successful and
    failed removal, expired tokens with live media, cancellation before
    delivery, accepted and rejected cues, a live-only cue, both fragment cuts
-   and quarantine. Check every declared value over the full graph.
+   and quarantine. Check reachable values over the full graph.
 4. On an implementation change, refresh the source ranges, transitions,
    observation fields, labels, configuration and findings together. Update
    the sync marker only after checking the new revision. Recheck the full
@@ -155,7 +220,10 @@ An unrelated existing failure is insufficient evidence.
 
 | Selector | Change in the scratch model | Expected new witness |
 | --- | --- | --- |
-| `TypeOK` | Make `Deny` write an undeclared decision. | The first refusal leaves the domain. |
-| `NoUnadmittedGuestMedia` | Allow a refused decision in `ReadGrant`. | Refuse, read and sign without approval. |
-| `NoRevokedLiveMedia` | Remove the revocation check from `ReadGrant`. | Approve a public knock, revoke before any poll, then read a fresh grant and sign. |
-| `NoUnconsentedCaptionExposure` | Lower the renewal threshold in `OfferCaption` to 19, or skip the first intersecting fragment in `PlanOutput`. | The straddling cue is shown, or the first fragment survives withdrawal at offset 9. |
+| `TypeOK` | Remove the `count < 100` guard in `CreateKnock` by taking the insertion branch unconditionally. | A full queue reaches 101. |
+| `IndependentLobbyCaps` | Remove `bucket = path` in `Counted` by summing both queues. Separately drop the expiry check by counting the last row unconditionally in `LivePending`. | With the public queue full, the 100th signed-in knock is wrongly refused. Repeat with classes exchanged. |
+| `SafeRtcForwarding` | Remove the subtraction in `RequestHeaders` or `ResponseHeaders` separately. Also try replacing the `allowed` guard with `TRUE` or dropping the TLS failure branch. | HTTP or upgrade passes a cookie, remote plaintext is forwarded or a failed handshake appears successful. |
+| `NoLateMintAfterRevoke` | Delete `~revoked` from `IssueToken` and keep `lateIssue' = revoked`. | Member `ReadGrant → Revoke → IssueToken` records a late signature. |
+| `NoUnadmittedGuestMedia` | Remove `decision = "accepted"` from the visitor arm of `IssueToken`. | `Deny → IssueToken` signs for a refused visitor. |
+| `NoRevokedLiveMedia` | Remove `ticket = "valid"` from `Connect`. | Member `ReadGrant → Revoke → Connect` starts media without a signed token. |
+| `NoUnconsentedCaptionExposure` | Remove the start-time comparison from `OfferCaption` while keeping the withdrawal check. Separately remove `~DropFragment(FirstPTS)` from the first visibility decision. | Renewal exposes the cue starting at 19 ms, or the first fragment survives withdrawal at offset 9. |

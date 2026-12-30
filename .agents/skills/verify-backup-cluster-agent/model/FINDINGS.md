@@ -1,47 +1,81 @@
-# A second backup engine can claim a live run
+# Backup, restore and caller obligations at `9c6074047`
 
-**Suspected product defect under overlapping worker lifetimes.** The predicted
-failure is `NoDualBackupPublisher`. This is a source-derived trace pending
-central verification. It concerns two publishers of one backup. The restore
-slot uses a separate table and lock.
+Source review only. The traces below come from control flow. No model or
+runtime test was executed for this sync.
 
-1. The first engine starts, scans pending work and changes one row from
-   pending to running. It commits the claim before reading the inventory
-   (`server/crates/backup/src/worker.rs:245-258,297-319,342-374`).
-2. While the first engine still has work to publish, a second engine starts
-   against the same database. Its own initialization flag starts false. It
-   resets every running row to pending and commits. The update checks neither
-   ownership nor whether the first engine stopped
-   (`server/crates/backup/src/worker.rs:247,277-296,328`).
-3. The second engine scans and claims the same row. Its pending check now
-   succeeds. Both engines can write the latest configuration and manifest
-   (`server/crates/backup/src/worker.rs:304-319,347-365,598-638`).
+## OPEN — full restore continues after reported blob errors
 
-The six model steps are startup, scan and claim by the first worker, then
-the same three steps by the second. The row says running in the final state.
-The first worker never lost its ability to publish.
+A failed blob job can return HTTP 200 with a nonempty `errors` array.
+`mailctl` checks that array after the database phase. A full restore can
+therefore load a database whose referenced blobs failed verification.
+This crosses the boundary between the modeled setup job and the CLI.
 
-If the snapshots differ, one worker could publish configuration, the other
-could publish both files, and the first could then publish its manifest.
-A restore would reject that mismatched pair
-(`server/crates/backup/src/restore.rs:141-151`). Terminal updates also match
-only the run identifier (`server/crates/backup/src/worker.rs:646,700`).
-The model checks publication rights. Confirming the possible file mismatch
-requires a separate storage test.
+The shortest source trace starts with an empty target and a valid dump and sidecar.
 
-Check whether deployment enforces exclusive engine lifetimes across hosts
-and rolling restarts. A guaranteed external exclusion would rule out this
-schedule for that deployment. To reproduce in an isolated regression test,
-pause the first engine just after claim commit, start the second and verify
-it cannot publish the same run. Separately confirm recovery after a real
-stop. Any ownership fix must cover object writes as well as terminal updates.
+1. Full restore requests blobs (`server/bins/mailctl/src/backup.rs:589-601`).
+   A trusted manifest names a missing primary blob with corrupt backup bytes.
+   `restore_checked` reports a digest error before copying
+   (`server/crates/backup/src/restore.rs:509-512,521-523,546-555`).
+2. `server/crates/domains/platform/src/setup_control.rs:261-270,284-316`
+   records the error in the job outcome. Finalization succeeds. With no
+   hard error the response is still 200, labeled completed, with errors.
+3. `control` accepts that response (`server/bins/mailctl/src/backup.rs:543-549`).
+   `restore` resets the empty schema at `server/bins/mailctl/src/backup.rs:609`,
+   authenticates the dump at line 615 and starts `pg_restore` at line 617.
+   Only lines 638-644 turn the blob errors into command failure.
 
-## W130 Remediation (`251023b16`)
+For a CLI regression, return the corrupt-source response from
+`server/bins/setjoind/tests/setup_control_recorded.rs:377-389,1072-1089`
+to a full restore. Require failure before schema reset, dump download or
+`pg_restore`. The existing fixture at `server/bins/mailctl/tests/backup.py:170-177,265-318`
+uses a clean response. A bad dump binding already prevents `pg_restore`,
+but the documented reset occurs before download and authentication.
 
-- `fvh2-p5-backup-engine` adds `server/crates/backup/src/worker/publisher.rs`:
-  - Acquires `setjoin:backup:publisher` strictly on `DB_DIRECT_DSN` (bypassing PgBouncer transaction pooling) with TCP keepalives enabled (`keepalives=1`, `keepalives_idle=30`).
-  - Runs 10s-bounded `ensure_connected()` liveness probes before `drain_pending` reset, run claim, terminal updates, and every S3 metadata/pointer write (`config.json`, `backup-manifest.json`), failing closed across primary and replica tasks on loss.
-  - Handles simultaneous `stop` + `connection_lost` cleanly without returning `Err`.
-- Model synced (`backupLock`, `AcquireBackupLock`, `LoseBackupLock`). Live OpenJDK 21 TLC (`BackupClusterAgent.cfg`, `Expiry = 2`): **`RC=0`**, 429 generated / 122 distinct states, 0 errors.
-- Scratch mutation dropping the `backupLock` guards caught **`RC=12`** (`NoDualBackupPublisher`, 535 generated / 184 distinct states).
-- `BackupClusterAgent.view.mjs` passed Node 26 import + strict `/statechart` color palette (`VIEW_MISSING=0`, `BAD_COLORS=0`).
+## FIXED — overlapping startup reclaimed a live run (`251023b16`)
+
+Previously A started, scanned and claimed. B started, reset A's running row
+to pending, scanned and claimed the same run. At this revision A acquires a
+dedicated session lock before startup. B waits at acquisition while A holds
+it (`server/crates/backup/src/worker/publisher.rs:33-43`,
+`server/crates/backup/src/worker.rs:245-252,276-287,303-323,375-398`).
+The first drain can still recover interrupted work. A listener reconnect
+preserves the initialization flag. Failed probes cancel the publisher
+(`server/crates/backup/src/worker/publisher.rs:75-104`). The original
+six-step trace omitted acquisition. Its first conflicting step is now blocked.
+
+## FIXED — manifest trust and previous-index fallback (`9255d4695`)
+
+- A self-consistent index signed by a different key previously supplied
+  its own trust anchor. Fully unsigned v0 also passed by default. Restore
+  now checks the independent pin and requires explicit legacy opt-in
+  (`server/crates/backup/src/restore.rs:86-149,151-158,210-221,391-407`).
+  An invalid signed index never falls back to legacy.
+- Previously a failed prior-index read could look like absence on a verified
+  blob skip. The worker now supplies its own signer's public key. Only a
+  recognized missing object permits inference. Other errors fail the run
+  before publishing metadata (`server/crates/backup/src/restore.rs:160-194`,
+  `server/crates/backup/src/worker.rs:460-495,551-554`).
+
+## Remaining caller obligations
+
+- Serialize full operator restores and isolate the target through database
+  loading. The setup job ends before the CLI resets the schema. The exclusive
+  users lock covers only the empty-target check and reset transaction
+  (`server/crates/pg/src/operator.rs:181-210`). Keep the dump HMAC key,
+  manifest pin and recovery-set evidence independently trusted. Supply
+  trusted hashes for explicit repairs. Keep the chosen backup stable across
+  reads. Successful authentication alone cannot establish a common snapshot.
+- Route all engines to the same database with a dedicated direct session.
+  The model treats observed lock loss and local cancellation as one step.
+  A probe immediately precedes a separate store write
+  (`server/crates/backup/src/worker.rs:652-657,994-999`,
+  `server/crates/backup/src/store.rs:416-437`). Exclude or fence delayed
+  effects of already submitted writes across takeover. The lock model
+  does not prove storage-level exclusion.
+- Supply live operator authority, trusted registration and a fresh clock
+  under the upgrade lock. Keep the ledger stable during boot. A guard
+  decision alone gives no evidence of a successful recovery rehearsal.
+- Serialize memory admission with storage per tenant, enforce expiry and
+  revocation durably, and restore accounting or retire the generation.
+  Require atomic peer sequencing and durable serialized ticket spending,
+  verified identity proofs and trusted prior-use reports before local use.

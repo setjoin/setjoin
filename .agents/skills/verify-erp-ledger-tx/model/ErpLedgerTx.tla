@@ -43,8 +43,8 @@ TypeOK ==
     /\ bankOne \in Results /\ bankTwo \in (Results \cup {"invalid"})
 
 \* One initially open period and a draft order. Other fields are inactive
-\* until a call supplies them. sql/dbschema/V031__erp_m0_accounting_fiscal_parties.sql:69-81
-\* sql/dbschema/V032__erp_m1_m3_trade_inventory.sql:106-121
+\* until a call supplies them. sql/dbschema/V031__erp_m0_accounting_fiscal_parties.sql:70-81
+\* sql/dbschema/V032__erp_m1_m3_trade_inventory.sql:107-121
 Init ==
     /\ phase = "ready"
     /\ period = "open" /\ atDecision = "open"
@@ -171,7 +171,7 @@ CheckImports ==
 
 \* sql/reducers/erp_m4_w4_ops_cn_governance.sql:156-165,181-183
 \* sql/dbschema/V033__erp_m4_w4_ops_cn_governance.sql:104-116 (reference)
-\* sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql:373-375 (invoice)
+\* sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql:390-392 (invoice)
 \* The insert waits for a competing transaction. An aborted competitor
 \* leaves no row. Only an inserted row produces a new accounting event.
 RefConflict(peer) == peer = "inserted" /\ variant # "newRef"

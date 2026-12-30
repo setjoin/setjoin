@@ -1,79 +1,116 @@
 # Meet lobby and recording findings
 
-These are suspected violations of the ticket's immediate safety properties,
-derived from source inspection. They are neither TLC results nor observations
-of a deployed service. Source prefixes follow [the skill](../SKILL.md).
+Source review at `9c6074047`. The sequences below are the shortest paths
+by inspection in the bounded model. They are not measured TLC results or
+evidence from a deployment. See the [source map](../SKILL.md#source-map)
+for path prefixes.
 
-## A grant can be signed after revocation
+## Open — committed revocation precedes remote disconnection
 
-A member's join commits and returns a grant. Room preparation waits on
-LiveKit. During that wait the moderator kicks the member and the kick commits.
-Room preparation then succeeds. The original request signs its saved grant
-after the kick, even if removal already succeeded.
+`NoRevokedLiveMedia` applies at commit. For visitors, losing current
+approval also implicates `NoUnadmittedGuestMedia`.
 
-- M/lib.rs:298-334 and M/http/mod.rs:898-939 separate the two commits from
-  the external calls. M/livekit.rs:240-293 computes expiry at mint time from
-  the saved specification. The user lifetime cap limits the duration.
-- For a public guest, approve a knock and let a valid poll return. Revoke
-  before signing resumes. M/http/mod.rs:1430-1477 checks the poll snapshot.
-  The mutex at M/http/mod.rs:77-85,93-131 protects local mint windows.
-  M/lobby_guest_policy.rs:349-379 fences future admissions separately.
-- A signed-in guest can instead lose account access through G/lib.rs:236-268
-  and G/sql.rs:192-199. This case assumes disable commits after the join
-  transaction releases its authority checks.
+| Subject | Shortest trace with a still-valid token | Shortest trace with active media |
+| --- | --- | --- |
+| Public visitor | `Admit → IssueToken → Revoke` | `Admit → IssueToken → Connect → Revoke` |
+| Member or signed-in guest | `ReadGrant → IssueToken → Revoke` | `ReadGrant → IssueToken → Connect → Revoke` |
 
-The suspected cause is the gap between the last authoritative grant and
-signing. Check whether any enclosing authority lock actually spans signing
-or prevents a kick against a connecting seat. If it does, cite its lifetime
-and revise that ordering. A late signature alone violates
-`NoRevokedLiveMedia`. A public guest with that token also violates
-`NoUnadmittedGuestMedia`.
+The active-media traces assume an established connection continues until
+removed. Insert `ExpireToken` immediately before `Revoke` to isolate this
+failure from any assumption about token reuse. Expiry does not disconnect a
+participant (`M/rtc_session_policy.rs:6-8`). At the last step, `connected`
+is true and `eviction` is pending. A subsequent `RemovalFails` can prolong
+the gap. Even immediate success on the next step leaves the gap at commit.
 
-## Committed removal and remote disconnection are separate
+- **Kick.** `sql/reducers/meeting_control.sql:247-264,278-290,352-353`
+  resolves the current room, stamps the ban and denies a public request.
+  `server/crates/domains/meet/src/http/mod.rs:941-946` commits the kick
+  before awaiting `M/livekit.rs:479-491`. Failure returns 502. The breakout
+  reconciliation at `M/worker.rs:810-823,868-893` uses active assignments
+  that exclude banned participants (`C/worker-adapters/src/meet_worker.rs:710-721`).
+  This path alone cannot establish the retry promised by the error text.
+- **Account disable.** `G/lib.rs:236-270`, `G/sql.rs:192-201` and
+  `S/rust_guest_status.sql:3-15` enter the lifecycle reducer.
+  `sql/reducers/guest_account.sql:561-621` disables the user, snapshots
+  exact eviction targets and closes requests and participant rows.
+  `server/crates/admin-adapters/src/guests.rs:726-736` attempts an optional
+  five-second drain after commit and returns 204 even if that attempt fails.
+  `C/worker-adapters/src/guest_worker.rs:62-102,173-210` claims work before
+  the remote call and schedules further attempts, including after success
+  or absence before the horizon. The app session revocation change in
+  `9255d4695` at `S/guest_account.sql:607-609` leaves this ordering intact.
 
-A participant joins and media starts. Let the token expire while the
-connection stays up. Commit a kick. At that instant the participant is
-still listening. The removal request can then fail, leaving media active.
-This trace needs neither a new signature nor reuse of the old token.
+**Conditional token outcome.** The shorter token-only traces assume the SFU
+still accepts the signed grant. For possible re-entry append
+`RemoveParticipant → Connect` to the active-media trace before expiry.
+`M/rtc.rs:230-260,271-306` proxies eligible signaling. Its cookie and TLS
+checks provide no evidence of token invalidation. Check the deployed SFU
+and any independent admission fence before classifying re-entry.
 
-M/rtc_session_policy.rs:6-8,488-511 distinguishes dropping a seat from
-dispatching removal. M/lobby_guest_policy.rs:349-379 snapshots rooms before
-awaiting the calls. M/http/mod.rs:934-939 commits before calling
-M/livekit.rs:448-460 and returns an error on failure. Even a successful
-retry cannot erase the intervening exposure under `NoRevokedLiveMedia`.
+## Open under the stop assumption — caption delivery can precede cancellation
 
-A separate, conditional trace uses an unexpired token after removal.
-M/rtc.rs:212-225,243-267 forwards signaling. The model assumes the room
-accepts a still-valid grant. Confirm the deployed service's invalidation
-behavior before classifying that trace. The first trace is independent of it.
+The shortest `NoUnconsentedCaptionExposure` traces are
+`QueueResult → StopCaptions → PublishResult` for previously permitted audio
+and `StopCaptions → QueueResult → PublishResult` for later intake.
+Assume withdrawal coincides with a committed caption stop, a subscribed
+track and a connected publisher. Delay delivery of the stop to the bot.
 
-## Speech can reach the room before a stop reaches the bot
+`server/crates/domains/meet/src/http/b.rs:364-381` commits before the room
+lookup and stop call. `server/bins/asrbot/src/registry.rs:109-115` cancels
+when the call arrives. `A/session.rs:119-139` propagates cancellation.
+`A/worker.rs:207-246,264-279,317-354` checks cancellation and result quality.
+The publisher at `server/bins/asrbot/src/session.rs:97-116` can still send
+without a fresh consent decision in this interval. Once cancellation is
+visible it wins a tie. `QueueResult → StopCaptions → CancelWorker` discards
+the queued result.
 
-A speaker withdraws permission while captions are running. Assume Meet
-commits a caption stop at that same point. Delay the stop call. The speaker
-continues talking. A nonempty recognition result arrives and the connected
-bot broadcasts it before receiving cancellation. Even a result queued before
-withdrawal must be discarded once permission ends.
+The permission contracts at `M/live_caption_policy.rs:247-301,643-664` and
+`A/consent_gate.rs:126-159` require authorization through publication. The
+trace assumes no independent delivery fence. It does not establish how
+every withdrawal reaches the bot or a defect in the recording planner.
 
-M/live_caption_policy.rs:247-301,643-664 and A/consent_gate.rs:126-159
-require fresh permission. M/http/b.rs:364-381 commits before contacting the
-bot. A/registry.rs:109-115 cancels when stop arrives. A/session.rs:89-139
-passes session cancellation to the media pipeline. A/worker.rs:207-246,
-264-279,309-354 checks cancellation and result quality, then sends through
-A/session.rs:97-116. No per-result permission check is apparent there.
+## FIXED at `9c6074047`
 
-This would violate `NoUnconsentedCaptionExposure` if the room continues
-supplying audio and accepting broadcasts across that interval. Verify the
-actual withdrawal signal and any independent delivery fence. The model
-does not infer that every withdrawal invokes the stop handler. This finding
-concerns live delivery. It does not establish a flaw in the in-memory filter
-or recording edit planner.
+- **Late mint after revocation — `251023b16`.** The old authenticated
+  sequence `ReadGrant → Revoke → IssueToken` now ends in `RefuseLateMint`.
+  `M/http/mod.rs:894-923,1104-1131` prepares the room outside the transaction.
+  `M/lib.rs:549-614` reacquires authority through `S/meeting_breakout.sql:188-260`,
+  checks `M/sql.rs:274-293` and signs the recomposed grant before commit.
+  Explicit breakout rejoin can tolerate a prior departure, never a ban.
+  A public poll formerly could read approval, lose it, then sign.
+  `M/http/mod.rs:1448-1464,1482-1518` now signs inside the poll transaction
+  (`C/pg/src/capability.rs:3772-3776,3805-3809`) under the meeting lock
+  (`S/meeting_lobby.sql:132-147`, `S/meeting_activity_lock.sql:7-20`).
+  After `Admit → Revoke`, the denied request returns no grant. Bare denied
+  or expired replies remain HTTP 200. Guest lifecycle refusal BZ219 maps
+  to 403 (`M/http/mod.rs:709,1474-1477,1660-1678`).
+- **Shared pending cap — `9255d4695`.** Previously 100 public knocks could
+  block creation of a signed-in request. Expired pending rows also counted.
+  `sql/reducers/meeting_lobby.sql:92-104` counts live pending rows with the
+  same user-ID nullness. `CreateKnock` checks both directions. The separate
+  library at `M/lobby_guest_policy.rs:147-151,283-288` still uses a single
+  list. Do not substitute its capacity check for the reducer.
+- **Signaling transport and cookies — `16d2cbe32`.** The old proxy rebuilt
+  secure upstreams as HTTP and passed cookie headers. `ProxySignal` now
+  models rejection of remote plaintext, TLS preservation and filtering
+  on ordinary and upgraded responses. See `M/livekit.rs:61-77` and
+  `M/rtc.rs:30-56,146-150,180-207,256-277`. The follow-up `58dd32da0`
+  kept the transport choice and error handling at `M/rtc.rs:180-207,271-274`.
 
-## W130 Remediation (`251023b16`)
+## Caller obligations and verification limits
 
-- `fvh2-p3-meet-late-mint` closes the late-mint race (`A grant can be signed after revocation`):
-  - Authed `Join` / `BreakoutJoin` run `livekit.create_room` outside the DB tx, then re-acquire the authority lock (`meeting_breakout_join` + `MINT_AUTHORITY`), re-check `users.enabled`, `identity_transition_admission_allowed`, guest readiness, and exact `spec.room` binding (allowing `BreakoutJoin` when `banned_at IS NULL` even if `left_at IS NOT NULL`), and sign `livekit.mint` in memory before commit.
-  - Public lobby poll holds the authority lock in one `AuthDb::app_only` transaction across in-memory `livekit.mint`, maps `BZ219` to HTTP `403`, and keeps HTTP `200 {"state":"expired"|"denied"}` on revoked repolls.
-- Model synced (`ReadGrant` narrowed to authed paths, `IssueToken` guarded on `~revoked`, `RefuseLateMint` added). Scratch mutation removing `~revoked` caught **`RC=12`** (`NoLateMintAfterRevoke`, 64 generated / 54 distinct states).
-- Open separate findings remain unweakened in `MeetLobbyRecording.cfg` (`NoRevokedLiveMedia` / `NoUnadmittedGuestMedia` async `RemoveParticipant` window and `asrbot` caption-stop lag).
-- Live OpenJDK 21 TLC (`LateMintOnly.cfg`: `TypeOK`, `NoLateMintAfterRevoke`): **`RC=0`**, 197 generated / 112 distinct states, 0 errors.
+- Feed verified identities and committed facts in order. Bind each poll to
+  its meeting, request and secret. Keep the durable and local mint windows
+  distinct from token expiry. Assume no intervening re-admission.
+- Dispatch returned actions for every affected room, including connecting
+  seats. Retain failed work and reconcile through the stale-token horizon.
+  The single retry represents a possible success, with no progress guarantee.
+- Serialize consent and roster changes with capture and delivery, discard
+  queued work on stop and use a fresh generation for restart. Keep authority,
+  version, consent and hold stable through use of a recording plan. Withhold
+  the original on redaction and quarantine held copies without editing them.
+- The previous skill described a dedicated late-mint run while its shipped
+  configuration omitted that selector and `IssueToken` always cleared
+  `lateIssue`. The staged model records the actual revocation flag at signing
+  and checks `NoLateMintAfterRevoke` independently. Prior counts do not
+  qualify this revision. Run all selectors and scratch mutations centrally.

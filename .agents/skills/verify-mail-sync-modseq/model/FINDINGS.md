@@ -1,45 +1,74 @@
-# A mixed submission can appear canceled after local delivery
+# Mail synchronization findings at `9c6074047`
 
-**Suspected product defect from source inspection.** The expected violation is
-`NoUndoAndDeliver`. This is a predicted counterexample, pending central execution.
+Source inspection found no open violation of the four configured invariants
+within the [modeled bounds](../SKILL.md#bounds-and-interpretation). No model
+or product tests ran for this refresh.
 
-1. An owner sends an unencrypted draft to one local mailbox and one external
-   address with a positive undo window and no explicit send time. Assume normal
-   Sent retention, no approval hold and no discard rule. The ordinary owner
-   branch passes a future time to `send` and returns the Sent copy's ID
-   (`sql/reducers/jmap_email_submission.sql:177-180,309-350,461-465`).
-2. The submission commits. The sender's copy starts with a false handoff flag
-   and a Sent tag (`sql/reducers/send.sql:402-432`). The local recipient already
-   has a readable copy (`sql/reducers/send.sql:552-570`,
-   `sql/reducers/mail_deliver_attributed.sql:290-299,472-488`).
-   The external address alone enters the deferred queue. With a future send
-   time and at least one external address, the condition that sets the handoff
-   flag is false (`sql/reducers/send.sql:580-607`). The release trigger runs
-   on a later status update (`sql/dbschema/V001__baseline.sql:51445`).
-3. Before the cutoff, the sender requests cancellation for that Sent ID.
-   The matching deferred row still has zero attempts. Its deletion succeeds,
-   and the locked message recheck trusts the false handoff flag
-   (`sql/reducers/message_lifecycle.sql:328-357`,
-   `sql/reducers/rule_replay_eligible.sql:12-14`).
-4. The sender sees a successful cancellation and the Drafts tag returns.
-   The local recipient keeps the copy. The tag swap affects only the sender
-   (`sql/reducers/message_lifecycle.sql:369-399`,
-   `server/crates/domains/jmap/src/http/submission_actions.rs:105-116`).
+## FIXED in `cee7f7a6b` — mixed delivery and undo
 
-The model trace is `Submit` with local delivery, `RequestUndo`, then `Retract`.
-No SMTP worker needs to win a race. The flag tracks release of the external
-queue item, while the cancellation promise covers every recipient.
+The shortest historical `NoUndoAndDeliver` counterexample was
+`Submit(localCopy = TRUE) → RequestUndo → Retract`. A local recipient
+already had the message, but the future external queue entry left the Sent
+copy's handoff flag false. Before the deadline the sender could remove the
+queue row and see successful cancellation. No SMTP claim was needed.
 
-For a product regression, use separate committed submission and cancellation
-transactions. Check recipient visibility, the returned cancellation result and
-the external queue row together. Compare an external-only control and a mixed
-envelope. Successful cancellation must leave neither recipient with a copy.
-A repair could defer both routes until release or refuse cancellation once
-any recipient has received the message. Keep the original trace as evidence
-until the product behavior changes.
+- The fix accumulates direct and group delivery outcomes and records handoff
+  on the Sent copy in the submission transaction
+  (`sql/reducers/send.sql:551,562-575,599-613`,
+  `sql/reducers/mail_deliver_attributed.sql:487-492`).
+- The locked recheck reads that flag and raises `BZ022`, rolling back the
+  tentative deletion (`sql/reducers/message_lifecycle.sql:328-357`,
+  `sql/reducers/rule_replay_eligible.sql:12-14`). The HTTP response is 410
+  (`server/crates/domains/jmap/src/http/submission_actions.rs:121-127`).
+  The shortest early mixed trace now ends in `RefuseUndo` with the local
+  copy and deferred row intact. External-only mail can still take `Retract`.
+  `sql/tests/send_undo.pg:24-56` covers both cases.
 
-## W129B Remediation (`cee7f7a6b`)
+The W129B record for `cee7f7a6b` reports 1,050 generated and 532 distinct
+states with two attempts and zero errors. Its scratch change setting
+`handedOff' = FALSE` failed `NoUndoAndDeliver` after 55 generated and 44
+distinct states. Those counts are historical. The staged model retains the
+same transitions. The view now explains refusal before any worker runs.
 
-- `fvh-p2-mail-undo-sql` updates `sql/reducers/send.sql:551,572-575,607-612` to set `submission_handed_off = true` whenever immediate local delivery occurs, and adds pgTAP regression test `sql/tests/send_undo.pg`.
-- Model `Submit` synced (`handedOff' = localCopy'`). Live OpenJDK 21 TLC (`MailSyncModseq.cfg`, `MaxAttempts = 2`): **`RC=0`**, 1,050 generated / 532 distinct states, 0 errors.
-- Scratch mutation reverting `handedOff' = FALSE` caught **`RC=12`** (`NoUndoAndDeliver`, 55 generated / 44 distinct states).
+## Source boundaries checked at HEAD
+
+- `c21802023` introduced `jmap_email_read_state` before the prior sync. For a
+  supplied ordinary actor it checks selection, lifecycle, enabled status and
+  ownership or read/full access. A send grant alone fails with `BZ006`
+  (`sql/reducers/jmap_email.sql:5-34`, `sql/tests/rls_jmap_v017_delegate.pg:107-118`).
+  The location lookup change in `f3e7d34f5` affects `jmap_email_set_destroy`
+  (`sql/reducers/jmap_email.sql:1026-1050`). IMAP expunge still bumps once
+  and journals each removal at that state (`sql/reducers/jmap_email.sql:1377-1389`).
+- W151 (`46bf1094d`) restricts the shared draft definer under BYPASSRLS.
+  Send-only replacement rejects nonempty references and allows clearing or
+  preserving the locked reply target. Only a reader can resolve a new parent
+  in that branch (`sql/reducers/mail_draft_replace.sql:75-95,153-179`).
+  The replacement stamp also covers old UID retirement and destruction
+  (`sql/reducers/mail_draft_replace.sql:250,266-277`). This is outside
+  the unencrypted owner submission branch.
+- The approval fingerprint check and scheduled snooze removal affect the
+  extended `send` overload (`sql/reducers/send.sql:754,929-934,1205-1224`).
+  The owner fixture has no explicit send time and passes the undo deadline
+  to the ordinary overload (`sql/reducers/jmap_email_submission.sql:309-350`).
+- SMTP fixture cleanup preserved UID cascades in `463a59bad`
+  (`server/crates/protocols/smtp/oracle/submission-cleanup.sql:29-61`).
+  Its child `cb22608cf` added regression probes for unrelated UIDs, holds
+  and the separate commits
+  (`server/crates/protocols/smtp/tests/support/submission_cleanup.rs:179-225,241-279,333-355,379-416`).
+  Both predate `cee7f7a6b`. Fixture teardown never authorizes a delivery retry.
+
+## Caller obligations
+
+- Bind the authenticated actor and mailbox. Exclude privileged and actorless
+  read shortcuts from ordinary requests. Recheck writable selection under
+  the mailbox lock, retain the active UID until expunge and enable purge
+  notification. Assume valid unique targets, sufficient quota and no hold.
+- Supply one authorized owner draft, retain the unique Sent copy and its
+  non-null handoff flag, and undo by that returned ID. Commit submission
+  before requesting undo. Report success only on a committed `undone = true`.
+- Keep the queue identity and recipient ordinal stable. Use the selected
+  version for claim and its live token for progress. Commit the in-flight
+  marker before sending. Assume a complete negative final reply means no
+  acceptance. Preserve an unresolved marker for manual review and settle
+  a saved acceptance locally. Same-attempt releases, additional routes,
+  multiple external slots and operator intervention remain outside the model.

@@ -14,6 +14,10 @@ const admission = {
 };
 
 const progress = {
+  saving: "first exclusion save pending",
+  saved: "exclusions confirmed",
+  failed: "save rejected",
+  loaded: "sheet reopened",
   idle: "message waiting to be claimed",
   reading: "waiting for the issue list",
   checking: "checking fresh mailbox rights",
@@ -55,6 +59,10 @@ export function state(vars) {
       const store = v.engine === "empty" ? "no store open" : `store for ${sessions[v.engine]}`;
       return `${who} · ${store} · ${cacheEffect(v)}`;
     }
+    case "selective": {
+      const result = v.access === "read" ? `restored during ${sessions[v.usedAt]}` : "no exclusions restored";
+      return `${who} · exclusions from ${sessions[v.source]} · ${progress[v.work]} · ${result}`;
+    }
     case "issues": {
       const scan = v.work === "reading" ? progress.reading : "no scan running";
       return `${who} · ${admission[v.gate]} · ${scan} · ${cacheEffect(v)}`;
@@ -76,6 +84,7 @@ export function group(vars) {
   if (vars.applied > 1) return "Duplicate";
   return {
     native: "Storage",
+    selective: "Exclusions",
     issues: "Issues",
     replay: "Delivery",
     journal: "Decisions",
@@ -85,6 +94,7 @@ export function group(vars) {
 
 export const colors = {
   Storage: "teal",
+  Exclusions: "tan",
   Issues: "blue",
   Delivery: "orange",
   Decisions: "purple",
@@ -98,6 +108,10 @@ export function step(action, from, to) {
       return to.login === "out" ? "Sign out" : `Switch to ${sessions[to.login]}`;
     case "UseScopedCache":
       return to.access === "read" ? "Read a cached item" : "Change a cached item";
+    case "SettleConfig":
+      return to.work === "saved" ? "Confirm the exclusion save" : "Reject the exclusion save";
+    case "ReopenSheet":
+      return to.access === "read" ? "Restore exclusions for this login" : "Reopen without cached exclusions";
     case "IssueLease": return "Grant a fresh mailbox lease";
     case "WithdrawLease": return "Withdraw mailbox permission";
     case "ReadIssues": return "Request the issue list";

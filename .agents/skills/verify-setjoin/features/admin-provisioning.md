@@ -1,33 +1,67 @@
 # Admin provisioning
 
-Lets an administrator create a domain and a user inside it, surfaces server-side password-policy rejections inside the active dialog (`role="alert"`), verifies the newly created user can sign in and reach `/apps`, and cleans up strictly through admin APIs.
+Verify domain and user creation, password-policy feedback, isolated login and cleanup. Check switch permissions and distinguish audit UI behavior from persisted provisioning evidence.
 
 ## Sub-features
 
-- `admin-create-domain` creates an isolated domain and renders it in the domains table.
-- `admin-user-policy-alert` rejects weak passwords inside the Create dialog with HTTP 400 and visible `role="alert"`.
-- `admin-create-user-login` creates a compliant user who signs in and reaches `/apps`.
-- `admin-api-cleanup` deletes user then domain via `DELETE /api/admin/...` and confirms `404` on re-read.
+- `admin-create-domain` creates a uniquely named local domain.
+- `admin-user-policy-alert` exposes a rejected password inside the open dialog.
+- `admin-create-user-login` checks both sessions after the new user reaches `/apps`.
+- `admin-api-cleanup` deletes the user before the domain and restores welcome-email settings.
+- `admin-switches` checks registration, live Drive access and ordinary-user denial.
+- `admin-audit` covers the audit page, restricted export and verification errors.
 
 ## How to get to it (user POV)
 
-- Sign in as admin, visit `/admin/domains` to add a domain, then `/admin/users` to add a user.
+As admin, open `/admin/domains` → **Add domain**, then `/admin/users` → **Add user**. Correct the password in place. Sign in as the new user in a separate browser context. Use `/admin/features` for switches and `/admin/audit` for the audit log.
 
 ## Driving it with Playwright
 
-Preconditions:
+Require `DOCTOR PASS` on a seeded disposable stack. `requireDisposableStack` checks for one worker, a credential-free loopback HTTP(S) origin and the `setjoin-disposable-test-db` database marker. From `webmail/`, export `E2E_SERVER` and `E2E_DB_DSN` for that stack and a fresh, restricted `EVIDENCE_DIR` outside it. Keep traces private because they contain login and provisioning traffic.
 
-- `doctor.sh` reports `DOCTOR PASS` on a disposable stack (`requireDisposableStack` enforces single-worker isolation).
-- Welcome-email automation is temporarily captured and restored in `afterEach` via `GET/PUT /api/admin/system/welcome-email`.
+```bash
+set -eu
+: "${E2E_SERVER:?}" "${E2E_DB_DSN:?}" "${EVIDENCE_DIR:?}"
+env -u DISPLAY -u WAYLAND_DISPLAY PLAYWRIGHT_JSON_OUTPUT_FILE="$EVIDENCE_DIR/admin-provisioning.json" \
+  npx playwright test e2e/admin-crud.spec.ts e2e/admin-switches.spec.ts \
+  --project=chromium --project=admin-chromium --workers=1 --retries=0 \
+  --trace on --output="$EVIDENCE_DIR/pw-admin"
+env -u DISPLAY -u WAYLAND_DISPLAY PLAYWRIGHT_JSON_OUTPUT_FILE="$EVIDENCE_DIR/admin-audit.json" \
+  npx playwright test e2e/admin-logs-review.spec.ts e2e/a11y.spec.ts \
+  --project=admin-chromium -g 'audit explains read-only export|Admin Audit log' \
+  --workers=1 --retries=0 --output="$EVIDENCE_DIR/pw-audit"
+```
 
-- **Add domain.** Navigate to `/admin/domains`, click `getByRole('button', { name: 'Add domain' })`, fill `getByLabel('Domain name')`, click dialog `Save`/`Add`/`Create`, capture `POST /api/admin/domains` `201` ID, assert table cell visible.
-- **Weak-password sad path.** Navigate to `/admin/users`, click `Add user`, fill `Email` and weak password `'weakpassword1'`, click `Create` (exact), assert `POST /api/admin/users` returns `400` and `dialog.getByRole('alert')` is visible inside the dialog.
-- **Create valid user & sign in.** Retry with policy-compliant password, capture `201` user ID, open fresh browser context for new user, sign in, verify `/apps` loads.
-- **Proof & cleanup.** `afterEach` deletes user then domain and verifies `GET /api/admin/users/${id}` returns `404`.
-- **Command.** From `webmail/`: `E2E_SERVER=http://localhost:18080 E2E_DB_DSN=postgres://mail:mail@127.0.0.1:5432/mailserver_vskill_e2e PLAYWRIGHT_JSON_OUTPUT_FILE="$EVIDENCE_DIR/admin-crud.json" npx playwright test e2e/admin-crud.spec.ts --project=admin-chromium --output="$EVIDENCE_DIR/pw-admin"`.
+Require four provisioning and switch cases plus three audit cases, excluding setup and teardown.
+
+1. **Domain.** Fill `getByLabel('Domain name')` with `e2e-admin-<timestamp>.test`. Submit the dialog button matching `/^(save|add|create)/i`. Capture the positive ID from `POST /api/admin/domains` (201) and verify the exact domain cell.
+2. **User.** In `getByRole('dialog')` fill **Email** and **Password**, then click exact **Create**. Allow only the deliberate `POST /api/admin/users` 400. Require `dialog.getByRole('alert')` containing `/uppercase/i`. Retry in the same dialog with a compliant password, capture the 201 ID, then use `getByPlaceholder(/filter by name/i)` and verify the email cell after the filtered response.
+3. **Login and cleanup.** Start with empty cookies and origins. Verify `/apps` and separate `GET /.well-known/jmap` responses (200) with the new and admin usernames respectively. Require user DELETE 204, user GET 404, then domain DELETE 204. A separate hook restores the saved welcome-email configuration if changed.
+4. **Switches.** Under `admin-chromium` the unknown key returns 404 and stays absent. Toggle the exact **Drive** switch in **Workloads**, supply **Audit reason** and confirm both directions. Require PUT 204, the rail to update without reload and `GET /api/drive/spaces` to return 200 when enabled and 404 when disabled. Restore the original value. Under `chromium` require PUT 403, redirect to `/apps` and no Drive switch.
+5. **Audit.** `admin-logs-review.spec.ts` intercepts requests at 390 px. **Export CSV** is disabled without `audit.export`. Set **Filter events** to **Batch 7**. **Verify integrity** returns 403 and preserves the table and filter. **Retry** reports a full range with row 6 invalid. `a11y.spec.ts` checks the live audit route in light and dark themes.
+
+**Read-only second view.** After teardown, take `PROBE_EMAIL` and the positive `USER_ID` and `DOMAIN_ID` from this run's successful creation exchanges in the private trace. Require one matching `account_provision` audit row from the seeded admin and no remaining user or domain. The mocked audit case cannot establish this.
+
+```bash
+set -eu
+psql -X -qAt -v ON_ERROR_STOP=1 -d "${E2E_DB_DSN:?}" \
+  -v email="${PROBE_EMAIL:?}" -v uid="${USER_ID:?}" -v did="${DOMAIN_ID:?}" \
+  >"${EVIDENCE_DIR:?}/admin-cleanup.txt" <<'SQL'
+BEGIN READ ONLY;
+SELECT count(*),
+       NOT EXISTS (SELECT 1 FROM users WHERE id = :'uid'::bigint),
+       NOT EXISTS (SELECT 1 FROM domains WHERE id = :'did'::bigint)
+FROM admin_audit_log a JOIN users actor ON actor.id = a.user_id
+WHERE actor.email = 'admin@test.local' AND a.action = 'account_provision'
+  AND a.target_type = 'user' AND a.target_id = :'uid'::bigint
+  AND a.after_state->>'email' = :'email'
+  AND a.after_state->>'domain_id' = :'did';
+COMMIT;
+SQL
+test "$(cat "$EVIDENCE_DIR/admin-cleanup.txt")" = '1|t|t'
+```
 
 ## Gotchas
 
-- `requireDisposableStack` rejects non-disposable URLs or `workers > 1`.
-- Welcome-email retention protects newly delivered mail; disabling welcome email during the journey keeps the disposable mailbox deletable without relaxing retention.
-- Allow expected errors narrowly (`allowExpectedErrors`) only for the intentional HTTP 400 weak-password probe.
+- The provisioning hook disables welcome email only when enabled. It reads back each PUT to `/api/admin/system/welcome-email` so retention can stay intact while the new mailbox remains empty.
+- Only the deleted user gets an HTTP re-read. Check domain absence in the second view. Treat missing cases, a failed restore or an unexpected response as failure.

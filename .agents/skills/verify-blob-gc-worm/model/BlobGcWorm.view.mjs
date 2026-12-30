@@ -56,12 +56,13 @@ export function state(vars) {
     flag(vars.wormRecorded) ? "Retention recorded" : "No recorded retention",
     collection[vars.gcPc],
     recovery[vars.job],
+    flag(vars.dlq) ? "Dead letter protects staging" : "No matching dead letter",
     `${worker(vars.owner)}, claim count ${vars.gen}`,
     verification[vars.verify],
     describe(vars.first, 1),
     describe(vars.second, 2),
     flag(vars.staleSettled) && "Obsolete claim settled or deleted bytes",
-    flag(vars.stagingDeletedWhileNeeded) && "Temporary copy deleted during active work",
+    flag(vars.stagingDeletedWhileNeeded) && "Temporary copy deleted while work or a dead letter needed it",
   ].filter(Boolean).join(" · ");
 }
 
@@ -129,6 +130,7 @@ export function step(action, from, to) {
     case "VerifyCleanup": return removed ? "Verifier removes the temporary copy" : "Verifier finishes without deleting";
     case "ExhaustRetries": return "Repeated copy failures send recovery to dead letters";
     case "ReplayRecovery": return "Replay recovery for the same temporary copy";
+    case "PruneReplayed": return "Prune the last matching replayed dead letter";
     case "Done": return null;
     default: return "Unmapped transition";
   }

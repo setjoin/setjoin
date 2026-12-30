@@ -5,7 +5,7 @@ description: Check ERP journal posting, fiscal close, company isolation, three-w
 
 # ERP financial ledger transactions
 
-Last confirmed sync commit: `4bb53b4d7`
+Last confirmed sync commit: `9c6074047`
 
 Use pstack `/statechart` for the trace. Select `model/ErpLedgerTx.tla` with
 `model/ErpLedgerTx.cfg` and `model/ErpLedgerTx.view.mjs`. The configuration
@@ -40,15 +40,15 @@ transition and its data at the point of use.
 - `sql/reducers/erp_m0_accounting_fiscal_parties.sql:3-32,121-145` covers
   `erp_accounting_member` and `erp_fiscal_period_transition`. The live
   authorization rows are share locked. Each close step takes the period
-  for update and commits separately.
-- `sql/reducers/erp_m0_accounting_fiscal_parties.sql:148-171,175-200,234-263,271-289,292-302`
+  for update. The schedule gives each step its own commit.
+- `sql/reducers/erp_m0_accounting_fiscal_parties.sql:148-171,175-200,213-263,271-289,292-302`
   covers `erp_journal_line_guard`, `erp_journal_entry_guard`,
   `erp_book_entry` and `erp_journal_entry_post`. The first shared period
   lock checks existence before numbering. The trigger checks the open
   state and date under lock, then sums the draft lines. The model records
   the period again at commit so a later close preserves a valid posting.
   The local ID test combines active joins, full row count and the composite
-  keys in `sql/dbschema/V031__erp_m0_accounting_fiscal_parties.sql:138-151`.
+  keys in `sql/dbschema/V031__erp_m0_accounting_fiscal_parties.sql:129-130,138-151`.
   Trigger registration is at lines 563-566 of that file.
 - `sql/reducers/erp_m1_m3_trade_inventory.sql:3-31,162-179,190-212,221-245,251-300`
   covers `erp_trade_member`, `erp_purchase_order_approve`,
@@ -63,12 +63,29 @@ transition and its data at the point of use.
   `BZ040` and an exact retry returns the original ID before the event.
   The two uniqueness rules are in
   `sql/dbschema/V033__erp_m4_w4_ops_cn_governance.sql:104-116` and
-  `sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql:373-375`.
+  `sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql:390-392`.
+  V036 installs the importer at lines 4539-4585 and checks FORCE RLS,
+  grants and index definitions at lines 18258-18300.
 - `server/crates/domains/approvals/src/erp_approval_policy_engine.rs:1-2,96-154`
   defines the separate `evaluate` preflight. The host must re-evaluate it
   under the writer's lock when applicable. The modeled SQL approval uses
   the different-creator predicate at the trade reducer's lines 170-173.
   The model assumes no extra policy call in the ledger reducers.
+
+### Transaction boundary
+
+- `server/crates/db/src/erp_company_tx.rs:75-147` checks IDs, selected
+  role, binding, live roles and transaction mode. Accounting verifies the
+  actor and rechecks the session before invoking the callback in
+  `server/crates/pg/src/erp_v031_accounting.rs:38-114,206-250`.
+  Trade returns the result of one reducer per command in
+  `server/crates/pg/src/erp_v032_trade.rs:59-108,225-281`.
+  Bank imports enter through SQL and rely on the reducer's accounting
+  check in `server/crates/pg/src/erp_v033_ops_cn.rs:20-42,165-186`.
+- `server/crates/pg/src/capability.rs:1242-1246,1298-1335,1337-1399`
+  records the first statement refusal, blocks later statements and gates
+  commit even if the callback returns success. See `model/FINDINGS.md`
+  for the wrapper checks, FORCE RLS evidence and caller obligations.
 
 ## Bounds and assumptions
 
@@ -76,8 +93,9 @@ Follow either schedule from a common start. These are independent calls
 on one tenant with two authorized actors. Company A is fixed by symmetry.
 Company B supplies foreign IDs. Assume live roles, active master data,
 valid dates, one currency and PostgreSQL READ COMMITTED with the cited
-constraints installed. Treat a successful reducer and its commit as one
-transaction. Rejections leave no durable changes.
+constraints installed. Each modeled call has its own acknowledged commit
+or rollback. A rejection leaves no durable business changes. Sequence
+gaps are outside the model.
 
 1. One poster races one closer on one initially open period. Try an empty
    array or two single-sided lines with independent amounts of 1 or 2
@@ -105,6 +123,11 @@ The graph checks bounded safety. It cannot establish rollout readiness.
 
 ## Check reachability and sensitivity
 
+The expected graph has 387 distinct states by hand count. Allow one start,
+304 journal states, 36 purchase and match states and 46 bank states.
+Keep the period at decision visible after close, distinguish the two bill
+calls and retain both import outcomes and their input variant.
+
 Inspect the graph for every declared outcome. Require both a committed
 posting followed by close and rejected postings during each close stage.
 Check an empty entry, a one-unit imbalance, each foreign ID separately and
@@ -117,20 +140,22 @@ intact and require a counterexample for the named property.
 
 | Selector | Scratch change and expected witness |
 | --- | --- |
-| `TypeOK` | Set the initial receipt count to 3. The initial state exceeds the delivery bound. |
+| `TypeOK` | Remove `receipts < 2` from `ReceiveGoods`. After `ApproveOrder`, three consecutive deliveries reach `receipts = 3` before either bill attempt. |
 | `LedgerBalanced` | Drop `debit = credit` in `CheckDraft`. A local 1 against 2 can commit. |
-| `NoPostToClosedPeriod` | Allow `"checked"` in `CanClose`. Close can now begin between validation and publication. Separately remove the open test in `CheckDraft` to admit an already closed period. |
-| `NoCrossCompanyPosting` | In `LocalLines`, bypass the account check, then separately permit a B party. Each admits a balanced foreign link. This bypass represents both the join and key protections. |
-| `NoDoubleBankRecApply` | Make `InvoiceConflict(peer)` return `FALSE`. Two different references can both insert. Separately let `ReadWinner` replay a changed date. For duplicate billing, admit billed orders in `CanBill` and bypass its existing-bill check together. For a partial match, drop the quantity comparison and try one delivery at cost 4. |
+| `NoPostToClosedPeriod` | Remove `period = "open"` from `CheckDraft`. A balanced entry can post after `FinishClose`. Separately add `"checked"` to `CanClose` to allow `BeginClose` between validation and commit. |
+| `NoCrossCompanyPosting` | In `LocalLines`, remove `account = "A"`, then in a fresh copy remove the party predicate instead. Each admits a balanced foreign link. This bypass represents both the join and key protections. |
+| `NoDoubleBankRecApply` | Remove `InvoiceConflict(peer)` from `InsertResult`. Both `newRef` imports can insert. Separately remove the `variant = "same"` test in `ReadWinner` so every existing reference replays, including `newDate`. For duplicate billing, admit billed orders in `CanBill` and bypass its existing-bill check together. For a partial match, drop the quantity comparison and try one delivery at cost 4. |
 
 ## Diagnose and maintain
 
 Read the shortest failing trace in transaction order. Check the actual
 lock lifetime, row filters, trigger registration, installed indexes and
 rollback boundary at every step. Compare with the existing cases in
-`sql/tests/erp_m0_accounting_fiscal_parties.pg:125-150,191-200`,
+`sql/tests/erp_m0_accounting_fiscal_parties.pg:125-154,191-200`,
 `sql/tests/erp_m1_m3_trade_inventory.pg:227-235,253-277` and
-`sql/tests/erp_1934_bank_allocation.pg:105-133`.
+`sql/tests/erp_1934_bank_allocation.pg:106-133`.
+Compare exact replay and competing references with the races in
+`server/crates/pg/tests/erp_1934_bank_allocation.rs:94-151,198-233`.
 
 If the same inputs and commit order are possible in SQL, record the
 schedule, expected result, observed harm and source lines in
@@ -142,4 +167,5 @@ After a source change, follow the public entry point through helpers,
 triggers and indexes. Update citations, actions, bounds, configuration
 and trace descriptions together. Explore the updated model centrally,
 check reachability and repeat the scratch mutations. Refresh the
-sync commit only after confirming the source mapping and results.
+sync commit only after checking each invariant and citation against source.
+Record execution evidence separately from source review.

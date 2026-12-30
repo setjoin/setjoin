@@ -1,47 +1,84 @@
 # Auth session revocation findings
 
-These are source-derived counterexamples at `c14fa3552226c11af28ec7e4c3f9b3d6994879e9`.
-They await central model checking and product confirmation.
+Source review at `9c6074047`. Traces below follow the model by inspection.
+No checker, mutation or product test was run for this sync.
 
-## Fresh pairs can be returned twice for one input
+## OPEN — refresh grace conflicts with strict single use
 
-**Affected property** — `NoRefreshReplayAccepted`.
+`NoRefreshReplayAccepted` requires `Wins <= 1`. The shortest violating trace
+from `Init` in `rotate` takes four actions. Each grant requires a proposal
+and a separate committed write.
 
-1. Two eligible requests present the same original refresh token. The first reads its proposal and commits a rotation. It receives a new pair.
-2. Within the inclusive 30-second window the second request presents the original. The reducer sees a rotated, unexpired and unrevoked parent. It selects the current unrotated family member and proposes that member as the next parent.
-3. The second write still matches that proposal. The server rotates the replacement and returns a second fresh pair. If both requests prepared the original first, the stale write instead retries and can reach the same outcome.
+| Step | Action | Result |
+| --- | --- | --- |
+| 1 | `FirstCall` | Request A prepares the original parent. |
+| 2 | `FirstCall` | A commits the rotation and receives a pair. |
+| 3 | `SecondCall` | Within the inclusive grace window, B presents the same input and prepares the current successor. |
+| 4 | `SecondCall` | B commits against that successor and receives a distinct pair. `Wins = 2`. |
 
-The person and row locks serialize writes. The input can still authorize two successive writes because grace redirects it to the newest family member. A second holder could keep access after the first holder renews.
+The person and row locks serialize rotations. During grace the reducer
+selects the live family tip for an unexpired, unrevoked rotated parent.
+It compares the write proposal with that tip. A stale proposal retries.
+Each matching write can therefore extend the chain, despite both requests
+presenting the same input.
 
-- `sql/reducers/rust_identity_refresh.sql:16-17,33-54,66-73` selects and locks the tip, compares the proposal and advances the chain.
-- `server/bins/auth/src/lib.rs:1519-1534,1567-1576,1592-1614` creates a fresh pair on each successful write.
-- `sql/tests/rust_identity_refresh.pg:15-23` explicitly expects grace to extend the tip. `server/bins/auth/tests/oracle.rs:603,742` and `server/bins/auth/tests/oracle/reply.rs:92-96` distinguish repeat success from late, revoked and expired reuse.
+- `sql/reducers/rust_identity_refresh.sql:16-17,33-57,66-73` locks the parent, selects the tip within 30 seconds and rotates it. Late reuse with an otherwise eligible parent revokes all anchors.
+- `server/bins/auth/src/lib.rs:1597-1629,1662-1673,1683-1706` reuses the presented hash, signs a fresh pair and releases it only on committed mint.
+- `sql/tests/rust_identity_refresh.pg:12-23` expects retry, grace extension and denial at 31 seconds. `server/bins/auth/tests/oracle.rs:444-445,462,515-529,584-592,744,883-890` and `server/bins/auth/tests/oracle/reply.rs:95-99` expect repeat success and reject late, revoked and expired reuse.
 
-This conflicts with the ticket's strict single-use requirement. The existing tests suggest intentional grace. Confirm that policy before changing the product. A regression should count fresh pairs for one original input, including overlapping proposals, the grace boundary and late denial.
+The product tests encode grace. The strict invariant remains enabled pending
+a policy decision. Regression coverage should count distinct committed pairs
+for one input, including overlapping proposals, the inclusive boundary and
+the first late sample.
 
-## A reload can forget a still-active cutoff
+## FIXED — quiet gateway reload lost live coverage
 
-**Affected properties** — `NoInvertedDenylistSuppression` and `NoRevokedTokenAccepted`.
+`cee7f7a6b` changed `DenylistState::merge_snapshot` at
+`server/crates/authz/src/session_denylist.rs:87-97,206-232`. It now retains
+live local rows in both indexes, even when a quiet snapshot omits a cutoff.
+`quiet_reload_preserves_inverted_cutoffs_until_their_own_expiry` at
+`server/crates/authz/src/session_denylist.rs:645-683` exercises the fix.
 
-1. Transaction A begins first and pauses before its revocation statement. Transaction B begins later, revokes the same account and commits. B has the later cutoff and the earlier expiry.
-2. A now executes its statement and obtains the person lock. Its cutoff still reflects the earlier transaction start. Its expiry reflects the later statement start. It deletes B's row and inserts its own. Both notifications reach the same loaded process.
-3. Local compaction initially retains both incomparable rows. A successful snapshot begun after both notifications reads only A. No generation change triggers a merge of prior token rows. The protocol index retains B while the token list loses it.
-4. Before either expiry, consider a valid access credential issued after A began and at or before B began. B covered it. Neither the refreshed token list nor the durable revocation query now sees B. This revocation check can pass despite B's original decision.
+The historical shortest loss from `mirror` with `inverted = TRUE` was
+`Publish(2) → Publish(1) → Reload`, where the number denotes the chosen
+cutoff. Replacing the token list with the surviving row broke
+`NoInvertedDenylistSuppression`. A subsequent `CheckAccess` at issue rank 2
+before either expiry could also break `NoRevokedTokenAccepted`. At HEAD
+`Reload` merges both lists and the probe is denied.
 
-The person lock orders writes but does not order transaction starts. Replacing every account row assumes that the last writer dominates all preceding rows on both dimensions. A user who revoked access could see a previously blocked credential pass this check again.
+The W129B record at `cee7f7a6b` reported 188 distinct states when checking
+the remediated properties separately from strict replay. The new independent
+admission case adds 33 states by construction. The resulting estimate of 221
+is for full exploration, before any early stop on a violation.
 
-- `server/crates/authz/src/principals.rs:2666-2686` separates transaction opening from the reducer call. `sql/dbschema/V001__baseline.sql:16989-16999` defaults the cutoff to transaction time.
-- `sql/reducers/revoke_user_sessions.sql:27,49,83-86,132-150` derives expiry from statement time and replaces the account row under the person fence.
-- `server/crates/authz/src/session_denylist.rs:166-198,241-255,437-468` distinguishes snapshot replacement from notification compaction. `server/crates/pg/src/capability.rs:4518-4543` loads only surviving active rows.
-- `server/crates/authz/src/policy_gate.rs:2775-2817` checks both sources. Other authorization checks may independently deny a request.
+## FIXED — auth snapshot misses and invalid owners
 
-A regression should use two distinct transaction start times spanning an issue instant, reverse the order of the revocation statements, deliver both notices and perform a quiet reload. Check coverage before and after the reload in both mirrors and in the durable read. The existing notification test at `server/crates/authz/src/session_denylist.rs:562-618` does not exercise database replacement.
+W133 (`16d2cbe32`) replaced snapshot-only admission with a scoped durable
+check. `server/bins/auth/src/revocations.rs:67-118` requires a loaded
+snapshot, a positive actor and integer issue time. A miss requires a timely
+explicit negative. `server/bins/auth/src/lib.rs:964-969` prepares access
+before dispatch. `server/bins/auth/src/dpop.rs:107-147,171-222` records
+permitted token digests for this request and checks membership before DPoP.
+The regression selectors at `server/bins/auth/src/revocations.rs:134-179` are
+`stale_snapshot_and_unavailable_store_deny_access` and
+`snapshot_miss_requires_an_explicit_durable_negative`.
 
-## W129B Remediation (`cee7f7a6b`)
+`ActorId::new(uid)` rejects `uid <= 0` at `server/crates/contracts/src/ids.rs:15-16,23-24`
+and `server/bins/auth/src/revocations.rs:71-76`. With `zero` or `negative`,
+`PrepareAccess → VerifyAccess` goes through `unlisted` to `denied`.
+The unlink route at `server/bins/auth/src/lib.rs:1012-1014` uses
+`server/bins/auth/src/saml.rs:212-216` and `server/bins/auth/src/totp.rs:5-25`
+to reject the candidate before processing the link.
 
-- `fvh-p1-auth-denylist` updates `DenylistState::merge_snapshot` (`server/crates/authz/src/session_denylist.rs:59-70`) to unconditionally merge incoming DB rows with live process-local rows via `compact_rows`.
-- Model `Reload` synced (`tokens' = Insert(tokens, r)`). Live OpenJDK 21 TLC:
-  - Remediated invariants (`NoRevokedTokenAccepted`, `NoInvertedDenylistSuppression`): **`RC=0`**, 366 generated / 188 distinct states.
-  - Full `AuthSessionRevocation.cfg` (retaining unweakened `NoRefreshReplayAccepted`): **`RC=12`** (299 generated / 171 distinct states) due to the open 30-second refresh-grace policy question.
-  - Scratch mutation reverting `tokens' = Live(durable)` caught **`RC=12`** (`NoInvertedDenylistSuppression`, 6 states).
-- Residual note: `sql/reducers/revoke_user_sessions.sql:85` still deletes prior `scope='all'` rows in PostgreSQL, so a cold-starting replica without prior `NOTIFY` can still miss an overwritten row.
+W152 (`91ad29679`) corrected the expected response for `unlink_floor_invalid_owner`
+at `server/bins/auth/tests/saml_oracle.rs:393` and
+`server/bins/auth/tests/saml_oracle/unlink.rs:43-49,68-81`. The signed zero-ID
+fixture now expects HTTP 401 (`server/bins/auth/tests/common/factors.rs:103-107`).
+The production guard dates to W133.
+
+## Remaining caller obligations and coverage limits
+
+- **Durable history.** The gateway guarantee assumes delivery of both notices. `server/crates/authz/src/principals.rs:2666-2686` opens the transaction before the reducer. `sql/dbschema/V001__baseline.sql:16995` uses transaction time for the cutoff. `sql/reducers/revoke_user_sessions.sql:52,74,108-111,157-175` uses statement time for expiry and replaces the prior account row. With reverse transaction-start order, `Publish(2) → Publish(1)` leaves only rank 1 in storage. A fresh process cannot reconstruct rank 2 from that row. The auth snapshot also replaces its rows (`server/crates/threat/src/denylist.rs:7-24`). A fresh scoped read cannot recover overwritten history. Cross-process coverage remains outside the loaded gateway proof.
+- **Request boundary.** Callers must run preparation on the same request, verify the exact candidate, enforce binding where required and recheck authority at sensitive writes. The model assumes verified inputs, stable claims and correct user scoping. Each fallback credential needs its own decision. Refresh uses its own locked reducer.
+- **Rotation.** The two calls must use the same verified input hash and actor. Return credentials only after a matching committed write. The model assumes an enabled account, successful signing and risk lookup, and an eligible family tip.
+- **Eviction.** Supply the actual authentication time and retain the registry handle. Route media grants through the person fence. The worker must own the claim, record target success only after polling through the deadline and complete the effect only after all targets succeed. Delivery, lease recovery and physical disconnection remain caller or operational responsibilities.

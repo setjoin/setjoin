@@ -2,12 +2,14 @@ export const title = "Account revocation, repeated renewals and live connections
 
 export const colors = {
   "Access checks": "blue",
+  "Request admission": "teal",
   "Renewal requests": "purple",
   "Disconnecting sessions": "orange",
 };
 
 export function group(vars) {
   switch (vars.scenario) {
+    case "auth": return "Request admission";
     case "mirror": return "Access checks";
     case "rotate": return "Renewal requests";
     case "evict": return "Disconnecting sessions";
@@ -29,6 +31,28 @@ function rows(value) {
   const entries = ranks(value);
   return entries.length === 0 ? "neither" : entries.map(issue).join(" and ");
 }
+
+const samples = {
+  clean: "Eligible token and clear durable check",
+  unloaded: "Snapshot never loaded",
+  missingUid: "Missing user ID",
+  zero: "Zero user ID",
+  negative: "Negative user ID",
+  badIat: "Missing or noninteger issue time",
+  snapshot: "Revoked in the local snapshot",
+  revoked: "Snapshot miss and durable revocation",
+  unavailable: "Snapshot miss without a reliable durable result",
+  different: "Handler checks a different, unlisted token",
+  badProof: "Bound token with failed proof",
+};
+
+const admissions = {
+  pending: "awaiting request checks",
+  listed: "candidate recorded for this request",
+  unlisted: "candidate excluded from this request",
+  admitted: "handler accepts",
+  denied: "handler refuses",
+};
 
 const requests = {
   ready: "awaiting review",
@@ -55,6 +79,7 @@ const removals = {
 export function state(vars) {
   const v = vars;
   switch (v.scenario) {
+    case "auth": return samples[v.sample] + " · " + admissions[v.admission];
     case "mirror":
       return [
         v.inverted ? "Earlier cutoff lasts longer" : "Later cutoff lasts longer",
@@ -97,8 +122,10 @@ function renewal(who, before, after) {
 
 export function step(action, from, to) {
   switch (action) {
+    case "PrepareAccess": return "Check the candidate and record only a permitted token";
+    case "VerifyAccess": return "Require this token on the request and check any binding proof";
     case "Publish": return "Account revocation announced with the " + rows(to.durable) + " cutoff";
-    case "Reload": return "Access list replaced from storage and protocol list merged";
+    case "Reload": return "Merge active storage rows into both local indexes";
     case "ReachExpiry": return "Shorter lifetime ends";
     case "CheckAccess": return "Check the " + issue(to.probe) + " credential";
     case "FirstCall": return renewal("Request A", from.first, to.first);

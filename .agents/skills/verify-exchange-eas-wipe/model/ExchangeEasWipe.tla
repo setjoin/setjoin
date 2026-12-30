@@ -12,9 +12,9 @@ VARIABLES
     phase, issued, wasActive, \* Checkpoint, eas_partnership_wipe_engine.rs:56-65
     version, revoked,         \* Live vs saved, eas_partnership_wipe_engine.rs:48-61,113-139
     progress,                 \* Count of committed milestones, eas_partnership_wipe_engine.rs:141-156,195-205
-    row, flow, fence,         \* One entry of State, partnership.ts:15-24,96-109
-    request,                  \* Host call across await, partnership.ts:28-33, EasDevicesPanel.svelte:69-87
-    strongest, retired        \* History of evidence and lost results, partnership.ts:96-97,128-134,186-192
+    row, flow, fence,         \* One entry of State, partnership.ts:15-24,96-114,210-225
+    request,                  \* Host call across await, partnership.ts:28-33, EasDevicesPanel.svelte:69-88
+    strongest, retired        \* History of evidence and lost results, partnership.ts:96-97,134-141,195-205
 
 server == <<phase, issued, wasActive, version, revoked, progress>>
 panel == <<row, flow, fence, strongest, retired>>
@@ -47,7 +47,7 @@ TypeOK ==
     /\ retired \in BOOLEAN
 
 \* Fresh successful Enroll with floor zero (eas_partnership_wipe_engine.rs:117-131).
-\* No list or prior state yet (partnership.ts:72-75,111-115).
+\* No list or prior state yet (partnership.ts:72-75,116-121,210-225).
 Init ==
     /\ phase = "new" /\ issued = 0 /\ wasActive = FALSE
     /\ version = "first" /\ revoked = FALSE /\ progress = 0
@@ -140,7 +140,7 @@ Revoke ==
 
 \* One complete target with a wipe grant. Preserve changes between wipeable
 \* rows that invalidate the original confirmation (partnership.ts:12-24,50-65,
-\* 116-125,138-152). Denial evidence always retires a live flow.
+\* 122-141,144-159). Denial evidence always retires a live flow.
 Snapshot ==
     CASE revoked \/ Rank(phase) > 0 -> "denied"
       [] phase = "active" -> IF version = "behind" THEN "stale" ELSE "current"
@@ -148,7 +148,7 @@ Snapshot ==
       [] phase = "offer" /\ wasActive -> "renewOffer"
       [] OTHER -> phase
 
-\* partnership.ts:50-56,96-98,130-134. Delivery is still reported as pending.
+\* partnership.ts:50-56,96-98,138-140. Delivery is still reported as pending.
 Evidence ==
     CASE revoked -> 6
       [] phase \in {"pending", "sent"} -> 3
@@ -156,13 +156,16 @@ Evidence ==
       [] phase = "wiped" -> 5
       [] OTHER -> 0
 
-\* Copy the prior map, retire a changed request, then take stronger evidence.
+\* advance on the shared enrollment entry (partnership.ts:100-103,218-225).
+AdvanceFence(value) == IF value > fence THEN value ELSE fence
+
+\* Retire a changed request, then take stronger evidence.
 \* Separate history records what arrived, independent of the map update.
-\* partnership.ts:111-135. Equal projected rows with changed identity or handler
+\* partnership.ts:116-142. Equal projected rows with changed identity or handler
 \* also have the LoseContext path below.
 Reconcile(nextRow, evidence, changed) ==
     LET lost == changed /\ flow = "sending"
-        prior == IF lost THEN 1 ELSE fence
+        prior == IF lost THEN AdvanceFence(1) ELSE fence
     IN  /\ row' = nextRow
         /\ flow' = IF changed THEN "idle" ELSE flow
         /\ fence' = IF evidence > prior THEN evidence ELSE prior
@@ -170,12 +173,12 @@ Reconcile(nextRow, evidence, changed) ==
         /\ retired' = (retired \/ lost)
         /\ UNCHANGED <<server, request>>
 
-\* partnership.ts:43-65,111-135
+\* partnership.ts:43-65,116-142
 Refresh ==
     Reconcile(Snapshot, Evidence, row # Snapshot \/ Evidence > 0)
 
 \* Older complete snapshots for the same enrollment (partnership.ts:96-97,
-\* 128-152 and partnership.test.ts:175-185). They need not reflect live access.
+\* 134-159 and partnership.test.ts:175-185). They need not reflect live access.
 ReplayActive ==
     /\ wasActive
     /\ Reconcile("current", 0, row # "current")
@@ -184,51 +187,53 @@ ReplayPending ==
     /\ Rank(phase) > 0
     /\ Reconcile("denied", 3, TRUE)
 
-\* Handler replacement with the same list (partnership.ts:116-129).
+\* Handler replacement with the same list (partnership.ts:116-137).
 LoseContext ==
     /\ flow # "idle"
     /\ Reconcile(row, 0, TRUE)
 
 \* Withdrawing the list removes all targets, but retains the map by enrollment.
-\* partnership.ts:72-75,111-116,128-135 and partnership.test.ts:175-181
+\* partnership.ts:72-75,116-122,134-141 and partnership.test.ts:175-181
 WithdrawList ==
     /\ row # "absent"
     /\ Reconcile("absent", 0, TRUE)
 
 \* The observed partnership determines eligibility even if its key is stale
-\* (partnership.ts:138-152). Neither check reads the live server state.
+\* (partnership.ts:144-159). Neither check reads the live server state.
 Eligible ==
     /\ row \in {"renew", "renewOffer", "current", "stale", "blocked", "quarantined"}
     /\ fence = 0 /\ flow # "sending"
 Compliant == row = "current" /\ fence = 0 /\ flow # "sending"
 
-\* partnership.ts:174-182,188. A refusal also requires a new review.
+\* partnership.ts:181-184,199-202. A refusal also requires a new review.
 Review ==
     /\ flow = "idle" /\ Eligible
     /\ flow' = "review"
     /\ UNCHANGED <<server, row, fence, strongest, retired, request>>
 
-\* Exact input and submit for this same reviewed row (partnership.ts:155-162,178-185).
+\* Exact input for this reviewed row. Set the session fence before awaiting
+\* the host (partnership.ts:162-170,185-194,218-225, EasDevicesPanel.svelte:61-79).
 Submit ==
     /\ flow = "review" /\ Eligible
-    /\ flow' = "sending" /\ request' = "waiting"
-    /\ UNCHANGED <<server, row, fence, strongest, retired>>
+    /\ flow' = "sending" /\ request' = "waiting" /\ fence' = 1
+    /\ UNCHANGED <<server, row, strongest, retired>>
 
 \* Only the current sending flow can consume a result. Late replies stutter.
-\* partnership.ts:186-192. Only a definitive refusal permits fresh review.
+\* partnership.ts:195-202, EasDevicesPanel.svelte:83-88. Only clear uncertainty.
 Refusal ==
     /\ flow = "sending" /\ request = "waiting"
     /\ flow' = "idle" /\ request' = "none"
-    /\ UNCHANGED <<server, row, fence, strongest, retired>>
+    /\ fence' = IF fence = 1 THEN 0 ELSE fence
+    /\ UNCHANGED <<server, row, strongest, retired>>
 
-\* partnership.ts:186-192. Acknowledging the host call is not device receipt.
+\* partnership.ts:195-205. Acknowledging the host call is not device receipt.
 AcceptResult ==
     /\ flow = "sending" /\ request = "recorded"
     /\ flow' = "idle" /\ request' = "none"
-    /\ fence' = 2 /\ strongest' = 2
+    /\ fence' = AdvanceFence(2) /\ strongest' = 2
     /\ UNCHANGED <<server, row, retired>>
 
-\* Revocation returned directly by the handler (partnership.ts:27-33,186-192).
+\* Revocation returned directly by the handler (partnership.ts:27-33,195-205).
 RevokedResult ==
     /\ flow = "sending" /\ request = "waiting" /\ revoked
     /\ flow' = "idle" /\ request' = "none"
@@ -236,21 +241,22 @@ RevokedResult ==
     /\ UNCHANGED <<server, row, retired>>
 
 \* A host timeout throws. The original call may still commit.
-\* partnership.ts:28-33,186-192 and EasDevicesPanel.svelte:76-87
+\* partnership.ts:28-33,195-205 and EasDevicesPanel.svelte:77-88
 Timeout ==
     /\ flow = "sending"
-    /\ flow' = "idle" /\ fence' = 1 /\ retired' = TRUE
+    /\ flow' = "idle" /\ fence' = AdvanceFence(1) /\ retired' = TRUE
     /\ UNCHANGED <<server, row, strongest, request>>
 
-\* Witness bound: reopen after an unresolved call, before a server change.
-\* A fresh, still-active row suffices. openWipePanel() binds to the shared
-\* browser-session sessionFences SvelteMap, preserving fences across remounts.
-\* partnership.ts:218-225, EasDevicesPanel.svelte:22-23,44,102-110
+\* Reopen on a current or replayed active row with no new denial evidence.
+\* Destruction aborts even while sending. The new panel has no prior flow
+\* to reconcile, so only the session map can carry the submit-time fence.
+\* partnership.ts:190-194,210-225, EasDevicesPanel.svelte:22-23,45,83-88,103-112
+\* EasDevicesPanel.test.ts:308-371
 Remount ==
-    /\ flow = "idle" /\ request = "waiting" /\ Snapshot = "current"
-    /\ row' = Snapshot /\ flow' = "idle"
-    /\ fence' = IF Evidence > fence THEN Evidence ELSE fence
-    /\ UNCHANGED <<server, strongest, retired, request>>
+    /\ wasActive /\ (request # "none" \/ fence > 0)
+    /\ row' = "current" /\ flow' = "idle"
+    /\ retired' = (retired \/ flow = "sending")
+    /\ UNCHANGED <<server, fence, strongest, request>>
 
 \* No more partnership work is required at either terminal stop.
 \* eas_partnership_wipe_engine.rs:113-115,141-150

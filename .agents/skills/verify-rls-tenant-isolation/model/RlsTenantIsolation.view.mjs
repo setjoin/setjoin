@@ -4,6 +4,8 @@ export const colors = {
   Start: "teal",
   Connections: "blue",
   Administration: "purple",
+  Platform: "tan",
+  Sharing: "yellow",
   Inbox: "orange",
   Deletion: "pink",
   Invitations: "teal",
@@ -17,6 +19,9 @@ export function group(vars) {
     case "getUser":
     case "getBox":
     case "updateBox": return "Administration"
+    case "globalGate":
+    case "domainGate": return "Platform"
+    case "share": return "Sharing"
     case "readItem":
     case "editItem": return "Inbox"
     case "deleteUser": return "Deletion"
@@ -47,6 +52,23 @@ const operations = {
   updateBox: "Update mailbox",
   readItem: "Read message",
   editItem: "Edit message",
+}
+
+const evidence = {
+  globalProof: "unrestricted permission, no domain filter",
+  filtered: "positive domain restriction",
+  confined: "object-only permission, no domain filter",
+  invalidDomain: "nonpositive domain restriction",
+  locked: "authorized, target and parents locked",
+  lostUser: "resolved user gone before lock",
+  lostMailbox: "caller or owner mailbox missing",
+  movedCalendar: "calendar no longer in owner mailbox",
+  noShareRight: "neither owner nor calendar administrator",
+  outsideScope: "mailbox outside caller scope",
+  bound: "matching primary mailbox, attendee and actor",
+  notPrimary: "secondary mailbox",
+  wrongAttendee: "attendee address differs",
+  wrongActor: "actor differs from caller",
 }
 
 const scopes = {
@@ -86,8 +108,8 @@ function transactions(v) {
   const held = { free: "unlocked", manager: "locked for permissions", rival: "locked for " + other }
   return [
     request + " by " + caller + " " + changes[v.management],
-    other + " " + status[v.peer],
-    v.present ? "delegate authorized" : "delegate has no access",
+    other + " " + status[v.peer] + (v.job === "respond" ? " · " + evidence[v.evidence] : ""),
+    v.present ? "qualifying grant present" : "no qualifying grant",
     "account " + held[v.userLock],
     "mailbox " + held[v.boxLock],
   ].join(" · ")
@@ -105,6 +127,13 @@ export function state(vars) {
       ].join(" · ")
     case "Administration":
       return [operations[vars.job], Number(vars.target) === 1 ? "own domain" : "other domain", result].join(" · ")
+    case "Platform":
+      return [vars.job === "globalGate" ? "Global route" : "Domain route", evidence[vars.evidence], result].join(" · ")
+    case "Sharing":
+      return [
+        "Calendar ACL", evidence[vars.evidence],
+        vars.evidence === "lostUser" && vars.outcome === "denied" ? "target skipped" : result,
+      ].join(" · ")
     case "Inbox":
       return [
         operations[vars.job], vars.editor ? "editing rights" : "reading rights only",
@@ -124,6 +153,11 @@ export function step(action, from, to) {
     case "ApplyScope":
       if (to.outcome === "denied") return "Match no rows"
       return to.job === "updateBox" ? "Update one mailbox" : "Return one record"
+    case "ObserveGate": return to.job === "share" ? "Inspect share locks and authority" : "Inspect platform grant"
+    case "CheckPlatform": return to.outcome === "allowed" ? "Admit administrator" : "Refuse administrator"
+    case "ApplyShare":
+      if (to.outcome === "allowed") return "Apply ACL change"
+      return to.evidence === "lostUser" ? "Skip vanished target" : "Reject share request"
     case "QueueItem": return "Remember the original permission"
     case "LoseGrant": return grants[to.live]
     case "ReissueGrant": return "Issue a new permission"
@@ -133,6 +167,7 @@ export function step(action, from, to) {
     case "ManagerLocksMailbox": return "Permission request locks the mailbox"
     case "PeerLocksUser": return "Account deletion locks the account"
     case "PeerLocksMailbox": return other + " locks the mailbox"
+    case "RejectMailbox": return "No matching primary mailbox for attendee"
     case "RejectChange": return from.peer === "deleted" ? "Account no longer exists" : "Caller does not own mailbox"
     case "CommitChange":
       if (to.management === "unchanged") return "Finish without altering permissions"

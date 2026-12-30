@@ -1,6 +1,6 @@
 ---
 name: verify-setjoin
-description: Drive a live disposable Setjoin stack end-to-end like a user (Playwright Chromium + HTTP + mailctl) across Mail compose, Admin provisioning, Drive/Office versions, and Meet lobby authority. Use to prove UI/service behavior with surviving evidence artifacts.
+description: Drive a live disposable Setjoin stack end-to-end like a user (Playwright Chromium + HTTP + mailctl) across 20 feature maps covering Mail, Calendar, Contacts/Tasks/Notes, Chat/Approvals/Compliance, Drive/Git/Office 10-app suite, Meet, Auth/CA/Agent OAuth, User Settings, ERP, Admin, Migration, and mailctl CLI. Use to prove UI/service behavior with surviving evidence artifacts.
 ---
 
 # Verify Setjoin (End-to-End Stack Control)
@@ -63,12 +63,13 @@ Checks: supervisor PID alive, `GET /health` returns 200, `GET /.well-known/jwks.
 
 ## Drive
 
-Read [features/README.md](features/README.md) first, then open the target feature file:
+Read [features/README.md](features/README.md) first (20/20 user-facing feature maps), then open the target feature file. Core Playwright specs include:
 
 - [Mail compose round-trip](features/mail-compose.md) (`webmail/e2e/compose-roundtrip.spec.ts`)
 - [Admin provisioning](features/admin-provisioning.md) (`webmail/e2e/admin-crud.spec.ts`)
 - [Drive & Office versions](features/drive-office-versions.md) (`webmail/e2e/office-foundation.spec.ts`)
-- [Meet lobby authority](features/meet-lobby-authority.md) (`webmail/e2e/meet-live-ui.spec.ts` — requires `E2E_MEET_LIVE=1` + LiveKit Docker)
+- [Meet lobby authority](features/meet-lobby-authority.md) (`webmail/e2e/meet-live-ui.spec.ts` — requires `MEET_LIVE_UI=1` + LiveKit Docker)
+- Plus 16 additional maps indexed in [features/README.md](features/README.md) covering reading/search/rules, sharing/delegation/S/MIME, calendar/booking/webcal, contacts/tasks/notes, 10-app Office suite, chat/approvals/compliance, auth/sessions/MFA/guest, CA/MAM/risk, agent OAuth, identity v2/SCIM/roles/scope sets, migration/Exchange, mail security ops, user settings/offline/storage, ERP multi-company, Drive Git collaboration, and `mailctl` CLI.
 
 Standard invocation (from `webmail/`):
 
@@ -109,3 +110,12 @@ bash .agents/skills/verify-setjoin/scripts/cleanup.sh \
   `bash .agents/skills/verify-setjoin/scripts/doctor.sh --base http://127.0.0.1:18080 --db mailserver_vskill_e2e --pid-file "$EVIDENCE_DIR/stack.pid" --proof "$EVIDENCE_DIR/doctor-pass.json"`
 - `scripts/cleanup.sh` — safety-checked teardown of only the verified supervisor PID, disposable `mailserver_vskill_*` database, and optional run dir while preserving `$EVIDENCE_DIR`:
   `bash .agents/skills/verify-setjoin/scripts/cleanup.sh --db mailserver_vskill_e2e --pid-file "$EVIDENCE_DIR/stack.pid" --evidence-dir "$EVIDENCE_DIR"`
+
+## Negative-control recipes
+
+Prove the safety guards fail closed before trusting a green run:
+
+1. **`doctor.sh` failure receipt:** target a closed port (e.g. `18999`) with `--proof "$EVIDENCE_DIR/doctor-fail.json"`; confirm non-zero exit and JSON receipt contains `"ok": false` and a non-null `"error"`.
+2. **`cleanup.sh` safety refusal (non-owned DB):** pass `--db mailserver` or `--db postgres`; confirm exit `2` with `CLEANUP REFUSED: database ...` and zero DB mutation.
+3. **`cleanup.sh` safety refusal (protected/stale PID):** pass a pid file containing `1` or a dead PID; confirm exit `2` with `CLEANUP REFUSED:`.
+4. **`cleanup.sh` safety refusal (run dir collision):** pass `--run-dir "$EVIDENCE_DIR"`; confirm exit `2` with `CLEANUP REFUSED:`.

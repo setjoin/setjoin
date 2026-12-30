@@ -1,8 +1,9 @@
-export const title = "Restore ownership, backup publishing, upgrades, memory and federation";
+export const title = "Restore ownership, backup publishing, manifest trust, upgrades, memory and federation";
 
 const groups = {
   restore: "Restore slot",
   backup: "Backup publication",
+  manifest: "Manifest trust",
   upgrade: "Recovery evidence",
   boot: "Database compatibility",
   memory: "Memory access",
@@ -13,6 +14,7 @@ const groups = {
 export const colors = {
   "Restore slot": "teal",
   "Backup publication": "orange",
+  "Manifest trust": "yellow",
   "Recovery evidence": "purple",
   "Database compatibility": "blue",
   "Memory access": "pink",
@@ -34,6 +36,22 @@ const positions = {
 };
 
 const statuses = { pending: "queued", running: "in progress", completed: "complete" };
+const manifests = {
+  signedV1: "valid v1 signature under the stated key",
+  unsignedV0: "fully unsigned v0",
+  incomplete: "incomplete signing metadata",
+  badId: "wrong key ID",
+  badSignature: "invalid signature",
+  missing: "manifest absent",
+  error: "read or parse error",
+};
+const pins = {
+  unused: "no key comparison modeled",
+  matches: "trusted key matches",
+  other: "different signer",
+  unavailable: "pin absent or malformed",
+};
+const decisions = { use: "use manifest", infer: "infer layout without a manifest", deny: "refuse" };
 const responses = {
   none: "awaiting the first frame",
   applied: "delivered and acknowledged",
@@ -81,7 +99,14 @@ export function state(vars) {
     case "restore":
       return `Restore. ${workers(v)}`;
     case "backup":
-      return `Backup record is ${statuses[v.job]}. ${workers(v)}`;
+      return `Backup record is ${statuses[v.job]}. Lock holder ${v.backupLock || "none"}. ${workers(v)}`;
+    case "manifest":
+      if (v.decision === "unchecked") return "Awaiting manifest verification.";
+      return [
+        v.incremental ? "Incremental backup." : "Restore.",
+        v.allowLegacy ? "Legacy option on." : "Legacy option off.",
+        `${manifests[v.manifestKind]}, ${pins[v.pin]}. Decision to ${decisions[v.decision]}.`,
+      ].join(" ");
     case "upgrade":
       if (!v.pointTime) return "Recovery evidence awaits review.";
       return [
@@ -116,7 +141,7 @@ const work = {
   StartEngine: "starts and checks for interrupted work",
   FindPendingRun: "finds the queued backup",
   ClaimBackup: "claims permission to publish",
-  FinishBackup: "marks the backup complete",
+  FinishBackup: "marks the backup complete and shuts down",
   LoseBackupLock: "loses the direct advisory lock",
 };
 
@@ -127,11 +152,12 @@ export function step(action, from, to) {
   if (Object.hasOwn(work, action)) {
     const worker = before.a !== after.a ? "First worker" : "Second worker";
     if (action === "StartEngine" && before.job !== after.job) {
-      return `${worker} puts an active backup back in the queue`;
+      return `${worker} requeues an interrupted backup`;
     }
     return `${worker} ${work[action]}`;
   }
   switch (action) {
+    case "CheckManifest": return after.incremental ? "Check the previous index against the worker signer" : "Check the restore manifest policy";
     case "CheckRecoveryPoint": return "Check the recovery point before a destructive upgrade";
     case "ProbeLedger": return "Compare the database history with the program";
     case "RevokeMemory": return "Withdraw access and clear the entry";

@@ -16,9 +16,9 @@ CONSTANT MaxAttempts
 VARIABLES first, second, emailState, priorHigh, changedAt
 
 \* queue, due, attempts: one fixed (mailbox, message_pk, queue id), one MX slot.
-\* sql/reducers/send.sql:584-600 and sql/reducers/smtp_outbound_settle.sql:67-99
+\* sql/reducers/send.sql:584-605 and sql/reducers/smtp_outbound_settle.sql:67-99
 \* localCopy: committed delivery evidence, sql/reducers/mail_deliver_attributed.sql:290-299,472-488
-\* handedOff: sender flag, sql/reducers/send.sql:402-424,602-607
+\* handedOff: sender flag, sql/reducers/send.sql:402-424,607-613
 \* undo: transaction start relative to deadline and result, not a queue status.
 \* sql/reducers/message_lifecycle.sql:328-357,395-399
 VARIABLES queue, due, attempts, localCopy, handedOff, undo
@@ -102,7 +102,7 @@ StoreSecond ==
 \* Either client may purge all marked members under the same mailbox lock.
 \* One bump even for two removals. Empty purges have no visible effect.
 \* server/crates/protocols/imap/src/folders.rs:451-464,487-523,663-673
-\* sql/reducers/jmap_email.sql:1370-1382
+\* sql/reducers/jmap_email.sql:1359-1362,1377-1389
 PurgeMarked ==
     /\ (first = "marked" \/ second = "marked")
     /\ first' = IF first = "marked" THEN "gone" ELSE first
@@ -113,7 +113,7 @@ PurgeMarked ==
 \* Optional second recipient is local and receives a copy in this transaction.
 \* server/crates/domains/jmap/src/http/submission.rs:431-462
 \* sql/reducers/jmap_email_submission.sql:313-350
-\* sql/reducers/send.sql:551,572-575,607-612 (immediate local delivery sets
+\* sql/reducers/send.sql:551,572-575,607-613 (immediate local delivery sets
 \* submission_handed_off = true, preventing undo from claiming cancellation).
 Submit ==
     /\ queue = "draft"

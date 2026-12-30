@@ -99,7 +99,8 @@ export function step(action, from, to) {
     case "RequestUndo": return to.undo === "early"
       ? "The sender asks to cancel before the cutoff" : "The cancellation request arrives too late";
     case "Retract": return "The sender gets a successful cancellation";
-    case "RefuseUndo": return "Dispatch won the race and cancellation fails";
+    case "RefuseUndo": return yes(from.localCopy)
+      ? "Local delivery prevents cancellation" : "Dispatch won the race and cancellation fails";
     case "SelectA": return "Worker A reads the available message";
     case "SelectB": return "Worker B reads the available message";
     case "ClaimA": return "Worker A takes exclusive responsibility";

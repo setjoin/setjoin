@@ -24,7 +24,7 @@ const tickets = {
 
 const removals = {
   none: "no removal requested",
-  pending: "removal requested",
+  pending: "removal due",
   failed: "removal failed",
   removed: "removal acknowledged",
 };
@@ -49,8 +49,41 @@ const audio = {
   withoutPermission: "speech after withdrawal",
 };
 
+const queues = { publicQueue: "Public", userQueue: "Signed-in" };
+
+const origins = {
+  loopback: "loopback plaintext",
+  remotePlain: "remote plaintext",
+  secure: "secure upstream",
+  tlsFailure: "TLS handshake failure",
+};
+
+const outcomes = {
+  idle: "awaiting request",
+  created: "knock created",
+  full: "queue full",
+  blocked: "origin rejected",
+  plain: "forwarded in plaintext",
+  tls: "forwarded over TLS",
+  failed: "upstream failed",
+};
+
 export function state(vars) {
   const v = vars;
+  if (queues[v.path]) {
+    return [
+      queues[v.path] + " knock", queues[v.scenario] + " queue initially full",
+      outcomes[v.outcome], v.outcome === "idle" ? "before count" : v.pending + " pending",
+    ].join(" · ");
+  }
+  if (v.path === "http" || v.path === "upgrade") {
+    return [
+      v.path === "http" ? "HTTP" : "WebSocket upgrade",
+      origins[v.scenario], outcomes[v.outcome],
+      yes(v.sentCookie) ? "Cookie forwarded" : "no Cookie forwarded",
+      yes(v.setCookie) ? "Set-Cookie returned" : "no Set-Cookie returned",
+    ].join(" · ");
+  }
   const permission = permissions[v.consent];
   if (v.path === "buffer") {
     return [
@@ -90,6 +123,8 @@ export function state(vars) {
 }
 
 export function group(vars) {
+  if (queues[vars.path]) return "Lobby capacity";
+  if (vars.path === "http" || vars.path === "upgrade") return "RTC signaling";
   if (vars.path === "buffer") return "Caption filter";
   if (vars.path === "bot") return "Live broadcast";
   if (vars.path === "archive") return "Recording";
@@ -97,6 +132,8 @@ export function group(vars) {
 }
 
 export const colors = {
+  "Lobby capacity": "tan",
+  "RTC signaling": "yellow",
   "Room entry": "blue",
   "Access withdrawn": "pink",
   "Caption filter": "teal",
@@ -106,10 +143,13 @@ export const colors = {
 
 export function step(action, from, to) {
   switch (action) {
+    case "CreateKnock": return "Count live requests for this queue";
+    case "ProxySignal": return "Check the origin and filter signaling headers";
     case "ChangeLock": return yes(to.locked) ? "Host closes the lobby" : "Host reopens the lobby";
     case "Admit": return "Host approves the guest";
     case "Deny": return "Host refuses the guest";
-    case "ReadGrant": return from.path === "visitor" ? "Poll returns approval" : "Join request succeeds";
+    case "ReadGrant": return "Join commits before room preparation";
+    case "RefuseLateMint": return "Authority recheck refuses signing";
     case "IssueToken": return yes(to.lateIssue) ? "Server signs after access ended" : "Server signs a room token";
     case "Connect": return from.eviction === "removed" ? "Room accepts entry after removal" : "Media starts";
     case "ExpireToken": return "Room token reaches its deadline";

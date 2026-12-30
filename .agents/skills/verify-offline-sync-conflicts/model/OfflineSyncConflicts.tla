@@ -1,17 +1,19 @@
 ------------------------ MODULE OfflineSyncConflicts ------------------------
 EXTENDS Naturals
 
-\* The five starting points are independent API boundaries. No Rust-to-UI
+\* The six starting points are independent API boundaries. No Rust-to-UI
 \* call chain is assumed. File names below use these repository roots:
 \* epoch.rs = clients/rust/capability-session/src/epoch.rs
 \* session lib.rs = clients/rust/capability-session/src/lib.rs
 \* core lib.rs = clients/rust/offline-core/src/lib.rs
 \* conflict.rs = clients/rust/offline-core/src/conflict.rs
-\* personalSession.ts, personalQueue.ts and personalQueueRecords.ts are in
+\* mailLogin.ts, personalSession.ts, personalQueue.ts and personalQueueRecords.ts are in
 \* webmail/src/lib/offline/. The remaining UI files are
 \* webmail/src/lib/jmap/offline-client.ts
 \* webmail/src/routes/drive/conflicts/+page.svelte
 \* webmail/src/lib/components/drive/DriveSyncConflictDialog.svelte
+\* webmail/src/lib/components/drive/SelectiveSyncSheet.svelte
+\* webmail/src/lib/components/drive/DriveApp.svelte
 
 \* epoch.rs:9-17,79-90 and personalSession.ts:157-160,179-205.
 \* One successor generation, either the same member or a different member.
@@ -25,17 +27,18 @@ VARIABLES
     engine,    \* Cached core provenance, session lib.rs:44-49,120-125
     gate,      \* Lease issuance, personalSession.ts:99-115,622-639
     work,      \* Await or queue status, personalSession.ts:694-712,
-               \* offline-client.ts:234-253,266-289, personalQueue.ts:313-322
+               \* offline-client.ts:234-253,266-289, personalQueue.ts:313-322,
+               \* SelectiveSyncSheet.svelte:84-95,218-235
     access, caller, usedAt, source,
                \* Last successful cache effect, epoch.rs:184-188, core
-               \* lib.rs:206-220,249-263, personalQueue.ts:175-197,276-300
+               \* lib.rs:237-267,298-314, personalQueue.ts:175-197,276-300
     replayAt,  \* Login at last replay decision or stop, offline-client.ts:234-253
     choice,    \* conflict.rs:222-241,315-322,345-351
     tries,     \* Calls for one entry, conflict.rs:325-353
-    review,    \* +page.svelte:58-71,83-93,133-156
-    recorded,  \* +page.svelte:60-66,112-118,150-154
+    review,    \* +page.svelte:58-78,91-107,148-178
+    recorded,  \* +page.svelte:61-67,127-133,170-173
     applied    \* Decision writes (conflict.rs:345-351) or successful host
-               \* applications (+page.svelte:142-154), counted independently.
+               \* applications (+page.svelte:163-175), counted independently.
 
 cache == <<access, caller, usedAt, source>>
 mail == <<gate, work, replayAt>>
@@ -44,11 +47,12 @@ vars == <<lane, login, engine, gate, work, access, caller, usedAt, source,
           replayAt, choice, tries, review, recorded, applied>>
 
 TypeOK ==
-    /\ lane \in {"native", "issues", "replay", "journal", "page"}
+    /\ lane \in {"native", "issues", "replay", "journal", "page", "selective"}
     /\ login \in Logins
     /\ engine \in Sessions \cup {"empty"}
     /\ gate \in {"active", "waiting", "blocked"}
-    /\ work \in {"idle", "reading", "checking", "claimed", "sent", "held", "acked"}
+    /\ work \in {"idle", "reading", "checking", "claimed", "sent", "held", "acked",
+                 "saving", "saved", "failed", "loaded"}
     /\ access \in {"none", "read", "edit"}
     /\ caller \in Sessions
     /\ usedAt \in Sessions
@@ -61,33 +65,35 @@ TypeOK ==
     /\ applied \in 0..2
 
 \* Event samples survive subsequent logout. Durable rows belong to the
-\* account (personalQueueRecords.ts:92-95), native handles to an exact
-\* lifetime (epoch.rs:158-169). A2 needs its own freshly issued lease.
+\* account (personalQueueRecords.ts:92-95), native handles and confirmed
+\* exclusions to an exact lifetime (epoch.rs:158-169, SelectiveSyncSheet.svelte:87).
 NoCrossLoginCacheLeak ==
     \/ access = "none"
     \/ /\ caller = usedAt
-       /\ IF lane = "native" THEN source = usedAt
+       /\ IF lane \in {"native", "selective"} THEN source = usedAt
           ELSE source = "A1" /\ usedAt \in {"A1", "A2"}
 
 \* offline-client.ts:269-284,234-253. Only the first login starts this batch.
 NoReplayAfterLoginRotation ==
     work \in {"claimed", "sent", "acked"} => replayAt = "A1"
 
-\* conflict.rs:345-351 and +page.svelte:112-118,145-154.
+\* conflict.rs:345-351 and +page.svelte:127-133,149-175.
 NoDoubleConflictResolution == applied <= 1
 
 \* A warm scoped core (epoch.rs:184-188), an admitted personal lease
 \* (personalSession.ts:622-639) with one issue or pending operation
 \* (personalQueue.ts:276-327), an empty journal (conflict.rs:291-297),
-\* or one eligible, matching ThreeWayMerge publication (+page.svelte:48-71,
-\* DriveSyncConflictDialog.svelte:36-40). Event samples start empty.
+\* one eligible, matching ThreeWayMerge publication (+page.svelte:48-72,
+\* DriveSyncConflictDialog.svelte:37-41), or a first exclusion save in flight.
+\* For the sheet, source captures the submitting login before configure
+\* (SelectiveSyncSheet.svelte:218-230). Event samples start empty.
 MailLane == lane \in {"issues", "replay"}
 Init ==
-    /\ lane \in {"native", "issues", "replay", "journal", "page"}
+    /\ lane \in {"native", "issues", "replay", "journal", "page", "selective"}
     /\ login = "A1"
     /\ engine = IF lane = "native" THEN login ELSE "empty"
     /\ gate = IF MailLane THEN "active" ELSE "blocked"
-    /\ work = "idle"
+    /\ work = IF lane = "selective" THEN "saving" ELSE "idle"
     /\ access = "none" /\ caller = login /\ usedAt = login /\ source = login
     /\ replayAt = login
     /\ choice = "absent" /\ tries = 0
@@ -96,8 +102,11 @@ Init ==
 \* epoch.rs:50-54,79-113,171-176. A successful newer install or matching
 \* revoke retires both cores. personalSession.ts:99-115,157-160,179-221
 \* withdraws registration and lease even on same-member reauthentication.
+\* mailLogin.ts:9-22 and DriveApp.svelte:1299-1313 close the sheet on
+\* rotation without retagging a submitted save or its cached exclusions.
 RotateLogin ==
-    /\ (lane = "native" \/ MailLane) /\ login = "A1"
+    /\ (lane = "native" \/ MailLane \/ (lane = "selective" /\ work # "loaded"))
+    /\ login = "A1"
     /\ login' \in Successors \cup {"out"}
     /\ engine' = "empty"
     /\ gate' = IF MailLane /\ login' # "out" THEN "waiting" ELSE "blocked"
@@ -106,7 +115,7 @@ RotateLogin ==
 \* epoch.rs:142-145,158-169,184-188 checks even a delayed A1 caller.
 \* The exclusive borrow encloses lazy creation (session lib.rs:120-125)
 \* and a single successful query or edit under the store mutex
-\* (core lib.rs:38-44,60-72,206-220,249-263).
+\* (core lib.rs:38-44,64-80,163-235,237-267,298-314).
 UseScopedCache ==
     /\ lane = "native" /\ login # "out"
     /\ caller' \in {"A1", login}
@@ -115,6 +124,23 @@ UseScopedCache ==
     /\ access' \in {"read", "edit"}
     /\ usedAt' = login /\ source' = engine'
     /\ UNCHANGED <<lane, login, mail, drive>>
+
+\* SelectiveSyncSheet.svelte:206-235. Only fulfillment replaces confirmed.
+\* With no previous save, rejection leaves no exclusions to restore.
+SettleConfig ==
+    /\ lane = "selective" /\ work = "saving"
+    /\ work' \in {"saved", "failed"}
+    /\ UNCHANGED <<lane, login, engine, gate, cache, replayAt, drive>>
+
+\* SelectiveSyncSheet.svelte:65-107. Sample one live reopening for the same
+\* space ID after any outstanding save settles. A miss copies no cached data.
+ReopenSheet ==
+    /\ lane = "selective" /\ work \in {"saved", "failed"} /\ login # "out"
+    /\ work' = "loaded"
+    /\ IF work = "saved" /\ login = source
+          THEN /\ access' = "read" /\ caller' = login /\ usedAt' = login
+          ELSE UNCHANGED <<access, caller, usedAt>>
+    /\ UNCHANGED <<lane, login, engine, gate, source, replayAt, drive>>
 
 \* personalSession.ts:167-171,572-575,592-617,622-639,642-655.
 \* One protected operation holds the issuance barrier until finally runs.
@@ -218,20 +244,20 @@ ConfirmChoice ==
             [] OTHER -> UNCHANGED <<choice, applied>>
     /\ UNCHANGED <<lane, login, engine, mail, cache, review, recorded>>
 
-\* +page.svelte:112-118,133-145. Keep identity and all target fields fixed.
+\* +page.svelte:127-133,145-151. Keep identity and all target fields fixed.
 OpenReview ==
     /\ lane = "page" /\ review = "listed" /\ ~recorded /\ applied < 2
     /\ review' = "open"
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, recorded, applied>>
 
-\* DriveSyncConflictDialog.svelte:112-145, +page.svelte:142-149.
+\* DriveSyncConflictDialog.svelte:112-145, +page.svelte:157-169.
 \* A mounted dialog admits only one pending callback.
 RequestMerge ==
     /\ lane = "page" /\ review = "open" /\ ~recorded
     /\ review' = "running"
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, recorded, applied>>
 
-\* +page.svelte:142-154. Environment step: the authorized host applies the
+\* +page.svelte:163-175. Environment step: the authorized host applies the
 \* requested merge before the awaiting page resumes (even across a null outage).
 HostApplies ==
     /\ lane = "page" /\ review \in {"running", "gapRunning"}
@@ -239,7 +265,7 @@ HostApplies ==
     /\ applied' = applied + 1
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, recorded>>
 
-\* +page.svelte:150-156 and DriveSyncConflictDialog.svelte:142-145.
+\* +page.svelte:169-178 and DriveSyncConflictDialog.svelte:142-145.
 \* Page-owned AbortController survives transient null queue outages, so a
 \* returning merge still records completion even during an outage.
 RememberSuccess ==
@@ -248,7 +274,7 @@ RememberSuccess ==
     /\ review' = IF review = "returned" THEN "listed" ELSE "gap"
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, applied>>
 
-\* +page.svelte:68-71,83-93,130-135,150-154. A null publication hides the
+\* +page.svelte:69-72,91-99,145-150,161-175. A null publication hides the
 \* dialog (open -> gap) without cancelling an in-flight merge (running ->
 \* gapRunning, returned -> gapReturned).
 LosePublication ==
@@ -258,7 +284,7 @@ LosePublication ==
                    [] OTHER -> "gap"
     /\ UNCHANGED <<lane, login, engine, mail, cache, choice, tries, recorded, applied>>
 
-\* +page.svelte:83-93,112-118,133-135. Same session and same object.
+\* +page.svelte:91-107,127-133,145-150. Same session and same object.
 \* Clearing the outage restores visibility of any in-flight/returning merge.
 RestorePublication ==
     /\ lane = "page" /\ review \in {"gap", "gapRunning", "gapReturned"}
@@ -271,7 +297,8 @@ RestorePublication ==
 \* still have a pending completion (personalSession.ts:642-655,707-712).
 \* Claims left on hold cannot be reclaimed (personalQueue.ts:319-322).
 Done ==
-    /\ \/ login = "out"
+    /\ \/ login = "out" /\ work # "saving"
+       \/ lane = "selective" /\ work = "loaded"
        \/ MailLane /\ ~Busy
        \/ lane = "journal" /\ tries = 2
        \/ lane = "page" /\ (recorded \/ applied = 2)
@@ -280,6 +307,8 @@ Done ==
 Next ==
     \/ RotateLogin
     \/ UseScopedCache
+    \/ SettleConfig
+    \/ ReopenSheet
     \/ IssueLease
     \/ WithdrawLease
     \/ ReadIssues

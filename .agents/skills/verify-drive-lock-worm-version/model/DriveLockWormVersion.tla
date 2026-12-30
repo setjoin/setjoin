@@ -9,7 +9,7 @@ EXTENDS Naturals
 \* Numbers stand for distinct IDs and opaque token values, never token math.
 
 VARIABLES
-    aliceLock, bobLock,   \* D/sql.rs:431-444, R/drive_file_lock.sql:79-88,109-119
+    aliceLock, bobLock,   \* D/sql.rs:443-456, R/drive_file_lock.sql:79-88,109-119
     tagged, held, worm,   \* D/sync_restore_history.rs:46-68, R/drive_version_protection_state.sql:8-25
     head,                 \* R/drive_file_put_version.sql:98-99,328-330, R/drive_node_destroy_hard.sql:82-83
     versionToken,         \* W/+page.svelte:254-261, C/nativeOfficeApi.ts:182-186,198-213
@@ -56,7 +56,9 @@ Busy == alice \in {"review", "sent"} \/ bob \in {"review", "sent"}
 Clear == ~tagged /\ ~held /\ ~worm
 
 \* S/V001__baseline.sql:42348-42349 keys the row by node, not by editor.
-\* D/sql.rs:1508-1511 -> R/drive_file_lock.sql:35-48,70-88,109-128.
+\* D/sql.rs:1520-1523 -> R/drive_file_lock.sql:35-88,109-128.
+\* Lines 53-68 check branch first, then explicit version, file and space.
+\* BZ141 leaves the row untouched. An older same-file version is valid.
 \* The tree and file row serialize test and insert. A held response or
 \* same-user renewal leaves the live hard checkout unchanged.
 AcquireAlice ==
@@ -71,17 +73,17 @@ AcquireBob ==
     /\ bobLock' = TRUE
     /\ UNCHANGED <<aliceLock, pins, file, editors, cleanup>>
 
-\* D/sql.rs:1527-1530 -> R/drive_file_unlock.sql:16-31 rechecks the owner
+\* D/sql.rs:1539-1542 -> R/drive_file_unlock.sql:16-31 rechecks the owner
 \* under the tree and row locks. Expiry has the same live projection
-\* (D/sql.rs:444, R/drive_file_lock.sql:79-89). Either editor can then win.
+\* (D/sql.rs:456, R/drive_file_lock.sql:79-89). Either editor can then win.
 EndCheckout ==
     /\ Busy /\ (aliceLock \/ bobLock)
     /\ aliceLock' = FALSE /\ bobLock' = FALSE
     /\ UNCHANGED <<pins, file, editors, cleanup>>
 
-\* D/part_b.rs:186-200 -> R/drive_version_delete_protection_write.sql:51-75,94-111.
+\* D/part_b.rs:186-200 -> R/drive_version_delete_protection_write.sql:51-111.
 \* A permitted manager tags an ordinary file under the tree and version
-\* locks. Held inputs are fixed Chat snapshots (R/drive_file_put_version.sql:65-73).
+\* locks. Holds are fixed inputs (R/drive_version_protection_state.sql:8-13).
 \* Freeze pin evidence at the first head change to avoid retroactive violations.
 TagOriginal ==
     /\ Busy /\ head = Opened.baseVersionId /\ ~held /\ ~tagged
@@ -121,7 +123,7 @@ MissingEvidence ==
     /\ \E a \in BOOLEAN : Stage(a) = "review" /\ SetStage(a, "unknown")
     /\ UNCHANGED <<locks, pins, file, cleanup>>
 
-\* D/sql.rs:1102-1105, O/docx_handoff.rs:411-443, O/sql.rs:111-121,189-192,
+\* D/sql.rs:1114-1117, O/docx_handoff.rs:411-443, O/sql.rs:111-121,189-192,
 \* R/office_save_accept.sql:34-42,116-121. Model a fresh main write.
 \* R/drive_tree_lock.sql:4-9, R/drive_file_put_version.sql:47-60,98-118
 \* make the locked head read, peer hard-lock check and write indivisible.
@@ -135,7 +137,9 @@ RejectLocked ==
     /\ UNCHANGED <<locks, pins, file, cleanup>>
 
 \* R/drive_file_put_version.sql:121-130,258-270,298-319. Stale main
-\* saves fork. C/nativeOfficeApi.ts:158-165 reports a conflict.
+\* saves fork. R/trg_drive_version_worm_fn.sql:54-71 permits the first
+\* branch link with unchanged core and preview. C/nativeOfficeApi.ts:158-165
+\* rejects a conflict response.
 ForkConflict ==
     /\ head # Opened.baseVersionId
     /\ \E a \in BOOLEAN :
@@ -144,7 +148,8 @@ ForkConflict ==
     /\ UNCHANGED <<locks, pins, file, cleanup>>
 
 \* R/drive_file_put_version.sql:258-270,325-330 compares the base ID,
-\* inserts a version and advances main. No protection predicate here.
+\* inserts a version and advances main. R/trg_drive_version_worm_fn.sql:7-12
+\* checks the new tag fields only. No protection predicate on the old head.
 \* O/docx_drive_handoff_guard.rs:50-74,94-96 agrees on current-base CAS.
 \* C/nativeOfficeApi.ts:206-213 requires a fresh token on a valid receipt.
 \* This is a client observation, not a server check of the opaque token.
