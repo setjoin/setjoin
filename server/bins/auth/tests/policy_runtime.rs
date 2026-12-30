@@ -194,7 +194,6 @@ async fn check_durable_revocation(
     fixture::remove(&owner, &user).await.unwrap();
 }
 
-
 #[tokio::test]
 async fn ca_listener_with_listen_hub_receives_ca_and_group_notifications() {
     use hyper::{Method, Request};
@@ -225,10 +224,15 @@ async fn ca_listener_with_listen_hub_receives_ca_and_group_notifications() {
         fn issue_code(&self, verifier: &str, nonce: &str, sub: &str, email: &str) -> String {
             let code = format!("code-{}", uuid::Uuid::new_v4());
             let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-            self.codes
-                .lock()
-                .unwrap()
-                .insert(code.clone(), (challenge, nonce.to_owned(), sub.to_owned(), email.to_owned()));
+            self.codes.lock().unwrap().insert(
+                code.clone(),
+                (
+                    challenge,
+                    nonce.to_owned(),
+                    sub.to_owned(),
+                    email.to_owned(),
+                ),
+            );
             code
         }
     }
@@ -344,7 +348,10 @@ async fn ca_listener_with_listen_hub_receives_ca_and_group_notifications() {
         saved_toggles.push((k, orig));
     }
     let old_oidc_cfg: Option<(String, bool)> = owner
-        .query_opt("SELECT value::text, encrypted FROM system_config WHERE key = $1", &[&CFG_KEY])
+        .query_opt(
+            "SELECT value::text, encrypted FROM system_config WHERE key = $1",
+            &[&CFG_KEY],
+        )
         .await
         .unwrap()
         .map(|r| (r.get(0), r.get(1)));
@@ -620,7 +627,10 @@ async fn ca_listener_with_listen_hub_receives_ca_and_group_notifications() {
             .await;
     }
     let _ = owner
-        .execute("DELETE FROM user_group_members WHERE user_id = $1", &[&user.user])
+        .execute(
+            "DELETE FROM user_group_members WHERE user_id = $1",
+            &[&user.user],
+        )
         .await;
     let _ = owner
         .execute("DELETE FROM sessions WHERE user_id = $1", &[&user.user])

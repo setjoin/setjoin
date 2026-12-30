@@ -256,8 +256,8 @@ fn parse_http_origin(raw: &str) -> Result<ChunkUrl, OfflineError> {
     {
         return Err(invalid());
     }
-    let loopback = matches!(host, "127.0.0.1" | "[::1]" | "localhost")
-        || host.ends_with(".localhost");
+    let loopback =
+        matches!(host, "127.0.0.1" | "[::1]" | "localhost") || host.ends_with(".localhost");
     let literal_host = authority
         .get(..host.len())
         .is_some_and(|s| s.eq_ignore_ascii_case(host))
@@ -1064,7 +1064,9 @@ mod lifecycle_tests {
         for table in ["dc_chunks", "dc_mirror", "dc_branch_mirror", "dc_outbound"] {
             let create = format!("CREATE TABLE {table} (v INTEGER)");
             assert!(exec(&create).is_err());
-            assert!(core.exec_schema_init("drive".into(), create.clone()).is_err());
+            assert!(core
+                .exec_schema_init("drive".into(), create.clone())
+                .is_err());
             if table == "dc_chunks" {
                 assert!(mirror_exec(&create, "[]").is_err());
                 core.with_drive_conn("drive", |_| Ok(())).unwrap();
@@ -1094,10 +1096,17 @@ mod lifecycle_tests {
                 assert!(exec(&sql).is_err(), "{sql}");
             }
             assert!(core
-                .exec_schema_init("drive".into(), format!("ALTER TABLE {table} ADD extra TEXT"))
+                .exec_schema_init(
+                    "drive".into(),
+                    format!("ALTER TABLE {table} ADD extra TEXT")
+                )
                 .is_err());
-            core.query("drive".into(), format!("SELECT * FROM {table}"), "[]".into())
-                .unwrap();
+            core.query(
+                "drive".into(),
+                format!("SELECT * FROM {table}"),
+                "[]".into(),
+            )
+            .unwrap();
         }
         core.exec_schema_init("drive".into(), "CREATE TABLE extra (v)".into())
             .unwrap();

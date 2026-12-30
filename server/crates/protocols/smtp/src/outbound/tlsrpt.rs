@@ -23,7 +23,11 @@ impl Reporter {
         Self { db, dns }
     }
     pub async fn discover(&self, domain: &str) -> String {
-        if let Ok(records) = self.dns.lookup(DnsType::Txt, &tlsrpt_dns_name(domain)).await {
+        if let Ok(records) = self
+            .dns
+            .lookup(DnsType::Txt, &tlsrpt_dns_name(domain))
+            .await
+        {
             for txt in records {
                 if let Some(uri) = parse_tlsrpt_txt(&txt) {
                     return uri;
@@ -180,7 +184,10 @@ mod tests {
             format!("mailto:ops@example.test,{uri}x"),
             format!("{uri},,mailto:ops@example.test"),
         ] {
-            assert_eq!(parse_tlsrpt_txt(&format!("v=TLSRPTv1; rua={invalid}")), None);
+            assert_eq!(
+                parse_tlsrpt_txt(&format!("v=TLSRPTv1; rua={invalid}")),
+                None
+            );
         }
         let padded = format!("v=TLSRPTv1; rua={uri}{}", " ".repeat(4096));
         assert_eq!(parse_tlsrpt_txt(&padded), None);

@@ -316,7 +316,12 @@ mod tests {
     #[tokio::test]
     async fn missing_or_invalid_client_trust_rejects_presented_certificates() {
         assert_no_client_roots(client_verifier(None).await.unwrap().as_ref());
-        for raw in [None, Some("{"), Some("{}"), Some(r#"{"ca_bundle_path":""}"#)] {
+        for raw in [
+            None,
+            Some("{"),
+            Some("{}"),
+            Some(r#"{"ca_bundle_path":""}"#),
+        ] {
             assert_no_client_roots(verifier_for_method(raw).await.as_ref());
         }
         let dir = tempfile::tempdir().unwrap();

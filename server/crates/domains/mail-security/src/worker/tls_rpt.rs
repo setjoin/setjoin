@@ -37,7 +37,10 @@ impl TlsRptPolicy {
         // Session aggregates persist only the type. Never infer historical
         // policy lines or MX patterns from today's DNS or the delivery host.
         if self.policy_string.is_empty() && self.mx_host.is_empty() {
-            return matches!(self.policy_type.as_str(), "sts" | "tlsa" | "no-policy-found");
+            return matches!(
+                self.policy_type.as_str(),
+                "sts" | "tlsa" | "no-policy-found"
+            );
         }
         valid_policy(&self.policy_type, &self.policy_string, &self.mx_host)
     }

@@ -549,7 +549,11 @@ mod tests {
         ] {
             let raw = format!("https://{host}/EWS/Exchange.asmx");
             assert_eq!(validate_ews_url(&raw, &[]), Err(UNSAFE_URL), "{host}");
-            assert_eq!(validate_ews_url(&raw, &s(&[host])), Err(UNSAFE_URL), "{host}");
+            assert_eq!(
+                validate_ews_url(&raw, &s(&[host])),
+                Err(UNSAFE_URL),
+                "{host}"
+            );
         }
     }
 

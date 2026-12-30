@@ -523,7 +523,13 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
             .iter()
             .position(|r| r.get::<_, Vec<String>>(0) == [recipient])
             .ok_or_else(|| format!("missing TLS report to {recipient}"))?;
-        check_email(&queued.swap_remove(idx), route, recipient, &date, &case.rows)?;
+        check_email(
+            &queued.swap_remove(idx),
+            route,
+            recipient,
+            &date,
+            &case.rows,
+        )?;
     }
     let expected = before
         .into_iter()

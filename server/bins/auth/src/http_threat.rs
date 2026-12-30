@@ -80,7 +80,12 @@ impl AuthServer {
         req: Request<Body>,
         route: Route,
     ) -> Result<Staged, Response<Body>> {
-        let Some(gate) = self.gate.as_ref().or(self.local_http_gate.as_ref()).cloned() else {
+        let Some(gate) = self
+            .gate
+            .as_ref()
+            .or(self.local_http_gate.as_ref())
+            .cloned()
+        else {
             return Err(Self::failure(
                 503,
                 "threat admission unavailable",
@@ -102,34 +107,32 @@ impl AuthServer {
             .unwrap_or("")
             .to_owned();
         let (parts, input) = req.into_parts();
-        let raw = match tokio::time::timeout(
-            BODY_READ_TIMEOUT,
-            Limited::new(input, limit).collect(),
-        )
-        .await
-        {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
-                return Err(threat_reply(
-                    413,
-                    "body_too_large",
-                    "request body exceeds the security limit",
-                    None,
-                    Duration::ZERO,
-                )
-                .await);
-            }
-            _ => {
-                return Err(threat_reply(
-                    400,
-                    "invalid_body",
-                    "request body could not be read",
-                    None,
-                    Duration::ZERO,
-                )
-                .await);
-            }
-        };
+        let raw =
+            match tokio::time::timeout(BODY_READ_TIMEOUT, Limited::new(input, limit).collect())
+                .await
+            {
+                Ok(Ok(collected)) => collected.to_bytes(),
+                Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                    return Err(threat_reply(
+                        413,
+                        "body_too_large",
+                        "request body exceeds the security limit",
+                        None,
+                        Duration::ZERO,
+                    )
+                    .await);
+                }
+                _ => {
+                    return Err(threat_reply(
+                        400,
+                        "invalid_body",
+                        "request body could not be read",
+                        None,
+                        Duration::ZERO,
+                    )
+                    .await);
+                }
+            };
         let meta = setjoin_threat::ConnectionMeta {
             source_ip,
             username: self.threat_username(route, &raw),

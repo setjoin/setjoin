@@ -226,9 +226,7 @@ async fn sync_effects(
         expected["departments"] = json!([{"ldap_ou":"Engineering","path":"Engineering"}]);
     }
     let occurrences = if case == "repeat" { 2 } else { 1 };
-    let quarantine = |subject: &str, reason: &str| {
-        json!({"object_key":subject,"occurrences":occurrences,"reason":reason})
-    };
+    let quarantine = |subject: &str, reason: &str| json!({"object_key":subject,"occurrences":occurrences,"reason":reason});
     let missing = |name| {
         quarantine(
             &scenarios::dn(name).to_ascii_lowercase(),

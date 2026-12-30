@@ -61,7 +61,11 @@ async fn read_snapshot(
              FROM tls_rpt_sessions
              WHERE policy_domain = $1 AND report_date = $2::text::date AND report_uri = $3
              ORDER BY id",
-            &[(&domain, Type::TEXT), (&date, Type::TEXT), (&uri, Type::TEXT)],
+            &[
+                (&domain, Type::TEXT),
+                (&date, Type::TEXT),
+                (&uri, Type::TEXT),
+            ],
         )
         .await
         .map_err(|e| e.message)?;
@@ -352,7 +356,10 @@ mod tests {
         ));
         let stale = read_snapshot(&mut tx, domain, date, uri).await.unwrap();
         assert_eq!(stale.sessions.len(), 1);
-        assert_eq!(stale.sessions[0].result.policy.policy_type, "no-policy-found");
+        assert_eq!(
+            stale.sessions[0].result.policy.policy_type,
+            "no-policy-found"
+        );
         tx.execute(
             "UPDATE pg_temp.tls_rpt_sessions SET session_count = 2 WHERE id = 1",
             &[],

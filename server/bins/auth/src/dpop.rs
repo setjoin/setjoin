@@ -135,7 +135,10 @@ impl AuthServer {
         for candidate in std::iter::once(token).chain(fallback) {
             if let Some(session) = self.signed_access(&candidate) {
                 if session.text("typ") == "access"
-                    && self.revocations.allows(&self.app_db, session.claims()).await
+                    && self
+                        .revocations
+                        .allows(&self.app_db, session.claims())
+                        .await
                 {
                     live.0.push(Sha256::digest(candidate.as_bytes()).into());
                 }

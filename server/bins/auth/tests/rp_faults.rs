@@ -1,6 +1,6 @@
 //! RP publication at both COMMIT cuts, fresh assertion scope and failed reads.
-use crate::rp::*;
 use crate::revoke;
+use crate::rp::*;
 use crate::wire;
 use setjoin_conformance::fixture;
 struct Proxy(tokio::task::JoinHandle<std::io::Result<wire::CommitCut>>);
@@ -306,7 +306,8 @@ async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> 
 /// call number is stored in `n` (1-based).
 async fn install_counting_guest(c: &tokio_postgres::Client, branch: &str) -> Result<(), Err> {
     c.batch_execute("DROP SEQUENCE IF EXISTS gofree_guest353_calls;CREATE SEQUENCE gofree_guest353_calls;GRANT USAGE ON SEQUENCE gofree_guest353_calls TO setjoin_app, setjoin_worker").await?;
-    c.batch_execute("ALTER FUNCTION public.identity_auth_resolve(text,text,text) VOLATILE").await?;
+    c.batch_execute("ALTER FUNCTION public.identity_auth_resolve(text,text,text) VOLATILE")
+        .await?;
     c.batch_execute(&format!("CREATE OR REPLACE FUNCTION is_guest_account(p_user_id bigint) RETURNS boolean LANGUAGE plpgsql AS $$DECLARE n bigint; BEGIN n := nextval('gofree_guest353_calls'); {branch} END$$")).await?;
     Ok(())
 }
@@ -330,7 +331,7 @@ async fn sso_once(
         &[],
     )
     .await?;
-    let flow=flows::flow(response,"GET",None)?;
+    let flow = flows::flow(response, "GET", None)?;
     let cookie = flow
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -597,7 +598,8 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
     let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
         .map_err(|e| e.0)?;
     let worker_app = app.clone();
-    let worker_admin = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+    let worker_admin =
+        setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
     let app_db = setjoin_pg::AuthDb::app_only(app.clone());
     let worker_db = setjoin_pg::AuthDb::from_pools(worker_app, worker_admin);
     let env = flows::Env::start(false).await?;
@@ -721,7 +723,8 @@ async fn failclosed_454_legacy_lookup_faults_refuse_jit() -> Result<(), Err> {
     let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
         .map_err(|e| e.0)?;
     let worker_app = app.clone();
-    let worker_admin = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+    let worker_admin =
+        setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
     let app_db = setjoin_pg::AuthDb::app_only(app.clone());
     let worker_db = setjoin_pg::AuthDb::from_pools(worker_app, worker_admin);
     let env = flows::Env::configured(false, idp::ISSUER, json!({"jit_enabled":true})).await?;

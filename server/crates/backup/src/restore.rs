@@ -575,7 +575,9 @@ mod tests {
         let public = signer.public_key().as_ref();
         let key = "backup-manifest.json";
         assert!(download_previous_manifest(&backup, public).await?.is_none());
-        assert!(manifest_missing("s3://bucket/backup-manifest.json: HTTP 404: NoSuchKey"));
+        assert!(manifest_missing(
+            "s3://bucket/backup-manifest.json: HTTP 404: NoSuchKey"
+        ));
         assert!(!manifest_missing(
             "s3://bucket/backup-manifest.json: HTTP 500: backup-manifest.json: HTTP 404: "
         ));
@@ -796,7 +798,10 @@ mod tests {
         assert_eq!(count, 0);
         assert!(!errors.is_empty());
         assert!(primary.head(&bare_hash).await.is_err());
-        assert!(primary.head(&format!("blobs/{prefixed_hash}")).await.is_err());
+        assert!(primary
+            .head(&format!("blobs/{prefixed_hash}"))
+            .await
+            .is_err());
 
         sign(&mut manifest, &signer);
         let (restored, errors) = restore_with_trust(&primary, &backup, &manifest, &trust).await;

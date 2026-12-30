@@ -1051,7 +1051,10 @@ mod tests {
     async fn scan_enforces_page_limit_only_if_more_pages_remain() {
         let (result, requests) = run_scan(|page, _| Some(page.to_string())).await;
         assert_eq!(requests, MAX_SCAN_PAGES);
-        assert_eq!(result, Err("storage listing exceeded the page limit".into()));
+        assert_eq!(
+            result,
+            Err("storage listing exceeded the page limit".into())
+        );
 
         let (result, requests) =
             run_scan(|page, _| (page < MAX_SCAN_PAGES).then(|| page.to_string())).await;

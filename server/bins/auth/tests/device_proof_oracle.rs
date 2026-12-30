@@ -1133,7 +1133,12 @@ async fn sso_oidc_callback_and_saml_acs_device_proof_parity() -> Result<(), Err>
     .await?;
     c.query_one(
         "SELECT identity_auth_link($1,$1,'saml',$2,$3,$4,'dev350 saml fixture')",
-        &[&a.user, &saml_support::IDP, &email, &format!("saml:{saml_reg_id}")],
+        &[
+            &a.user,
+            &saml_support::IDP,
+            &email,
+            &format!("saml:{saml_reg_id}"),
+        ],
     )
     .await?;
 

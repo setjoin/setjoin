@@ -240,7 +240,11 @@ mod tests {
                 ("http://mail.test", &["text/plain"], 415),
                 ("http://mail.test", &["application/jsonp"], 415),
                 ("http://mail.test", &["application/json", "text/plain"], 415),
-                ("http://mail.test", &["Application/JSON; charset=utf-8"], 400),
+                (
+                    "http://mail.test",
+                    &["Application/JSON; charset=utf-8"],
+                    400,
+                ),
             ] {
                 let mut req = Request::post("/")
                     .header("host", "mail.test")

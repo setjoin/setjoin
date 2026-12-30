@@ -396,10 +396,7 @@ impl AuthedClient {
     }
 }
 
-fn discover_oauth(
-    http: &HttpClient,
-    base: &str,
-) -> Result<(String, url::Url, url::Url), CliError> {
+fn discover_oauth(http: &HttpClient, base: &str) -> Result<(String, url::Url, url::Url), CliError> {
     let prm_urls = [
         format!("{base}/.well-known/oauth-protected-resource/mcp"),
         format!("{base}/.well-known/oauth-protected-resource"),

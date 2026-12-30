@@ -198,7 +198,10 @@ async fn scim_delta_pages_deliver_tied_users_once() -> Result<(), BoxError> {
     let tied = "2026-10-01T12:00:00.123456Z";
     let later = "2026-10-01T12:00:00.123457Z";
     let mut expected = Vec::new();
-    for (i, stamp) in [later, tied, tied, tied, tied, tied].into_iter().enumerate() {
+    for (i, stamp) in [later, tied, tied, tied, tied, tied]
+        .into_iter()
+        .enumerate()
+    {
         let name = format!("delta{i}");
         let id: i64 = tx
             .query_one(

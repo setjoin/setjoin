@@ -2115,7 +2115,16 @@ async fn send_direct_dpop(
     headers: &[(&str, &str)],
     payload: &str,
 ) -> (u16, Option<String>, String) {
-    send_dpop_from(server, "192.0.2.10:44444", tls, method, path, headers, payload).await
+    send_dpop_from(
+        server,
+        "192.0.2.10:44444",
+        tls,
+        method,
+        path,
+        headers,
+        payload,
+    )
+    .await
 }
 
 async fn send_dpop_from(

@@ -75,9 +75,7 @@ impl Scenario<'_> {
             "unknown" | "revoked" | "disabled" | "expired" | "app-password" => {
                 wire(200, json!({"active":false}))
             }
-            "success" | "client-basic" | "client-post" | "client-cross" => {
-                self.active_token(false)
-            }
+            "success" | "client-basic" | "client-post" | "client-cross" => self.active_token(false),
             _ => unreachable!(),
         }
     }

@@ -486,7 +486,12 @@ pub(crate) async fn event_batch(
                 phase(
                     tx,
                     sql.update.0,
-                    &[owner.clone(), user.clone(), op.clone(), (updates, Type::TEXT)],
+                    &[
+                        owner.clone(),
+                        user.clone(),
+                        op.clone(),
+                        (updates, Type::TEXT),
+                    ],
                 )
                 .await?,
             );
@@ -494,7 +499,12 @@ pub(crate) async fn event_batch(
         let mut destroyed = None;
         if let Some(ids) = &ids {
             destroyed = Some(
-                phase(tx, sql.destroy.0, &[owner, user, op, (ids, Type::INT8_ARRAY)]).await?,
+                phase(
+                    tx,
+                    sql.destroy.0,
+                    &[owner, user, op, (ids, Type::INT8_ARRAY)],
+                )
+                .await?,
             );
         }
         let merged = calendar_event::merge_set_results(

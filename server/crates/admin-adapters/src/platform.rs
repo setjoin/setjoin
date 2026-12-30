@@ -54,7 +54,16 @@ pub(crate) async fn admit_with_scope<K: KeySource + 'static>(
         scheme: c.identity.proto,
         client_ip: c.identity.client_ip,
     };
-    let adm = admit_admin(factory, auth, &r, &context, required, scope, mint_fail_status).await?;
+    let adm = admit_admin(
+        factory,
+        auth,
+        &r,
+        &context,
+        required,
+        scope,
+        mint_fail_status,
+    )
+    .await?;
     Ok((r, adm))
 }
 

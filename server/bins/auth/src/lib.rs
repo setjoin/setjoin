@@ -204,7 +204,10 @@ struct ClientOrigin {
 
 impl ClientOrigin {
     fn direct(req: &Request<Body>) -> Self {
-        let tls = req.extensions().get::<ConnectionMeta>().is_some_and(|m| m.tls);
+        let tls = req
+            .extensions()
+            .get::<ConnectionMeta>()
+            .is_some_and(|m| m.tls);
         Self {
             scheme: if tls { "https" } else { "http" },
             forwarded_host: None,
@@ -815,10 +818,8 @@ impl AuthServer {
                 bytes, false, "",
             )?)
         };
-        boxed_local(|| {
-            setjoin_threat::Gate::load(request, worker, self.config.threat.clone(), geo)
-        })
-        .await
+        boxed_local(|| setjoin_threat::Gate::load(request, worker, self.config.threat.clone(), geo))
+            .await
     }
     /// Embed a native provider transport without granting it identity authority.
     pub fn with_native_push(
@@ -1013,7 +1014,9 @@ impl AuthServer {
         }
         if let Some(path) = req.uri().path().strip_prefix("/auth/saml/") {
             if req.method() == Method::POST
-                && path.strip_suffix("/acs").is_some_and(|id| !id.contains('/'))
+                && path
+                    .strip_suffix("/acs")
+                    .is_some_and(|id| !id.contains('/'))
             {
                 return boxed(|| self.guarded_login(req, LoginFlow::SamlAcs)).await;
             }
@@ -2017,7 +2020,11 @@ impl AuthServer {
         if req.extensions().get::<ConnectionMeta>().is_some_and(|m| {
             let peer = m.peer.ip().to_canonical();
             self.config.trust_proxy
-                || self.config.trusted_proxies.iter().any(|n| n.contains(&peer))
+                || self
+                    .config
+                    .trusted_proxies
+                    .iter()
+                    .any(|n| n.contains(&peer))
         }) {
             origin.scheme = dpop::single_header(req, "x-forwarded-proto")
                 .and_then(dpop::forwarded_proto_token)
@@ -2040,7 +2047,10 @@ impl AuthServer {
     fn secure_cookie(&self, req: &Request<Body>, scheme: &str) -> bool {
         self.config.cookie_secure
             || scheme == "https"
-            || req.extensions().get::<ConnectionMeta>().is_some_and(|m| m.tls)
+            || req
+                .extensions()
+                .get::<ConnectionMeta>()
+                .is_some_and(|m| m.tls)
             || req
                 .extensions()
                 .get::<setjoin_authz::auth_authority::AuthRequestMeta>()

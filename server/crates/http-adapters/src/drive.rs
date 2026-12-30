@@ -825,7 +825,11 @@ mod tests {
         let request = |size| -> Request<Body> {
             let mut bytes = br#"{"audience":"everyone"}"#.to_vec();
             bytes.resize(size, b' ');
-            Request::new(Full::new(Bytes::from(bytes)).map_err(|e| match e {}).boxed())
+            Request::new(
+                Full::new(Bytes::from(bytes))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
         };
         let fields = &[("audience", false)];
         let at_limit = read_member_sharing_body(request(1 << 20), fields).await;

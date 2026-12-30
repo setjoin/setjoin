@@ -273,7 +273,10 @@ fn archive() -> Files {
         ..Default::default()
     };
     Files::from([
-        (MANIFEST.into(), signed_manifest(manifest, &fixture_signer())),
+        (
+            MANIFEST.into(),
+            signed_manifest(manifest, &fixture_signer()),
+        ),
         (CONFIG.into(), config),
         (backup(A), A.to_vec()),
         (backup(B), B.to_vec()),
@@ -1053,9 +1056,10 @@ impl Fixture {
         );
         let mut manifest: Index = serde_json::from_slice(&inconsistent.initial[MANIFEST])?;
         manifest.blob_count = 1;
-        inconsistent
-            .initial
-            .insert(MANIFEST.into(), signed_manifest(manifest, &fixture_signer()));
+        inconsistent.initial.insert(
+            MANIFEST.into(),
+            signed_manifest(manifest, &fixture_signer()),
+        );
         inconsistent.read(MANIFEST);
         self.check(socket, inconsistent).await?;
 
@@ -1179,9 +1183,10 @@ impl Fixture {
             } else {
                 manifest.config_size_bytes += 1;
             }
-            mismatch
-                .initial
-                .insert(MANIFEST.into(), signed_manifest(manifest, &fixture_signer()));
+            mismatch.initial.insert(
+                MANIFEST.into(),
+                signed_manifest(manifest, &fixture_signer()),
+            );
             mismatch.read(CONFIG);
             mismatch.read(MANIFEST);
             self.check(socket, mismatch).await?;

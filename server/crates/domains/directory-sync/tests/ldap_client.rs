@@ -108,7 +108,9 @@ async fn ad_unbound_usn_never_reaches_the_ldap_filter() {
     )
     .unwrap();
     assert!(matches!(
-        client.search_users_with_checkpoint(&mut ldap, previous).await,
+        client
+            .search_users_with_checkpoint(&mut ldap, previous)
+            .await,
         Err(ClientError::Search(_))
     ));
     let log = server.log();
@@ -131,8 +133,7 @@ async fn ad_only_resumes_on_the_same_invocation() {
     let directory = |id: u8| {
         vec![
             Entry::new("", &[("dsServiceName", settings)]),
-            Entry::new(settings, &[("objectClass", "nTDSDSA")])
-                .with_bin("invocationId", &[id; 16]),
+            Entry::new(settings, &[("objectClass", "nTDSDSA")]).with_bin("invocationId", &[id; 16]),
             Entry::new(
                 "cn=user,dc=example,dc=test",
                 &[

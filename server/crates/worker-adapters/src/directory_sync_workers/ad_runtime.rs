@@ -237,7 +237,8 @@ impl Connector for AdConnector<'_> {
         state.to_owned()
     }
     async fn fetch(&self, before: &str) -> Result<(Vec<Object>, String), FetchError> {
-        let previous = AdCheckpoint::decode(before).map_err(|e| FetchError::other(e.to_string()))?;
+        let previous =
+            AdCheckpoint::decode(before).map_err(|e| FetchError::other(e.to_string()))?;
         let (users, after) = self.0.read(previous).await?;
         let objects = users
             .iter()

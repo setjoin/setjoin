@@ -338,7 +338,8 @@ pub fn run_cli() -> ExitCode {
     };
 
     // Strict pre-bind schema check (`actual == expected`) BEFORE any listener binds.
-    let boot_posture = match runtime.block_on(setjoin_boot::run_for_runtime_subsystems(subsystems)) {
+    let boot_posture = match runtime.block_on(setjoin_boot::run_for_runtime_subsystems(subsystems))
+    {
         Ok(posture) => Arc::new(posture),
         Err(refusal) => {
             drop(captured);

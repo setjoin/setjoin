@@ -180,10 +180,10 @@ fn signal_path(decoded: &[u8]) -> Option<&'static str> {
 async fn send_signal(
     client: &Client<HttpConnector, Body>,
     request: Request<Body>,
-) -> Result<Response<Body>, BoxError> {
+) -> Result<Response<Body>, ()> {
     if request.uri().scheme_str() == Some("http") {
-        let response = client.request(request).await?;
-        return Ok(response.map(|body| body.map_err(Into::into).boxed()));
+        let response = client.request(request).await.map_err(|_| ())?;
+        return Ok(response.map(|body| body.map_err(|e| Box::new(e) as BoxError).boxed()));
     }
 
     // The gateway's HttpConnector cannot negotiate TLS. Keep HTTP/1 upgrades
@@ -200,10 +200,11 @@ async fn send_signal(
             .build()
             .ok()
     });
-    let tls = tls.as_ref().ok_or("RTC TLS client unavailable")?;
-    let request = reqwest::Request::try_from(request.map(reqwest::Body::wrap))?;
-    let response: Response<reqwest::Body> = tls.execute(request).await?.into();
-    Ok(response.map(|body| body.map_err(Into::into).boxed()))
+    let tls = tls.as_ref().ok_or(())?;
+    let request = request.map(reqwest::Body::wrap);
+    let request = reqwest::Request::try_from(request).map_err(|_| ())?;
+    let response: Response<reqwest::Body> = tls.execute(request).await.map_err(|_| ())?.into();
+    Ok(response.map(|body| body.map_err(|e| Box::new(e) as BoxError).boxed()))
 }
 
 pub async fn serve(
@@ -320,7 +321,7 @@ pub async fn serve(
         out.append(k.clone(), v.clone());
     }
     let body: Body = if gunzip {
-        let Ok(decoded) = read_signal_gzip(body).await else {
+        let Some(decoded) = read_signal_gzip(body).await else {
             return empty(StatusCode::BAD_GATEWAY, out);
         };
         Full::new(decoded).map_err(|n| match n {}).boxed()
@@ -333,13 +334,11 @@ pub async fn serve(
     resp
 }
 
-async fn read_signal_gzip<B>(body: B) -> Result<Bytes, BoxError>
-where
-    B: hyper::body::Body<Data = Bytes>,
-    B::Error: Into<BoxError>,
-{
-    let encoded = Limited::new(body, MAX_SIGNAL_BODY).collect().await?;
-    decode_gzip(&encoded.to_bytes()).map_err(Into::into)
+async fn read_signal_gzip(body: Body) -> Option<Bytes> {
+    // Resolve Limited's error conversion before the future's Send check.
+    let limited: Body = Limited::new(body, MAX_SIGNAL_BODY).boxed();
+    let encoded = limited.collect().await.ok()?;
+    decode_gzip(&encoded.to_bytes()).ok()
 }
 
 fn decode_gzip(encoded: &[u8]) -> std::io::Result<Bytes> {
@@ -747,29 +746,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signal_gzip_limits_encoded_and_combined_decoded_bytes() -> Result<(), BoxError> {
+    async fn signal_gzip_limits_encoded_and_combined_decoded_bytes() -> std::io::Result<()> {
         use flate2::{write::GzEncoder, Compression};
         use std::io::Write;
+
+        fn boxed(bytes: Bytes) -> Body {
+            Full::new(bytes).map_err(|n| match n {}).boxed()
+        }
 
         let payload = vec![0; MAX_SIGNAL_BODY];
         let mut stored = GzEncoder::new(Vec::new(), Compression::none());
         stored.write_all(&payload)?;
         let stored = stored.finish()?;
         assert!(stored.len() > MAX_SIGNAL_BODY);
-        let body = Full::new(Bytes::from(stored));
-        assert!(read_signal_gzip(body).await.is_err());
+        let body = boxed(Bytes::from(stored));
+        assert!(read_signal_gzip(body).await.is_none());
 
         let mut member = GzEncoder::new(Vec::new(), Compression::fast());
         member.write_all(&payload)?;
         let mut encoded = member.finish()?;
-        let body = Full::new(Bytes::copy_from_slice(&encoded));
-        assert_eq!(read_signal_gzip(body).await?.as_ref(), payload.as_slice());
+        let body = boxed(Bytes::copy_from_slice(&encoded));
+        assert_eq!(read_signal_gzip(body).await, Some(Bytes::from(payload)));
         let mut extra = GzEncoder::new(&mut encoded, Compression::fast());
         extra.write_all(b"x")?;
         extra.finish()?;
         assert!(encoded.len() < MAX_SIGNAL_BODY);
-        let body = Full::new(Bytes::from(encoded));
-        assert!(read_signal_gzip(body).await.is_err());
+        let body = boxed(Bytes::from(encoded));
+        assert!(read_signal_gzip(body).await.is_none());
         Ok(())
     }
 
@@ -847,6 +850,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signal_proxy_future_is_send() {
+        use hyper_util::rt::TokioExecutor;
+
+        fn assert_send_static<T: Send + 'static>(_: T) {}
+
+        // Match the gateway's boxed future without opening a connection.
+        assert_send_static(async {
+            let client = Client::builder(TokioExecutor::new()).build_http::<Body>();
+            let req = Request::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed());
+            let id = String::new();
+            serve(req, "https", "", id, b"/rtc", SFU_SIGNAL, &client).await
+        });
+    }
+
     #[tokio::test]
     async fn signal_wss_starts_tls_and_fails_closed() -> Result<(), BoxError> {
         use tokio::io::AsyncReadExt;
@@ -895,7 +913,8 @@ mod tests {
             ("/rtc/v1", StatusCode::SWITCHING_PROTOCOLS),
         ] {
             let mounted = format!("/api/rtc{path}");
-            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            let listener =
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
             let upstream = listener.local_addr()?.to_string();
             let peer = async {
                 let (mut socket, _) = listener.accept().await?;
@@ -924,7 +943,9 @@ mod tests {
                 .header("cookie", "a=1")
                 .header("cookie", "b=2");
             if status == StatusCode::SWITCHING_PROTOCOLS {
-                req = req.header(CONNECTION, "Upgrade").header(UPGRADE, "websocket");
+                req = req
+                    .header(CONNECTION, "Upgrade")
+                    .header(UPGRADE, "websocket");
             }
             let req = req.body(empty(StatusCode::OK, HeaderMap::new()).into_body())?;
             let proxy = serve(
