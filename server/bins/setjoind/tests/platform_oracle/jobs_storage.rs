@@ -443,6 +443,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let b = fixture::account(&owner, "plat3-other").await?;
     let case = specs(action, label, a.user, a.mailbox).ok_or("unknown jobs-storage action")?;
     let sent_body = case.body.clone();
+    let drain_timeout = action == "storage-migration-cancel" && label == "drain-timeout";
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
         "denied" => (vec!["users.read"], None),
         "scoped" => (vec![case.perm], Some(b.domain)),
@@ -471,13 +472,11 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     if let Some(target) = &migration_target {
         if action == "storage-migration-start" && matches!(label, "skip" | "repair") {
             target.seed(if label == "skip" { b"blob" } else { b"oops" })?;
+        } else if drain_timeout {
+            // Cancellation must leave even a target that needs repair untouched.
+            target.seed(b"oops")?;
         }
     }
-    let blocked_target = if action == "storage-migration-cancel" && label == "drain-timeout" {
-        Some(BlockedTarget::new(migration_target.as_ref().unwrap())?)
-    } else {
-        None
-    };
     let runtime_to_stop =
         std::sync::Mutex::new(None::<Arc<setjoin_admin_adapters::platform_storage::Runtime>>);
     let source_release = Arc::new(tokio::sync::Notify::new());
@@ -489,7 +488,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         let scan_start = action == "storage-dr-start";
         let migration=matches!(action,"storage-migration-start"|"storage-migration-cancel");
         let cancel=action=="storage-migration-cancel";
-        let live_cancel=cancel&&matches!(label,"success"|"scoped"|"repeat"|"drain-timeout");
+        let live_cancel = cancel && matches!(label, "success" | "scoped" | "repeat");
         let list_error=label=="list-error";
         let corrupt=label=="corrupt-source";
         let bucket_denied=label=="bucket-denied";
@@ -653,10 +652,16 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         });
         let storage_runtime = Some({
             let master_url = master.as_ref().map(|(addr, _)| format!("http://{addr}")).unwrap_or_else(|| "http://127.0.0.1:1".into());
+            // The blocked read must outlive the ten-second cancellation deadline.
+            let runtime_worker = if drain_timeout {
+                worker.clone()
+            } else {
+                setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.to_string())?
+            };
             let runtime=setjoin_admin_adapters::platform_storage::Runtime::new(
                 Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?),
                 master_url,
-            )?.with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.to_string())?);
+            )?.with_database(runtime_worker);
             Ok::<_,String>(Arc::new(if let Some(config)=migration_config {runtime.with_migration_config(config)}else{runtime}))
         }.map_err(|e| e.to_string())?);
         *runtime_to_stop.lock().unwrap() = storage_runtime.clone();
@@ -678,11 +683,39 @@ let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec
             for statement in &case.seed {
                 owner.batch_execute(statement).await?;
             }
+            // Reuse the same global catalog snapshot for both requests in a repeat case.
+            let missing = if scan_start
+                && matches!(label, "success" | "repeat" | "aged" | "one-run")
+            {
+                let keys = owner
+                    .query("SELECT sha256 FROM blobs", &[])
+                    .await?
+                    .iter()
+                    .map(|row| row.try_get(0))
+                    .collect::<Result<_, _>>()?;
+                scan_missing(keys)?
+            } else {
+                Vec::new()
+            };
+            // POSIX rejects non-regular objects. Hold the live catalog read instead, on
+            // a separate transaction that also rolls back on any early return.
+            let mut blocker;
+            let mut catalog_lock = if drain_timeout {
+                blocker = db.connect().await?;
+                let tx = blocker.transaction().await?;
+                tx.batch_execute("LOCK TABLE chat_link_previews IN ACCESS EXCLUSIVE MODE")
+                    .await?;
+                Some(tx)
+            } else {
+                None
+            };
+            let mut waiting_pid = None;
             capture.store(
-                matches!(
-                    label,
-                    "one-run" | "backup-s3-http-io" | "backup-s3-env-region" | "oss-scope"
-                ),
+                drain_timeout
+                    || matches!(
+                        label,
+                        "one-run" | "backup-s3-http-io" | "backup-s3-env-region" | "oss-scope"
+                    ),
                 std::sync::atomic::Ordering::SeqCst,
             );
             let mut concrete = case.pattern.to_owned();
@@ -723,18 +756,17 @@ let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec
                     return Err("cancel fixture could not start migration".into());
                 }
                 let _ = common::body_bytes(started).await;
-                if let Some(blocked) = &blocked_target {
-                    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                if let Some(tx) = &catalog_lock {
+                    waiting_pid = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                         loop {
-                            let ready = blocked.reader_present()?;
-                            if ready {
-                                return Ok::<_, BoxError>(());
+                            if let Some(pid) = catalog_reader(tx).await? {
+                                return Ok::<_, BoxError>(Some(pid));
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                         }
                     })
                     .await
-                    .map_err(|_| "migration did not open blocked target")??;
+                    .map_err(|_| "migration did not reach the live catalog")??;
                 } else {
                     tokio::time::timeout(std::time::Duration::from_secs(15), async {
                         while !source_waiting.load(std::sync::atomic::Ordering::SeqCst) {
@@ -778,10 +810,11 @@ let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec
                 let response = common::send(address, build()?).await;
                 let reply = admin::Reply::read(response).await?;
                 let status = reply.status;
-                let cancel_phase = if let Some(blocked) = &blocked_target {
+                let cancel_phase = if let Some(tx) = catalog_lock.take() {
                     let rows = super::rows(&owner, case.effects).await?;
-                    let in_flight = blocked.reader_present()?;
-                    blocked.release()?;
+                    let reader = catalog_reader(&tx).await?;
+                    let in_flight = waiting_pid.is_some() && reader == waiting_pid;
+                    tx.rollback().await?;
                     wait_migrations(&owner).await?;
                     Some(json!({"rows":rows,"in_flight":in_flight}))
                 } else {
@@ -869,7 +902,7 @@ let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec
                 ) {
                     test.history().await?;
                 } else {
-                    test.storage(&mut state).await?;
+                    test.storage(&mut state, &missing).await?;
                 }
                 check::same(case.table, &state, &after)?;
                 observed.verify(&expected.audit, &expected.alerts)?;
@@ -903,9 +936,6 @@ let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec
     }
     .await;
     source_release.notify_waiters();
-    if let Some(blocked) = &blocked_target {
-        blocked.release()?;
-    }
     let runtime = runtime_to_stop.lock().unwrap().take();
     if let Some(runtime) = runtime {
         runtime.shutdown().await;
@@ -1002,10 +1032,8 @@ impl MigrationTarget {
         for shard in std::fs::read_dir(root)? {
             for entry in std::fs::read_dir(shard?.path())? {
                 let path = entry?.path();
-                use std::os::unix::fs::FileTypeExt;
-                if std::fs::metadata(&path)?.file_type().is_fifo() {
-                    objects.push(json!({"key":path.file_name().unwrap().to_str().unwrap(),"kind":"fifo","mode":std::fs::metadata(&path)?.permissions().mode()&0o777}));
-                    continue;
+                if !std::fs::symlink_metadata(&path)?.is_file() {
+                    return Err("unexpected non-regular migration target".into());
                 }
                 let bytes = std::fs::read(&path)?;
                 objects.push(json!({"key":path.file_name().unwrap().to_str().unwrap(),"bytes":String::from_utf8(bytes)?,"mode":std::fs::metadata(&path)?.permissions().mode()&0o777}));
@@ -1030,51 +1058,42 @@ async fn wait_migrations(owner: &tokio_postgres::Client) -> Result<(), BoxError>
     }).await.map_err(|_|"storage migration did not finish")?
 }
 
-struct BlockedTarget {
-    path: std::path::PathBuf,
-    anchor: std::sync::Mutex<Option<std::fs::File>>,
+async fn catalog_reader(tx: &tokio_postgres::Transaction<'_>) -> Result<Option<i32>, BoxError> {
+    let reader = tx
+        .query_opt(
+            "SELECT pid FROM pg_locks WHERE relation='chat_link_previews'::regclass \
+             AND mode='AccessShareLock' AND NOT granted \
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+            &[],
+        )
+        .await?;
+    Ok(reader.map(|row| row.try_get(0)).transpose()?)
 }
-impl BlockedTarget {
-    fn new(target: &MigrationTarget) -> Result<Self, BoxError> {
-        let key = setjoin_backup::digest(b"blob");
-        let root = target.0.join("mailblobs").join(&key[..2]);
-        std::fs::create_dir_all(&root)?;
-        let path = root.join(&key);
-        let status = std::process::Command::new("mkfifo")
-            .args(["-m", "600"])
-            .arg(&path)
-            .status()?;
-        if !status.success() {
-            return Err("could not create owned FIFO".into());
-        }
-        let anchor = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        Ok(Self {
-            path,
-            anchor: std::sync::Mutex::new(Some(anchor)),
-        })
+
+fn scan_missing(mut keys: Vec<String>) -> Result<Vec<String>, BoxError> {
+    // The peer lists a (orphan) and b (live). Every other catalog key is missing.
+    let live = "b".repeat(64);
+    if keys.contains(&"a".repeat(64)) || !keys.contains(&live) || !keys.contains(&"c".repeat(64)) {
+        return Err("unexpected scan fixture inventory".into());
     }
-    fn reader_present(&self) -> Result<bool, BoxError> {
-        let count = std::fs::read_dir("/proc/self/fd")?
-            .filter_map(Result::ok)
-            .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|path| path == self.path))
-            .count();
-        Ok(count >= 2)
-    }
-    fn release(&self) -> Result<(), BoxError> {
-        use std::io::Write;
-        if let Some(mut file) = self.anchor.lock().unwrap().take() {
-            file.write_all(b"blob")?;
-        }
-        Ok(())
-    }
+    keys.retain(|key| key != &live);
+    keys.sort();
+    Ok(keys)
 }
-impl Drop for BlockedTarget {
-    fn drop(&mut self) {
-        let _ = self.release();
-    }
+
+#[test]
+fn scan_missing_keeps_catalog_order_and_requires_fixture_keys() -> Result<(), BoxError> {
+    let keys = ["d", "c", "0", "b"].map(|key| key.repeat(64));
+    assert_eq!(
+        scan_missing(keys.to_vec())?,
+        ["0", "c", "d"].map(|key| key.repeat(64))
+    );
+    assert!(scan_missing(vec!["b".repeat(64)]).is_err());
+    assert!(scan_missing(vec!["c".repeat(64)]).is_err());
+    let mut collision = keys.to_vec();
+    collision.push("a".repeat(64));
+    assert!(scan_missing(collision).is_err());
+    Ok(())
 }
 
 struct JobCheck<'a> {
@@ -1311,7 +1330,7 @@ impl JobCheck<'_> {
         self.reply.expect(200, &wanted)
     }
 
-    async fn storage(&self, state: &mut Value) -> Result<(), BoxError> {
+    async fn storage(&self, state: &mut Value, missing: &[String]) -> Result<(), BoxError> {
         let label = self.label;
         match self.action {
             "storage-status" => self.status(),
@@ -1327,12 +1346,14 @@ impl JobCheck<'_> {
                     json!({"id":id,"completed":true,"status":"failed","details":[],
                      "total":0,"orphaned":0,"missing":0,"drift":0,"reimported":0})
                 } else {
+                    let orphan = json!({"issue":"orphaned","sha256":"a".repeat(64),"size":4});
+                    let mut details = vec![orphan];
+                    for sha in missing {
+                        details.push(json!({"issue":"missing","sha256":sha}));
+                    }
                     json!({"id":id,"completed":true,"status":"completed",
-                    "total":2,"orphaned":1,"missing":1,"drift":usize::from(aged),"reimported":0,
-                    "details":[
-                        {"issue":"orphaned","sha256":"a".repeat(64),"size":4},
-                        {"issue":"missing","sha256":"c".repeat(64)}
-                    ]})
+                    "total":2,"orphaned":1,"missing":missing.len(),"drift":usize::from(aged),
+                    "reimported":0,"details":details})
                 };
                 if aged {
                     report["details"].as_array_mut().ok_or("missing scan issues")?.push(json!({"issue":"refcount_drift","refCountActual":1,"refCountExpected":0,"sha256":"c".repeat(64)}));
@@ -1491,7 +1512,7 @@ impl JobCheck<'_> {
                 Some(json!([file]))
             }
             ("storage-migration-cancel", "drain-timeout") => {
-                Some(json!([{"key":sha,"kind":"fifo","mode":0o600}]))
+                Some(json!([{"bytes":"oops","key":sha,"mode":0o600}]))
             }
             ("storage-migration-start" | "storage-migration-cancel", _) => Some(json!([])),
             _ => None,
