@@ -155,7 +155,7 @@ impl State {
         label: &str,
         path: &str,
         key: &str,
-        _again: bool,
+        scope: Option<i64>,
         win: &admin::Window<'_>,
         reply: &admin::Reply,
         effects: &mut Effects,
@@ -164,14 +164,15 @@ impl State {
         if label == "ignored-query" {
             return problem(400, "invalid URL encoding");
         }
-        if label == "denied" {
-            effects.denied(
+        if matches!(label, "denied" | "scoped") {
+            effects.admission_denied(
                 path,
                 match action {
                     "backup-enqueue" | "backup-delete" => "backup.write",
                     "config-import" | "config-set" => "system.config",
-                    _ => "system.config|system.upgrade|backup.read|mail.offline_policy",
+                    _ => super::SYSTEM_CONSOLE,
                 },
+                scope,
             );
             return problem(403, "Forbidden");
         }
@@ -322,7 +323,7 @@ impl State {
             }
             "config-import" => {
                 let (imported, skipped) = match label {
-                    "success" | "repeat" | "scoped" => {
+                    "success" | "repeat" => {
                         self.put(
                             win,
                             "deleted_items_purge_days",

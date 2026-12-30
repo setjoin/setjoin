@@ -64,6 +64,8 @@ const SEEDS: &[(i64, &str, &str)] = &[
     (9003, "pending", "2026-10-01T12:00:00Z"),
 ];
 
+const SYSTEM_CONSOLE: &str = "system.config|system.upgrade|backup.read|mail.offline_policy";
+
 async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxError> {
     c.query(sql, &[])
         .await?
@@ -345,18 +347,10 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 }
             }
 
-            if action=="version" {
-                let request = Request::head("/api/admin/system/version")
-                    .header("host","mail.test")
-                    .header("authorization",format!("Bearer {}",admin_token(a.user)))
-                    .body(common::full(""))?;
-                let head=admin::Reply::read(common::send(address,request).await).await?;
-                if head.status != (if label=="denied" {403} else {200}) || !head.bytes.is_empty() {
-                    return Err("incorrect version HEAD response".into());
-                }
-            }
-            for index in 0..=usize::from(label == "repeat") {
-                let again = index == 1;
+            // Check HEAD in its own audit and state window, just like GET.
+            let head = (action == "version").then_some("HEAD");
+            let repeat = (label == "repeat").then_some(method);
+            for verb in head.into_iter().chain([method]).chain(repeat) {
                 let svc = admin::Window::open(&db, &owner).await?;
                 let mut state = system::State::load(&owner).await?;
                 let before_b = if b::handles(action) {
@@ -365,7 +359,16 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                     None
                 };
                 let prior = common::operation_receipts(&owner).await?;
-                let reply = admin::Reply::read(send(body.clone()).await?).await?;
+                let response = if verb == "HEAD" {
+                    let request = Request::head("/api/admin/system/version")
+                        .header("host", "mail.test")
+                        .header("authorization", format!("Bearer {}", admin_token(a.user)))
+                        .body(common::full(""))?;
+                    common::send(address, request).await
+                } else {
+                    send(body.clone()).await?
+                };
+                let reply = admin::Reply::read(response).await?;
                 let window = svc.collect().await?;
                 let mut notify = vec![];
                 for event in backups.drain(&owner).await? {
@@ -382,7 +385,16 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                     }
                 }
                 let mut expected = Effects::default();
-                if let Some(before) = before_b {
+                if verb == "HEAD" {
+                    let denied = matches!(label, "denied" | "scoped");
+                    let status = if denied { 403 } else { 200 };
+                    if reply.status != status || !reply.bytes.is_empty() {
+                        return Err("incorrect version HEAD response".into());
+                    }
+                    if denied {
+                        expected.admission_denied(&concrete, SYSTEM_CONSOLE, scope);
+                    }
+                } else if let Some(before) = before_b {
                     verify_group(
                         &a,
                         &b,
@@ -390,7 +402,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                         label,
                         &concrete,
                         key,
-                        again,
+                        scope,
                         &window,
                         &reply,
                         before,
@@ -405,7 +417,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                             label,
                             &concrete,
                             key,
-                            again,
+                            scope,
                             &window,
                             &reply,
                             &mut expected,
@@ -492,6 +504,17 @@ struct Effects {
 impl Effects {
     fn denied(&mut self, path: &str, permission: &str) {
         self.audit.push(admin::denied(path, permission));
+    }
+
+    fn admission_denied(&mut self, path: &str, permission: &str, scope: Option<i64>) {
+        if let Some(domain) = scope {
+            let detail = format!(
+                "{permission} (domain-scoped principal; org-wide-only surface, domain={domain})"
+            );
+            self.denied(path, &detail);
+        } else {
+            self.denied(path, permission);
+        }
     }
 }
 

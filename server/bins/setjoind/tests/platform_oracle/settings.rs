@@ -172,10 +172,6 @@ async fn feature_write(
     let bad = |code, message| feature_error(reply, 400, path, code, message);
     let conflict = |code| feature_error(reply, 409, path, code, "conflict");
     match label {
-        "scoped" if action == "features-set" => {
-            e.denied(path, "system.config");
-            return reply.problem(&check::problem(403, "", "Forbidden"));
-        }
         "invalid-key" => {
             return bad(
                 "invalid_feature_key",
@@ -459,7 +455,7 @@ pub(super) async fn verify_group(
     label: &str,
     path: &str,
     key: &str,
-    _again: bool,
+    scope: Option<i64>,
     win: &admin::Window<'_>,
     reply: &admin::Reply,
     mut snap: Snapshot,
@@ -471,13 +467,11 @@ pub(super) async fn verify_group(
     let detailed = |status, detail: &str| reply.problem(&check::problem(status, path, detail));
     match (action, label) {
         (_, "ignored-query") => problem(400, "invalid URL encoding"),
-        (_, "denied") => {
-            e.denied(
+        (_, "denied" | "scoped") => {
+            e.admission_denied(
                 path,
                 match action {
-                    "features-list" | "welcome-get" => {
-                        "system.config|system.upgrade|backup.read|mail.offline_policy"
-                    }
+                    "features-list" | "welcome-get" => super::SYSTEM_CONSOLE,
                     "admin-health" => {
                         "domains.read|queue.read|reports.read|mail.pipeline|mail.security"
                     }
@@ -489,6 +483,7 @@ pub(super) async fn verify_group(
                     "auth-update" => "identity.write",
                     _ => "system.config",
                 },
+                scope,
             );
             problem(403, "Forbidden")
         }
