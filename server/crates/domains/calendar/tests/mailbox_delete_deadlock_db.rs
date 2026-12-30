@@ -381,6 +381,17 @@ async fn cleanup_domain(client: &mut Client, domain_id: i64) {
     )
     .await
     .expect("cleanup message_attachments");
+    // The purge trigger checks active retention tags before the FK cascade runs.
+    tx.execute(
+        "DELETE FROM message_retention_tags WHERE (message_id, received_at) IN ( \
+             SELECT id, received_at FROM messages WHERE mailbox_id IN ( \
+                 SELECT id FROM mailboxes WHERE domain_id = $1 OR user_id IN (SELECT id FROM users WHERE domain_id = $1) \
+             ) \
+         )",
+        &[&domain_id],
+    )
+    .await
+    .expect("cleanup message_retention_tags");
     tx.execute(
         "DELETE FROM messages WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE domain_id = $1 OR user_id IN (SELECT id FROM users WHERE domain_id = $1))",
         &[&domain_id],

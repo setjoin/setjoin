@@ -5,7 +5,7 @@ mod host_fixture;
 mod reload_process;
 
 use futures_util::FutureExt;
-use host_fixture::{drain_notify, wait_notify, OwnedChild};
+use host_fixture::{drain_notify, wait_notify, OwnedChild, TEST_DB_ENC_KEY};
 use serde_json::Value;
 use setjoin_conformance::{harness::Db, identity};
 use std::net::SocketAddr;
@@ -38,7 +38,7 @@ impl AuthFixture {
             .env("DB_WORKER_DSN", self.db.worker_dsn())
             .env("JWT_SECRET", self.keys["secret"].as_str().unwrap())
             .env("JWT_SIGNING_ALG", "ES256")
-            .env("DB_ENCRYPTION_KEY", host_fixture::TEST_DB_ENC_KEY)
+            .env("DB_ENCRYPTION_KEY", TEST_DB_ENC_KEY)
             .env("CRYPTO_ALGORITHM_PROFILE", "standard")
             .env("NOTIFY_SOCKET", &self.notify)
             .env("LISTEN_ADDR", self.addr.to_string());
@@ -304,14 +304,12 @@ async fn saml_login_refuses_a_deleted_idp_with_workers_off() {
 async fn check_saml_deletion(fx: &AuthFixture) {
     let corpus =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-saml");
-    let enc = "idfed3-test-encryption-key-at-least-32-bytes";
-    identity::seed_idp(&fx.owner, "idfed3", "Redirect", enc)
+    identity::seed_idp(&fx.owner, "idfed3", "Redirect", TEST_DB_ENC_KEY)
         .await
         .unwrap();
     let mut child = fx.start(
         fx.command()
             .env("RUST_WORKERS_ON", "")
-            .env("DB_ENCRYPTION_KEY", enc)
             .env("OIDC_ENABLED", "false")
             .env("OIDC_PROVIDER_ENABLED", "false")
             .env("SAML_ENABLED", "true")
