@@ -7,11 +7,11 @@ const small = 'a'.repeat(64);
 const large = 'b'.repeat(64);
 
 function image(bytes: string) {
-	const blob = new Blob([bytes], { type: 'image/png' });
-	return {
-		ok: true, status: 200, blob: async () => blob,
-		headers: new Headers({ 'content-type': blob.type, 'content-length': String(blob.size) }),
-	};
+	const body = new TextEncoder().encode(bytes);
+	return new Response(body, {
+		status: 200,
+		headers: { 'content-type': 'image/png', 'content-length': String(body.byteLength) },
+	});
 }
 
 afterEach(() => { vi.unstubAllGlobals(); });

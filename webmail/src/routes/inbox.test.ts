@@ -987,11 +987,16 @@ describe('Inbox Page - Coordinator', () => {
 			const { container } = await renderInbox();
 			await fireEvent.click(await screen.findByText('Newsletters'));
 			await fireEvent.click(screen.getByText('digest@example.test'));
-			expect(read).toHaveBeenCalledWith(['digest'], undefined, expect.any(AbortSignal));
+			expect(read).toHaveBeenCalledWith(['digest'], undefined, expect.any(AbortSignal), {
+				accountId: '1', errorPolicy: 'throw', stillCurrent: expect.any(Function),
+			});
 			const signal = read.mock.calls[0][2]!;
+			const options = read.mock.calls[0][3] as jmap.MailReadOptions;
+			expect(options.stillCurrent?.()).toBe(true);
 			mailbox('shared');
 			await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
 			expect(signal.aborted).toBe(true);
+			expect(options.stillCurrent?.()).toBe(false);
 			if (outcome === 'message') late.resolve([{ ...testEmail(), id: 'digest', subject: 'Private newsletter' }]);
 			else late.reject(new Error('retired'));
 			await tick();
@@ -1910,7 +1915,13 @@ describe('Inbox action receipts and lifetimes', () => {
 		if (mode === 'thread') harness.threads.set(grant ? 'shared' : '1', [{ id: 't1', emailIds: [id, 'second'] }]);
 		const view = await renderInbox();
 		if (grant) await waitFor(() => expect(view.container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
-		if (mode === 'sent') await fireEvent.click(await screen.findByText('Sent'));
+		if (mode === 'sent') {
+			// The sidebar renders before folder discovery enables view changes.
+			await screen.findByRole('button', { name: /message from .*Test Email/ });
+			const sent = screen.getByRole('button', { name: 'Sent' });
+			await fireEvent.click(sent);
+			expect(sent).toHaveAttribute('aria-current', 'true');
+		}
 		return { ...harness, ...view };
 	}
 
@@ -2375,11 +2386,16 @@ describe('Inbox action receipts and lifetimes', () => {
 		});
 
 		it(action + ' honors the shared mutation grant even when the user can send', async () => {
-			await inbox('read-only', action === 'spam' ? 'spam' : 'inbox', 'send_as');
+			const { container } = await inbox('read-only', action === 'spam' ? 'spam' : 'inbox', 'send_as');
 			if (action === 'spam') await open();
 			const move = vi.spyOn(jmap, 'setMessageFocus');
 			const edit = vi.spyOn(writes, 'emailSet');
-			await fireEvent.click(await screen.findByRole('button', { name: action === 'focus' ? 'Move to Other' : 'Not Spam' }));
+			const button = await screen.findByRole('button', { name: action === 'focus' ? 'Mark unread' : 'Not Spam' });
+			// Focus is personal-only. Exercise the shared row's mutation guard as well.
+			expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('Can send as');
+			expect(screen.queryByRole('button', { name: /^Move to (Other|Focused)$/ })).toBeNull();
+			await fireEvent.click(button);
+			expect(container.querySelector('.sj-inbox-error')).toHaveTextContent('Read only');
 			expect(move).not.toHaveBeenCalled();
 			expect(edit).not.toHaveBeenCalled();
 			expect(toasts.some((item) => item.message.startsWith('Moved to'))).toBe(false);

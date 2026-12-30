@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { stubFetchRoutes } from '$lib/test-utils';
 import { tick } from 'svelte';
+import { SvelteDate } from 'svelte/reactivity';
 import { setLocale, t } from '$lib/i18n';
 import type { emailSubmissionSet, MailWriteResult } from '$lib/jmap/offline-client';
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
@@ -639,7 +640,7 @@ describe('ComposeScreen', () => {
 		it.each([
 			{ field: 'Cc', value: 'cc-only@example.test' },
 			{ field: 'Bcc', value: 'bcc-only@example.test' },
-		])('does not close a $field-only draft as saved and Keep editing restores the $field value', async ({ field, value }) => {
+		])('keeps a $field-only draft editable after discovery fails and saves it on retry', async ({ field, value }) => {
 			openCompose();
 			unmount = render(ComposeScreen).unmount;
 			await fireEvent.click(await screen.findByRole('button', { name: field }));
@@ -649,6 +650,7 @@ describe('ComposeScreen', () => {
 			const prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
 			expect(emailSetMock).not.toHaveBeenCalled();
 			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			vi.mocked(loadSession).mockRejectedValueOnce(new Error('Draft discovery unavailable'));
 			await fireEvent.click(within(prompt).getByRole('button', { name: 'Save and close' }));
 			expect(await within(prompt).findByRole('alert')).toHaveTextContent(/could not be saved/i);
 			expect(emailSetMock).not.toHaveBeenCalled();
@@ -656,6 +658,16 @@ describe('ComposeScreen', () => {
 			await fireEvent.click(within(prompt).getByRole('button', { name: 'Keep editing' }));
 			await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull());
 			expect(screen.getByLabelText(field)).toHaveValue(value);
+
+			await fireEvent.click(screen.getByLabelText('Close'));
+			const retry = await screen.findByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(retry).getByRole('button', { name: 'Retry save' }));
+			await waitFor(() => expect(screen.queryByTestId('compose-screen')).toBeNull());
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			const draft = emailSetMock.mock.calls[0][0]?.['draft-1'];
+			expect(draft).toMatchObject({ to: [], [field.toLowerCase()]: [{ email: value }] });
+			expect(draft).not.toHaveProperty(field === 'Cc' ? 'bcc' : 'cc');
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
 		});
 
 		it.each([
@@ -848,7 +860,7 @@ describe('ComposeScreen', () => {
 				if (method === 'MailDraft/lease') {
 					if (++renewals === 2) throw new Error('Lease expired');
 					const renewed = { accountId: '9200', id: lease.id, leaseEpoch: '2', contentRevision: '1',
-						leaseHolderUserId: '19', leaseExpiresAt: new Date(Date.now() + 120_000).toISOString() };
+						leaseHolderUserId: '19', leaseExpiresAt: new SvelteDate(Date.now() + 120_000).toISOString() };
 					return { methodResponses: [[method, renewed, id]] };
 				}
 				if (method === 'MailDraft/replace') {
@@ -876,6 +888,7 @@ describe('ComposeScreen', () => {
 				accountId: '9200', action: 'renew', expectedEpoch: '2', id: lease.id,
 			}), expect.any(String)]]);
 			expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe('original');
+			expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
 			await vi.advanceTimersByTimeAsync(59_000);
 			await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'Keep local edits' } });
 			await vi.advanceTimersByTimeAsync(1000);
