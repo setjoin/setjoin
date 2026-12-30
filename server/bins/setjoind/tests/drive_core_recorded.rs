@@ -1853,6 +1853,19 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
 
 async fn remove_spaces(c: &mut tokio_postgres::Client, owners: &[i64]) -> Result<(), BoxError> {
     let tx = c.transaction().await?;
+    // Release checkouts, then cascade version deletes while WORM can still read each node.
+    tx.execute(
+        "DELETE FROM drive_file_locks WHERE space_id IN
+         (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
+        &[&owners],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM drive_files WHERE space_id IN
+         (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
+        &[&owners],
+    )
+    .await?;
     tx.execute(
         "DELETE FROM drive_nodes WHERE space_id IN
          (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",

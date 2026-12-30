@@ -89,6 +89,7 @@ fn maintenance_cases() -> Vec<Case> {
         ("drive/g/{sha:fresh}", HOUR),
         ("drive/s9400002/{sha:orphan2}", 48 * HOUR),
         ("drive/s9400002/{sha:locked}", 48 * HOUR),
+        // Noncanonical scopes must survive the sweep without a DELETE attempt.
         ("drive/s+9400002/{sha:signed}", 48 * HOUR),
         ("drive/s0/{sha:zero}", 48 * HOUR),
         ("drive/s09/{sha:leading}", 48 * HOUR),
@@ -484,7 +485,6 @@ async fn check_maintenance(
                     "drive/g/{sha:orphan}",
                     "drive/s9400002/{sha:orphan2}",
                     "drive/s9400002/{sha:locked}",
-                    "drive/s+9400002/{sha:signed}",
                 ]
                 .map(key),
             );

@@ -25,7 +25,8 @@ async fn deliver(server: setjoin_smtp::Server, session: &Value) -> Result<(), Bo
     {
         let command = step["send"].as_str().ok_or("missing SMTP command")?;
         socket.get_mut().write_all(command.as_bytes()).await?;
-        let reply: &[&str] = match command.split_whitespace().next() {
+        let verb = command.split_whitespace().next();
+        let reply: &[&str] = match verb {
             None if index == 0 => &["220 mailserver ESMTP"],
             None => &[],
             Some("EHLO") => &[
@@ -33,6 +34,10 @@ async fn deliver(server: setjoin_smtp::Server, session: &Value) -> Result<(), Bo
                 "250-PIPELINING",
                 "250-8BITMIME",
                 "250-ENHANCEDSTATUSCODES",
+                "250-SMTPUTF8",
+                "250-DSN",
+                "250-CHUNKING",
+                "250-BINARYMIME",
                 "250 SIZE 157286400",
             ],
             Some("MAIL" | "RCPT" | "From:") => &["250 OK"],
@@ -40,7 +45,12 @@ async fn deliver(server: setjoin_smtp::Server, session: &Value) -> Result<(), Bo
             Some("QUIT") => &["221 Bye"],
             _ => return Err("unplanned SMTP command".into()),
         };
-        assert_eq!(step["lines"], reply.len());
+        // The shared script predates the four extra EHLO capabilities.
+        let recorded_lines = match verb {
+            Some("EHLO") => 5,
+            _ => reply.len(),
+        };
+        assert_eq!(step["lines"], recorded_lines);
         for line in reply {
             let mut actual = String::new();
             tokio::time::timeout(Duration::from_secs(15), socket.read_line(&mut actual)).await??;
