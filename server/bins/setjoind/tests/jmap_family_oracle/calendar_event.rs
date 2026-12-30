@@ -173,8 +173,20 @@ impl<'a> Call<'a> {
                 let title = args["title"].as_str().unwrap();
                 let start = utc(&args["start"])?;
                 let end = utc(&args["end"])?;
-                let id = e.new_event(fx.a.mailbox, seed[0], uid, title, &start, &end, false)?;
-                if key == "c1" {
+                let invited = args["attendees"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty());
+                let id = e.new_event(
+                    fx.a.mailbox,
+                    seed[0],
+                    uid,
+                    title,
+                    &start,
+                    &end,
+                    false,
+                    invited,
+                )?;
+                if invited {
                     let attendee = json!({"event_id":id,"email":"guest@static.test"});
                     let row = e.committed("event_attendees", attendee.clone())?;
                     e.insert(
@@ -230,6 +242,7 @@ impl<'a> Call<'a> {
                         "Imported sync",
                         "2026-11-24T09:00:00+00:00",
                         "2026-11-24T10:00:00+00:00",
+                        false,
                         false,
                     )?;
                     e.calendar_push(fx.a.mailbox, seed[0], Some(id), "event_created")?;
@@ -333,12 +346,21 @@ impl<'a> Call<'a> {
             "CalendarEvent/counter" => self.fail("forbidden", 500, "access denied"),
             "CalendarEvent/setOccurrence" => {
                 let detached = self.args["scope"] == "this";
+                if !detached && self.step == Step::Repeat {
+                    // An identical series patch returns the existing state without a write or push.
+                    let key = json!({"id":seed[0],"mailbox_id":fx.a.mailbox});
+                    let calendar = e.original("calendars", key)?;
+                    return self.ok(json!({
+                        "ok":true,"eventId":seed[1].to_string(),"scope":"series",
+                        "newState":calendar["jmap_state"].to_string(),"invitePayload":null
+                    }));
+                }
                 let patch = if detached {
                     json!({"exdate":["2026-11-23T10:00:00+00:00"]})
                 } else {
-                    json!({"title":"Series standup"})
+                    json!({"title":"Series standup","sequence":1})
                 };
-                e.edit_event(fx.a.mailbox, seed[0], seed[1], patch, false)?;
+                e.edit_event(fx.a.mailbox, seed[0], seed[1], patch, !detached)?;
                 let id = if detached {
                     e.new_event(
                         fx.a.mailbox,
@@ -348,6 +370,7 @@ impl<'a> Call<'a> {
                         "2026-11-23T10:00:00+00:00",
                         "2026-11-23T10:30:00+00:00",
                         true,
+                        false,
                     )?
                 } else {
                     seed[1]
@@ -404,15 +427,23 @@ impl Effects {
         start: &str,
         end: &str,
         detached: bool,
+        invited: bool,
     ) -> Result<i64> {
         let key = json!({"calendar_id":calendar,"uid":uid,"recurrence_override":detached.then_some(start)});
         let row = self.committed("calendar_events", key.clone())?;
         let id = generated_id(&row)?;
         let timestamp = self.stamp(&row["created_at"])?;
         let text = (uid == "ics-import-1@static.test").then_some("");
+        let organizer = if invited {
+            self.mailbox(mailbox)?
+        } else {
+            Value::Null
+        };
         self.insert("calendar_events",key,json!({"id":id,"component_type":"VEVENT","title":title,"description":text,"location":text,"rrule":text,
             "start_at":start,"end_at":end,"all_day":false,"timezone":(!detached).then_some("UTC"),"status":"confirmed",
-            "transp":"OPAQUE","classification":"PUBLIC","is_meeting":false,"sequence":i32::from(detached),"jmap_state":1,
+            "transp":"OPAQUE","classification":"PUBLIC","is_meeting":invited,
+            "organizer_email":organizer["email"],"organizer_name":organizer["display_name"],
+            "sequence":i32::from(detached),"jmap_state":1,
             "parent_event_uid":detached.then_some(uid),"etag":fresh_etag(&Value::Null,&row)?,
             "created_at":timestamp,"updated_at":timestamp}))?;
         self.journal(
