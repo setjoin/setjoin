@@ -1,6 +1,8 @@
 //! CAPE's HTTP adapter. A pipeline deadline includes submission and every poll.
 use serde::Deserialize;
 use setjoin_contracts::json::{parse_json, Object};
+use setjoin_mime as mime;
+use setjoin_mime::{attachment_filename_guard as filename, mime_filename_spoof_ext_guard as ext};
 
 #[derive(Deserialize)]
 struct Submitted {
@@ -130,6 +132,21 @@ impl Cape {
     }
 }
 pub(crate) fn risky(data: &[u8]) -> bool {
+    // Separate the header block before unfolding so binary bodies stay opaque.
+    let mut end = 0;
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        if line == b"\r\n" || line == b"\n" {
+            return risky_part(&data[..end], Some(&data[end + line.len()..]));
+        }
+        end += line.len();
+        if end > mime::header_folding_abuse_guard::MAX_HEADER_BYTES {
+            return true;
+        }
+    }
+    risky_part(data, None)
+}
+
+fn risky_part(headers: &[u8], body: Option<&[u8]>) -> bool {
     const TYPES: &[&str] = &[
         "application/pdf",
         "application/msword",
@@ -149,21 +166,111 @@ pub(crate) fn risky(data: &[u8]) -> bool {
         "application/x-iso9660-image",
         "application/x-ole-storage",
         "application/x-java-archive",
+        // The multipart walker treats encapsulated messages as opaque leaves.
+        "message/rfc822",
+        "message/global",
+        "multipart/digest",
     ];
-    // MIME media types are ASCII. Keep opaque payload bytes out of text decoding.
-    let marker = b"content-type:";
-    data.split(|&b| b == b'\n' || b == b'\r').any(|line| {
-        let Some(pos) = line
-            .windows(marker.len())
-            .position(|v| v.eq_ignore_ascii_case(marker))
-        else {
-            return false;
+    let fields = mime::unfold_headers(headers);
+    let Ok(fields) = std::str::from_utf8(&fields) else {
+        return true;
+    };
+    let mut content = None;
+    let mut disposition = None;
+    for line in fields.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
         };
-        let value = line[pos + marker.len()..].trim_ascii_start();
-        TYPES.iter().any(|kind| {
-            value
-                .get(..kind.len())
-                .is_some_and(|v| v.eq_ignore_ascii_case(kind.as_bytes()))
+        let field = if name.eq_ignore_ascii_case("Content-Type") {
+            &mut content
+        } else if name.eq_ignore_ascii_case("Content-Disposition") {
+            &mut disposition
+        } else {
+            continue;
+        };
+        if field.replace(value.trim_ascii().as_bytes()).is_some() {
+            return true;
+        }
+    }
+    let Some(content) = content else {
+        return false;
+    };
+    let Ok((media, _)) = mime::parse_media_type(content) else {
+        return true;
+    };
+    if TYPES.iter().any(|kind| media.starts_with(kind.as_bytes())) {
+        return true;
+    }
+    if media.starts_with(b"multipart/") {
+        let Some(body) = body else {
+            return true;
+        };
+        // The bounded walker handles nested multiparts and visits only leaves.
+        let mut found = false;
+        let walk = mime::walk_parts(content, body, &mut |headers, _| {
+            if !found {
+                found = risky_part(headers, None);
+            }
+        });
+        return walk.is_err() || found;
+    }
+    if media != b"application/octet-stream" {
+        return false;
+    }
+    let name = match filename::attachment_filename(disposition, Some(content)) {
+        Ok(name) => name,
+        Err(filename::FilenameError::MissingFilename) => return false,
+        Err(_) => return true,
+    };
+    const EXTENSIONS: &[&str] = &[
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "pdf", "doc", "docx", "docm", "xls",
+        "xlsx", "xlsm", "xlsb", "ppt", "pptx", "pptm", "rtf", "odt", "ods", "odp",
+    ];
+    ext::inspect(&name, ext::Policy::MAX).is_err()
+        || name.rsplit_once('.').is_some_and(|(_, suffix)| {
+            EXTENSIONS
+                .iter()
+                .any(|risk| suffix.eq_ignore_ascii_case(risk))
         })
-    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::risky;
+
+    #[test]
+    fn sandbox_unfolds_root_and_multipart_content_types() {
+        assert!(risky(b"Content-Type:\r\n Application/PDF\r\n\r\n\xff"));
+        assert!(risky(
+            b"Content-Type: multipart/mixed;\r\n boundary=part\r\n\r\n\
+              --part\r\nContent-Type: text/plain\r\n\r\nhello\r\n\
+              --part\r\ncOnTeNt-TyPe:\r\n\tapplication/zip\r\n\r\n\xff\r\n--part--\r\n"
+        ));
+        assert!(!risky(
+            b"Subject: Content-Type: application/pdf\r\nContent-Type: multipart/mixed;\r\n\
+              \tboundary=part\r\n\r\n--part\r\nContent-Type: text/plain\r\n\r\n\
+              Content-Type: application/zip\r\n--part--\r\n"
+        ));
+        assert!(risky(
+            b"Content-Type: multipart/mixed; boundary=part\r\n\r\n--part\r\n"
+        ));
+    }
+
+    #[test]
+    fn sandbox_screens_octet_stream_filenames() {
+        assert!(risky(
+            b"Content-Type: application/octet-stream;\r\n\tname=\"setup.ExE\"\r\n\r\n"
+        ));
+        assert!(risky(
+            b"Content-Disposition: attachment;\r\n filename*=UTF-8''items%2E7z\r\n\
+              Content-Type: application/octet-stream\r\n\r\n"
+        ));
+        assert!(risky(
+            b"Content-Type: application/octet-stream\r\n\
+              Content-Disposition: attachment; filename=report.DocM\r\n\r\n"
+        ));
+        assert!(!risky(
+            b"Content-Type: application/octet-stream;\r\n name=notes.txt\r\n\r\n\xff"
+        ));
+    }
 }

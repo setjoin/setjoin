@@ -7,11 +7,19 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 EXPORTER="$ROOT/deploy/scripts/export-edge-pem.sh"
 DEPLOY_DIR="$ROOT/deploy"
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/setjoin-edge-tls-test.XXXXXX")"
+tmp_parent="${TMPDIR:-/tmp}"
+if [ "$EUID" -eq 0 ]; then
+  # Root exports reject world-writable ancestors, including sticky /tmp.
+  tmp_parent=/run
+  [ -d "$tmp_parent" ] || tmp_parent=/var/run
+  # Exercise chown without requiring an installed setjoin group.
+  export TLS_OWNER=0:0
+fi
+fixture="$(mktemp -d "$tmp_parent/setjoin-edge-tls-test.XXXXXX")"
+trap 'rm -rf "$fixture"' EXIT
 # Canonicalize temp root (e.g. /var -> /private/var on macOS) so ancestor symlink checks
 # reflect only the symlinks intentionally planted by this test.
-tmp="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$tmp")"
-trap 'rm -rf "$tmp"' EXIT
+tmp="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$fixture")"
 
 pass=0
 fail=0
@@ -224,6 +232,21 @@ for bad_mode in 0770 0757; do
     ok "refuses writable DEST_DIR ($bad_mode)"
   fi
 done
+
+# 11b. Root must reject a sticky world-writable ancestor even with a private destination.
+if [ "$EUID" -eq 0 ]; then
+  wdir="$tmp/sticky-parent/tls"
+  mkdir -p "$wdir"
+  chmod 0750 "$wdir"
+  chmod 1777 "$tmp/sticky-parent"
+  rc=0
+  err="$(bash "$EXPORTER" --cert "$tmp/src/c1.pem" --key "$tmp/src/k1.pem" --dest-dir "$wdir" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] && [[ "$err" == *"world-writable ancestor before 'tls'"* ]] && [ ! -e "$wdir/.export-edge-pem.lock" ]; then
+    ok "root refuses a world-writable ancestor before locking"
+  else
+    bad "world-writable ancestor rejection unexpected (rc=$rc): $err"
+  fi
+fi
 
 # 12. Source symlinks (e.g. /etc/letsencrypt/live/...) are dereferenced cleanly
 live_src="$tmp/live"

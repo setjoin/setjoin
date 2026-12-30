@@ -109,7 +109,11 @@ impl DsnRoleSummary {
         owner_dsn: Option<&str>,
     ) -> Self {
         let app_role = app_dsn.and_then(dsn_username);
-        let worker_role = worker_dsn.and_then(dsn_username);
+        // A partially parsed login cannot establish worker separation.
+        let worker_role = worker_dsn
+            .and_then(|dsn| dsn.parse::<tokio_postgres::Config>().ok())
+            .and_then(|config| config.get_user().map(str::to_owned))
+            .filter(|user| !user.trim().is_empty());
         let owner_role = owner_dsn.and_then(dsn_username);
         let worker_dsn_configured = worker_dsn.is_some_and(|s| !s.trim().is_empty());
         let owner_dsn_configured = owner_dsn.is_some_and(|s| !s.trim().is_empty());
@@ -128,6 +132,18 @@ impl DsnRoleSummary {
             config_env_unreadable: false,
             worker_dsn_configured,
             owner_dsn_configured,
+        }
+    }
+
+    fn worker_dsn_warning(&self, effective_worker_role: Option<&str>) -> Option<&'static str> {
+        if self.config_env_unreadable {
+            None
+        } else if !self.worker_dsn_configured {
+            Some("DB_WORKER_DSN is required and must not be blank")
+        } else if effective_worker_role.is_none() {
+            Some("DB_WORKER_DSN requires an explicit, parseable username (user= or URI login)")
+        } else {
+            None
         }
     }
 }
@@ -149,6 +165,7 @@ pub struct RlsPreflightReport {
     pub policy_tables_rls_disabled: Vec<String>,
     pub scope_helpers_drifted: Vec<ScopeHelperDrift>,
     pub other_secdef_drifted: Vec<ScopeHelperDrift>,
+    /// Schema-only checks pass `None`. A supplied summary requires worker separation.
     pub dsn_roles: Option<DsnRoleSummary>,
     pub hard_errors: Vec<String>,
     pub warnings: Vec<String>,
@@ -337,6 +354,9 @@ impl RlsPreflightReport {
                 let mut dsn_warnings = Vec::new();
                 let (effective_app_role, effective_worker_role, effective_owner_role) =
                     self.effective_dsn_roles(dsn_roles);
+                if let Some(warning) = dsn_roles.worker_dsn_warning(effective_worker_role) {
+                    dsn_warnings.push(warning.to_owned());
+                }
                 if let Some(app_role) = effective_app_role {
                     if dsn_roles.app_role_privileged == Some(true) {
                         dsn_warnings.push(format!(
@@ -415,7 +435,7 @@ impl BootPosture {
                 && (report.current_role.rolbypassrls || !report.owns_forced_rls_tables.is_empty()))
             || (report.context == PostureContext::OperatorOwner
                 && !report.app_owns_forced_rls_tables.is_empty());
-        let (shared_worker, shared_owner) = report
+        let (shared_worker, shared_owner, worker_warning) = report
             .dsn_roles
             .as_ref()
             .map(|d| {
@@ -423,12 +443,14 @@ impl BootPosture {
                 (
                     app.is_some_and(|a| worker == Some(a)),
                     app.is_some_and(|a| owner == Some(a)),
+                    d.worker_dsn_warning(worker),
                 )
             })
-            .unwrap_or((false, false));
+            .unwrap_or_default();
         let rls_has_warn = (report.context == PostureContext::RuntimeApp
             && report.current_role.rolsuper)
             || !report.all_roles_exist_with_expected_attrs()
+            || worker_warning.is_some()
             || shared_worker
             || shared_owner
             || report.dsn_roles.as_ref().is_some_and(|d| {
@@ -449,6 +471,9 @@ impl BootPosture {
             }
             if !report.all_roles_exist_with_expected_attrs() {
                 parts.push("least-privilege roles incomplete or drifted".to_owned());
+            }
+            if let Some(warning) = worker_warning {
+                parts.push(warning.to_owned());
             }
             if shared_worker {
                 parts.push("DB_DSN and DB_WORKER_DSN share a role".to_owned());
@@ -2048,17 +2073,9 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn fail_closed_catches_missing_username_shared_dsn_and_respects_context_policy() {
-        // 1. RuntimeApp with username-less DB_DSN and DB_WORKER_DSN naming the same role:
-        //    must fall back to current_role.name and reject shared app/worker role.
-        let dsn_roles = DsnRoleSummary::from_dsns(
-            Some("postgres:///mailserver?host=/var/run/postgresql"),
-            Some("postgres://setjoin_app:pw@127.0.0.1:5432/mailserver"),
-            None,
-        );
-        let mut report = RlsPreflightReport {
-            context: PostureContext::RuntimeApp,
+    fn clean_report(context: PostureContext) -> RlsPreflightReport {
+        RlsPreflightReport {
+            context,
             server_version_num: 170012,
             server_version: "17.12".to_owned(),
             pg_version_ok: true,
@@ -2075,10 +2092,73 @@ mod tests {
             policy_tables_rls_disabled: Vec::new(),
             scope_helpers_drifted: Vec::new(),
             other_secdef_drifted: Vec::new(),
-            dsn_roles: Some(dsn_roles),
+            dsn_roles: None,
             hard_errors: Vec::new(),
             warnings: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn fail_closed_requires_worker_dsn_and_explicit_login() {
+        let strict = EnforcementMode::FailClosedReleaseNPlus1;
+        for context in [PostureContext::RuntimeApp, PostureContext::OperatorOwner] {
+            let mut report = clean_report(context);
+            for (worker, diagnostic) in [
+                (None, "is required"),
+                (Some(""), "is required"),
+                (Some(" \t "), "is required"),
+                (Some("host=db.example.org dbname=mail"), "user="),
+                (Some("postgres://db.example.org/mail"), "user="),
+                (Some("user=''"), "user="),
+                (Some("user='  '"), "user="),
+                (Some("user='unterminated"), "user="),
+            ] {
+                report.dsn_roles = Some(DsnRoleSummary::from_dsns(
+                    Some("user=setjoin_app"),
+                    worker,
+                    Some("user=setjoin_owner"),
+                ));
+                report.evaluate_findings();
+                let errors = report.fail_closed_errors();
+                assert_eq!(errors.len(), 1, "{context:?} {worker:?} {errors:?}");
+                assert!(errors[0].contains("DB_WORKER_DSN"));
+                assert!(errors[0].contains(diagnostic));
+                assert_eq!(report.exit_code(strict), 1);
+                assert_eq!(report.exit_code(EnforcementMode::WarnReleaseN), 2);
+                let posture = BootPosture::from_report(report.clone(), strict);
+                assert_eq!(posture.public_status(), "error");
+                assert_eq!(posture.admin_checks()[0].status, "error");
+                assert!(posture.admin_checks()[0].details.contains(&errors[0]));
+            }
+        }
+    }
+
+    #[test]
+    fn fail_closed_allows_schema_only_checks_and_distinct_worker_login() {
+        for context in [PostureContext::RuntimeApp, PostureContext::OperatorOwner] {
+            let mut report = clean_report(context);
+            report.evaluate_findings();
+            assert!(report.is_clean());
+            report.dsn_roles = Some(DsnRoleSummary::from_dsns(
+                Some("user=setjoin_app"),
+                Some("user=setjoin_worker"),
+                Some("user=setjoin_owner"),
+            ));
+            report.evaluate_findings();
+            assert!(report.is_clean());
+        }
+    }
+
+    #[test]
+    fn fail_closed_catches_missing_username_shared_dsn_and_respects_context_policy() {
+        // 1. RuntimeApp with username-less DB_DSN and DB_WORKER_DSN naming the same role:
+        //    must fall back to current_role.name and reject shared app/worker role.
+        let mut report = clean_report(PostureContext::RuntimeApp);
+        report.dsn_roles = Some(DsnRoleSummary::from_dsns(
+            Some("postgres://db.example.org/mail"),
+            Some("postgres://setjoin_app@db.example.org/mail"),
+            None,
+        ));
         report.evaluate_findings();
         let errors = report.fail_closed_errors();
         assert!(

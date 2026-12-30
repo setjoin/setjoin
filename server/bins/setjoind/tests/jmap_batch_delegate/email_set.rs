@@ -28,7 +28,7 @@ wave1_case!(partial_updates_and_stale_replay_keep_call_order, |e| {
             "9223372036854775807":{"keywords/$seen":false},
             "0":{"keywords/$seen":true},
             "-1":{"keywords/$seen":true},
-            "local-snooze":{"snoozeUntil":"2030-03-04T01:00:00Z"}
+            "local-snooze":{"snoozeUntil":"2100-03-04T01:00:00Z"}
         }}, "z-partial"]);
         let calls = json!([
             ["Email/set", {"accountId":account,"ifInState":format!("0{old}"),

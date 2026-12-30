@@ -13,6 +13,7 @@ fn listed(get: &dyn Fn(&str) -> Option<String>, key: &str, name: &str) -> bool {
 use crate::cert_monitor::{CertMonitor, Certificate};
 use setjoin_pg::cert_monitor::CertMonitorDatabase;
 use std::{sync::Arc, time::Duration};
+use tokio_rustls::rustls::{self, server::danger::ClientCertVerifier};
 use tokio_util::sync::CancellationToken;
 
 /// Owned TLS background worker lifetime. Explicit shutdown cancels and joins `CertMonitor`.
@@ -172,91 +173,69 @@ pub fn guard_activation(
 }
 
 /// Optional HTTP mTLS client certificate verifier (VerifyClientCertIfGiven).
-/// Reads operator-owned `auth_methods` CAs at startup on the request credential,
-/// falling back to system roots when no custom CA bundle is configured.
+/// Only the configured enterprise CA can authorize a presented certificate.
 pub async fn client_verifier(
     exec: Option<&setjoin_pg::AppPool>,
-) -> Result<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>, String> {
-    use tokio_rustls::rustls::{
-        self,
-        pki_types::{pem::PemObject, CertificateDer},
+) -> Result<Arc<dyn ClientCertVerifier>, String> {
+    let Some(exec) = exec else {
+        return Ok(Arc::new(NoClientRoots));
     };
+    let raw = exec
+        .run_public_read_pipelined(
+            "SELECT config_json::text FROM auth_methods WHERE enabled AND slug='certificate' ORDER BY priority",
+            &[],
+        )
+        .await
+        .ok()
+        .and_then(|rows| rows.first()?.try_get::<_, String>(0).ok());
+    Ok(verifier_for_method(raw.as_deref()).await)
+}
+
+async fn verifier_for_method(raw: Option<&str>) -> Arc<dyn ClientCertVerifier> {
+    load_client_verifier(raw)
+        .await
+        .unwrap_or_else(|| Arc::new(NoClientRoots))
+}
+
+async fn load_client_verifier(raw: Option<&str>) -> Option<Arc<dyn ClientCertVerifier>> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, CertificateRevocationListDer};
+
     #[derive(serde::Deserialize)]
     struct CertificateMethod {
-        ca_bundle_path: Option<String>,
-        crl_paths: Option<Vec<String>>,
+        ca_bundle_path: String,
+        #[serde(default)]
+        crl_paths: Vec<String>,
     }
+    let method: CertificateMethod = serde_json::from_str(raw?).ok()?;
+    let pem = tokio::fs::read(method.ca_bundle_path).await.ok()?;
     let mut roots = rustls::RootCertStore::empty();
-    if let Some(exec) = exec {
-        if let Ok(rows) = exec
-            .run_public_read_pipelined(
-                "SELECT config_json::text FROM auth_methods WHERE enabled AND slug='certificate' ORDER BY priority",
-                &[],
-            )
-            .await
-        {
-            for row in rows {
-                let Ok(raw) = row.try_get::<_, String>(0) else {
-                    continue;
-                };
-                let Ok(method) = serde_json::from_str::<CertificateMethod>(&raw) else {
-                    continue;
-                };
-                let Some(path) = method.ca_bundle_path.filter(|p| !p.is_empty()) else {
-                    continue;
-                };
-                let Ok(pem) = tokio::fs::read(path).await else {
-                    continue;
-                };
-                let mut candidates = rustls::RootCertStore::empty();
-                for cert in CertificateDer::pem_slice_iter(&pem).flatten() {
-                    if setjoin_mail_security::certificate::accepts_der(cert.as_ref()) {
-                        let _ = candidates.add(cert);
-                    }
-                }
-                if candidates.is_empty() {
-                    continue;
-                }
-                let mut valid_crls = true;
-                for path in method.crl_paths.unwrap_or_default() {
-                    let Ok(der) = tokio::fs::read(path).await else {
-                        valid_crls = false;
-                        break;
-                    };
-                    if x509_parser::parse_x509_crl(&der).is_err() {
-                        valid_crls = false;
-                        break;
-                    }
-                }
-                if valid_crls {
-                    roots = candidates;
-                    break;
-                }
-            }
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        let cert = cert.ok()?;
+        if !setjoin_mail_security::certificate::accepts_der(cert.as_ref()) {
+            return None;
         }
-    }
-    let system = roots.is_empty();
-    if system {
-        for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(cert);
-        }
+        roots.add(cert).ok()?;
     }
     if roots.is_empty() {
-        return Ok(Arc::new(NoClientRoots));
+        return None;
     }
-    let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
+    let mut crls = Vec::new();
+    for path in method.crl_paths {
+        let der = tokio::fs::read(path).await.ok()?;
+        let (remaining, _) = x509_parser::parse_x509_crl(&der).ok()?;
+        if !remaining.is_empty() {
+            return None;
+        }
+        crls.push(CertificateRevocationListDer::from(der));
+    }
+    rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
         setjoin_tls::standard_server_provider(),
     )
-    .allow_unauthenticated();
-    let builder = if system {
-        builder.clear_root_hint_subjects()
-    } else {
-        builder
-    };
-    builder
-        .build()
-        .map_err(|e| format!("client certificate verifier: {e}"))
+    .with_crls(crls)
+    .allow_unauthenticated()
+    .build()
+    .ok()
 }
 
 /// Empty trust is a rejection policy, never a cryptographic verifier. No path
@@ -307,5 +286,123 @@ impl tokio_rustls::rustls::server::danger::ClientCertVerifier for NoClientRoots 
     }
     fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
         setjoin_tls::signature_verification_algorithms().supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{date_time_ymd, CertificateParams, KeyPair};
+    use rustls::pki_types::{CertificateDer, UnixTime};
+
+    fn verification_time() -> UnixTime {
+        // 2025-01-01, inside the test CRL's validity window.
+        UnixTime::since_unix_epoch(Duration::from_secs(1_735_689_600))
+    }
+
+    fn assert_no_client_roots(verifier: &dyn ClientCertVerifier) {
+        assert!(!verifier.client_auth_mandatory());
+        assert!(verifier.root_hint_subjects().is_empty());
+        // A WebPKI verifier with hidden system roots would try to decode the leaf.
+        let leaf = CertificateDer::from(vec![0]);
+        assert!(matches!(
+            verifier.verify_client_cert(&leaf, &[], verification_time()),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_or_invalid_client_trust_rejects_presented_certificates() {
+        assert_no_client_roots(client_verifier(None).await.unwrap().as_ref());
+        for raw in [None, Some("{"), Some("{}"), Some(r#"{"ca_bundle_path":""}"#)] {
+            assert_no_client_roots(verifier_for_method(raw).await.as_ref());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let crl = dir.path().join("issuer.crl");
+        let raw = serde_json::json!({"ca_bundle_path": ca}).to_string();
+        assert_no_client_roots(verifier_for_method(Some(&raw)).await.as_ref());
+        std::fs::write(&ca, b"").unwrap();
+        assert_no_client_roots(verifier_for_method(Some(&raw)).await.as_ref());
+
+        let cert = CertificateParams::default()
+            .self_signed(&KeyPair::generate().unwrap())
+            .unwrap();
+        std::fs::write(&ca, cert.pem()).unwrap();
+        assert!(!verifier_for_method(Some(&raw))
+            .await
+            .root_hint_subjects()
+            .is_empty());
+        let raw = serde_json::json!({"ca_bundle_path": ca, "crl_paths": [crl]}).to_string();
+        assert_no_client_roots(verifier_for_method(Some(&raw)).await.as_ref());
+        std::fs::write(&crl, b"invalid DER").unwrap();
+        assert_no_client_roots(verifier_for_method(Some(&raw)).await.as_ref());
+    }
+
+    #[tokio::test]
+    async fn configured_crl_revokes_only_the_listed_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let crl = dir.path().join("issuer.crl");
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Test client CA");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        std::fs::write(&ca, params.self_signed(&key).unwrap().pem()).unwrap();
+        let issuer = rcgen::Issuer::new(params, key);
+        let client = |serial: u64| {
+            let mut params = CertificateParams::default();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "Test client");
+            params.serial_number = Some(serial.into());
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            params
+                .signed_by(&KeyPair::generate().unwrap(), &issuer)
+                .unwrap()
+        };
+        let revoked = client(1);
+        let current = client(2);
+        let list = rcgen::CertificateRevocationListParams {
+            this_update: date_time_ymd(2024, 1, 1),
+            next_update: date_time_ymd(2026, 1, 1),
+            crl_number: 1_u64.into(),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: 1_u64.into(),
+                revocation_time: date_time_ymd(2024, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap();
+        std::fs::write(&crl, list.der()).unwrap();
+        let raw = serde_json::json!({"ca_bundle_path": ca, "crl_paths": [crl]}).to_string();
+        let verifier = verifier_for_method(Some(&raw)).await;
+        assert!(!verifier.client_auth_mandatory());
+        let verify = |cert: &rcgen::Certificate| {
+            verifier.verify_client_cert(cert.der(), &[], verification_time())
+        };
+        assert!(verify(&current).is_ok());
+        assert!(matches!(
+            verify(&revoked),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Revoked
+            ))
+        ));
+
+        let missing = dir.path().join("missing.crl");
+        let raw = serde_json::json!({"ca_bundle_path": ca, "crl_paths": [crl, missing]});
+        assert_no_client_roots(verifier_for_method(Some(&raw.to_string())).await.as_ref());
     }
 }

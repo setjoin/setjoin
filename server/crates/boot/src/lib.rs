@@ -74,7 +74,17 @@ pub async fn run() -> Result<BootPosture, Refusal> {
     .await
 }
 
-/// Legacy setjoind pre-listener initialization pending Stage B migration.
+/// Production setjoind preflight. Check the installed environment before even
+/// a bare boot. Empty and non-Unicode owner settings are forbidden too.
+pub async fn run_for_runtime_subsystems(subsystems: Subsystems) -> Result<BootPosture, Refusal> {
+    if std::env::var_os("DB_OWNER_DSN").is_some() {
+        return Err(refuse(1, "DB_OWNER_DSN must be absent from runtime units"));
+    }
+    boot_subsystems(subsystems, true, None).await
+}
+
+/// Legacy library preflight for in-process callers with explicit owner fixtures.
+/// Production setjoind must use [run_for_runtime_subsystems].
 ///
 /// - `secrets::bootstrap` runs ONLY when `subsystems.auth` is enabled.
 /// - Only workers run startup recovery and optional explicit-owner partition DDL.
@@ -85,6 +95,15 @@ pub async fn run_for_subsystems(
     subsystems: Subsystems,
     strict_registry: bool,
 ) -> Result<BootPosture, Refusal> {
+    let owner = database_setting("DB_OWNER_DSN")?;
+    boot_subsystems(subsystems, strict_registry, owner.as_deref()).await
+}
+
+async fn boot_subsystems(
+    subsystems: Subsystems,
+    strict_registry: bool,
+    owner: Option<&str>,
+) -> Result<BootPosture, Refusal> {
     setjoin_tls::install_default_provider();
     if subsystems.is_empty() {
         return Err(refuse(1, "at least one subsystem must be enabled"));
@@ -93,20 +112,16 @@ pub async fn run_for_subsystems(
         return Ok(BootPosture::bare());
     };
     let worker = database_setting("DB_WORKER_DSN")?;
-    let owner = database_setting("DB_OWNER_DSN")?;
     // A missing worker must trigger the shared-role RLS diagnostic. Never use
     // the request credential to construct a worker or owner connection.
-    let roles = DsnRoleSummary::from_dsns(
-        Some(&app),
-        Some(worker.as_deref().unwrap_or(&app)),
-        owner.as_deref(),
-    );
+    let roles =
+        DsnRoleSummary::from_dsns(Some(&app), Some(worker.as_deref().unwrap_or(&app)), owner);
     run_database(
         subsystems,
         strict_registry,
         &app,
         worker.as_deref(),
-        owner.as_deref(),
+        owner,
         roles,
     )
     .await
@@ -660,6 +675,48 @@ fn parse_worm_retention_days(raw: Option<&str>) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::{compiled_registry_digest, parse_worm_retention_days, verify_registry_state};
+
+    #[tokio::test]
+    async fn runtime_refuses_owner_before_bare_or_database_boot() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::process::Command;
+
+        const CASE: &str = "tests::runtime_refuses_owner_before_bare_or_database_boot";
+        const CHILD: &str = "SETJOIN_BOOT_OWNER_TEST";
+        const MESSAGE: &str = "DB_OWNER_DSN must be absent from runtime units";
+        if std::env::var_os(CHILD).is_some() {
+            let refusal = super::run_for_runtime_subsystems(super::Subsystems::ALL)
+                .await
+                .unwrap_err();
+            assert_eq!(refusal.exit_code, 1);
+            assert_eq!(refusal.message, MESSAGE);
+            return;
+        }
+
+        for owner in [
+            OsString::new(),
+            OsString::from(" "),
+            OsString::from("user=operator"),
+            OsString::from_vec(vec![0xff]),
+        ] {
+            for with_app in [false, true] {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", CASE, "--nocapture"])
+                    .env_clear()
+                    .env(CHILD, "1")
+                    .env("DB_OWNER_DSN", &owner);
+                if with_app {
+                    child.env("DB_DSN", "postgresql://app@db.example.org:invalid/mail");
+                }
+                let output = child.output().unwrap();
+                assert!(output.status.success());
+                let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+                assert_eq!(event, serde_json::json!({"level":"ERROR","msg":MESSAGE}));
+            }
+        }
+    }
 
     #[test]
     fn compiled_digest_matches_schema_constant() {

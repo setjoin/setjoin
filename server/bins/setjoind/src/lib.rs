@@ -198,6 +198,15 @@ fn validate_activated_storage(
     Ok(())
 }
 
+fn load_runtime_settings(environment: &[(String, String)]) -> Result<Settings, String> {
+    let settings = Settings::load_ordered(environment)?;
+    // Refuse explicit environment and file settings before publishing them.
+    if settings.explicit("db.owner_dsn").is_some() {
+        return Err("DB_OWNER_DSN must be absent from runtime units".into());
+    }
+    Ok(settings)
+}
+
 /// Main process entry point called by `bins/setjoind/src/main.rs`.
 pub fn run_cli() -> ExitCode {
     setjoin_tls::install_default_provider();
@@ -278,7 +287,7 @@ pub fn run_cli() -> ExitCode {
             .find(|(name, _)| name == k)
             .map(|(_, value)| value.as_str())
     };
-    let settings = match Settings::load_ordered(&environment) {
+    let settings = match load_runtime_settings(&environment) {
         Ok(settings) => settings,
         Err(error) => {
             eprintln!("setjoind: {error}");
@@ -329,7 +338,7 @@ pub fn run_cli() -> ExitCode {
     };
 
     // Strict pre-bind schema check (`actual == expected`) BEFORE any listener binds.
-    let boot_posture = match runtime.block_on(setjoin_boot::run_for_subsystems(subsystems, true)) {
+    let boot_posture = match runtime.block_on(setjoin_boot::run_for_runtime_subsystems(subsystems)) {
         Ok(posture) => Arc::new(posture),
         Err(refusal) => {
             drop(captured);
@@ -843,6 +852,24 @@ pub async fn run_subsystems(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_rejects_explicit_owner_before_installing_settings() {
+        assert!(load_runtime_settings(&[]).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("host.yaml");
+        std::fs::write(&config, "db:\n  owner_dsn: 'user=operator'\n").unwrap();
+        for setting in [
+            ("DB_OWNER_DSN".into(), String::new()),
+            ("DB_OWNER_DSN".into(), "user=operator".into()),
+            ("SETJOIN_CONFIG".into(), config.display().to_string()),
+        ] {
+            assert_eq!(
+                load_runtime_settings(&[setting]).err().as_deref(),
+                Some("DB_OWNER_DSN must be absent from runtime units")
+            );
+        }
+    }
 
     #[test]
     fn cli_parses_subsystems_flag_equals_and_space_forms() {

@@ -10,6 +10,8 @@ use setjoin_pg::StatementFailure;
 use std::sync::Arc;
 
 pub const REDACTED: &str = "[ENCRYPTED]";
+pub const BIND_PASSWORD_REQUIRED: &str =
+    "Supply a new bind password when changing the directory destination.";
 
 /// The two directory families sharing the config write.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,6 +21,19 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn bind_keys(self) -> (&'static str, [&'static str; 2]) {
+        match self {
+            Kind::Ldap => (
+                "ldap_sync_password_enc",
+                ["ldap_sync_host", "ldap_sync_port"],
+            ),
+            Kind::Ad => (
+                "ad_sync_password_enc",
+                ["ad_sync_ldap_host", "ad_sync_domain"],
+            ),
+        }
+    }
+
     fn prefix(self) -> &'static str {
         match self {
             Kind::Ldap => "ldap_sync_",
@@ -60,6 +75,33 @@ pub struct PreparedConfig {
     pub description: &'static str,
 }
 
+/// A preserved password must stay paired with its stored destination.
+fn preserve_bind_destination(
+    kind: Kind,
+    values: &Map<String, Value>,
+    stored: &Map<String, Value>,
+) -> Result<bool, String> {
+    let (password, destination) = kind.bind_keys();
+    let supplied = values.get(password).and_then(Value::as_str);
+    if supplied.is_some_and(|value| !value.is_empty() && value != REDACTED) {
+        return Ok(false);
+    }
+    if !stored.contains_key(password) {
+        if supplied == Some(REDACTED) {
+            return Err(format!("cannot preserve absent config secret {password:?}"));
+        }
+        return Ok(false);
+    }
+    if destination.iter().any(|&key| {
+        values
+            .get(key)
+            .is_some_and(|value| stored.get(key) != Some(value))
+    }) {
+        return Err(BIND_PASSWORD_REQUIRED.into());
+    }
+    Ok(true)
+}
+
 /// Seal secrets (or verify preserved redacted secrets via `AdminReadTx`) and prepare
 /// arrays for the worker-only `rust_system_config_upsert_batch_encrypted` reducer.
 pub async fn prepare_config(
@@ -71,6 +113,35 @@ pub async fn prepare_config(
 ) -> Result<PreparedConfig, String> {
     let (mut keys, mut texts, mut flags) = (vec![], vec![], vec![]);
     let mut ordered: Vec<(&String, &Value)> = values.iter().collect();
+    let (password, destination) = kind.bind_keys();
+    if destination.iter().any(|&key| values.contains_key(key)) {
+        // Read both destination fields and password presence from the same snapshot.
+        let contract = match kind {
+            Kind::Ldap => &sql::CONFIG_LDAP,
+            Kind::Ad => &sql::CONFIG_AD,
+        };
+        let rows = factory
+            .run_admin_read_contract(admin, contract, &[])
+            .await
+            .map_err(|e| e.message)?;
+        let mut stored = Map::new();
+        for row in rows {
+            let key: String = row.try_get(0).map_err(|_| crate::invalid().message)?;
+            if key == password {
+                stored.insert(key, Value::String(REDACTED.into()));
+            } else if destination.contains(&key.as_str()) {
+                let raw: String = row.try_get(1).map_err(|_| crate::invalid().message)?;
+                stored.insert(key, serde_json::from_str(&raw).map_err(|e| e.to_string())?);
+            }
+        }
+        if preserve_bind_destination(kind, values, &stored)? {
+            // Do not replay an unchanged destination over a concurrent credential rotation.
+            ordered.retain(|(key, value)| {
+                let redacted = key.as_str() == password && value.as_str() == Some(REDACTED);
+                !redacted && !destination.contains(&key.as_str())
+            });
+        }
+    }
     ordered.sort_by(|a, b| a.0.cmp(b.0));
     for (key, value) in ordered {
         let marshalled = serde_json::to_string(value).map_err(|e| e.to_string())?;
@@ -219,4 +290,60 @@ pub async fn health_for(
     let [checked, created, updated, disabled, skipped, errors] = numbers;
     Ok(json!({"lastSync":last,"status":status,"checked":checked,"created":created,"updated":updated,
         "disabled":disabled,"skipped":skipped,"errors":errors,"pendingConflicts":pending}).to_string()+"\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_destination_changes_require_a_replacement_password() {
+        for (kind, key, old, new) in [
+            (Kind::Ldap, "ldap_sync_host", "a.test", "b.test"),
+            (Kind::Ldap, "ldap_sync_port", "636", "1636"),
+            (Kind::Ad, "ad_sync_ldap_host", "a.test", ""),
+            (Kind::Ad, "ad_sync_domain", "a.test", "b.test"),
+        ] {
+            let password = match kind {
+                Kind::Ldap => "ldap_sync_password_enc",
+                Kind::Ad => "ad_sync_password_enc",
+            };
+            let mut stored = Map::new();
+            stored.insert(password.into(), json!(REDACTED));
+            stored.insert(key.into(), json!(old));
+            let mut update = Map::new();
+            update.insert(key.into(), json!(new));
+            for supplied in [None, Some(REDACTED), Some("")] {
+                if let Some(value) = supplied {
+                    update.insert(password.into(), json!(value));
+                }
+                assert_eq!(
+                    preserve_bind_destination(kind, &update, &stored),
+                    Err(BIND_PASSWORD_REQUIRED.into()),
+                    "{key}"
+                );
+            }
+            update.insert(password.into(), json!("replacement"));
+            assert_eq!(preserve_bind_destination(kind, &update, &stored), Ok(false));
+        }
+    }
+
+    #[test]
+    fn bind_destination_allows_unchanged_fields_and_initial_setup() {
+        let check = |update: &Map<String, Value>, stored: &Map<String, Value>| {
+            preserve_bind_destination(Kind::Ldap, update, stored)
+        };
+        let mut update = Map::new();
+        update.insert("ldap_sync_host".into(), json!("directory.test"));
+        let mut stored = Map::new();
+        assert_eq!(check(&update, &stored), Ok(false));
+        stored.insert("ldap_sync_password_enc".into(), json!(REDACTED));
+        assert_eq!(check(&update, &stored), Err(BIND_PASSWORD_REQUIRED.into()));
+        stored.extend(update.clone());
+        assert_eq!(check(&update, &stored), Ok(true));
+        update.insert("ldap_sync_password_enc".into(), json!(REDACTED));
+        assert_eq!(check(&update, &stored), Ok(true));
+        stored.remove("ldap_sync_password_enc");
+        assert!(check(&update, &stored).is_err());
+    }
 }

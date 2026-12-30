@@ -96,7 +96,7 @@
   "sandbox.cape_api_key": "",
   "sandbox.cape_url": "",
   "sandbox.enabled": false,
-  "sandbox.fail_mode": "open",
+  "sandbox.fail_mode": "closed",
   "sandbox.timeout": "120s",
   "scim.authserver_url": "http://localhost:8443",
   "scim.enabled": false,

@@ -1060,6 +1060,32 @@ pub(crate) async fn resolve_recipient_mailbox(
     None
 }
 
+async fn sandbox_action(db: &WorkerPool, to: &str) -> Result<Option<String>, Failure> {
+    let (_, domain) = to.rsplit_once('@').ok_or(Failure::Other)?;
+    let rows = crate::worker_query(
+        db,
+        "SELECT sandbox_enabled,sandbox_action FROM domains WHERE lower(name)=lower($1)",
+        &[(&domain, Type::TEXT)],
+    )
+    .await;
+    decode_sandbox_action(rows)
+}
+
+fn decode_sandbox_action(
+    rows: Result<Vec<setjoin_pg::Row>, String>,
+) -> Result<Option<String>, Failure> {
+    // Only an explicit disabled policy can skip analysis. Defer on a failed,
+    // missing or ambiguous lookup, independently of the analyzer fail mode.
+    let rows = rows?;
+    let [row] = rows.as_slice() else {
+        return Err(Failure::Other);
+    };
+    if !row.try_get::<_, bool>(0).map_err(|_| Failure::Other)? {
+        return Ok(None);
+    }
+    row.try_get(1).map(Some).map_err(|_| Failure::Other)
+}
+
 #[derive(Clone, Default)]
 pub struct DeliveryFeatures {
     pub rules: bool,
@@ -1700,28 +1726,22 @@ impl Delivery {
         } else {
             Vec::new()
         };
-        if condemned.is_empty() && crate::inbound::risky(data) {
-            if let (Some(cape), Some((_, domain))) = (&self.inbound.sandbox, to.rsplit_once('@')) {
-                let rows = crate::worker_query(
-                    db,
-                    "SELECT sandbox_enabled,sandbox_action FROM domains WHERE name=$1",
-                    &[(&domain, Type::TEXT)],
-                )
-                .await;
-                if let Ok(rows) = rows {
-                    if let Some(row) = rows.first().filter(|row| row.get::<_, bool>(0)) {
-                        if let Some((malicious, name)) = cape.analyze(data).await {
-                            if malicious && row.get::<_, String>(1) == "reject" {
-                                // #325: sandbox reject returns 550 permanent reject, not 451.
-                                return Err(Failure::SandboxRejected);
-                            }
-                            condemned = format!(
-                                "Sandbox:{}{name}",
-                                if malicious { "" } else { "Suspicious:" }
-                            )
-                            .into_bytes();
-                        }
+        if let Some(cape) = self
+            .inbound
+            .sandbox
+            .as_ref()
+            .filter(|_| condemned.is_empty() && crate::inbound::risky(data))
+        {
+            if let Some(action) = sandbox_action(db, to).await? {
+                if let Some((malicious, name)) = cape.analyze(data).await {
+                    if malicious && action == "reject" {
+                        return Err(Failure::SandboxRejected);
                     }
+                    condemned = format!(
+                        "Sandbox:{}{name}",
+                        if malicious { "" } else { "Suspicious:" }
+                    )
+                    .into_bytes();
                 }
             }
         }
@@ -1940,6 +1960,14 @@ mod tests {
     const TO: &str = "ada@example.test";
     const AT: &str = "2026-12-28T12:34:56.123456+00:00";
 
+    #[test]
+    fn sandbox_lookup_failure_defers_delivery() {
+        for result in [Err("lookup failed".to_owned()), Ok(Vec::new())] {
+            let error = decode_sandbox_action(result).unwrap_err();
+            assert!(failure(&error).starts_with("451 "));
+        }
+    }
+
     // The inbound DATA contract binds every RCPT to the live mailbox and
     // owner. Commit fixture changes on a different connection between reads.
     #[tokio::test]
@@ -1968,13 +1996,22 @@ mod tests {
         owner
             .batch_execute(concat!(
                 include_str!("../oracle/seed.sql"),
-                "UPDATE domains SET catch_all_mailbox_id=9348023 WHERE id=9348001;
+                "UPDATE domains SET catch_all_mailbox_id=9348023,
+                    sandbox_enabled=true,sandbox_action='reject' WHERE id=9348001;
                  INSERT INTO domains(id,name,is_local,catch_all_mailbox_id)
                  VALUES (9348004,'SMTP1-CATCH.TEST',true,9348022);"
             ))
             .await
             .unwrap();
         let result = std::panic::AssertUnwindSafe(async {
+            let action = sandbox_action(&pool, "alias@SmTp1.Test").await.unwrap();
+            assert_eq!(action.as_deref(), Some("reject"));
+            let disabled = sandbox_action(&pool, "bob@SMTP1-OTHER.TEST").await.unwrap();
+            assert_eq!(disabled, None);
+            let ambiguous = sandbox_action(&pool, "other@smtp1-CATCH.test")
+                .await
+                .unwrap_err();
+            assert!(failure(&ambiguous).starts_with("451 "));
             let mut tx = pool
                 .begin_read_committed_write_bounded(std::time::Duration::from_secs(30))
                 .await

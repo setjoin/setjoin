@@ -2,10 +2,11 @@
 use super::{
     ews_xml::{messages, single, Element},
     microsoft::{mail_state, validate_id, validate_mail, Folder, FolderTree},
-    Batch, Change, Checkpoint, ItemKind, SourceItem,
+    Batch, Change, Checkpoint, ItemKind, SourceItem, UNSAFE,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use setjoin_mailboxes::private_policy::is_blocked_ip;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,12 +52,27 @@ impl reqwest::dns::Resolve for PolicyResolver {
                     !setjoin_mailboxes::private_policy::dial_allowed(&hosts, &cidrs, &host, a.ip())
                 })
             {
-                return Err(std::io::Error::other(super::UNSAFE).into());
+                return Err(std::io::Error::other(UNSAFE).into());
             }
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
+
+// Literal addresses bypass PolicyResolver. Check the exact URL passed to reqwest.
+fn ews_target(raw: &str) -> Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(raw).map_err(|_| UNSAFE)?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err(UNSAFE);
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) if is_blocked_ip(ip.into()) => Err(UNSAFE),
+        Some(url::Host::Ipv6(ip)) if is_blocked_ip(ip.into()) => Err(UNSAFE),
+        None => Err(UNSAFE),
+        _ => Ok(url),
+    }
+}
+
 pub struct EwsConnector {
     cfg: EwsConfig,
     client: reqwest::Client,
@@ -176,9 +192,10 @@ impl EwsConnector {
         check_inbox(&response)
     }
     async fn send(&self, body: &str, authorization: &str) -> Result<reqwest::Response, String> {
+        let url = ews_target(&self.cfg.server_url)?;
         let mut request = self
             .client
-            .post(&self.cfg.server_url)
+            .post(url)
             .header("content-type", "text/xml; charset=utf-8")
             .body(self.envelope(body));
         if !authorization.is_empty() {
@@ -947,6 +964,23 @@ fn challenge_target(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn ews_target_checks_canonical_literals_before_post() {
+        for host in [
+            "2130706433",
+            "2852039166",
+            "127.1",
+            "0x7f000001",
+            "0177.0.0.1",
+            "[2001:db8::1]",
+        ] {
+            let raw = format!("https://{host}/EWS/Exchange.asmx");
+            assert_eq!(ews_target(&raw), Err(UNSAFE), "{host}");
+        }
+        assert!(ews_target("https://mail.example.com/EWS/Exchange.asmx").is_ok());
+        assert!(ews_target("https://8.8.8.8/").is_ok());
+    }
 
     fn soap_messages(op: &str, messages: &str) -> String {
         format!(

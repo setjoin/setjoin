@@ -205,7 +205,7 @@ fn inbound_config(
     let links = crate::link_protect::TokenKeys::from_derived_env(get)?;
     let fail = get("SANDBOX_FAIL_MODE")
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "open".into());
+        .unwrap_or_else(|| "closed".into());
     if !matches!(fail.as_str(), "open" | "closed") {
         return Err("SANDBOX_FAIL_MODE must be open or closed".into());
     }
@@ -1067,6 +1067,29 @@ mod tests {
             ("0.9999999999s", 999_999_999),
         ] {
             assert_eq!(parse_duration_text(text), Some(Duration::from_nanos(nanos)));
+        }
+    }
+
+    #[test]
+    fn sandbox_defaults_closed_unless_explicitly_open() {
+        let defaults = setjoin_boot::HostConfig::parse_ordered("", &[]).unwrap();
+        assert_eq!(defaults.string("sandbox.fail_mode"), "closed");
+
+        for (mode, closed) in [
+            (None, true),
+            (Some(""), true),
+            (Some("closed"), true),
+            (Some("open"), false),
+        ] {
+            let mut settings = vec![
+                ("SANDBOX_ENABLED", "true"),
+                ("SANDBOX_CAPE_URL", "https://sandbox.example.test"),
+            ];
+            if let Some(value) = mode {
+                settings.push(("SANDBOX_FAIL_MODE", value));
+            }
+            let config = inbound_config(&env(&settings), Arc::new(Default::default())).unwrap();
+            assert_eq!(config.sandbox.unwrap().fail_closed, closed, "{mode:?}");
         }
     }
 

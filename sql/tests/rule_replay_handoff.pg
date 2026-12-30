@@ -1,6 +1,6 @@
 -- #769. Submission history must work independently of rule attribution.
 BEGIN;
-SELECT plan(36);
+SELECT plan(37);
 SELECT mk_account('replay-handoff') AS mb \gset
 SELECT user_id AS actor FROM public.account_scope(:mb) \gset
 
@@ -172,8 +172,12 @@ SELECT pg_temp.submit_reply(:mb,:actor,'mixed-test',jsonb_build_object('onSendUn
 SELECT is(jsonb_build_array(:'redrafted'::jsonb->'updated' ? :'immediate',
     :'projected'::jsonb#>'{keywords,$draft}', :'projected'::jsonb ? 'submission_handed_off',
     pg_temp.previews('retained-test'),pg_temp.previews('local-test'),pg_temp.previews('mixed-test')),
-    '[true,true,false, [[2,2,0],[2,2,0]], [[3,2,0],[3,2,0]], [[2,0,0],[2,0,0]]]'::jsonb,
-    'immediate and local-only sends survive keyword edits while a mixed send waits for external release');
+    '[true,true,false, [[2,2,0],[2,2,0]], [[3,2,0],[3,2,0]], [[3,2,0],[3,2,0]]]'::jsonb,
+    'keyword edits preserve immediate handoff and local delivery protects both local-only and mixed reply threads');
+SELECT ok((SELECT status='deferred' AND attempt_count=0 AND next_attempt_at>now()
+                  AND rcpt_addrs=ARRAY['external@shop.test']
+             FROM public.outbound_queue WHERE mailbox_id=:mb AND message_pk=:mixed_sent),
+    'both previews count the mixed reply while its external recipient still awaits SMTP release');
 
 UPDATE public.outbound_queue SET next_attempt_at=now() WHERE mailbox_id=:mb AND message_pk=:mixed_sent;
 SELECT public.drain_outbound_queue(true);

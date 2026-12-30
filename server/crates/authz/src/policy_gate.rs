@@ -22,7 +22,7 @@
 //! 5. **DPoP & `sif`** (JWT surfaces).
 //! 6. **Device Trust & Lockdown** (all surfaces unless break-glass;
 //!    `device_bound = false` on IMAP/SMTP/LDAP/Basic/Negotiate).
-//! 7. **Conditional Access:** `policy::eval::Engine` using shared
+//! 7. **Conditional Access:** `policy::eval::Engine` for members and live guests using shared
 //!    [`GroupResolver`] + live JIT-filtered `admin_role_assignments`; `step_up`
 //!    rejected on non-HTTP/WS surfaces.
 //! 8. **Entitlements & Mailbox Lifecycle:** `check_user_app_entitlement` +
@@ -946,6 +946,7 @@ impl GateAdmission {
 // PolicyGate
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(Default))]
 struct RuntimeFlags {
     conditional_access: bool,
     device_trust_enforcement: bool,
@@ -1445,13 +1446,10 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             .map_err(|e| (e, None))?;
 
         // ── Stage 7: Conditional Access (shared GroupResolver + live JIT) ────
-        let limited_web = if flags.conditional_access && !is_guest {
-            self.check_conditional_access(req, &verified, device_binding, now)
-                .await
-                .map_err(|e| (e, None))?
-        } else {
-            false
-        };
+        let limited_web = self
+            .check_conditional_access(req, &verified, &flags, is_guest, device_binding, now)
+            .await
+            .map_err(|e| (e, None))?;
 
         // ── Stage 8: App Entitlements & Mailbox Lifecycle ────────────────────
         let mut entitlements = BTreeSet::new();
@@ -2959,9 +2957,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self,
         req: &GateRequest<'_>,
         verified: &VerifiedStep<'_>,
+        flags: &RuntimeFlags,
+        is_guest: bool,
         device_binding: Option<crate::device::Binding>,
         now: f64,
     ) -> Result<bool, GateDenial> {
+        let Some(subject) = conditional_access_subject(flags, verified.user_id, is_guest) else {
+            return Ok(false);
+        };
         let auth_method = {
             let m = text(&verified.claims, "auth_method");
             if m.is_empty() {
@@ -2975,7 +2978,6 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             None => self.resolve_device_binding_for_request(req, verified).await,
         };
         let ctx = PolicyContext {
-            user_id: verified.user_id,
             source_ip: req.client_ip.to_string(),
             protocol: req.surface.protocol_name().to_owned(),
             auth_method,
@@ -2990,7 +2992,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             request_time: Some(now as i64),
             device_bound: binding.bound,
             enroll_state: binding.enroll_state,
-            ..Default::default()
+            ..subject
         };
         let result = self.engine.evaluate(ctx).await;
         match result.decision.as_str() {
@@ -3042,6 +3044,23 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             }
             _ => Ok(result.limited_web),
         }
+    }
+}
+
+// Stage 7 uses the live guest belt result even when the token omits the guest claim.
+fn conditional_access_subject(
+    flags: &RuntimeFlags,
+    user_id: i64,
+    is_guest: bool,
+) -> Option<PolicyContext> {
+    if flags.conditional_access {
+        Some(PolicyContext {
+            user_id,
+            is_guest,
+            ..Default::default()
+        })
+    } else {
+        None
     }
 }
 
@@ -3412,6 +3431,20 @@ fn fingerprint(ua: &str, ip: IpAddr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage7_includes_live_guests_and_members_when_enabled() {
+        let enabled = RuntimeFlags {
+            conditional_access: true,
+            ..Default::default()
+        };
+        for is_guest in [true, false] {
+            let ctx = conditional_access_subject(&enabled, 42, is_guest).unwrap();
+            assert_eq!(ctx.user_id, 42);
+            assert_eq!(ctx.is_guest, is_guest);
+            assert!(conditional_access_subject(&RuntimeFlags::default(), 42, is_guest).is_none());
+        }
+    }
 
     #[test]
     fn protocol_surface_matrix_invariants() {

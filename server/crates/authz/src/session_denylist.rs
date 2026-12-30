@@ -15,9 +15,36 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Notify;
 
 pub type DenylistError = Box<dyn std::error::Error + Send + Sync>;
 pub type CloseSession = Arc<dyn Fn() + Send + Sync>;
+
+const RESYNC_TIMEOUT: Duration = Duration::from_secs(5);
+const RESYNC_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
+
+async fn resync_with_retry<F, S>(
+    mut refresh: impl FnMut() -> F,
+    timeout: Duration,
+    mut sleep: impl FnMut(Duration) -> S,
+) where
+    F: Future<Output = Result<(), DenylistError>>,
+    S: Future<Output = ()>,
+{
+    let mut retries = RESYNC_BACKOFF.into_iter();
+    while !matches!(tokio::time::timeout(timeout, refresh()).await, Ok(Ok(()))) {
+        let Some(delay) = retries.next() else {
+            eprintln!("session denylist: resync retries exhausted; keeping prior snapshot");
+            return;
+        };
+        eprintln!("session denylist: resync failed; retrying in {delay:?}");
+        sleep(delay).await;
+    }
+}
 
 /// Scope=`all` protocol revocation record dispatched to attached protocol session
 /// registries (IMAP, SMTP submission, LDAP) without introducing a crate cycle.
@@ -260,6 +287,15 @@ impl SessionDenylist {
         Ok(())
     }
 
+    // Run alongside notification delivery. A gap during a read queues another
+    // snapshot, and dropping the listener cancels any outstanding retry.
+    async fn resync_on_request(&self, requests: &Notify) {
+        loop {
+            resync_with_retry(|| self.refresh_once(), RESYNC_TIMEOUT, tokio::time::sleep).await;
+            requests.notified().await;
+        }
+    }
+
     async fn listen(self: Arc<Self>, direct_dsn: String) {
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -283,18 +319,16 @@ impl SessionDenylist {
                 .unwrap_or_else(PoisonError::into_inner)
                 .listening = true;
             let _guard = ListenerReadiness(self.state.clone());
-            // Subscribe before reconciling, so reconnect gaps are repaired now
-            // and changes racing this snapshot remain queued on the listener.
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await,
-                Ok(Ok(()))
-            ) {
-                eprintln!("session denylist: reconnect reconcile failed; keeping prior snapshot");
-            }
-            while let Some(notification) = listener.recv().await {
-                if self.apply_notification(notification.payload()).is_err() {
-                    eprintln!("session denylist: malformed session_revoke notification");
-                }
+            let requests = Notify::new();
+            tokio::select! {
+                _ = self.resync_on_request(&requests) => (),
+                _ = async {
+                    while let Some(notification) = listener.recv().await {
+                        if self.apply_notification(notification.payload()).is_err() {
+                            eprintln!("session denylist: malformed session_revoke notification");
+                        }
+                    }
+                } => (),
             }
             let _ = listener.close().await;
             drop(_guard);
@@ -356,30 +390,21 @@ impl SessionDenylist {
             .unwrap_or_else(PoisonError::into_inner)
             .listening = true;
         let _guard = ListenerReadiness(self.state.clone());
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await,
-            Ok(Ok(()))
-        ) {
-            eprintln!("session denylist: initial reconcile failed; keeping prior snapshot");
-        }
-        while let Some(event) = sub.recv().await {
-            match event {
-                ListenEvent::Notification(notif) => {
-                    if self.apply_notification(&notif.payload).is_err() {
-                        eprintln!("session denylist: malformed session_revoke notification");
+        let requests = Notify::new();
+        tokio::select! {
+            _ = self.resync_on_request(&requests) => (),
+            _ = async {
+                while let Some(event) = sub.recv().await {
+                    match event {
+                        ListenEvent::Notification(notif) => {
+                            if self.apply_notification(&notif.payload).is_err() {
+                                eprintln!("session denylist: malformed session_revoke notification");
+                            }
+                        }
+                        ListenEvent::ResyncRequired { .. } => requests.notify_one(),
                     }
                 }
-                ListenEvent::ResyncRequired { .. } => {
-                    if !matches!(
-                        tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await,
-                        Ok(Ok(()))
-                    ) {
-                        eprintln!(
-                            "session denylist: resync reconcile failed; keeping prior snapshot"
-                        );
-                    }
-                }
-            }
+            } => (),
         }
     }
 }
@@ -538,6 +563,56 @@ mod tests {
     use super::*;
     use crate::policy_gate::DenylistView;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn resync_retries_errors_and_timeouts_then_stops_on_success() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        resync_with_retry(
+            || {
+                attempts += 1;
+                let attempt = attempts;
+                async move {
+                    match attempt {
+                        1 => Err(std::io::Error::other("snapshot unavailable").into()),
+                        2 => std::future::pending().await,
+                        _ => Ok(()),
+                    }
+                }
+            },
+            Duration::from_millis(1),
+            |delay| {
+                delays.push(delay);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(attempts, 3);
+        assert_eq!(delays, [250, 500].map(Duration::from_millis));
+    }
+
+    #[tokio::test]
+    async fn resync_bounds_exponential_retries_before_periodic_refresh() {
+        let mut attempts = 0_u32;
+        let mut delays = Vec::new();
+        resync_with_retry(
+            || {
+                attempts += 1;
+                std::future::ready(Err(std::io::Error::other("snapshot unavailable").into()))
+            },
+            RESYNC_TIMEOUT,
+            |delay| {
+                delays.push(delay);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(attempts, 4);
+        assert_eq!(RESYNC_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(delays, [250, 500, 1000].map(Duration::from_millis));
+        let budget = delays.iter().sum::<Duration>() + RESYNC_TIMEOUT * attempts;
+        assert!(budget < SessionDenylist::REFRESH_INTERVAL);
+    }
 
     struct MockSink {
         reconciled: AtomicUsize,

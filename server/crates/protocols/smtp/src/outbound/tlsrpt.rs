@@ -46,17 +46,31 @@ impl Reporter {
 /// RFC 8460 §3 TXT record discovery: requires exact `v=TLSRPTv1` before `;`
 /// (rejecting malformed version suffixes like `v=TLSRPTv1junk`, #282 item 10).
 pub(crate) fn parse_tlsrpt_txt(raw: &str) -> Option<String> {
+    const MAX_TXT_BYTES: usize = 4096;
+    const MAX_RUA_URIS: usize = 5;
+    const MAX_URI_BYTES: usize = 512;
+    if raw.len() > MAX_TXT_BYTES {
+        return None;
+    }
     let txt = raw.trim();
     let (first, rest) = txt.split_once(';')?;
     if first.trim() != "v=TLSRPTv1" {
         return None;
     }
     for part in rest.split(';') {
-        if let Some(uri) = part.trim().strip_prefix("rua=") {
-            let uri = uri.trim();
-            if !uri.is_empty() {
-                return Some(uri.into());
+        if let Some(list) = part.trim().strip_prefix("rua=") {
+            let list = list.trim();
+            if list.is_empty() {
+                continue;
             }
+            // The report worker tries each destination in order. Bound the
+            // entire list before persisting it, without truncating a URI.
+            for (index, uri) in list.split(',').map(str::trim).enumerate() {
+                if index >= MAX_RUA_URIS || uri.is_empty() || uri.len() > MAX_URI_BYTES {
+                    return None;
+                }
+            }
+            return Some(list.into());
         }
     }
     None
@@ -116,6 +130,26 @@ mod tests {
             None
         );
         assert_eq!(parse_tlsrpt_txt("rua=mailto:ops@example.test"), None);
+    }
+
+    #[test]
+    fn tlsrpt_txt_bounds_rua_before_storage() {
+        let prefix = "https://reports.example.test/";
+        let uri = format!("{prefix}{}", "a".repeat(512 - prefix.len()));
+        let list = [uri.as_str(); 5].join(", ");
+        assert_eq!(
+            parse_tlsrpt_txt(&format!("v=TLSRPTv1; rua= ; rua={list}")).as_deref(),
+            Some(list.as_str())
+        );
+        for invalid in [
+            format!("{list},mailto:extra@example.test"),
+            format!("mailto:ops@example.test,{uri}x"),
+            format!("{uri},,mailto:ops@example.test"),
+        ] {
+            assert_eq!(parse_tlsrpt_txt(&format!("v=TLSRPTv1; rua={invalid}")), None);
+        }
+        let padded = format!("v=TLSRPTv1; rua={uri}{}", " ".repeat(4096));
+        assert_eq!(parse_tlsrpt_txt(&padded), None);
     }
 
     #[test]

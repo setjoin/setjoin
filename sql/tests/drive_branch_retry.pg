@@ -1,7 +1,7 @@
 -- Drive branch replays retain the requested ref even when a checkout
 -- sends the first version to a new automatic branch.
 BEGIN;
-SELECT plan(26);
+SELECT plan(27);
 SELECT mk_account('drem') AS mbm, mk_account('drea') AS mba, mk_account('dreb') AS mbb \gset
 SELECT user_id AS manager FROM mailboxes WHERE id=:mbm \gset
 SELECT user_id AS holder FROM mailboxes WHERE id=:mba \gset
@@ -33,7 +33,9 @@ SELECT pg_temp.save_version(:editor, :nid, :base, :r, '2') AS retried \gset
 RESET ROLE;
 SELECT ok((:'first_save'::jsonb->>'conflict')::boolean, 'soft checkout forks a current-base save');
 SELECT isnt((:'first_save'::jsonb->>'branchId')::bigint, :r::bigint, 'new branch is distinct from source');
-SELECT is(:'retried'::jsonb, :'first_save'::jsonb, 'retry on source returns the same version and branch');
+SELECT is(:'first_save'::jsonb->'replayed', 'false'::jsonb, 'first save is not a replay');
+SELECT is(:'retried'::jsonb, :'first_save'::jsonb || '{"replayed":true}'::jsonb,
+  'retry on source returns the same version and branch');
 SELECT is((SELECT head_version_id FROM drive_file_branches WHERE id=:r), :base::bigint, 'source head did not move');
 SELECT is((SELECT count(*) FROM drive_file_versions WHERE file_node_id=:nid), 2::bigint, 'one new version');
 SELECT is((SELECT count(*) FROM drive_file_branches WHERE file_node_id=:nid AND auto_created),
@@ -53,7 +55,7 @@ SELECT drive_space_set_quota(:admin_id, :sid, (SELECT used_bytes FROM drive_spac
 SELECT set_config('app.current_user_id', :editor::text, true);
 SET LOCAL ROLE setjoin_app;
 SELECT is(pg_temp.save_version(:editor, :nid, :base, (:'first_save'::jsonb->>'branchId')::bigint, '2'),
-  :'first_save'::jsonb, 'known automatic destination also replays at full quota');
+  :'first_save'::jsonb || '{"replayed":true}'::jsonb, 'known automatic destination also replays at full quota');
 RESET ROLE;
 SELECT set_config('app.current_user_id', :admin_id::text, true);
 SELECT drive_space_set_quota(:admin_id, :sid, NULL);
@@ -74,7 +76,7 @@ SELECT isnt(:'explicit_s'::jsonb->>'versionId', :'implicit_s'::jsonb->>'versionI
   'an explicit base after an omitted base is a distinct request');
 SELECT isnt(:'explicit_s'::jsonb->>'versionId', :'first_save'::jsonb->>'versionId',
   'explicit saves to two refs with the same head do not alias');
-SELECT is(pg_temp.save_version(:editor, :nid, NULL, :s, '2'), :'implicit_s'::jsonb,
+SELECT is(pg_temp.save_version(:editor, :nid, NULL, :s, '2'), :'implicit_s'::jsonb || '{"replayed":true}'::jsonb,
   'implicit retry finds its original branch');
 RESET ROLE;
 SELECT set_config('app.current_user_id', :manager::text, true);
@@ -92,9 +94,9 @@ RESET ROLE;
 SELECT is((:'advance'::jsonb->>'conflict')::boolean, false, 'source advanced after unlock');
 SELECT set_config('app.current_user_id', :editor::text, true);
 SET LOCAL ROLE setjoin_app;
-SELECT is(pg_temp.save_version(:editor, :nid, NULL, :r, '2'), :'implicit_r'::jsonb,
+SELECT is(pg_temp.save_version(:editor, :nid, NULL, :r, '2'), :'implicit_r'::jsonb || '{"replayed":true}'::jsonb,
   'implicit retry survives source advancement');
-SELECT is(pg_temp.save_version(:editor, :nid, :base, :r, '2'), :'first_save'::jsonb,
+SELECT is(pg_temp.save_version(:editor, :nid, :base, :r, '2'), :'first_save'::jsonb || '{"replayed":true}'::jsonb,
   'explicit retry survives source advancement');
 SELECT pg_temp.save_version(:editor, :nid, :base, NULL, '2') AS main_save \gset
 SELECT is((:'main_save'::jsonb->>'conflict')::boolean, false, 'main does not replay a named conflict');
@@ -118,7 +120,7 @@ SELECT drive_chunk_register(:editor, :sid, repeat('4',64), 10);
 SET LOCAL ROLE setjoin_app;
 SELECT pg_temp.save_version(:editor, :nid, :base, :r, '4') AS stale \gset
 SELECT ok((:'stale'::jsonb->>'conflict')::boolean, 'stale named save forks without a lock');
-SELECT is(pg_temp.save_version(:editor, :nid, :base, :r, '4'), :'stale'::jsonb,
+SELECT is(pg_temp.save_version(:editor, :nid, :base, :r, '4'), :'stale'::jsonb || '{"replayed":true}'::jsonb,
   'stale named save returns the same branch and version on retry');
 RESET ROLE;
 

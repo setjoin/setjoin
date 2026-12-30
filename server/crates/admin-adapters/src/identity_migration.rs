@@ -69,6 +69,13 @@ struct EwsInput {
 }
 
 impl EwsInput {
+    fn validate_url(&self) -> Result<(), &'static str> {
+        if self.url.is_empty() {
+            return Err("config.serverURL is required for EWS migration");
+        }
+        setjoin_mailboxes::private_policy::validate_ews_url(&self.url, &[])
+    }
+
     fn credentials(&self) -> Option<(&str, &str)> {
         match (&self.username, &self.password, &self.credentials) {
             (Some(user), Some(password), None) => Some((user, password)),
@@ -329,8 +336,8 @@ pub(crate) async fn handle(
             let Ok(Object(ews)) = parse_json::<Object<EwsInput>>(raw.get().as_bytes()) else {
                 return fail(400, "invalid EWS config JSON");
             };
-            if ews.url.is_empty() {
-                return fail(400, "config.serverURL is required for EWS migration");
+            if let Err(reason) = ews.validate_url() {
+                return fail(400, reason);
             }
             if !ews.impersonate.is_empty() {
                 return fail(
@@ -493,5 +500,25 @@ pub(crate) async fn handle(
             crate::jmap::reply::response("{\"status\":\"none\"}\n".into(), c.identity.proto, id)
         }
         Err(_) => c.problem(500, "database error", &id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ews_self_service_rejects_blocked_hosts_for_both_url_fields() {
+        for field in ["serverURL", "server_url"] {
+            for host in ["2130706433", "2852039166", "127.1", "0x7f000001"] {
+                let raw = json!({(field): format!("https://{host}/")}).to_string();
+                let Object(ews) = parse_json::<Object<EwsInput>>(raw.as_bytes()).unwrap();
+                assert_eq!(
+                    ews.validate_url(),
+                    Err(setjoin_mailboxes::private_policy::UNSAFE_URL),
+                    "{field} {host}"
+                );
+            }
+        }
     }
 }

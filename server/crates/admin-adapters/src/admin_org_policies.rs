@@ -3,7 +3,7 @@
 //! This surface audits denied permissions and has no required-reason policy.
 use crate::problems::{conflict, problem};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use hyper::{Method, Request, Response};
+use hyper::{Method, Request, Response, StatusCode};
 use setjoin_admin_identity::org_policies::{self as db, DepartmentPatch, PolicyInput};
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
@@ -249,6 +249,10 @@ async fn json_body<T: serde::de::DeserializeOwned>(
     crate::admin_identity_input::first(r, cap).await
 }
 
+async fn department_body<T: serde::de::DeserializeOwned>(r: &mut Request<Body>) -> Result<T, ()> {
+    json_body(r, 64 * 1024).await
+}
+
 impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
         true
@@ -359,19 +363,19 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                 }
                 response
             };
-            let with_status = |status: u16, body: String| {
+            let with_status = |status: StatusCode, body: String| {
                 let mut response = reply(body);
-                *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
+                *response.status_mut() = status;
                 response
             };
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let plain = |status: u16, detail: &str| c.problem(status, detail, &id);
             let database = || full(500, "database error");
             let unknown = || c.problem(503, "operation outcome unknown", &id);
-            let status_only = |status: u16| {
+            let no_content = || {
                 let mut response =
                     crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
-                *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
+                *response.status_mut() = StatusCode::NO_CONTENT;
                 response.headers_mut().remove("content-type");
                 response
             };
@@ -397,7 +401,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     Err(_) => database(),
                 },
                 Action::DeptCreate => {
-                    let Ok(body) = json_body::<DeptCreate>(&mut r, 1 << 30).await else {
+                    let Ok(body) = department_body::<DeptCreate>(&mut r).await else {
                         return full(400, "invalid JSON");
                     };
                     let name = body.name.trim().to_owned();
@@ -436,7 +440,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     if department <= 0 {
                         return full(400, "invalid id");
                     }
-                    let Ok(body) = json_body::<DeptUpdate>(&mut r, 1 << 30).await else {
+                    let Ok(body) = department_body::<DeptUpdate>(&mut r).await else {
                         return full(400, "invalid JSON");
                     };
                     let patch = DepartmentPatch {
@@ -466,7 +470,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     )
                     .await
                     {
-                        CommandOutcome::Committed(()) => status_only(204),
+                        CommandOutcome::Committed(()) => no_content(),
                         CommandOutcome::RolledBack(e) => failed(&e),
                         CommandOutcome::Unknown { .. } => unknown(),
                     }
@@ -489,13 +493,13 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     )
                     .await
                     {
-                        CommandOutcome::Committed(()) => status_only(204),
+                        CommandOutcome::Committed(()) => no_content(),
                         CommandOutcome::RolledBack(e) => failed(&e),
                         CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::DeptAssign => {
-                    let Ok(body) = json_body::<Assign>(&mut r, 1 << 30).await else {
+                    let Ok(body) = department_body::<Assign>(&mut r).await else {
                         return full(400, "invalid JSON");
                     };
                     if body.user_id <= 0 {
@@ -515,7 +519,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     )
                     .await
                     {
-                        CommandOutcome::Committed(()) => status_only(204),
+                        CommandOutcome::Committed(()) => no_content(),
                         CommandOutcome::RolledBack(e) => failed(&e),
                         CommandOutcome::Unknown { .. } => unknown(),
                     }
@@ -556,7 +560,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     )
                     .await
                     {
-                        CommandOutcome::Committed(row) => with_status(201, row),
+                        CommandOutcome::Committed(row) => with_status(StatusCode::CREATED, row),
                         CommandOutcome::RolledBack(e) => {
                             if db::sqlstate(&e).as_deref() == Some("23505") {
                                 plain(
@@ -605,7 +609,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     )
                     .await
                     {
-                        CommandOutcome::Committed(Some(row)) => with_status(200, row),
+                        CommandOutcome::Committed(Some(row)) => with_status(StatusCode::OK, row),
                         CommandOutcome::Committed(None) => plain(404, "policy not found"),
                         CommandOutcome::RolledBack(e) => match db::sqlstate(&e).as_deref() {
                             Some("23505") => plain(409, "priority already in use"),
@@ -627,7 +631,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     )
                     .await
                     {
-                        CommandOutcome::Committed(true) => status_only(204),
+                        CommandOutcome::Committed(true) => no_content(),
                         CommandOutcome::Committed(false) => plain(404, "policy not found"),
                         CommandOutcome::RolledBack(_) => plain(500, "delete failed"),
                         CommandOutcome::Unknown { .. } => unknown(),
@@ -650,7 +654,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     )
                     .await
                     {
-                        CommandOutcome::Committed(()) => status_only(204),
+                        CommandOutcome::Committed(()) => no_content(),
                         CommandOutcome::RolledBack(e) => match db::sqlstate(&e).as_deref() {
                             Some("23505") => plain(409, "priority already in use"),
                             _ => plain(500, "reorder update failed"),
@@ -738,7 +742,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     .await
                     {
                         CommandOutcome::Committed(job) => {
-                            with_status(202, format!("{{\"jobId\":{job}}}\n"))
+                            with_status(StatusCode::ACCEPTED, format!("{{\"jobId\":{job}}}\n"))
                         }
                         CommandOutcome::RolledBack(_) => plain(500, "failed to enqueue apply job"),
                         CommandOutcome::Unknown { .. } => unknown(),
@@ -761,4 +765,29 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
 /// Decode the request path after stripping `/api`.
 fn segment_path(path: &str) -> String {
     setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+
+    #[tokio::test]
+    async fn department_bodies_reject_more_than_64_kib() {
+        async fn check<T: serde::de::DeserializeOwned>(json: &str) {
+            // JSON whitespace keeps both documents valid and changes only the byte count.
+            for size in [65_536, 65_537] {
+                let mut data = json.as_bytes().to_vec();
+                data.resize(size, b' ');
+                let body = Full::new(Bytes::from(data)).map_err(|e| match e {}).boxed();
+                let result = department_body::<T>(&mut Request::new(body)).await;
+                assert_eq!(result.is_ok(), size == 65_536, "{json} at {size} bytes");
+            }
+        }
+
+        check::<DeptCreate>(r#"{"name":"Operations"}"#).await;
+        check::<DeptUpdate>(r#"{"sortOrder":2}"#).await;
+        check::<Assign>(r#"{"userId":1,"departmentId":2}"#).await;
+    }
 }

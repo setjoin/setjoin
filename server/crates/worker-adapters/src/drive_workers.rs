@@ -788,23 +788,16 @@ impl DrivePreview {
         }
         std::fs::write(&work.source, &source).map_err(|e| format!("write temp source: {e}"))?;
         drop(source);
+        // Pin the intended root before the converter can replace the directory.
+        let root = work
+            .out
+            .canonicalize()
+            .map_err(|e| format!("resolve outdir: {e}"))?;
         run_preview_cmd(&self.cmd, &work.source, &work.out)
             .await
             .map_err(|e| format!("sidecar: {e}"))?;
         let pdf = find_produced_pdf(&work.out)?;
-        let size = std::fs::metadata(&pdf)
-            .map_err(|e| format!("stat produced PDF: {e}"))?
-            .len();
-        if size > self.bounds.output {
-            return Err(format!(
-                "produced PDF exceeds the {} byte output admission bound",
-                self.bounds.output
-            ));
-        }
-        let bytes = std::fs::read(&pdf).map_err(|e| format!("read produced PDF: {e}"))?;
-        if bytes.is_empty() {
-            return Err("sidecar produced an empty PDF".into());
-        }
+        let bytes = read_produced_pdf(&root, &pdf, self.bounds.output)?;
         let whole = hex(&Sha256::digest(&bytes));
         let mut out = Vec::new();
         for chunk in bytes.chunks(CHUNK_SIZE) {
@@ -887,19 +880,32 @@ impl Drop for TempWork {
     }
 }
 
-/// Substitutes `{in}`/`{outdir}` into the admin-set template and runs it through
-/// the shell (neither value is request input), capped at two minutes.
+/// Only the admin template is shell code. Pass both paths verbatim in argv.
 async fn run_preview_cmd(
     template: &str,
     source: &std::path::Path,
     out: &std::path::Path,
 ) -> Result<(), String> {
+    // An existing double-quoted argument can cancel the quotes around a
+    // placeholder. Disable field splitting and globbing in the template too.
     let line = template
-        .replace("{in}", &source.display().to_string())
-        .replace("{outdir}", &out.display().to_string());
-    let child = tokio::process::Command::new("sh")
+        .replace("'{in}'", "{in}")
+        .replace("'{outdir}'", "{outdir}")
+        .replace("{in}", r#""${1}""#)
+        .replace("{outdir}", r#""${2}""#);
+    let mut command = tokio::process::Command::new("sh");
+    command.env_clear();
+    for key in ["PATH", "HOME", "LANG", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let child = command
         .arg("-c")
-        .arg(line)
+        .arg(format!("set -f; IFS=; {line}"))
+        .arg("drive-preview")
+        .arg(source)
+        .arg(out)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -915,20 +921,68 @@ async fn run_preview_cmd(
     }
 }
 
-/// The first `*.pdf` (case-insensitive) in name order, like `os.ReadDir`.
+/// The first regular `*.pdf` (case-insensitive) in name order.
 fn find_produced_pdf(out: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let mut names: Vec<_> = std::fs::read_dir(out)
+    if !std::fs::symlink_metadata(out)
+        .map_err(|e| format!("stat outdir: {e}"))?
+        .file_type()
+        .is_dir()
+    {
+        return Err("sidecar replaced the output directory".into());
+    }
+    std::fs::read_dir(out)
         .map_err(|e| format!("read outdir: {e}"))?
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-        .into_iter()
-        .find(|n| n.to_lowercase().ends_with(".pdf"))
-        .map(|n| out.join(n))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        })
+        .min()
         .ok_or_else(|| "sidecar produced no .pdf in outdir".into())
+}
+
+fn read_produced_pdf(
+    root: &std::path::Path,
+    pdf: &std::path::Path,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+
+    let metadata = std::fs::symlink_metadata(pdf).map_err(|e| format!("stat produced PDF: {e}"))?;
+    if !metadata.file_type().is_file() {
+        return Err("sidecar output is not a regular file".into());
+    }
+    let path = pdf
+        .canonicalize()
+        .map_err(|e| format!("resolve produced PDF: {e}"))?;
+    if !path.starts_with(root) {
+        return Err("sidecar output is outside the output directory".into());
+    }
+    // Read from the checked handle even if a descendant replaces the path.
+    let file = std::fs::File::open(path).map_err(|e| format!("open produced PDF: {e}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("stat opened PDF: {e}"))?;
+    if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+        return Err("sidecar output changed before read".into());
+    }
+    let too_large = || format!("produced PDF exceeds the {limit} byte output admission bound");
+    if opened.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read produced PDF: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    if bytes.is_empty() {
+        return Err("sidecar produced an empty PDF".into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1006,6 +1060,73 @@ mod tests {
             assert_eq!(dequeued, if sha == "retained" { 0 } else { 1 }, "{sha}");
         }
         tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preview_cmd_inherits_only_converter_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        // The shell can set its own working directory, nesting level and last argument.
+        run_preview_cmd(
+            r#"test -n "$PATH" && command -v env >/dev/null || exit 1
+               env | while IFS='=' read -r key value; do
+                   case "$key" in
+                       PATH|HOME|LANG|TMPDIR|PWD|OLDPWD|SHLVL|_) ;;
+                       *) exit 1 ;;
+                   esac
+               done"#,
+            &dir.path().join("source"),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn preview_cmd_passes_paths_as_literal_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input \"$(printf x)\" {outdir}.docx");
+        let out = dir.path().join("out ' $HOME *");
+        std::fs::write(&src, b"data").unwrap();
+        std::fs::create_dir(&out).unwrap();
+        run_preview_cmd(
+            r#"test -f {in} && test -d {outdir} && test -f '{in}' &&
+               cat "{in}" > "{outdir}/result.pdf""#,
+            &src,
+            &out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(out.join("result.pdf")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn preview_pdf_rejects_symlinks_and_escaped_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let root = out.canonicalize().unwrap();
+        let pdf = out.join("result.PDF");
+        std::fs::write(&pdf, b"pdf").unwrap();
+        let picked = find_produced_pdf(&out).unwrap();
+        assert_eq!(read_produced_pdf(&root, &picked, 3).unwrap(), b"pdf");
+        assert!(read_produced_pdf(&root, &picked, 2).is_err());
+
+        // Replace the selected file with a link whose target is still inside the root.
+        std::fs::rename(&pdf, out.join("data")).unwrap();
+        symlink("data", &pdf).unwrap();
+        assert!(find_produced_pdf(&out).is_err());
+        assert!(read_produced_pdf(&root, &picked, 3).is_err());
+
+        // A regular leaf below a redirected output directory must also fail.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("result.PDF"), b"pdf").unwrap();
+        std::fs::rename(&out, dir.path().join("original")).unwrap();
+        symlink(&outside, &out).unwrap();
+        assert!(find_produced_pdf(&out).is_err());
+        assert!(read_produced_pdf(&root, &picked, 3).is_err());
     }
 
     #[tokio::test]

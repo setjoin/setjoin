@@ -512,6 +512,14 @@ fn http_host_port(uri: &Uri, default_port: Option<u16>) -> Option<(&str, Option<
     Some((host, port))
 }
 
+// Use the same window for the core budget and any subsequent route budget.
+fn admit_core(limit: &jmap::limit::EdgeLimit, identity: &ClientIdentity) -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    limit.limiter.allow(identity.client_ip, now).then_some(now)
+}
+
 async fn handle(
     shared: &Shared,
     peer: SocketAddr,
@@ -578,7 +586,13 @@ async fn handle(
             _ => proxy::method_not_allowed("GET, HEAD"),
         };
     }
+    // Require both the socket peer and any trusted forwarded client to be local.
+    let local =
+        peer.ip().to_canonical().is_loopback() && identity.client_ip.to_canonical().is_loopback();
     if req.uri().path() == metrics::PATH {
+        if !local {
+            return proxy::status(StatusCode::FORBIDDEN, "forbidden\n");
+        }
         return match *req.method() {
             Method::GET | Method::HEAD => metrics::response(req.method() == Method::HEAD),
             _ => proxy::method_not_allowed("GET, HEAD"),
@@ -594,6 +608,14 @@ async fn handle(
         setjoin_search::INTERNAL_SEARCH_CANDIDATES_PATH
             | setjoin_search::INTERNAL_SEARCH_HEALTH_PATH
     ) {
+        // HA followers use signed RPCs across nodes, outside browser session admission.
+        if let Some(limit) = &shared.edge_limit {
+            if admit_core(limit, &identity).is_none() {
+                return jmap::limit::rate_limited(req.headers().get("x-request-id"));
+            }
+        } else if !local {
+            return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
+        }
         return search_facade::handle_internal_search_rpc(shared.search_runtime.as_deref(), req)
             .await;
     }
@@ -680,13 +702,10 @@ async fn handle(
         csrf_verified = true;
     }
     if let Some(limit) = &shared.edge_limit {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         // Go's coreLimit answers every over-budget request with its own 429 (#357).
-        if !limit.limiter.allow(identity.client_ip, now) {
+        let Some(now) = admit_core(limit, &identity) else {
             return jmap::limit::rate_limited(req.headers().get("x-request-id"));
-        }
+        };
         // Unsupported report methods consume the registered GET's Admin budget.
         let stage_budget = stage_b.map(|endpoint| endpoint.budget(req.method()));
         let budget_method = if report {
@@ -1052,6 +1071,80 @@ fn may_carry_guest_token(headers: &hyper::HeaderMap) -> bool {
 #[cfg(test)]
 #[path = "../tests/stage_b.rs"]
 pub(crate) mod stage_b_tests;
+
+#[cfg(test)]
+mod gateway_admission_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn gateway(edge_limit: Option<jmap::limit::EdgeLimit>) -> Gateway {
+        Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::parse("192.0.2.10/32").unwrap(),
+                upstream_header_timeout: proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit,
+            },
+            RouteTable::default(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn gateway_metrics_requires_a_loopback_peer() {
+        let gateway = gateway(None);
+        let remote = "192.0.2.10:443".parse().unwrap();
+        for method in [Method::GET, Method::HEAD, Method::POST] {
+            let req = Request::builder()
+                .method(method)
+                .uri(metrics::PATH)
+                .header("x-forwarded-for", Ipv4Addr::LOCALHOST.to_string())
+                .body(Body::default())
+                .unwrap();
+            let res = handle(&gateway.shared, remote, req, true).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+        for peer in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 80)),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let req = Request::builder()
+                    .method(method.clone())
+                    .uri(metrics::PATH)
+                    .body(Body::default())
+                    .unwrap();
+                let res = handle(&gateway.shared, peer, req, false).await;
+                assert_eq!(res.status(), StatusCode::OK);
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(bytes.is_empty(), method == Method::HEAD);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_search_uses_the_core_ip_budget_before_dispatch() {
+        let limiter = jmap::limit::Limiter::new(1, 60);
+        let gateway = gateway(Some(jmap::limit::EdgeLimit::new(limiter)));
+        let peer = "192.0.2.11:443".parse().unwrap();
+        // With no runtime, only the first request per window can reach the 404.
+        let mut admitted = 0;
+        for i in 0..6 {
+            let request = if i % 2 == 0 {
+                Request::get(setjoin_search::INTERNAL_SEARCH_HEALTH_PATH)
+            } else {
+                Request::post(setjoin_search::INTERNAL_SEARCH_CANDIDATES_PATH)
+            };
+            let req = request.body(Body::default()).unwrap();
+            let res = handle(&gateway.shared, peer, req, true).await;
+            if res.status() == StatusCode::NOT_FOUND {
+                admitted += 1;
+            } else {
+                assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        assert!((1..=2).contains(&admitted)); // Allow one window rollover.
+    }
+}
 
 #[cfg(test)]
 mod exchange_report_tests {

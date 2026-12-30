@@ -433,13 +433,12 @@ pub async fn run_with_options(
     let mut supervisor = if subsystems.workers {
         let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_default();
         if options.worker_pool.is_some() || !worker_dsn.is_empty() {
-            let owner_dsn = std::env::var("DB_OWNER_DSN").ok().filter(|s| !s.is_empty());
             let sup_drain = options
                 .drain_timeout
                 .saturating_sub(hub_reserve)
                 .max(Duration::from_millis(200));
+            // DEPLOY-004 leaves partition DDL to the separate maintenance timer.
             let sup_cfg = crate::supervisor::SupervisorConfig::new(worker_dsn)
-                .with_owner_dsn(owner_dsn)
                 .with_audit_keys(
                     std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
                     std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),

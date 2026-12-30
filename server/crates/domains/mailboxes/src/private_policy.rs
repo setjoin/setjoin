@@ -462,15 +462,10 @@ pub fn validate_ews_url(raw: &str, allowed_hosts: &[String]) -> Result<(), &'sta
     if u.scheme != "https" || u.hostname.is_empty() {
         return Err(EWS_SCHEME);
     }
-    if u.has_user {
+    // The shared validator uses url::Url::parse, so numeric IPv4 spellings
+    // are checked as literals before any hostname exception can apply.
+    if u.has_user || !setjoin_authz::ssrf::valid_url(raw) {
         return Err(UNSAFE_URL);
-    }
-    if let Some(ip) = parse_ip(&u.hostname) {
-        return if is_blocked_ip(ip) {
-            Err(UNSAFE_URL)
-        } else {
-            Ok(())
-        };
     }
     let lower = u.hostname.to_lowercase();
     let host = lower.strip_suffix('.').unwrap_or(&lower);
@@ -540,6 +535,21 @@ mod tests {
         }
         for ip in ["8.8.8.8", "2606:4700::1"] {
             assert!(!is_blocked_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn ews_rejects_blocked_numeric_hosts_even_when_allowlisted() {
+        for host in [
+            "2130706433",
+            "2852039166",
+            "127.1",
+            "0x7f000001",
+            "0177.0.0.1",
+        ] {
+            let raw = format!("https://{host}/EWS/Exchange.asmx");
+            assert_eq!(validate_ews_url(&raw, &[]), Err(UNSAFE_URL), "{host}");
+            assert_eq!(validate_ews_url(&raw, &s(&[host])), Err(UNSAFE_URL), "{host}");
         }
     }
 
