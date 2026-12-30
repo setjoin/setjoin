@@ -24,6 +24,7 @@ async fn run(dispatch: bool) -> Result<(), BoxError> {
         fixture::account(&owner, "wh457-c").await?,
         fixture::account(&owner, "wh457-d").await?,
         fixture::account(&owner, "wh457-e").await?,
+        fixture::account(&owner, "wh457-f").await?,
     ];
     let seen: Seen = Seen::default();
     let hook = hooks::receiver(seen.clone()).await;
@@ -31,7 +32,7 @@ async fn run(dispatch: bool) -> Result<(), BoxError> {
         hooks::clear(&owner).await?;
         owner.execute("DELETE FROM migration_jobs WHERE user_id=ANY($1)", &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()]).await?;
         let both = r#"["migration.completed","migration.failed"]"#;
-        let [a, b, c, d, e] = &accounts;
+        let [a, b, c, d, e, f] = &accounts;
         for (path, user, scope, active, types) in [
             ("/org", a.user, "organization", true, both),
             ("/self-a", a.user, "self", true, both),
@@ -39,23 +40,24 @@ async fn run(dispatch: bool) -> Result<(), BoxError> {
             ("/self-c", c.user, "self", true, both),
             ("/self-d", d.user, "self", true, both),
             ("/self-e", e.user, "self", true, both),
+            ("/self-f", f.user, "self", true, both),
             ("/other", a.user, "organization", true, r#"["user.updated"]"#),
             ("/inactive", a.user, "organization", false, both),
         ] {
             hooks::subscribe(&owner, user, hook, path, types, scope, active).await?;
         }
-        // One live job per user: a (mailbox) completes, b (no mailbox) fails, c (paused,
-        // mailbox) and d (no mailbox) are failed by startup recovery; a's earlier
-        // cancelled job meets a second terminal transition and is refused; e's job targets
-        // a's mailbox, which is not e's: the mailbox fan-out fails closed.
+        // Startup recovery fails the orphaned importing and fetching jobs (c and d)
+        // and leaves f paused for resume. The cancelled job rejects both transitions.
+        // The foreign mailbox on e's job must fall back to e's user audience.
         let mut ids = Vec::new();
         for (account, mailbox, status) in [
             (a, Some(a.mailbox), "fetching"),
             (b, None, "importing"),
-            (c, Some(c.mailbox), "paused"),
+            (c, Some(c.mailbox), "importing"),
             (d, None, "fetching"),
             (a, Some(a.mailbox), "cancelled"),
             (e, Some(a.mailbox), "fetching"),
+            (f, Some(f.mailbox), "paused"),
         ] {
             let id: i64 = owner.query_one(
                 "INSERT INTO migration_jobs(user_id,source_type,status,progress,error_log,target_mailbox_id,started_at) VALUES($1,'imap',$2,'{}','[]',$3,now()) RETURNING id",
@@ -95,6 +97,7 @@ async fn run(dispatch: bool) -> Result<(), BoxError> {
             (d, "failed", None, &["/org", "/self-d"]),
             (a, "cancelled", None, &["/org", "/self-a"]),
             (e, "completed", None, &["/org", "/self-e"]),
+            (f, "paused", Some(f.mailbox), &["/org", "/self-f"]),
         ].into_iter().enumerate() {
             let job = owner.query_one(
                 "SELECT status, error_log::text, source_config_enc IS NULL, completed_at IS NOT NULL
@@ -109,7 +112,7 @@ async fn run(dispatch: bool) -> Result<(), BoxError> {
             assert_eq!(serde_json::from_str::<Value>(job.get(1))?, errors);
             assert!(job.get::<_,bool>(2));
             assert_eq!(job.get::<_,bool>(3),status=="completed");
-            if status=="cancelled" {
+            if matches!(status, "cancelled" | "paused") {
                 continue;
             }
             let kind = if status=="completed" { "migration.completed" } else { "migration.failed" };
@@ -135,7 +138,7 @@ async fn run(dispatch: bool) -> Result<(), BoxError> {
             }
         }
         let count = owner.query_one("SELECT count(*) FROM webhook_publications", &[]).await?;
-        assert_eq!(count.get::<_,i64>(0),5, "cancelled job must not publish");
+        assert_eq!(count.get::<_, i64>(0), 5, "cancelled and paused jobs must not publish");
         delivered::check(&owner,&seen,events).await
     }
     .await;

@@ -59,6 +59,8 @@ impl Peer {
                     async move {
                         let checked =
                             common::s3::observe(&request, &[]).expect("signed S3 request");
+                        // A 206 is unsolicited even when its range spans the whole object.
+                        assert!(!request.headers().contains_key("range"));
                         calls.lock().unwrap().push(json!({"method":checked["method"],"uri":checked["uri"],"body":checked["body"],"scope":checked["scope"],"signature_valid":checked["signature_valid"]}));
                         if !mutation.is_empty() {
                             owner.batch_execute(&mutation).await.unwrap();
@@ -344,6 +346,7 @@ async fn check_model(
         | "malformed"
         | "missing-message"
         | "missing-object"
+        | "partial-object"
         | "reset-fence"
         | "unexpected-object-status" => {
             assert!(row.is_none(), "{name}: unexpected model write");
@@ -358,12 +361,9 @@ async fn check_model(
         "warm" | "warm-statistics" => (sealed(&[true, name == "warm-statistics"]), 8, false, true),
         "empty-features" => (sealed(&[]), 1, false, true),
         "batch-overflow" => (sealed(&[true; 101]), 101, false, true),
-        "cold"
-        | "same-label-deduplicates"
-        | "inline"
-        | "legacy-object-date"
-        | "partial-object"
-        | "placeholder" => (sealed(&[true]), 1, false, true),
+        "cold" | "same-label-deduplicates" | "inline" | "legacy-object-date" | "placeholder" => {
+            (sealed(&[true]), 1, false, true)
+        }
         _ => panic!("unclassified trainer case {name}"),
     };
     let row = row.ok_or_else(|| format!("{name}: missing model"))?;

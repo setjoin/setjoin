@@ -69,6 +69,9 @@ async fn auth_and_gateway_keep_distinct_first_ticks_and_pruning() -> Result<(), 
     });
     let owner = db.connect().await?;
     let mut listener = db.listen(CHANNEL).await?;
+    // Auth warms the connection before advancing Tokio by 300 s. A cold gateway
+    // checkout would then have a wall-clock deadline already past in Tokio time.
+    let worker_pool = pool(&db, 1)?;
     for standalone in [true, false] {
         owner.batch_execute("DELETE FROM notify_intents").await?;
         owner
@@ -78,7 +81,7 @@ async fn auth_and_gateway_keep_distinct_first_ticks_and_pruning() -> Result<(), 
                 &[&CHANNEL],
             )
             .await?;
-        let worker = NotifyIntentDrain::new(pool(&db, 1)?);
+        let worker = NotifyIntentDrain::new(worker_pool.clone());
         let (stop, stopped) = oneshot::channel();
         let mut run = Box::pin(async move {
             if standalone {
