@@ -205,7 +205,7 @@ impl Principal {
                         })?;
                     match check {
                         PushCheck::Refused(status) => {
-                            Ok(ProvenContract::new(&crate::sql::ECHO_TEXT)
+                            Ok(ProvenContract::new(&crate::sql::WORKER_ECHO_TEXT)
                                 .bind(status.to_owned(), Type::TEXT))
                         }
                         PushCheck::Finish { id, valid } => {

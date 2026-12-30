@@ -571,12 +571,13 @@ impl Resolution {
                     let (refresh, expiry) = match prepare(family.clone()).await {
                         Ok(v) => v,
                         Err(v) => {
-                            return Ok(setjoin_pg::ProvenContract::new(&crate::sql::ECHO_TEXT)
-                                .bind(v.to_string(), Type::TEXT))
+                            let echo =
+                                setjoin_pg::ProvenContract::new(&crate::sql::WORKER_ECHO_TEXT);
+                            return Ok(echo.bind(v.to_string(), Type::TEXT));
                         }
                     };
                     Ok(
-                        setjoin_pg::ProvenContract::new(&crate::sql::RP_ACCOUNT_L449)
+                        setjoin_pg::ProvenContract::new(&crate::sql::WORKER_RP_ACCOUNT_L449)
                             .bind(user, Type::INT8)
                             .bind(fence, Type::TEXT)
                             .bind(Sha256::digest(refresh.as_bytes()).to_vec(), Type::BYTEA)

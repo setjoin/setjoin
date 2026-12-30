@@ -110,6 +110,17 @@ pub const ECHO_TEXT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const WORKER_ECHO_TEXT: SqlContract = SqlContract {
+    id: "identity.worker_echo_text",
+    domain: "identity",
+    sql: "SELECT $1::text",
+    params: &[Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const GUEST_INVITE_L94: SqlContract = SqlContract {
     id: "identity.guest_invite_l94",
     domain: "identity",
@@ -1379,6 +1390,17 @@ pub const RP_ACCOUNT_L449: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const WORKER_RP_ACCOUNT_L449: SqlContract = SqlContract {
+    id: "identity.worker_rp_account_l449",
+    domain: "identity",
+    sql: "SELECT rust_identity_rp_mint($1,$2::text::jsonb,$3,$4,$5::text::uuid)::text",
+    params: &[Type::INT8, Type::TEXT, Type::BYTEA, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const RP_ACCOUNT_L484: SqlContract = SqlContract {
     id: "identity.rp_account_l484",
     domain: "identity",
@@ -2498,6 +2520,7 @@ pub const CONTRACTS: &[SqlContract] = &[
     GUEST_INVITE_L209,
     GUEST_INVITE_L237,
     ECHO_TEXT,
+    WORKER_ECHO_TEXT,
     GUEST_INVITE_L94,
     IDENTITY_LINKS_L48,
     IDENTITY_LINKS_L69,
@@ -2603,6 +2626,7 @@ pub const CONTRACTS: &[SqlContract] = &[
     RP_ACCOUNT_L327,
     RP_ACCOUNT_L352,
     RP_ACCOUNT_L449,
+    WORKER_RP_ACCOUNT_L449,
     RP_ACCOUNT_L484,
     RP_ACCOUNT_L515,
     RP_MAILBOX_ENSURE_PRIMARY,
@@ -2691,3 +2715,37 @@ pub const CONTRACTS: &[SqlContract] = &[
     WEBAUTHN_L798,
     WEBAUTHN_L9,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_worker_variant(user: &SqlContract, worker: &SqlContract) {
+        assert_eq!(user.scope, SqlScope::UserScoped);
+        assert_eq!(worker.scope, SqlScope::WorkerBypass);
+        assert_ne!(user.id, worker.id);
+        assert_eq!(worker.domain, user.domain);
+        assert_eq!(worker.sql, user.sql);
+        assert_eq!(worker.params, user.params);
+        assert_eq!(worker.columns, user.columns);
+        assert_eq!(worker.rls_check, user.rls_check);
+        assert_eq!(worker.audit, user.audit);
+        assert!(CONTRACTS.contains(user));
+        assert!(CONTRACTS.contains(worker));
+    }
+
+    #[test]
+    fn worker_echo_matches_proof_scopes() {
+        assert_worker_variant(&ECHO_TEXT, &WORKER_ECHO_TEXT);
+        assert_eq!(WORKER_ECHO_TEXT.scope, GUEST_INVITE_L209.scope);
+        assert_eq!(WORKER_ECHO_TEXT.scope, RECOVERY_L165.scope);
+        assert_eq!(WORKER_ECHO_TEXT.scope, RP_ACCOUNT_L568.scope);
+    }
+
+    #[test]
+    fn worker_rp_mint_matches_normalized_fence_scope() {
+        assert_worker_variant(&RP_ACCOUNT_L449, &WORKER_RP_ACCOUNT_L449);
+        assert_eq!(WORKER_RP_ACCOUNT_L449.scope, RP_ACCOUNT_L568.scope);
+        assert!(CONTRACTS.contains(&RP_ACCOUNT_L568));
+    }
+}
