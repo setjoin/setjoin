@@ -1,9 +1,9 @@
 -- drive_acl_projection.sql -- A8 read projections for the public Drive ACL UX.
 --
 -- These functions are deliberately wire-oriented but remain data-authoritative:
--- Go validates shape/size and forwards parameters, while this module decides
+-- Rust validates shape/size and forwards parameters, while this module decides
 -- visibility, configured/effective source disclosure, quick-view membership,
--- and inheritance impact.  IDs are emitted as decimal strings so browser
+-- and inheritance impact.  Node ACL IDs are emitted as decimal strings so browser
 -- clients never lose bigint precision.
 
 -- audit: READ_ONLY
@@ -224,3 +224,38 @@ BEGIN
 END;
 $$;
 SELECT apply_worker_ownership('drive_acl_quick_view(bigint,text,integer)'::regprocedure);
+
+-- The users policy exposes only the caller. Resolve member identities only
+-- for the authenticated space manager, keeping numeric IDs on this endpoint.
+-- audit: READ_ONLY
+CREATE OR REPLACE FUNCTION public.drive_space_members_list(
+  p_user_id bigint, p_space_id bigint
+) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_invoker_role name := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
+BEGIN
+  IF p_user_id IS NULL OR
+     p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'drive actor mismatch' USING ERRCODE = '42501';
+  END IF;
+
+  -- Keep table grant revocation effective even though the worker resolves user labels.
+  IF pg_catalog.has_table_privilege(v_invoker_role, 'public.drive_space_members', 'SELECT') IS NOT TRUE
+     OR pg_catalog.has_table_privilege(v_invoker_role, 'public.users', 'SELECT') IS NOT TRUE THEN
+    RAISE EXCEPTION 'drive member read denied' USING ERRCODE = '42501';
+  END IF;
+
+  RETURN (
+    SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'userId', m.user_id, 'role', m.role, 'email', u.email, 'displayName', u.display_name,
+      'grantedAt', to_char(m.granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+    ) ORDER BY m.role, u.display_name), '[]'::jsonb)
+      FROM public.drive_space_members m
+      JOIN public.users u ON u.id = m.user_id
+     WHERE m.space_id = p_space_id
+       AND public.drive_runtime_has_space_root_capability(p_user_id, p_space_id, 'manage_acl')
+  );
+END;
+$$;
+SELECT public.apply_worker_ownership('public.drive_space_members_list(bigint,bigint)'::regprocedure);

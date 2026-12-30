@@ -63,8 +63,8 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 	});
 
 	it('searches by directory identity, grants the selected member, and reloads', async () => {
-		listMembers.mockResolvedValue([]);
-		grantMember.mockResolvedValue(undefined);
+		listMembers.mockResolvedValueOnce([]).mockResolvedValueOnce([member()]);
+		grantMember.mockResolvedValue({ status: 'granted' });
 		directorySearch.mockResolvedValue([candidate()]);
 		render(MembersSheet, { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() });
 		await vi.waitFor(() => expect(listMembers).toHaveBeenCalledWith(3));
@@ -76,6 +76,9 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Add member' }));
 		await vi.waitFor(() => expect(grantMember).toHaveBeenCalledWith(3, 9, 'viewer'));
 		await vi.waitFor(() => expect(listMembers).toHaveBeenCalledTimes(2));
+		// A grant can be revoked before the refresh. Only the returned roster counts.
+		expect(await screen.findByText('Bob')).toBeVisible();
+		expect(screen.queryByText('Alice')).toBeNull();
 	});
 
 	it('filters current members from directory results', async () => {

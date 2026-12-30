@@ -333,7 +333,11 @@ test.describe('Drive authenticated journeys @user', () => {
 		const grant = await grantAck;
 		expect(grant.status(), 'Drive member grant ACK').toBe(200);
 		grantedBobId = bobUserId;
-		await expect(members.getByText('Bob Test')).toBeVisible();
+		expect(await grant.json()).toMatchObject({ status: 'granted' });
+		const bob = members.getByRole('listitem').filter({ hasText: 'Bob Test' });
+		await expect(bob.getByText('Bob Test', { exact: true })).toBeVisible();
+		await expect(bob.getByText('Editor', { exact: true })).toBeVisible();
+		await expect(bob.getByRole('button', { name: 'Remove member', exact: true })).toBeEnabled();
 		expect(
 			psql(`SELECT role FROM drive_space_members WHERE space_id = ${memberSpaceId} AND user_id = ${bobUserId}`),
 			'employee grant persisted through the authoritative reducer',

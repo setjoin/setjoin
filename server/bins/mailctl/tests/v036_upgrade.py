@@ -2145,6 +2145,7 @@ DEFINERS = """
         ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
         ('public.drive_member_grant(bigint,bigint,bigint,text)', true),
         ('public.drive_share_approval_decide(bigint,bigint,text,text)', true),
+        ('public.drive_space_members_list(bigint,bigint)', true),
         ('public.drive_worm_pending(bigint)', true),
         ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)', true),
         ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', true),

@@ -400,7 +400,7 @@ pub const PATCH_POLICY: SqlContract = SqlContract {
 pub const SPACE_MEMBERS: SqlContract = SqlContract {
     id: "drive.space_members",
     domain: "drive",
-    sql: r#"SELECT coalesce(jsonb_agg(jsonb_build_object('userId',m.user_id,'role',m.role,'email',u.email,'displayName',u.display_name,'grantedAt',to_char(m.granted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')) ORDER BY m.role,u.display_name),'[]'::jsonb)::text FROM drive_space_members m JOIN users u ON u.id=m.user_id WHERE m.space_id=$2 AND drive_runtime_has_space_root_capability($1,$2,'manage_acl')"#,
+    sql: "SELECT drive_space_members_list($1,$2)::text",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,

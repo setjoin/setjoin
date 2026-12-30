@@ -7,6 +7,7 @@ sql/reducers/agent_drive_write.sql	outer_cap	1	0	0	A2
 sql/reducers/chat_ediscovery_read.sql	outer_cap	1	0	0	A2
 sql/reducers/chat_message.sql	outer_cap	1	1	0	A2
 sql/reducers/chat_space_ensure.sql	bound_source	0	2	0	A2
+sql/reducers/drive_acl_projection.sql	roster_projection	0	4	0	A6
 # V023 checks membership before the tree lock and requires editor or manager
 # under lock for non-ACL uploads. ACL uploads require a target and epoch.
 # The space_members count comes from the comment on derived membership.

@@ -129,6 +129,7 @@ BEGIN
     ('public.drive_file_restore_version_with_manifest(bigint,bigint,jsonb)', true, true, false, false, false, NULL),
     ('public.drive_member_grant(bigint,bigint,bigint,text)', true, true, true, true, false, NULL),
     ('public.drive_share_approval_decide(bigint,bigint,text,text)', true, true, true, true, false, NULL),
+    ('public.drive_space_members_list(bigint,bigint)', true, true, true, true, false, NULL),
     ('public.drive_space_worm_pending(bigint)', false, true, false, false, false, NULL),
     ('public.drive_worm_pending(bigint)', true, true, true, true, false, NULL),
     ('public.drive_worm_policy(text,text)', false, true, false, false, false, NULL),
@@ -4386,6 +4387,39 @@ BEGIN
                              'user', (v_req.payload->>'grantee')::bigint,
                              NULL, jsonb_build_object('request_id', p_request_id), NULL, p_comment);
   RETURN v_status;
+END;
+$$;
+
+-- Source: sql/reducers/drive_acl_projection.sql
+
+CREATE OR REPLACE FUNCTION public.drive_space_members_list(
+  p_user_id bigint, p_space_id bigint
+) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_invoker_role name := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user);
+BEGIN
+  IF p_user_id IS NULL OR
+     p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'drive actor mismatch' USING ERRCODE = '42501';
+  END IF;
+
+  -- Keep table grant revocation effective even though the worker resolves user labels.
+  IF pg_catalog.has_table_privilege(v_invoker_role, 'public.drive_space_members', 'SELECT') IS NOT TRUE
+     OR pg_catalog.has_table_privilege(v_invoker_role, 'public.users', 'SELECT') IS NOT TRUE THEN
+    RAISE EXCEPTION 'drive member read denied' USING ERRCODE = '42501';
+  END IF;
+
+  RETURN (
+    SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'userId', m.user_id, 'role', m.role, 'email', u.email, 'displayName', u.display_name,
+      'grantedAt', to_char(m.granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+    ) ORDER BY m.role, u.display_name), '[]'::jsonb)
+      FROM public.drive_space_members m
+      JOIN public.users u ON u.id = m.user_id
+     WHERE m.space_id = p_space_id
+       AND public.drive_runtime_has_space_root_capability(p_user_id, p_space_id, 'manage_acl')
+  );
 END;
 $$;
 

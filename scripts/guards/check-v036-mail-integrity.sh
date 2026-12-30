@@ -504,7 +504,7 @@ def check(files):
             "revoke_user_sessions", "rust_compliance_chat_command",
             "blob_live_catalog", "chat_channel_set_classification",
             "eas_partnership_apply", "eas_partnership_apply_bound", "drive_bound_chunk_size_matches",
-            "drive_member_grant", "drive_share_approval_decide", "drive_worm_pending",
+            "drive_member_grant", "drive_share_approval_decide", "drive_space_members_list", "drive_worm_pending",
             "erp_bank_statement_import", "erp_intercompany_elimination_post",
             "guest_set_status", "identity_source_batch_begin", "imap_batch_copy", "meeting_join_request_create",
             "jmap_calendar_event_set_occurrence",

@@ -626,6 +626,7 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.drive_file_restore_version_with_manifest(bigint,bigint,jsonb)', true, true, false, false, false, NULL),
     ('public.drive_member_grant(bigint,bigint,bigint,text)', true, true, true, true, false, NULL),
     ('public.drive_share_approval_decide(bigint,bigint,text,text)', true, true, true, true, false, NULL),
+    ('public.drive_space_members_list(bigint,bigint)', true, true, true, true, false, NULL),
     ('public.drive_space_worm_pending(bigint)', false, true, false, false, false, NULL),
     ('public.drive_worm_pending(bigint)', true, true, true, true, false, NULL),
     ('public.drive_worm_policy(text,text)', false, true, false, false, false, NULL),
