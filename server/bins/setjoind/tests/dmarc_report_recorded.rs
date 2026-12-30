@@ -58,6 +58,16 @@ fn seeds(case: &str) -> Vec<Row> {
             D1.1,
             7,
             [0, 3, 3, 1, 0],
+            Some("dmarc5-oracle.test"),
+            OLD,
+        )],
+        "invalid-policy-domain" => vec![Row(
+            "invalid",
+            rua,
+            D1.0,
+            D1.1,
+            1,
+            [0, 0, 1, 0, 0],
             Some("Org & <Co> \"q\" 'a'"),
             OLD,
         )],
@@ -169,13 +179,20 @@ struct Policy {
     adkim: String,
     aspf: String,
     p: String,
+    sp: Option<String>,
     pct: u8,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     row: ReportRow,
+    identifiers: Identifiers,
     auth_results: Results,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identifiers {
+    header_from: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,6 +219,20 @@ struct Results {
 struct Auth {
     domain: String,
     result: String,
+}
+
+#[test]
+fn published_policy_allows_optional_sp_and_rejects_unknown_fields() -> Result<(), BoxError> {
+    let decode = |extra: &str| {
+        quick_xml::de::from_str::<Policy>(&format!(
+            "<policy_published><domain>example.test</domain><adkim>r</adkim><aspf>r</aspf>\
+             <p>reject</p>{extra}<pct>100</pct></policy_published>"
+        ))
+    };
+    assert_eq!(decode("")?.sp, None);
+    assert_eq!(decode("<sp>none</sp>")?.sp.as_deref(), Some("none"));
+    assert!(decode("<unexpected>none</unexpected>").is_err());
+    Ok(())
 }
 
 fn check_report(
@@ -298,6 +329,7 @@ fn check_report(
     assert_eq!(policy.adkim, "r");
     assert_eq!(policy.aspf, "r");
     assert_eq!(policy.p, "none");
+    assert_eq!(policy.sp.as_deref(), Some("none"));
     assert_eq!(policy.pct, 100);
     let mut records = feedback.record.iter();
     for row in source {
@@ -314,6 +346,7 @@ fn check_report(
                 continue;
             }
             let record = records.next().ok_or("missing DMARC outcome")?;
+            assert_eq!(record.identifiers.header_from, domain);
             assert_eq!(record.row.count, count);
             assert_eq!(record.row.source_ip, "0.0.0.0");
             let evaluated = &record.row.policy_evaluated;
@@ -382,7 +415,7 @@ async fn case(name: &str) -> Result<(), BoxError> {
             "two-uris"=>&[("twice","first@x.test")],
             "null-policy"=>&[("plain","rua@reports.test")],
             "mixed-age"=>&[("mixed","rua@reports.test")],
-            "empty"|"recent-and-zero"=>&[],
+            "empty"|"recent-and-zero"|"invalid-policy-domain"=>&[],
             _=>unreachable!(),
         };
         let before=observed_rows(&owner).await?;
@@ -431,6 +464,7 @@ macro_rules! cases {
 cases! {
     mailto_basic_tick = "mailto-basic";
     failures_fail_tick = "failures-fail";
+    invalid_policy_domain_is_retained = "invalid-policy-domain";
     rua_forms_tick = "rua-forms";
     recent_and_zero_tick = "recent-and-zero";
     two_uris_tick = "two-uris";

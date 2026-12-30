@@ -9,13 +9,16 @@ use setjoin_mail_security::http::link_protect::{
 use setjoin_mail_security::http::{action, gate, Action, BoxFuture};
 use setjoin_mail_security::smime::trust::TrustCache;
 use setjoin_mail_security::worker::dmarc_report::{
-    DmarcReportRunner, DmarcReportStore, DmarcRowAggregate, DomainReportData,
+    DmarcReportRunner, DmarcReportStore, DmarcRowAggregate, DmarcSnapshot, DomainReportData,
 };
 use setjoin_mail_security::worker::smime_trust::SmimeTrustController;
 use setjoin_mail_security::worker::spam_trainer::{
     SpamModelRecord, SpamTrainItem, SpamTrainerObjectStore, SpamTrainerRunner, SpamTrainerStore,
 };
-use setjoin_mail_security::worker::tls_rpt::{TlsRptRunner, TlsRptSessionRow, TlsRptStore};
+use setjoin_mail_security::worker::tls_rpt::{
+    TlsRptEvaluation, TlsRptPolicy, TlsRptRunner, TlsRptSessionRow, TlsRptSnapshot, TlsRptStore,
+};
+use setjoin_mail_security::worker::ReportMail;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::future::Future;
@@ -335,6 +338,35 @@ async fn dmarc_report_worker_builds_and_enqueues_mailto_report_and_skips_https()
 }
 
 #[tokio::test]
+async fn dmarc_report_rejects_changed_observations_and_destinations() {
+    let store = dmarc_report_store();
+    let (uri, domain) = &store.pairs[0];
+    let expected = &store.report_data[domain];
+    let mut changed = expected.clone();
+    changed.rows[0].total += 1;
+    changed.rows[0].count_fail += 1;
+    for (target, data, fence) in [
+        (uri.as_str(), changed, None),
+        ("mailto:stale@example.com", expected.clone(), None),
+        (uri.as_str(), expected.clone(), Some(vec![1])),
+    ] {
+        let snapshot = DmarcSnapshot { data, fence };
+        let mail = ReportMail {
+            message_id: "<test@mx.example.test>",
+            from: "dmarc-reports@mx.example.test",
+            rcpts: &["dmarc@example.com".into()],
+            raw: "stale",
+        };
+        assert!(store
+            .enqueue_snapshot(domain, target, &snapshot, mail)
+            .await
+            .is_err());
+    }
+    assert!(store.enqueued.lock().unwrap().is_empty());
+    assert!(store.deleted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn dmarc_report_worker_preserves_unattributed_and_mixed_pass_counts() {
     use setjoin_mail_security::dmarc_rua_parser::parse_report;
     use std::io::Read;
@@ -476,10 +508,23 @@ async fn dmarc_report_worker_keeps_rows_for_invalid_policy_or_unusable_size_limi
     }
 }
 
+fn evaluated(outcome: &str) -> TlsRptEvaluation {
+    TlsRptEvaluation {
+        outcome: outcome.into(),
+        policy: TlsRptPolicy {
+            policy_type: "no-policy-found".into(),
+            policy_string: Vec::new(),
+            mx_host: Vec::new(),
+        },
+    }
+}
+
 struct MockTlsRptStore {
     queue_full: bool,
+    fence: Vec<u8>,
+    attempts: Mutex<Vec<Vec<u8>>>,
     domains: Vec<(String, String)>,
-    rows: HashMap<String, Vec<TlsRptSessionRow>>,
+    rows: HashMap<String, Vec<TlsRptSessionRow<TlsRptEvaluation>>>,
     session_reads: Mutex<Vec<String>>,
     enqueued: Mutex<Vec<MailReport>>,
     deleted: Mutex<Vec<(String, String)>>,
@@ -495,42 +540,42 @@ impl TlsRptStore for MockTlsRptStore {
         let domains = self.domains.clone();
         Box::pin(async { Ok(domains) })
     }
-    fn domain_sessions<'a>(
-        &'a self,
-        domain: &'a str,
-        _date: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<TlsRptSessionRow>, String>> {
-        self.session_reads.lock().unwrap().push(domain.to_owned());
-        let rows = self.rows.get(domain).cloned().unwrap_or_default();
-        Box::pin(async { Ok(rows) })
-    }
-    fn enqueue_mailto<'a>(
-        &'a self,
-        message_id: &'a str,
-        from: &'a str,
-        rcpts: &'a [String],
-        raw: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        if self.queue_full {
-            return Box::pin(async { Err("queue full".into()) });
-        }
-        self.enqueued.lock().unwrap().push(MailReport {
-            message_id: message_id.to_owned(),
-            sender: from.to_owned(),
-            recipients: rcpts.to_vec(),
-            raw: raw.to_owned(),
-        });
-        Box::pin(async { Ok(()) })
-    }
-    fn delete_domain_sessions<'a>(
+    fn load_snapshot<'a>(
         &'a self,
         domain: &'a str,
         date: &'a str,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<TlsRptSnapshot, String>> {
+        self.session_reads.lock().unwrap().push(domain.to_owned());
+        let snapshot = TlsRptSnapshot {
+            domain: domain.into(),
+            date: date.into(),
+            uri: uri.into(),
+            fence: self.fence.clone(),
+            sessions: self.rows.get(domain).cloned().unwrap_or_default(),
+        };
+        Box::pin(async { Ok(snapshot) })
+    }
+    fn retire_snapshot<'a>(
+        &'a self,
+        snapshot: &'a TlsRptSnapshot,
+        mail: Option<ReportMail<'a>>,
     ) -> BoxFuture<'a, Result<(), String>> {
+        self.attempts.lock().unwrap().push(snapshot.fence.clone());
+        if snapshot.fence != [1] || self.queue_full {
+            return Box::pin(async { Err("snapshot changed or queue full".into()) });
+        }
+        let mail = mail.expect("mailto must be queued during retirement");
+        self.enqueued.lock().unwrap().push(MailReport {
+            message_id: mail.message_id.to_owned(),
+            sender: mail.from.to_owned(),
+            recipients: mail.rcpts.to_vec(),
+            raw: mail.raw.to_owned(),
+        });
         self.deleted
             .lock()
             .unwrap()
-            .push((domain.to_owned(), date.to_owned()));
+            .push((snapshot.domain.clone(), snapshot.date.clone()));
         Box::pin(async { Ok(()) })
     }
 }
@@ -542,13 +587,15 @@ fn tls_rpt_store(domain: &str) -> MockTlsRptStore {
         vec![TlsRptSessionRow {
             mx_host: "mx.partner.example".into(),
             mx_ip: "203.0.113.5".into(),
-            result: "success".into(),
+            result: evaluated("success"),
             failure_reason: String::new(),
             session_count: 3,
         }],
     );
     MockTlsRptStore {
         queue_full: false,
+        fence: vec![1],
+        attempts: Mutex::new(Vec::new()),
         domains: vec![(domain.into(), "mailto:tlsrpt@partner.example".into())],
         rows,
         session_reads: Mutex::new(Vec::new()),
@@ -638,7 +685,7 @@ async fn tls_rpt_worker_keeps_the_whole_batch_on_invalid_counts() {
         let mut store = tls_rpt_store("partner.example");
         let rows = store.rows.get_mut("partner.example").unwrap();
         rows.push(TlsRptSessionRow {
-            result: result.into(),
+            result: evaluated(result),
             session_count,
             ..rows[0].clone()
         });
@@ -659,7 +706,7 @@ async fn tls_rpt_worker_skips_only_invalid_details_and_keeps_session_totals() {
     let failure = TlsRptSessionRow {
         mx_host: "mx.remote.test".into(),
         mx_ip: String::new(),
-        result: "certificate-expired".into(),
+        result: evaluated("certificate-expired"),
         failure_reason: reason.into(),
         session_count: 2,
     };
@@ -680,7 +727,7 @@ async fn tls_rpt_worker_skips_only_invalid_details_and_keeps_session_totals() {
                 ..failure.clone()
             },
             TlsRptSessionRow {
-                result: "unknown".into(),
+                result: evaluated("unknown"),
                 ..failure.clone()
             },
             TlsRptSessionRow {
@@ -711,19 +758,130 @@ async fn tls_rpt_worker_skips_only_invalid_details_and_keeps_session_totals() {
                 "total-failure-session-count": if include_valid { 12 } else { 10 },
             })
         );
-        let expected = if include_valid {
-            json!([{
+        if include_valid {
+            let expected = json!([{
                 "result-type": "certificate-expired",
                 "sending-mta-ip": "0.0.0.0",
                 "receiving-mx-hostname": "mxé.remote.test",
                 "receiving-ip": "",
                 "failed-session-count": 2,
                 "additional-information": reason,
-            }])
+            }]);
+            assert_eq!(policy.get("failure-details"), Some(&expected));
         } else {
-            Value::Null
-        };
-        assert_eq!(policy.get("failure-details"), Some(&expected));
+            assert!(policy.get("failure-details").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_partitions_totals_by_evaluated_policy() {
+    use serde_json::{json, Value};
+    use std::io::Read;
+
+    setjoin_tls::install_default_provider();
+    let mut store = tls_rpt_store("partner.example");
+    let rows = store.rows.get_mut("partner.example").unwrap();
+    let mut sts = rows[0].clone();
+    sts.result.policy = TlsRptPolicy {
+        policy_type: "sts".into(),
+        policy_string: vec!["version: STSv1".into(), "mode: enforce".into()],
+        mx_host: vec!["mx.partner.example".into()],
+    };
+    sts.session_count = 2;
+    rows.extend([sts.clone(), sts]);
+    let runner =
+        TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
+    runner.tick().await;
+    let queued = runner.store().enqueued.lock().unwrap();
+    assert_eq!(queued.len(), 1);
+    let mail = mailparse::parse_mail(queued[0].raw.as_bytes()).unwrap();
+    let compressed = mail.subparts[1].get_body_raw().unwrap();
+    let mut data = Vec::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_end(&mut data)
+        .unwrap();
+    let summary = setjoin_mail_security::tlsrpt_report_parser::parse_report(&data).unwrap();
+    assert_eq!((summary.policy_count, summary.successful_sessions), (2, 7));
+    let report: Value = serde_json::from_slice(&data).unwrap();
+    let policies = &report["policies"];
+    assert_eq!(policies[0]["policy"]["policy-type"], "no-policy-found");
+    assert_eq!(policies[0]["summary"]["total-successful-session-count"], 3);
+    assert_eq!(
+        policies[1]["policy"],
+        json!({
+            "policy-type": "sts",
+            "policy-domain": "partner.example",
+            "policy-string": ["version: STSv1", "mode: enforce"],
+            "mx-host": ["mx.partner.example"],
+        })
+    );
+    assert_eq!(policies[1]["summary"]["total-successful-session-count"], 4);
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_preserves_persisted_policy_types_without_inventing_policy_lines() {
+    use serde_json::{json, Value};
+
+    setjoin_tls::install_default_provider();
+    let mut store = tls_rpt_store("partner.example");
+    let rows = store.rows.get_mut("partner.example").unwrap();
+    for kind in ["sts", "tlsa"] {
+        let mut row = rows[0].clone();
+        row.result.policy.policy_type = kind.into();
+        rows.push(row);
+    }
+    let runner =
+        TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
+    runner.tick().await;
+    let queued = runner.store().enqueued.lock().unwrap();
+    assert_eq!(queued.len(), 1);
+    let mail = mailparse::parse_mail(queued[0].raw.as_bytes()).unwrap();
+    let compressed = mail.subparts[1].get_body_raw().unwrap();
+    let report: Value =
+        serde_json::from_reader(flate2::read::GzDecoder::new(compressed.as_slice())).unwrap();
+    let policies = report["policies"].as_array().unwrap();
+    assert_eq!(policies.len(), 3);
+    for (entry, kind) in policies.iter().zip(["no-policy-found", "sts", "tlsa"]) {
+        assert_eq!(
+            entry["policy"],
+            json!({
+                "policy-type": kind,
+                "policy-domain": "partner.example",
+                "policy-string": [],
+                "mx-host": [],
+            })
+        );
+        assert_eq!(entry["summary"]["total-successful-session-count"], 3);
+        assert!(entry.get("failure-details").is_none());
+    }
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_retains_missing_or_stale_snapshots_and_invalid_evidence() {
+    setjoin_tls::install_default_provider();
+    let client = reqwest::Client::new();
+    for fence in [vec![], vec![1], vec![2]] {
+        let mut store = tls_rpt_store("partner.example");
+        store.domains[0].1.push_str(",mailto:other@partner.example");
+        store.fence = fence.clone();
+        if fence == [1] {
+            let rows = store.rows.get_mut("partner.example").unwrap();
+            let mut invalid = rows[0].clone();
+            invalid.result.policy.policy_type = "sts".into();
+            invalid.result.policy.policy_string.push(" ".into());
+            rows.push(invalid);
+        }
+        let runner = TlsRptRunner::with_client(store, "mx.self.test".into(), client.clone(), true);
+        runner.tick().await;
+        let attempts = runner.store().attempts.lock().unwrap();
+        if fence == [2] {
+            assert_eq!(*attempts, [fence]);
+        } else {
+            assert!(attempts.is_empty());
+        }
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
     }
 }
 
@@ -904,32 +1062,15 @@ async fn smime_trust_controller_fails_closed_across_disconnect_and_reconnect() {
 
 #[tokio::test]
 async fn tls_report_keeps_rows_when_size_cap_and_queue_refuse_delivery() {
-    let domain = "partner.example".to_owned();
-    let store = MockTlsRptStore {
-        queue_full: true,
-        domains: vec![(
-            domain.clone(),
-            "mailto:bad address,mailto:first@partner.example!8,mailto:second@partner.example"
-                .into(),
-        )],
-        rows: HashMap::from([(
-            domain.clone(),
-            vec![TlsRptSessionRow {
-                mx_host: format!("mx.{domain}"),
-                mx_ip: "203.0.113.5".into(),
-                result: "success".into(),
-                failure_reason: String::new(),
-                session_count: 1,
-            }],
-        )]),
-        session_reads: Mutex::new(Vec::new()),
-        enqueued: Mutex::new(Vec::new()),
-        deleted: Mutex::new(Vec::new()),
-    };
+    let mut store = tls_rpt_store("partner.example");
+    store.queue_full = true;
+    store.domains[0].1 =
+        "mailto:bad address,mailto:first@partner.example!8,mailto:second@partner.example".into();
     setjoin_tls::install_default_provider();
     let runner =
         TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
     runner.tick().await;
+    assert_eq!(*runner.store().attempts.lock().unwrap(), [vec![1]]);
     assert!(runner.store().enqueued.lock().unwrap().is_empty());
     assert!(runner.store().deleted.lock().unwrap().is_empty());
 }

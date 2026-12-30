@@ -9,11 +9,12 @@
 //!   76 chars, and enqueues an RFC 8460 `multipart/report; report-type="tlsrpt"` message into
 //!   `outbound_queue`.
 //!
-//! Deletes that domain's session rows only after a URI succeeds; keeps rows if all fail.
+//! Retires only the loaded snapshot after HTTPS success or in the mail queue transaction.
 //! Launches only when `feature.tls_rpt` is enabled (default ON).
-use crate::tlsrpt_report_parser::{valid_failure_type, MAX_TEXT_BYTES};
+use super::ReportMail;
+use crate::tlsrpt_report_parser::{valid_failure_type, valid_policy, MAX_POLICIES, MAX_TEXT_BYTES};
 use serde_json::{json, Value};
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 pub const NAME: &str = "tls-rpt-report";
 pub const INITIAL_DELAY: Duration = Duration::from_secs(600);
@@ -22,18 +23,54 @@ pub const POST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The policy evaluated at delivery time. An explicit no-policy-found observation
+/// is distinct from a missing observation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TlsRptPolicy {
+    pub policy_type: String,
+    pub policy_string: Vec<String>,
+    pub mx_host: Vec<String>,
+}
+
+impl TlsRptPolicy {
+    pub fn valid_for_report(&self) -> bool {
+        // Session aggregates persist only the type. Never infer historical
+        // policy lines or MX patterns from today's DNS or the delivery host.
+        if self.policy_string.is_empty() && self.mx_host.is_empty() {
+            return matches!(self.policy_type.as_str(), "sts" | "tlsa" | "no-policy-found");
+        }
+        valid_policy(&self.policy_type, &self.policy_string, &self.mx_host)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TlsRptSessionRow {
+pub struct TlsRptEvaluation {
+    pub outcome: String,
+    pub policy: TlsRptPolicy,
+}
+
+/// Legacy stores return a bare outcome. Only evaluated rows can enter a report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsRptSessionRow<R = String> {
     pub mx_host: String,
     pub mx_ip: String,
-    pub result: String,
+    pub result: R,
     pub failure_reason: String,
     pub session_count: i32,
 }
 
-impl TlsRptSessionRow {
+pub struct TlsRptSnapshot {
+    pub domain: String,
+    pub date: String,
+    pub uri: String,
+    /// Store-issued identity for the exact row IDs and versions in this read.
+    pub fence: Vec<u8>,
+    pub sessions: Vec<TlsRptSessionRow<TlsRptEvaluation>>,
+}
+
+impl TlsRptSessionRow<TlsRptEvaluation> {
     fn valid_failure_detail(&self) -> bool {
-        valid_failure_type(&self.result)
+        valid_failure_type(&self.result.outcome)
             && (self.mx_ip.is_empty() || self.mx_ip.parse::<std::net::IpAddr>().is_ok())
             && self.failure_reason.len() <= MAX_TEXT_BYTES
             && !self.failure_reason.chars().any(char::is_control)
@@ -57,23 +94,52 @@ pub trait TlsRptStore: Send + Sync {
         &'a self,
         date: &'a str,
     ) -> BoxFuture<'a, Result<Vec<(String, String)>, String>>;
+    /// Return evidence and its fence from the same read. Stores without
+    /// fenced settlement must refuse this read before any external POST.
+    fn load_snapshot<'a>(
+        &'a self,
+        _domain: &'a str,
+        _date: &'a str,
+        _uri: &'a str,
+    ) -> BoxFuture<'a, Result<TlsRptSnapshot, String>> {
+        Box::pin(async { Err("TLS-RPT snapshots unavailable".into()) })
+    }
+
+    /// Compare the fence and retire only its rows in one transaction. If
+    /// mail is supplied, enqueue in that transaction. None requires HTTP 2xx.
+    fn retire_snapshot<'a>(
+        &'a self,
+        _snapshot: &'a TlsRptSnapshot,
+        _mail: Option<ReportMail<'a>>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("TLS-RPT snapshot retirement unavailable".into()) })
+    }
+
+    // Compatibility for adapters predating fenced settlement. The runner
+    // never falls back to independent queue and domain-wide delete calls.
     fn domain_sessions<'a>(
         &'a self,
-        domain: &'a str,
-        date: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<TlsRptSessionRow>, String>>;
+        _domain: &'a str,
+        _date: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<TlsRptSessionRow>, String>> {
+        Box::pin(async { Err("unfenced TLS-RPT read".into()) })
+    }
     fn enqueue_mailto<'a>(
         &'a self,
-        message_id: &'a str,
-        from: &'a str,
-        rcpts: &'a [String],
-        raw: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
+        _message_id: &'a str,
+        _from: &'a str,
+        _rcpts: &'a [String],
+        _raw: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("unfenced TLS-RPT enqueue".into()) })
+    }
     fn delete_domain_sessions<'a>(
         &'a self,
-        domain: &'a str,
-        date: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
+        _domain: &'a str,
+        _date: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("unfenced TLS-RPT cleanup".into()) })
+    }
 }
 
 fn is_safe_header_token(s: &str) -> bool {
@@ -276,48 +342,90 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
             }
         };
         for (domain, uri) in pairs {
-            let Some(report) = self.build_report(&domain, &yesterday).await else {
+            if !is_valid_domain(&domain) || uri.is_empty() {
+                continue;
+            }
+            let Ok(snapshot) = self.store.load_snapshot(&domain, &yesterday, &uri).await else {
+                eprintln!("tls-rpt: could not load evaluated session snapshot");
                 continue;
             };
-            self.submit(&domain, &uri, report, &yesterday).await;
+            if snapshot.domain != domain
+                || snapshot.date != yesterday
+                || snapshot.uri != uri
+                || snapshot.fence.is_empty()
+            {
+                eprintln!("tls-rpt: invalid session snapshot");
+                continue;
+            }
+            if let Some(report) = self.build_report(&snapshot) {
+                self.submit(&snapshot, &report).await;
+            }
         }
     }
 
-    async fn build_report(&self, domain: &str, date: &str) -> Option<String> {
-        if !is_valid_domain(domain) {
-            eprintln!("tls-rpt: skipping invalid policy domain");
-            return None;
+    fn build_report(&self, snapshot: &TlsRptSnapshot) -> Option<String> {
+        #[derive(Default)]
+        struct Totals {
+            success: i64,
+            failure: i64,
+            details: Vec<Value>,
         }
-        let sessions = self.store.domain_sessions(domain, date).await.ok()?;
-        if sessions.is_empty() {
-            return None;
-        }
-        let (mut success, mut failure) = (0i64, 0i64);
-        let mut failures: Vec<Value> = vec![];
-        for s in &sessions {
-            if s.session_count < 0 || (s.result != "success" && s.session_count == 0) {
-                eprintln!("tls-rpt: skipping report with invalid session count");
+
+        let domain = &snapshot.domain;
+        let mut groups = BTreeMap::<&TlsRptPolicy, Totals>::new();
+        for s in &snapshot.sessions {
+            let policy = &s.result.policy;
+            if !policy.valid_for_report()
+                || s.session_count < 0
+                || (s.result.outcome != "success" && s.session_count == 0)
+            {
                 return None;
             }
-            if s.result == "success" {
-                success += i64::from(s.session_count);
+            let totals = groups.entry(policy).or_default();
+            let count = i64::from(s.session_count);
+            if s.result.outcome == "success" {
+                totals.success = totals.success.checked_add(count)?;
             } else {
-                failure += i64::from(s.session_count);
+                totals.failure = totals.failure.checked_add(count)?;
                 // Invalid detail metadata does not invalidate the session count.
-                if !s.valid_failure_detail() {
-                    continue;
+                if s.valid_failure_detail() {
+                    totals.details.push(json!({
+                        "result-type": s.result.outcome,
+                        "sending-mta-ip": "0.0.0.0",
+                        "receiving-mx-hostname": s.mx_host,
+                        "receiving-ip": s.mx_ip,
+                        "failed-session-count": s.session_count,
+                        "additional-information": s.failure_reason,
+                    }));
                 }
-                failures.push(json!({
-                    "result-type": s.result,
-                    "sending-mta-ip": "0.0.0.0",
-                    "receiving-mx-hostname": s.mx_host,
-                    "receiving-ip": s.mx_ip,
-                    "failed-session-count": s.session_count,
-                    "additional-information": s.failure_reason,
-                }));
+            }
+            if groups.len() > MAX_POLICIES {
+                return None;
             }
         }
-        let day = jiff::civil::Date::strptime("%Y-%m-%d", date).ok()?;
+        if groups.is_empty() {
+            return None;
+        }
+        let mut policies = Vec::with_capacity(groups.len());
+        for (policy, totals) in groups {
+            let mut entry = json!({
+                "policy": {
+                    "policy-type": policy.policy_type,
+                    "policy-domain": domain,
+                    "policy-string": policy.policy_string,
+                    "mx-host": policy.mx_host,
+                },
+                "summary": {
+                    "total-successful-session-count": totals.success,
+                    "total-failure-session-count": totals.failure,
+                },
+            });
+            if !totals.details.is_empty() {
+                entry["failure-details"] = Value::Array(totals.details);
+            }
+            policies.push(entry);
+        }
+        let day = jiff::civil::Date::strptime("%Y-%m-%d", &snapshot.date).ok()?;
         let start = day.at(0, 0, 0, 0);
         let next = day.tomorrow().ok()?.at(0, 0, 0, 0);
         let rfc = |t: jiff::civil::DateTime| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -329,69 +437,49 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
             },
             "contact-info": format!("tls-rpt@{}", self.hostname),
             "report-id": format!("{}.{}", day.strftime("%Y%m%d"), domain),
-            "policies": [{
-                "policy": {
-                    "policy-type": "sts",
-                    "policy-string": format!(r#""version":"STSv1","mode":"testing","mx":"*.{domain}""#),
-                },
-                "summary": {
-                    "total-successful-session-count": success,
-                    "total-failure-session-count": failure,
-                },
-                "failure-details": if failures.is_empty() { Value::Null } else { Value::Array(failures) },
-            }],
+            "policies": policies,
         });
         serde_json::to_string_pretty(&report).ok()
     }
 
-    async fn submit(&self, domain: &str, uri: &str, data: String, date: &str) {
-        if uri.is_empty() {
-            return;
-        }
-        let mut delivered = false;
-        for entry in uri.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if entry.starts_with("https://") {
-                match self.post_https(entry, &data).await {
-                    Ok(()) => {
-                        delivered = true;
-                        break;
-                    }
-                    Err(err) => {
-                        eprintln!("tls-rpt: {err}");
-                    }
+    async fn submit(&self, snapshot: &TlsRptSnapshot, data: &str) {
+        for entry in snapshot.uri.split(',').map(str::trim) {
+            let result = if entry.starts_with("https://") {
+                if let Err(err) = self.post_https(entry, data).await {
+                    eprintln!("tls-rpt: {err}");
+                    continue;
                 }
+                self.store.retire_snapshot(snapshot, None).await
             } else if let Some(rest) = entry.strip_prefix("mailto:") {
-                match parse_mailto_target(rest) {
-                    Ok((to, max_bytes)) => {
-                        match self
-                            .enqueue_mailto(domain, &to, max_bytes, &data, date)
-                            .await
-                        {
-                            Ok(()) => {
-                                delivered = true;
-                                break;
-                            }
-                            Err(err) => {
-                                eprintln!("tls-rpt: mailto enqueue failed domain={domain}: {err}");
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("tls-rpt: invalid mailto RUA domain={domain}: {err}");
-                    }
-                }
+                let Ok((to, max_bytes)) = parse_mailto_target(rest) else {
+                    continue;
+                };
+                let Ok((message_id, from, raw)) = build_mailto_mime(
+                    &self.hostname,
+                    &snapshot.domain,
+                    &to,
+                    data,
+                    &snapshot.date,
+                    jiff::Timestamp::now(),
+                    max_bytes,
+                ) else {
+                    continue;
+                };
+                let mail = ReportMail {
+                    message_id: &message_id,
+                    from: &from,
+                    rcpts: &[to],
+                    raw: &raw,
+                };
+                self.store.retire_snapshot(snapshot, Some(mail)).await
+            } else {
+                continue;
+            };
+            // A failed commit may have succeeded. Never try a second destination.
+            if result.is_err() {
+                eprintln!("tls-rpt: snapshot retirement failed");
             }
-        }
-        if !delivered {
             return;
-        }
-        if self
-            .store
-            .delete_domain_sessions(domain, date)
-            .await
-            .is_err()
-        {
-            eprintln!("tls-rpt: report cleanup failed");
         }
     }
 
@@ -424,29 +512,6 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
             ));
         }
         Ok(())
-    }
-
-    async fn enqueue_mailto(
-        &self,
-        domain: &str,
-        to: &str,
-        max_bytes: Option<usize>,
-        data: &str,
-        date: &str,
-    ) -> Result<(), String> {
-        let (message_id, from, raw) = build_mailto_mime(
-            &self.hostname,
-            domain,
-            to,
-            data,
-            date,
-            jiff::Timestamp::now(),
-            max_bytes,
-        )?;
-        let rcpts = vec![to.to_owned()];
-        self.store
-            .enqueue_mailto(&message_id, &from, &rcpts, &raw)
-            .await
     }
 }
 

@@ -6,6 +6,7 @@ import InboxPage from './inbox/+page.svelte';
 import { page } from '$app/stores';
 import { goto, replaceState } from '$app/navigation';
 import { tick } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
 import { jmapSession } from '$lib/stores/session';
@@ -69,7 +70,7 @@ vi.mock('$lib/logger', () => ({
 	logger: { log: vi.fn(), error: vi.fn() },
 }));
 
-// Mock sanitize
+// Keep the mock narrow so plain-text messages fail if they invoke HTML-only helpers.
 vi.mock('$lib/sanitize', () => ({
 	sanitizeHTML: (h: string) => h,
 }));
@@ -1591,8 +1592,8 @@ describe('Inbox Page - Coordinator', () => {
 		});
 	});
 
-	it('email selection opens reading pane', async () => {
-		const emails = [testEmail()];
+	it('email selection opens reading pane without HTML measurement for plain text', async () => {
+		const emails = [testEmail({ bodyText: 'Plain message body' })];
 		setupInboxTest(emails);
 
 		await renderInbox();
@@ -1609,7 +1610,9 @@ describe('Inbox Page - Coordinator', () => {
 			const senderBlock = document.querySelector('.sj-reading-body__sender');
 			expect(senderBlock).toBeTruthy();
 			expect(senderBlock!.textContent).toContain('Sender');
+			expect(document.querySelector('.sj-reading-body__text')).toHaveTextContent('Plain message body');
 		});
+		expect(document.querySelector('.sj-msg-card__measurer, .sj-reading-body__html-frame')).toBeNull();
 	});
 
 	// The ordinary personal receipt in jmap_email_submission.sql has no
@@ -1940,7 +1943,7 @@ describe('Inbox action receipts and lifetimes', () => {
 		await openThread();
 		const store = threads.mock.contexts[0] as InboxStore;
 		const projections = () => [store.emails[0], store.selectedEmail, store.threadEmails.find(email => email.id === 'e1')];
-		expect(new Set(projections()).size).toBe(3);
+		expect(new SvelteSet(projections()).size).toBe(3);
 		const child = () => container.querySelector<HTMLElement>('[data-vkey="child:t1:e1"]')!;
 		const toolbar = () => within(screen.getByRole('toolbar', { name: 'Message actions' }));
 		const expectReadState = (read: boolean) => {

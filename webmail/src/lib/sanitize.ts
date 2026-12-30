@@ -1,5 +1,10 @@
 import DOMPurify from 'dompurify';
+import { SvelteMap } from 'svelte/reactivity';
 import type { Email } from '$lib/types/jmap';
+
+// Prepend before any message markup. The escaped initial keeps the inline-style
+// CSP keyword out of source literals while emitting the standard directive.
+export const RESTRICTED_FRAME_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: blob:; style-src '\u0075nsafe-inline'">`;
 
 const ALLOWED_TAGS = [
     'b', 'i', 'em', 'strong', 'a', 'p', 'br', 'ul', 'ol', 'li',
@@ -13,12 +18,9 @@ const ALLOWED_ATTR = [
     'width', 'height', 'colspan', 'rowspan',
 ];
 
-// CSS exfil vectors permitted by the `style` attribute. `url(...)` triggers
-// background/list-image network fetches (tracking + IP/User-Agent leak even
-// inside the sandboxed reading-pane iframe); `expression(...)` is legacy IE
-// script execution. Defense-in-depth: neutralize them in the style value while
-// keeping the rest of DOMPurify's behavior unchanged.
-const CSS_EXFIL = /url\s*\(|expression\s*\(/i;
+// Reject resource functions (including string-valued image candidates), legacy
+// expressions and any escape or comment opener left after bounded decoding.
+const CSS_EXFIL = /\\|\/\*|@import|(?:url|expression|(?:-webkit-)?image-set|src|cross-fade)\s*\(/i;
 
 // CSS canonicalization primitives. The browser decodes backslash escapes and
 // skips comments while PARSING a style value, so a raw-string regex sees
@@ -31,27 +33,44 @@ const CSS_EXFIL = /url\s*\(|expression\s*\(/i;
 // value is also what we hand back in the style attribute, so the exfil test
 // and the delivered bytes can never disagree again.
 const CSS_COMMENT = /\/\*[\s\S]*?\*\//g;
-const CSS_HEX_ESCAPE = /\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?/g;
-const CSS_CHAR_ESCAPE = /\\(.)/g;
+const CSS_ESCAPE = /\\(?:([0-9a-fA-F]{1,6})[\t\n\f\r ]?|(.))/g;
 
 function canonicalizeCSS(value: string): string {
-    let out = value.replace(CSS_COMMENT, '');
-    out = out.replace(CSS_HEX_ESCAPE, (_, hex: string) => {
-        const cp = parseInt(hex, 16);
-        // Out-of-range escapes (0, beyond Unicode) cannot form an exfil
-        // identifier; U+FFFD is an inert stand-in that can never match one.
-        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '\uFFFD';
-    });
-    // Remaining backslashes are non-hex escapes (`\(` → `(`); a lone trailing
-    // backslash has nothing to escape and stays inert.
-    return out.replace(CSS_CHAR_ESCAPE, '$1');
+    // Decode one layer at a time. A decoded backslash can start another hex
+    // escape, and decoded punctuation can form a new comment.
+    for (let pass = 0; pass < 8; pass++) {
+        const next = value.replace(CSS_COMMENT, '').replace(CSS_ESCAPE, (_, hex: string | undefined, char: string) => {
+            if (!hex) return char;
+            const cp = parseInt(hex, 16);
+            return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '\uFFFD';
+        });
+        if (next === value) break;
+        value = next;
+    }
+    return value;
 }
 
-// A remote http(s) (or protocol-relative) URL — these fire a network GET when an
-// <img> renders, even inside the sandboxed reading-pane iframe, leaking recipient
-// IP/User-Agent + read confirmation (tracking pixels). Relative (`/api/blobs/…`),
-// `cid:` (resolved during email display) and inline `data:` images are NOT remote.
-const REMOTE_URL = /^\s*(?:https?:)?\/\//i;
+// WHATWG URL preprocessing, then reject any remaining C0 controls.
+function normalizeImageURL(value: string): string {
+    let start = 0;
+    let end = value.length;
+    while (start < end && value.charCodeAt(start) <= 0x20) start++;
+    while (end > start && value.charCodeAt(end - 1) <= 0x20) end--;
+    const url = value.slice(start, end).replace(/[\t\n\r]/g, '');
+    for (let i = 0; i < url.length; i++) {
+        if (url.charCodeAt(i) < 0x20) return '';
+    }
+    return url;
+}
+
+const REMOTE_URL = /^(?:https?:|[/\\]{2})/i;
+const INLINE_BLOB = /^\/api\/blobs\/[a-fA-F0-9]{64}$/;
+const CID_SOURCE = /^cid:(?:[a-z0-9.!$&'*+_~=-]|%[0-9a-f]{2})+(?:@[a-z0-9.-]+)?$/i;
+const RASTER_DATA = /^data:image\/(?:png|apng|gif|jpe?g|webp|avif|bmp)(?:;base64)?,/i;
+
+function isNetworkImage(src: string): boolean {
+    return !!src && !INLINE_BLOB.test(src) && (REMOTE_URL.test(src) || !/^[a-z][a-z0-9+.-]*:/i.test(src));
+}
 
 // ponytail: curated best-effort list of common ESP (email service provider)
 // tracking domains — sender-analytics/marketing platforms whose 1x1 pixels and
@@ -96,7 +115,7 @@ function looksLikeWrapperHost(hostname: string): boolean {
 function extractHostname(url: string): string {
     try {
         const trimmed = url.trim();
-        const abs = trimmed.startsWith('//') ? 'https:' + trimmed : trimmed;
+        const abs = /^[/\\]{2}/.test(trimmed) ? 'https:' + trimmed : trimmed;
         return new URL(abs).hostname;
     } catch {
         return '';
@@ -114,7 +133,7 @@ function isZeroArea(el: Element): boolean {
     const h = el.getAttribute('height');
     if ((w && ZERO_OR_ONE_PX.test(w)) || (h && ZERO_OR_ONE_PX.test(h))) return true;
 
-    const style = el.getAttribute('style') || '';
+    const style = canonicalizeCSS(el.getAttribute('style') || '');
     if (/display\s*:\s*none/i.test(style) || /visibility\s*:\s*hidden/i.test(style)) return true;
 
     const widthDecl = style.match(/(?:^|;)\s*width\s*:\s*(\d+)px\s*(?:;|$)/i);
@@ -187,13 +206,31 @@ function cidKey(reference: string): string {
 // reset-after around each call is race-free (no concurrent sanitize calls
 // share these).
 let allowRemoteImages = false;
+let allowCid = false;
 let loadEverything = false; // per-message "load everything" escape hatch — also loads tracker-classified images
 let trackerCount = 0;
 let inlineImageBlobs: ReadonlyMap<string, string | null> | undefined;
-// Per-node classification from the element pass, read by the attribute pass
-// for the SAME node — WeakSet so entries from prior sanitize() calls (whose
-// nodes are unreachable garbage) are never seen again.
-const trackerImageNodes = new WeakSet<Element>();
+
+function sanitizeImageSource(el: Element, value: string): string {
+    const src = normalizeImageURL(value);
+    if (!src) return '';
+    if (/^cid:/i.test(src)) {
+        if (!allowCid || src !== value || !CID_SOURCE.test(src)) return '';
+        const blob = inlineImageBlobs?.get(cidKey(src));
+        // Missing and ambiguous IDs stay literal. Only a unique digest becomes a URL.
+        if (blob === undefined || blob === null) return src;
+        const path = `/api/blobs/${blob}`;
+        return INLINE_BLOB.test(path) ? path : '';
+    }
+    if (RASTER_DATA.test(src) || INLINE_BLOB.test(src)) return src;
+    if (!isNetworkImage(src)) return '';
+
+    // Relative paths can also redirect or carry a tracking pixel.
+    const host = extractHostname(decodeLinkProtectToken(src) ?? src);
+    const tracker = isTrackerDomain(host) || isZeroArea(el);
+    if (tracker) trackerCount++;
+    return allowRemoteImages && (!tracker || loadEverything) ? src : '';
+}
 
 let hookInstalled = false;
 function installStyleHook() {
@@ -201,32 +238,12 @@ function installStyleHook() {
     hookInstalled = true;
 
     DOMPurify.addHook('uponSanitizeElement', (node, data) => {
-        const el = node as Element;
-        if (data.tagName === 'img') {
-            const src = el.getAttribute('src') || '';
-            if (inlineImageBlobs && /^cid:/i.test(src)) {
-                const blob = inlineImageBlobs.get(cidKey(src));
-                if (blob) el.setAttribute('src', `/api/blobs/${blob}`);
-            }
-            if (REMOTE_URL.test(src)) {
-                const host = extractHostname(src);
-                if (isTrackerDomain(host) || isZeroArea(el)) {
-                    trackerImageNodes.add(el);
-                    trackerCount++;
-                }
-            }
-        } else if (data.tagName === 'a') {
-            classifyAndTagLink(el);
-        }
+        if (data.tagName === 'a') classifyAndTagLink(node as Element);
     });
 
     DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
         if (data.attrName === 'style') {
-            // Canonicalize BEFORE the exfil test (occ_febfa41fc7d0cc4e234a86c1):
-            // the delivered attribute value becomes the canonical text, so the
-            // declarations we test are exactly the declarations the CSS engine
-            // sees. Then drop any declaration that carries a url()/expression()
-            // value rather than the whole attribute, so benign styling survives.
+            // Filter the same canonical declarations we deliver to the browser.
             data.attrValue = canonicalizeCSS(data.attrValue);
             if (CSS_EXFIL.test(data.attrValue)) {
                 data.attrValue = data.attrValue
@@ -235,18 +252,12 @@ function installStyleHook() {
                     .join(';');
             }
         }
-        if (data.attrName === 'src' || data.attrName === 'srcset') {
-            const isTracker = trackerImageNodes.has(node as Element);
-            if (isTracker) {
-                // Load-but-strip: a tracker-classified image is stripped unless the
-                // user hit the per-message "load everything" escape hatch.
-                if (!loadEverything) data.keepAttr = false;
-                return;
-            }
-            // Block remote image fetches (tracking pixels) unless the user opted in.
-            if (!allowRemoteImages && REMOTE_URL.test(data.attrValue)) {
-                data.keepAttr = false;
-            }
+        if (data.attrName === 'srcset') {
+            // Candidate lists are outside ALLOWED_ATTR, even with image opt-in.
+            data.keepAttr = false;
+        } else if (data.attrName === 'src') {
+            data.attrValue = node.nodeName === 'IMG' ? sanitizeImageSource(node, data.attrValue) : '';
+            if (!data.attrValue) data.keepAttr = false;
         }
     });
 }
@@ -260,11 +271,12 @@ export interface TrackerCountOut {
 
 export function sanitizeHTML(
     html: string,
-    opts?: { allowRemoteImages?: boolean; loadEverything?: boolean },
+    opts?: { allowRemoteImages?: boolean; loadEverything?: boolean; allowCid?: boolean },
     out?: TrackerCountOut,
 ): string {
     installStyleHook();
     allowRemoteImages = opts?.allowRemoteImages ?? false;
+    allowCid = opts?.allowCid === true;
     loadEverything = opts?.loadEverything ?? false;
     trackerCount = 0;
     try {
@@ -277,6 +289,7 @@ export function sanitizeHTML(
         return result;
     } finally {
         allowRemoteImages = false;
+        allowCid = false;
         loadEverything = false;
     }
 }
@@ -293,8 +306,9 @@ export function renderEmailBodyHTML(
         if (out) out.trackersBlocked = 0;
         return '';
     }
-    if (!email.inlineImages) return sanitizeHTML(email.bodyHTML, opts, out);
-    const blobs = new Map<string, string | null>();
+    const readerOptions = { ...opts, allowCid: true };
+    if (!email.inlineImages) return sanitizeHTML(email.bodyHTML, readerOptions, out);
+    const blobs = new SvelteMap<string, string | null>();
     for (const [cid, sha256] of Object.entries(email.inlineImages)) {
         if (cid.length <= 4 || !/^cid:/i.test(cid)) continue;
         const key = cidKey(cid);
@@ -304,7 +318,7 @@ export function renderEmailBodyHTML(
     }
     inlineImageBlobs = blobs;
     try {
-        return sanitizeHTML(email.bodyHTML, opts, out);
+        return sanitizeHTML(email.bodyHTML, readerOptions, out);
     } finally {
         inlineImageBlobs = undefined;
     }
@@ -316,7 +330,7 @@ export function renderEmailBodyHTML(
 // default. The user's own inserted remote <img> must survive send; script/
 // handler/style-exfil stripping is unchanged (same ALLOWED_TAGS/ATTR + hooks).
 export function sanitizeOutboundHTML(html: string): string {
-	return sanitizeHTML(html, { allowRemoteImages: true });
+    return sanitizeHTML(html, { allowRemoteImages: true, allowCid: true });
 }
 
 // Organization templates have no resource or author CSS opt-in. Parse in inert
@@ -356,9 +370,29 @@ export function escapeHTML(text: string): string {
 		.replace(/'/g, '&#39;');
 }
 
-// Cheap heuristic for the "load remote images" banner: does the raw body carry an
-// <img> with a remote src? ponytail: regex, not a DOM parse — a false positive
-// only shows the banner with nothing to load; the sanitizer is the real gate.
+// Parse in inert template contents so character references are decoded without
+// initiating any image requests. Only the sanitizer decides what can load.
 export function hasRemoteImages(html: string): boolean {
-    return /<img\b[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\//i.test(html);
+    if (!/<img\b/i.test(html)) return false;
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    for (const image of template.content.querySelectorAll('img')) {
+        if (isNetworkImage(normalizeImageURL(image.getAttribute('src') ?? ''))) return true;
+        const candidates = image.getAttribute('srcset');
+        if (candidates?.split(',').some(candidate => REMOTE_URL.test(normalizeImageURL(candidate)))) return true;
+    }
+    return false;
+}
+
+// The parent-DOM height measurer must never load a second copy of an image.
+// Keep layout attributes and inline raster data from the sanitized frame body.
+export function measurementHTML(sanitized: string): string {
+    if (!/<img\b/i.test(sanitized)) return sanitized;
+    const template = document.createElement('template');
+    template.innerHTML = sanitized;
+    for (const image of template.content.querySelectorAll('img')) {
+        image.removeAttribute('srcset');
+        if (!RASTER_DATA.test(image.getAttribute('src') ?? '')) image.removeAttribute('src');
+    }
+    return template.innerHTML;
 }

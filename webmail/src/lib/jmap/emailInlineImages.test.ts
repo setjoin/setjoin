@@ -66,7 +66,7 @@ describe('Email/get inline image references', () => {
 		expect(renderEmailBodyHTML({ bodyHTML, inlineImages: { 'cid:logo@x.test': large } }))
 			.toBe(`<img src="/api/blobs/${large}"><img src="cid:logo@x.test.cn">`);
 		expect(renderEmailBodyHTML({ bodyHTML })).toBe(bodyHTML);
-		expect(sanitizeHTML(bodyHTML)).toBe(bodyHTML);
+		expect(sanitizeHTML(bodyHTML)).toBe('<img><img>');
 	});
 
 	it('keeps percent escapes literal when matching an image reference', () => {

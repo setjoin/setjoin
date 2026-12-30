@@ -10,7 +10,7 @@
 	// neither writes a decrypted temp file.
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Button, EmptyState } from '$lib/components/ui';
-	import { sanitizeHTML } from '$lib/sanitize';
+	import { sanitizeHTML, RESTRICTED_FRAME_CSP } from '$lib/sanitize';
 	import { fetchVersionContent, fetchVersionPreview } from '$lib/drive/api';
 	import {
 		openViewAttempt,
@@ -274,7 +274,7 @@
 		{:else if (kind === 'pdf' || kind === 'office') && objectUrl}
 			<embed class="sv__pdf" src={objectUrl} type="application/pdf" title={version.name} />
 		{:else if (kind === 'html' || kind === 'svg') && sanitizedHtml != null}
-			<iframe class="sv__frame" title={version.name} sandbox="" srcdoc={sanitizedHtml}></iframe>
+			<iframe class="sv__frame" title={version.name} sandbox="" srcdoc={RESTRICTED_FRAME_CSP + sanitizedHtml}></iframe>
 		{:else if kind === 'text' && textContent != null}
 			<pre class="sv__text">{textContent}</pre>
 		{:else if kind === 'av' && (objectUrl || loopbackSrc)}

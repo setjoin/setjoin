@@ -12,7 +12,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const HOST: &str = "mx.oracle.test";
 const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBvTCCAWOgAwIBAgIUeTsVydbKk2JhFxxWUH2SpAhMa9kwCgYIKoZIzj0EAwIw\nMzEXMBUGA1UECgwOU2V0am9pbiBPcmFjbGUxGDAWBgNVBAMMD3Rscy1vcmFjbGUu\ndGVzdDAgFw0yNjExMDMxMjU4MzBaGA8yMDk1MDQxNTEyNTgzMFowMzEXMBUGA1UE\nCgwOU2V0am9pbiBPcmFjbGUxGDAWBgNVBAMMD3Rscy1vcmFjbGUudGVzdDBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABFme8wfeFa3l6j63tPkbzV70HdtDxb1KVfhg\nQJYT8wRJB5xrpb8Gp9WJ3ivSJUKecfUrx/t5ABoLihU6g5a01xqjUzBRMB0GA1Ud\nDgQWBBRLDw9lvjbFwf8EVrrNPbuqx0F4hTAfBgNVHSMEGDAWgBRLDw9lvjbFwf8E\nVrrNPbuqx0F4hTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIBGi\nSxI25ek6TMsn9qbHXjo6zsaEggo4Trl2UcNxx4obAiEA7D/adTkpQAambjZr/GEv\n3szZWVRFwOqP6f4Iq3S89i8=\n-----END CERTIFICATE-----";
 const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgC2pGDY0ZIGMQWFHg\nLCe8vS59NebOjL0n69B7ThNghzuhRANCAARZnvMH3hWt5eo+t7T5G81e9B3bQ8W9\nSlX4YECWE/MESQeca6W/BqfVid4r0iVCnnH1K8f7eQAaC4oVOoOWtNca\n-----END PRIVATE KEY-----";
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Uri {
     Null,
     Raw(&'static str),
@@ -160,12 +160,16 @@ fn cases() -> Vec<Case> {
             ],
         ),
         case(
-            "tls-rpt-two-uris-one-domain",
+            "tls-rpt-multiple-uris-one-domain",
             vec![
                 row("i.test", "success", 1, Uri::Https("/first")),
                 Row {
                     mx: "mx2.remote.test",
-                    ..row("i.test", "success", 1, Uri::Https("/second"))
+                    ..row("i.test", "success", 2, Uri::Https("/second"))
+                },
+                Row {
+                    mx: "mx3.remote.test",
+                    ..row("i.test", "success", 3, Uri::Https("/five"))
                 },
             ],
         ),
@@ -289,7 +293,8 @@ async fn tls_rpt_seed_plus_one_tick() -> Result<(), BoxError> {
     Ok(())
 }
 
-fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<(), BoxError> {
+fn check_report(raw: &str, route: &Row, date: &str, input: &[Row]) -> Result<(), BoxError> {
+    let domain = route.domain;
     let report: Value = serde_json::from_str(raw)?;
     assert_eq!(
         raw,
@@ -313,17 +318,18 @@ fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<()
     let policies = report["policies"].as_array().unwrap();
     assert_eq!(policies.len(), 1);
     let policy = &policies[0];
-    assert_eq!(policy.as_object().unwrap().len(), 3);
     assert_eq!(
         policy["policy"],
         json!({
             "policy-type":"sts",
-            "policy-string":format!(r#""version":"STSv1","mode":"testing","mx":"*.{domain}""#),
+            "policy-domain":domain,
+            "policy-string":[],
+            "mx-host":[],
         })
     );
     let (success, failures): (Vec<_>, Vec<_>) = input
         .iter()
-        .filter(|r| r.domain == domain && r.day == -1)
+        .filter(|r| r.domain == domain && r.uri == route.uri && r.day == -1)
         .partition(|r| r.result == "success");
     let count = |rows: &[&Row]| rows.iter().map(|r| r.count).sum::<i32>();
     assert_eq!(
@@ -334,8 +340,10 @@ fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<()
         })
     );
     if failures.is_empty() {
-        assert!(policy["failure-details"].is_null());
+        assert_eq!(policy.as_object().unwrap().len(), 2);
+        assert!(policy.get("failure-details").is_none());
     } else {
+        assert_eq!(policy.as_object().unwrap().len(), 3);
         let details = policy["failure-details"].as_array().unwrap();
         assert_eq!(details.len(), failures.len());
         for (actual, row) in details.iter().zip(failures) {
@@ -356,13 +364,14 @@ fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<()
 
 fn check_email(
     row: &tokio_postgres::Row,
-    domain: &str,
+    route: &Row,
     to: &str,
     date: &str,
     inputs: &[Row],
 ) -> Result<(), BoxError> {
     use mailparse::MailHeaderMap;
     use std::io::Read;
+    let domain = route.domain;
     let raw = row.get::<_, &str>(1);
     let email = mailparse::parse_mail(raw.as_bytes())?;
     let header = |key: &str| email.headers.get_first_value(key).unwrap();
@@ -407,7 +416,7 @@ fn check_email(
     let mut json = String::new();
     let bytes = file.get_body_raw()?;
     flate2::read::GzDecoder::new(bytes.as_slice()).read_to_string(&mut json)?;
-    check_report(&json, domain, date, inputs)
+    check_report(&json, route, date, inputs)
 }
 
 async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Result<(), BoxError> {
@@ -463,34 +472,35 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
     worker.tick().await;
 
     // Route expectations come from each fixture's supported recipients.
-    // A domain with two URIs is reported once after its first successful post.
+    // Each stored URI has its own totals, fallback order and retirement.
     let mut posts = vec![];
     let mut mails = vec![];
+    let mut attempted = std::collections::BTreeSet::new();
     let mut sent = std::collections::BTreeSet::new();
     for r in &case.rows {
-        if r.day != -1 || !case.table || case.guard || sent.contains(r.domain) {
+        if r.day != -1 || !case.table || case.guard || !attempted.insert((r.domain, r.uri)) {
             continue;
         }
         match r.uri {
             Uri::Https(path) => {
-                posts.push((r.domain, path));
+                posts.push((r, path));
                 if matches!(path, "/five" | "/rejected") {
                     continue;
                 }
             }
-            Uri::Raw("mailto:x@other.test") => mails.push((r.domain, "x@other.test")),
-            Uri::Raw("mailto:ops@f3.test!10m") => mails.push((r.domain, "ops@f3.test")),
+            Uri::Raw("mailto:x@other.test") => mails.push((r, "x@other.test")),
+            Uri::Raw("mailto:ops@f3.test!10m") => mails.push((r, "ops@f3.test")),
             Uri::FailedPostThenEmail => {
-                posts.push((r.domain, "/five"));
-                mails.push((r.domain, "ops@f4.test"));
+                posts.push((r, "/five"));
+                mails.push((r, "ops@f4.test"));
             }
             Uri::Null | Uri::Refused | Uri::Raw(_) => continue,
         }
-        sent.insert(r.domain);
+        sent.insert((r.domain, r.uri));
     }
     let mut requests = receiver.seen.lock().unwrap().clone();
     assert_eq!(requests.len(), posts.len(), "{}: POST count", case.name);
-    for (domain, path) in posts {
+    for (route, path) in posts {
         let idx = requests
             .iter()
             .position(|r| r["path"] == path)
@@ -498,7 +508,7 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
         let request = requests.swap_remove(idx);
         assert_eq!(request["method"], "POST");
         assert_eq!(request["content_type"], "application/tlsrpt+json");
-        check_report(request["body"].as_str().unwrap(), domain, &date, &case.rows)?;
+        check_report(request["body"].as_str().unwrap(), route, &date, &case.rows)?;
     }
     let mut queued = owner
         .query(
@@ -508,23 +518,19 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
         )
         .await?;
     assert_eq!(queued.len(), mails.len(), "{}: mail count", case.name);
-    for (domain, recipient) in mails {
+    for (route, recipient) in mails {
         let idx = queued
             .iter()
             .position(|r| r.get::<_, Vec<String>>(0) == [recipient])
             .ok_or_else(|| format!("missing TLS report to {recipient}"))?;
-        check_email(
-            &queued.swap_remove(idx),
-            domain,
-            recipient,
-            &date,
-            &case.rows,
-        )?;
+        check_email(&queued.swap_remove(idx), route, recipient, &date, &case.rows)?;
     }
     let expected = before
         .into_iter()
         .zip(&case.rows)
-        .filter_map(|(stored, r)| (r.day != -1 || !sent.contains(r.domain)).then_some(stored))
+        .filter_map(|(stored, r)| {
+            (r.day != -1 || !sent.contains(&(r.domain, r.uri))).then_some(stored)
+        })
         .collect::<Vec<_>>();
     let after = owner
         .query(

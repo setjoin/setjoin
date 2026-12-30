@@ -332,19 +332,26 @@ impl Policy {
     fn validate(self) -> Result<(), ParseError> {
         let lines = self.policy_string?;
         let hosts = self.mx_host?;
-        if !valid_domain(&self.policy_domain)
-            || !lines.iter().all(|line| valid_text(line))
-            || !hosts
-                .iter()
-                .all(|mx| valid_domain(mx.strip_prefix("*.").unwrap_or(mx)))
-        {
-            return Err(ParseError::InvalidReport);
+        if valid_domain(&self.policy_domain) && valid_policy(&self.policy_type, &lines, &hosts) {
+            Ok(())
+        } else {
+            Err(ParseError::InvalidReport)
         }
-        match self.policy_type.as_str() {
-            "no-policy-found" if lines.is_empty() && hosts.is_empty() => Ok(()),
-            "sts" | "tlsa" if !lines.is_empty() => Ok(()),
-            _ => Err(ParseError::InvalidReport),
+    }
+}
+
+pub(crate) fn valid_policy(kind: &str, lines: &[String], hosts: &[String]) -> bool {
+    match kind {
+        "no-policy-found" => lines.is_empty() && hosts.is_empty(),
+        "sts" | "tlsa" => {
+            (1..=MAX_POLICY_LINES).contains(&lines.len())
+                && hosts.len() <= MAX_POLICY_LINES
+                && lines.iter().all(|line| valid_text(line))
+                && hosts
+                    .iter()
+                    .all(|mx| valid_domain(mx.strip_prefix("*.").unwrap_or(mx)))
         }
+        _ => false,
     }
 }
 

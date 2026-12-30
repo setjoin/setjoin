@@ -23,7 +23,7 @@
 	import { blocks, messagePolicy } from '$lib/mail/sensitivity';
 	import SenderCard from './SenderCard.svelte';
 	import { formatBytes } from '$lib/utils/display';
-	import { renderEmailBodyHTML, hasRemoteImages } from '$lib/sanitize';
+	import { renderEmailBodyHTML, hasRemoteImages, measurementHTML, RESTRICTED_FRAME_CSP } from '$lib/sanitize';
 	import { splitQuotedHTML, splitQuotedText } from '$lib/mail/quoteSplit';
 	import { prepareInlineBody } from '$lib/mail/inlineBody';
 	import { imageTrust } from '$lib/stores/imageTrust.svelte';
@@ -337,6 +337,7 @@
 	const body = $derived(prepareInlineBody(htmlMode ? visibleHTML : '', email.inlineImages));
 	let loaded = $state.raw<{ body: typeof body; html: string } | null>(null);
 	const displayHTML = $derived(loaded?.body === body ? loaded.html : body.html);
+	const measurerHTML = $derived(htmlMode && displayHTML ? measurementHTML(displayHTML) : '');
 	$effect(() => {
 		const current = body;
 		loaded = null;
@@ -354,7 +355,7 @@
 	// ── Iframe auto-height ──
 	// sandbox="" (opaque origin, test-pinned — NEVER allow-same-origin) makes the
 	// frame's contentDocument unreadable, so the height comes from a hidden
-	// measurer div rendering the SAME sanitized html in the parent DOM.
+	// measurer div rendering sanitized HTML without network image sources.
 	// Containment: DOMPurify already sanitized the markup ({@html} does not
 	// execute scripts and no event attrs survive the allowlist); height:0 +
 	// overflow:hidden + visibility:hidden + contain:paint keep even hypothetical
@@ -364,9 +365,9 @@
 	let measureEl = $state<HTMLDivElement | null>(null);
 	let frameHeight = $state(0);
 	$effect(() => {
-		void displayHTML; // re-run when the rendered content changes
 		const el = measureEl;
 		if (!el) return;
+		void measurerHTML; // Track changes only while the HTML measurer is mounted.
 		const measure = () => {
 			// +32 ≈ the srcdoc body's default 8px margins + line-metric slack.
 			frameHeight = el.scrollHeight > 0 ? el.scrollHeight + 32 : 0;
@@ -629,7 +630,7 @@
 						{#if trackersBlocked > 0}
 							<span>{t('inbox.trackers_blocked', { count: String(trackersBlocked) })}</span>
 							{#if !loadEverything}
-								<button type="button" onclick={() => (loadEverything = true)}>
+								<button type="button" onclick={() => { showRemoteImages = true; loadEverything = true; }}>
 									{t('inbox.load_all_images')}
 								</button>
 							{/if}
@@ -637,18 +638,16 @@
 					</div>
 				{/if}
 				{#if htmlMode && sanitizedHTML}
-					<!-- Hidden measurer: same sanitized html, parent DOM, contained —
-					     drives the sandboxed iframe's auto-height (see the script note). -->
 					<div class="sj-msg-card__measurer" aria-hidden="true" bind:this={measureEl}>
-						<!-- displayHTML is derived only from renderEmailBodyHTML's sanitized output. -->
+						<!-- measurementHTML only removes sources from the sanitized message body. -->
 						<!-- eslint-disable-next-line svelte/no-at-html-tags -->
-						{@html displayHTML}
+						{@html measurerHTML}
 					</div>
 					<iframe
 						class="sj-reading-body__html-frame"
 						title="Email HTML content"
 						sandbox=""
-						srcdoc={displayHTML}
+						srcdoc={allowRemote ? displayHTML : RESTRICTED_FRAME_CSP + displayHTML}
 						style:height={frameHeight > 0 ? `${frameHeight}px` : undefined}
 					></iframe>
 				{:else}

@@ -2,8 +2,9 @@
 //! Five minutes after start and then every 24 hours it builds one RFC 7489
 //! aggregate report per `(report_uri, domain)` older than an hour, gzip-compresses
 //! and base64-encodes the XML attachment, queues it as an inline-raw outbound
-//! email, and deletes that domain's rows via an injected [`DmarcReportStore`].
+//! email, and passes the original observations to [`DmarcReportStore`] for retirement.
 
+use super::ReportMail;
 use crate::dmarc_report_quota::{parse_destination, Destination};
 use crate::dmarc_rua_parser;
 use flate2::{Compression, GzBuilder};
@@ -43,6 +44,12 @@ pub struct DomainReportData {
     pub rows: Vec<DmarcRowAggregate>,
 }
 
+pub struct DmarcSnapshot {
+    pub data: DomainReportData,
+    /// Opaque row identities and versions from the same read, when supported.
+    pub fence: Option<Vec<u8>>,
+}
+
 pub trait DmarcReportStore: Send + Sync {
     fn pending_domain_uris(&self) -> BoxFuture<'_, Result<Vec<(String, String)>, String>>;
     fn load_domain_report(
@@ -57,6 +64,45 @@ pub trait DmarcReportStore: Send + Sync {
         rcpts: &'a [String],
         raw: &'a str,
     ) -> BoxFuture<'a, Result<(), String>>;
+
+    /// Fenced stores select only observations for this domain and report URI.
+    fn load_snapshot<'a>(
+        &'a self,
+        domain: &'a str,
+        _uri: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DmarcSnapshot>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .load_domain_report(domain)
+                .await?
+                .map(|data| DmarcSnapshot { data, fence: None }))
+        })
+    }
+
+    /// Snapshot-aware stores must compare the scoped observations and enqueue
+    /// and retire them in one reducer. The legacy combined operation can only
+    /// detect drift up to the last read, not concurrent writes during commit.
+    fn enqueue_snapshot<'a>(
+        &'a self,
+        domain: &'a str,
+        uri: &'a str,
+        snapshot: &'a DmarcSnapshot,
+        mail: ReportMail<'a>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if snapshot.fence.is_some() {
+                return Err("DMARC snapshot retirement unavailable".into());
+            }
+            let pending = self.pending_domain_uris().await?;
+            if !pending.iter().any(|(u, d)| u == uri && d == domain)
+                || self.load_domain_report(domain).await?.as_ref() != Some(&snapshot.data)
+            {
+                return Err("DMARC report snapshot changed".into());
+            }
+            self.enqueue_and_delete(domain, mail.message_id, mail.from, mail.rcpts, mail.raw)
+                .await
+        })
+    }
 }
 
 fn warn(what: &str, error: impl std::fmt::Display) {
@@ -289,7 +335,7 @@ fn render_aggregate_xml(
         ("sp", &policy.policy_sp),
     ] {
         if !value.is_empty() {
-            lines.push((2, format!("<{tag}>{value}</{tag}>")));
+            lines.push((2, format!("<{tag}>{}</{tag}>", value.to_ascii_lowercase())));
         }
     }
     lines.push((2, format!("<pct>{}</pct>", policy.policy_pct)));
@@ -387,11 +433,16 @@ Content-Transfer-Encoding: base64\r\n\r\n\
 pub struct DmarcReportRunner<S> {
     store: S,
     hostname: String,
+    running: tokio::sync::Mutex<()>,
 }
 
 impl<S: DmarcReportStore> DmarcReportRunner<S> {
     pub fn new(store: S, hostname: String) -> Self {
-        Self { store, hostname }
+        Self {
+            store,
+            hostname,
+            running: tokio::sync::Mutex::new(()),
+        }
     }
 
     pub fn store(&self) -> &S {
@@ -409,6 +460,7 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
     }
 
     pub async fn tick(&self) {
+        let _guard = self.running.lock().await;
         let from = format!("dmarc-reports@{}", self.hostname);
         if !dmarc_rua_parser::mailbox(&from) {
             eprintln!("dmarc report worker: invalid report sender");
@@ -423,7 +475,16 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
                 eprintln!("dmarc report worker: skipping invalid or unsupported RUA");
                 continue;
             };
-            let Some(xml) = self.build(&domain).await else {
+            if !dmarc_rua_parser::domain(&domain) {
+                continue;
+            }
+            let Ok(Some(snapshot)) = self.store.load_snapshot(&domain, &uri).await else {
+                continue;
+            };
+            if snapshot.fence.as_ref().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            let Some(xml) = self.build(&domain, &snapshot.data) else {
                 continue;
             };
             let now = jiff::Timestamp::now();
@@ -451,9 +512,15 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
                 continue;
             }
             let rcpts = vec![target.mailbox];
+            let mail = ReportMail {
+                message_id: &message_id,
+                from: &from,
+                rcpts: &rcpts,
+                raw: &raw,
+            };
             if let Err(e) = self
                 .store
-                .enqueue_and_delete(&domain, &message_id, &from, &rcpts, &raw)
+                .enqueue_snapshot(&domain, &uri, &snapshot, mail)
                 .await
             {
                 warn(&format!("enqueue failed for {domain}"), e);
@@ -461,23 +528,21 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
         }
     }
 
-    async fn build(&self, domain: &str) -> Option<String> {
-        if !dmarc_rua_parser::domain(domain) {
-            return None;
-        }
-        let mut data = self.store.load_domain_report(domain).await.ok().flatten()?;
-        data.policy_p.make_ascii_lowercase();
-        data.policy_sp.make_ascii_lowercase();
-        data.policy_adkim.make_ascii_lowercase();
-        data.policy_aspf.make_ascii_lowercase();
-        let disposition = |v: &str| matches!(v, "none" | "quarantine" | "reject");
+    fn build(&self, domain: &str, data: &DomainReportData) -> Option<String> {
+        let disposition = |v: &str| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "none" | "quarantine" | "reject"
+            )
+        };
+        let alignment = |v: &str| matches!(v, "" | "r" | "s" | "R" | "S");
         if data.rows.is_empty()
             || (!data.policy_domain.is_empty() && !dmarc_rua_parser::domain(&data.policy_domain))
             || !(0..=100).contains(&data.policy_pct)
             || !disposition(&data.policy_p)
             || (!data.policy_sp.is_empty() && !disposition(&data.policy_sp))
-            || !matches!(data.policy_adkim.as_str(), "" | "r" | "s")
-            || !matches!(data.policy_aspf.as_str(), "" | "r" | "s")
+            || !alignment(&data.policy_adkim)
+            || !alignment(&data.policy_aspf)
         {
             return None;
         }
@@ -539,7 +604,7 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             jiff::Timestamp::now().as_second(),
             min_begin,
             max_end,
-            &data,
+            data,
             &records,
         ))
     }
