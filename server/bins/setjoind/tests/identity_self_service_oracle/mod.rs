@@ -352,6 +352,23 @@ async fn validate_key(
     })
 }
 
+const EWS_URL: &str = "https://ews.example.test/EWS/Exchange.asmx";
+
+fn migration_ews_body(label: &str) -> String {
+    // The worker rejects a mail-only selection before connecting.
+    json!({
+        "sourceType": "ews",
+        "config": {
+            "serverURL": EWS_URL,
+            "username": "owned-user",
+            "password": if label == "ews-missing-creds" { "" } else { "owned-password" },
+            "impersonateAs": if label == "ews-impersonation" { "foreign@example.net" } else { "" },
+            "includeMail": label == "ews"
+        }
+    })
+    .to_string()
+}
+
 const UPLOAD_ICS: &str = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
 const UPLOAD_VCF: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Fixture\r\nEND:VCARD\r\n";
 fn migration_upload_body(kind: &str) -> String {
@@ -943,7 +960,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     "ews-no-config"=>r#"{"sourceType":"ews"}"#.into(),
                     "ews-null-config"=>r#"{"sourceType":"ews","config":null}"#.into(),
                     "ews-bad-config"=>r#"{"sourceType":"ews","config":[]}"#.into(),
-                    "ews"|"ews-missing-creds"|"ews-impersonation"=>json!({"sourceType":"ews","config":{"serverURL":"https://127.0.0.1/EWS","username":"owned-user","password":if label=="ews-missing-creds" {""}else{"owned-password"},"impersonateAs":if label=="ews-impersonation" {"foreign@example.net"}else{""}}}).to_string(),
+                    "ews" | "ews-missing-creds" | "ews-impersonation" => migration_ews_body(label),
                     "m365"=>r#"{"sourceType":"m365"}"#.into(),
                     "invalid-strategy"=>r#"{"sourceType":"ics","conflictStrategy":"invalid"}"#.into(),
                     "unknown-source"=>r#"{"sourceType":"unknown"}"#.into(),
@@ -1472,11 +1489,14 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                                     "IMAP sealed config differs from submitted credentials".into()
                                 );
                             }
-                        } else if inner["serverURL"] != "https://127.0.0.1/EWS"
+                        } else if inner["serverURL"] != EWS_URL
                             || inner["username"] != "owned-user"
                             || inner["password"] != "owned-password"
+                            || inner["includeMail"] != true
+                            || inner["includeCalendar"] != false
+                            || inner["includeContacts"] != false
                         {
-                            return Err("EWS sealed config differs from submitted credentials".into());
+                            return Err("EWS sealed config differs from submitted request".into());
                         }
                     }
                     let phase: String = row.get(0);

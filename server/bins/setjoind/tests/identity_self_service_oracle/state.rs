@@ -195,7 +195,14 @@ impl Case<'_> {
                     if !r["source_config_enc"].is_string() {
                         return Err("expected sealed EWS configuration".into());
                     }
-                    ("failed","ews",json!(["connector: invalid EWS server URL: URL is not allowed (must be http/https to a public host)"]),json!("{}"),r["source_config_enc"].clone(),Value::Null)
+                    (
+                        "failed",
+                        "ews",
+                        json!(["connector: EWS migration requires a full mailbox selection"]),
+                        json!("{}"),
+                        r["source_config_enc"].clone(),
+                        Value::Null,
+                    )
                 } else {
                     (
                         "completed",

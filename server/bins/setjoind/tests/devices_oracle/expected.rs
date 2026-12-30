@@ -32,12 +32,16 @@ pub fn rejection(action: &str, label: &str, second: bool) -> Option<Value> {
         ("policy-delete", "repeat") if second => (404, "policy not found"),
         ("policy-delete", "last-global") => (409, "cannot delete the last global policy"),
         ("policy-create", "no-name" | "empty-name") => (400, "name is required"),
-        ("policy-create", "overflow" | "check-fail") => (500, "failed to create policy"),
-        ("policy-update", "overflow" | "check-fail") => (500, "failed to update policy"),
         ("policy-reorder", "no-ids") => invalid,
         ("policy-reorder", "empty-list") => (400, "ids array is required"),
         _ => {
+            let range = "must fit a signed 32-bit integer";
             let (status, field, message) = match label {
+                "overflow" if matches!(action, "policy-create" | "policy-update") => {
+                    (400, "priority", range)
+                }
+                "check-fail" if action == "policy-create" => (400, "grace_period_mins", range),
+                "check-fail" if action == "policy-update" => (400, "passcode_min_length", range),
                 "bad-scope" => (400, "scope_type", "must be 'global', 'group', or 'user'"),
                 "bad-complexity" => (
                     400,
