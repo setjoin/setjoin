@@ -176,6 +176,16 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
         TlsAcceptor,
     };
 
+    const INBOX_RESPONSE: &str = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+        xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+        xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
+        <s:Body><m:GetFolderResponse><m:ResponseMessages>
+        <m:GetFolderResponseMessage ResponseClass="Success">
+        <m:ResponseCode>NoError</m:ResponseCode>
+        <m:Folders><t:Folder><t:FolderId Id="inbox"/></t:Folder></m:Folders>
+        </m:GetFolderResponseMessage></m:ResponseMessages></m:GetFolderResponse></s:Body>
+        </s:Envelope>"#;
+
     for challenge_header in ["Basic realm=\"EWS\"", "Negotiate, Basic realm=\"EWS\""] {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["ews.mbox7.test".into()])?;
@@ -226,7 +236,7 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
                                         Response::builder()
                                             .status(200)
                                             .header("content-type", "text/xml")
-                                            .body(common::full("<t:FolderId Id=\"inbox\"/>"))
+                                            .body(common::full(INBOX_RESPONSE))
                                             .unwrap(),
                                     );
                                 }
@@ -296,6 +306,11 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
             .map_err(|e| format!("Basic fallback failed for {challenge_header}: {e}"))?;
         server.abort();
         let seen = auths.lock().unwrap();
+        assert!(seen.first().is_some_and(String::is_empty));
+        assert_eq!(
+            seen.iter().any(|auth| auth.starts_with("Negotiate ")),
+            challenge_header.starts_with("Negotiate")
+        );
         assert_eq!(
             seen.last().map(String::as_str),
             Some(expected_basic.as_str()),

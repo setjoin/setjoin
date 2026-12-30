@@ -181,7 +181,7 @@ pub(super) fn response(case: &Case, domain: &str) -> Result<Expected, BoxError> 
         }
         "favicon_success" | "favicon_foreign" => favicon(),
         "downloads_success" | "downloads_foreign" => platforms(),
-        "downloads_head" | "platform_head" => text(405, "method not allowed"),
+        "downloads_head" | "platform_head" => text(405, "method not allowed").with("allow", "GET"),
         "platform_success" => redirect(302, "/downloads/asset/SetJoin_latest_linux-x86_64-deb.deb"),
         "platform_foreign" => redirect(302, "/downloads/asset/SetJoin_latest_macos-arm64.dmg"),
         "platform_invalid" => text(404, "unknown platform"),
