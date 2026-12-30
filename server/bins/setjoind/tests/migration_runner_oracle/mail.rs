@@ -298,6 +298,7 @@ async fn verify(
         "reply_parent_received_at",
         "submission_handed_off",
         "imap_append_message_id",
+        "sender_addr",
     ] {
         expected[field] = Value::Null;
     }

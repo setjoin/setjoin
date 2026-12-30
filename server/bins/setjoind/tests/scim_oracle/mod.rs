@@ -930,6 +930,15 @@ async fn cleanup(
             mailboxes.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
         ))
         .await?;
+    // The purge guard checks retention tags before the foreign key cascade runs.
+    owner
+        .execute(
+            "DELETE FROM message_retention_tags t USING messages m \
+             WHERE t.message_id = m.id AND t.received_at = m.received_at \
+             AND m.mailbox_id = ANY($1)",
+            &[&mailboxes],
+        )
+        .await?;
     owner
         .execute(
             "DELETE FROM messages WHERE mailbox_id=ANY($1)",
@@ -948,17 +957,28 @@ async fn cleanup(
     }
     // Ordinary deletes: the mailbox/user cascades (folders, journals, claims, lifecycle rows)
     // run, so no orphan survives to break the mailctl backup restore (#421).
+    let user_ids = users
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     owner
         .batch_execute(&format!(
-            "BEGIN; DELETE FROM message_trace WHERE details->>'mailbox_id' IN (SELECT id::text FROM mailboxes WHERE user_id=ANY(ARRAY[{users}]::bigint[])); \
-             DELETE FROM mailboxes WHERE user_id=ANY(ARRAY[{users}]::bigint[]); \
-             DELETE FROM identity_attribute_authority WHERE user_id=ANY(ARRAY[{users}]::bigint[]); \
-             DELETE FROM users WHERE id=ANY(ARRAY[{users}]::bigint[]); COMMIT;",
-            users = users
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM identity_link_events WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[]) \
+             OR actor_user_id=ANY(ARRAY[{user_ids}]::bigint[]) \
+             OR link_id IN (SELECT id FROM user_identity_links WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[])); \
+             DELETE FROM identity_source_inbox i WHERE i.applied_event_id IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM identity_link_events e WHERE e.id=i.applied_event_id); \
+             COMMIT;"
+        ))
+        .await?;
+    owner
+        .batch_execute(&format!(
+            "BEGIN; DELETE FROM message_trace WHERE details->>'mailbox_id' IN (SELECT id::text FROM mailboxes WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[])); \
+             DELETE FROM mailboxes WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[]); \
+             DELETE FROM identity_attribute_authority WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[]); \
+             DELETE FROM users WHERE id=ANY(ARRAY[{user_ids}]::bigint[]); COMMIT;"
         ))
         .await?;
     owner

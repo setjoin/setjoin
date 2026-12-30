@@ -211,6 +211,17 @@ class Service:
             response = {"code": self.case.get("hms_code", "80000000")}
         elif path.startswith("/3/device/"):
             response = {"reason": self.case.get("apns_reason", "")}
+        elif path.endswith("messages:send") and self.case.get("push_status") == 404:
+            response = {
+                "error": {
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+                            "errorCode": "UNREGISTERED",
+                        }
+                    ]
+                }
+            }
         else:
             response = {}
         status = (

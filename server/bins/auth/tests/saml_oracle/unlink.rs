@@ -66,7 +66,7 @@ async fn unlink(env:&links::Env,kind:&str)->Result<(),Err>{
     let mut observed=watch.finish(&env.base).await?;
     let mut notices=vec![];
     let expected=match kind{
-        "cross-tenant"|"invalid-owner"=>{
+        "cross-tenant"=>{
             let (status,headers,mut body)=problem(409,&path,"conflict");
             body["type"]=json!("https://setjoin.com/problems/reducer/bz234");
             body["remediation"]=json!("Refresh current state, resolve the conflict, and retry.");
@@ -78,7 +78,7 @@ async fn unlink(env:&links::Env,kind:&str)->Result<(),Err>{
         | "extra-field" | "duplicate-reason" | "trailing-value" | "past-limit" => {
             problem(400, "", "invalid identity unlink")
         }
-        "no-session"=>common::factors::unauthorized(),
+        "no-session" | "invalid-owner" => common::factors::unauthorized(),
         "aal1"=>problem(403,"","fresh AAL2 step-up is required"),
         "csrf"=>{
             let (headers,body)=common::http::csrf(env.base.outer);

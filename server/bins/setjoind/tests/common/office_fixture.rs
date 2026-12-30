@@ -138,6 +138,12 @@ pub async fn cleanup_drive_nodes(
 
 pub async fn cleanup(c: &tokio_postgres::Client, seed: &Seed) -> Result<(), BoxError> {
     reset_provider(c).await?;
+    let owned_chunks = c
+        .query(
+            "SELECT scope_key,sha256 FROM drive_chunks t WHERE EXISTS(SELECT 1 FROM drive_upload_claims c WHERE c.scope_key=t.scope_key AND c.sha256=t.sha256 AND c.user_id=$1) OR EXISTS(SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id JOIN drive_spaces s ON s.id=v.space_id WHERE vc.scope_key=t.scope_key AND vc.chunk_sha256=t.sha256 AND s.owner_user_id=$1)",
+            &[&seed.account.user],
+        )
+        .await?;
     cleanup_drive_nodes(c, seed.account.user, seed.space).await?;
     c.batch_execute(&format!(
         "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id={}); COMMIT;",
@@ -159,6 +165,20 @@ pub async fn cleanup(c: &tokio_postgres::Client, seed: &Seed) -> Result<(), BoxE
         &[&seed.account.user],
     )
     .await?;
+    for row in owned_chunks {
+        let scope: String = row.get(0);
+        let sha: String = row.get(1);
+        c.execute(
+            "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
+            &[&scope, &sha],
+        )
+        .await?;
+        c.execute(
+            "DELETE FROM drive_chunks WHERE scope_key=$1 AND sha256=$2 AND ref_count=0 AND NOT EXISTS(SELECT 1 FROM drive_upload_claims c WHERE c.scope_key=$1 AND c.sha256=$2)",
+            &[&scope, &sha],
+        )
+        .await?;
+    }
     c.batch_execute(&format!(
         "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE user_id={0} OR (action='console.denied' AND before_state->>'actor'='office1+{0}@test'); COMMIT;",
         seed.account.user

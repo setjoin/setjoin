@@ -731,14 +731,20 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             let fail = |code, detail: &str| answer.problem(&check::problem(code, "", detail));
             let id = concrete_id.parse::<i64>().ok();
             match (action, label) {
-                (_, "denied") => {
+                (_, "denied" | "scoped") => {
                     fail(403, "Forbidden")?;
                     let perm = if matches!(action, "create" | "delete" | "rotate") {
                         "system.config"
                     } else {
                         "system.config|system.upgrade|backup.read|mail.offline_policy"
                     };
-                    audit.push(admin::denied(&concrete, perm));
+                    let detail = match scope {
+                        Some(domain) => format!(
+                            "{perm} (domain-scoped principal; org-wide-only surface, domain={domain})"
+                        ),
+                        None => perm.to_owned(),
+                    };
+                    audit.push(admin::denied(&concrete, &detail));
                 }
                 (_, "ignored-query") => fail(400, "invalid URL encoding")?,
                 (_, "bad-id") => fail(400, "invalid webhook id")?,

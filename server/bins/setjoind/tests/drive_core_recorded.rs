@@ -1568,52 +1568,43 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         }
         let mut notifications = db.listen("drive").await?;
         let send_request = || {
-            common::send(
-                address,
-                Request::builder()
-                    .method(method)
-                    .uri(&path)
-                    .header("host", "mail.test")
-                    .header("origin", "http://mail.test")
-                    .header(
-                        "authorization",
-                        format!(
-                            "Bearer {}",
-                            token(if case == "outsider" {
-                                outsider.as_ref().unwrap().user
-                            } else if matches!(
-                                case,
-                                "foreign" | "revoked-audit-state" | "second-account"
-                            ) {
-                                b.user
-                            } else {
-                                a.user
-                            })
-                        ),
-                    )
-                    .header("content-type", "application/json")
-                    .header("x-request-id", "drive2-core")
-                    .header(
-                        "accept-language",
-                        if case == "locale-state" {
-                            "zh-CN"
+            let mut req = Request::builder()
+                .method(method)
+                .uri(&path)
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        token(if case == "outsider" {
+                            outsider.as_ref().unwrap().user
+                        } else if matches!(
+                            case,
+                            "foreign" | "revoked-audit-state" | "second-account"
+                        ) {
+                            b.user
                         } else {
-                            "en"
-                        },
-                    )
-                    .header(
-                        "range",
-                        if case == "range-state" {
-                            "bytes=2-8"
-                        } else if case == "bad-range-state" {
-                            "bytes=-4"
-                        } else {
-                            ""
-                        },
-                    )
-                    .body(common::full(body.clone()))
-                    .unwrap(),
-            )
+                            a.user
+                        })
+                    ),
+                )
+                .header("content-type", "application/json")
+                .header("x-request-id", "drive2-core")
+                .header(
+                    "accept-language",
+                    if case == "locale-state" {
+                        "zh-CN"
+                    } else {
+                        "en"
+                    },
+                );
+            if case == "range-state" {
+                req = req.header("range", "bytes=2-8");
+            } else if case == "bad-range-state" {
+                req = req.header("range", "bytes=-4");
+            }
+            common::send(address, req.body(common::full(body.clone())).unwrap())
         };
         let mut access = db.listen("drive_access").await?;
         let mut stages = std::collections::HashSet::new();

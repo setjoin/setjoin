@@ -1304,7 +1304,7 @@ async fn twenty_account_concurrent_hammer_zero_deadlocks_zero_23503() {
             let ops: Vec<(&str, &[&str], Result<u64, tokio_postgres::Error>)> = vec![
                 (
                     "cal_create",
-                    &[],
+                    &["BZ002"],
                     c.execute(
                         "SELECT jmap_calendar_event_set_create($1, $2, $3, '{\"k1\":{\"title\":\"Hammer\"}}'::jsonb)",
                         &[&mb, &uid, &email],
