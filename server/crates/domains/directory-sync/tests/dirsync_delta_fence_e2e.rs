@@ -8,6 +8,8 @@ use setjoin_directory_sync::{
         plan_ad_diff, AdBatch, AdEntry, Change, Identity, PlanError, SetjoinAccount,
     },
     ldap_delta_cookie_guard::{ConnectorState, Denial, Guard, Live, Policy, Scope, Version},
+    scim::{decode_sync_token, sync_token, user_row},
+    sql::{SCIM_USERS_ALL_LIST, SCIM_USERS_SYNC_LIST},
 };
 
 #[test]
@@ -169,6 +171,92 @@ const CREATE_SOURCE: &str = r#"
     VALUES ('ad-' || gen_random_uuid()::text, 'AD fixture', 'ad',
             '{"provision_lifecycle":true,"stable_immutable_subject":true,"groups":true}', 'active')
     RETURNING id, generation"#;
+
+#[test]
+fn scim_users_sync_list_passes_read_only_admission() {
+    assert_eq!(
+        setjoin_pg::statement::admit_select(SCIM_USERS_SYNC_LIST.sql),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn scim_delta_pages_deliver_tied_users_once() -> Result<(), BoxError> {
+    let db = Db::for_case("scim_delta_ties").expect("requires conformance database");
+    let mut client = db.connect().await?;
+    let tx = client.transaction().await?;
+    let source: i64 = tx.query_one(CREATE_SOURCE, &[]).await?.get(0);
+    let domain: i64 = tx
+        .query_one(
+            "INSERT INTO domains(name,is_local)
+             VALUES ('delta-' || gen_random_uuid()::text || '.example.org',true) RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
+    // The later instant has the smallest id. Five ties cross two page breaks.
+    let tied = "2026-10-01T12:00:00.123456Z";
+    let later = "2026-10-01T12:00:00.123457Z";
+    let mut expected = Vec::new();
+    for (i, stamp) in [later, tied, tied, tied, tied, tied].into_iter().enumerate() {
+        let name = format!("delta{i}");
+        let id: i64 = tx
+            .query_one(
+                "INSERT INTO users(username,domain_id,email,display_name,enabled,created_at,updated_at)
+                 SELECT $2::text,d.id,$2::text || '@' || d.name,$2::text,true,
+                        '2026-10-01T12:00:00Z',$3::text::timestamptz
+                 FROM domains d WHERE d.id=$1 RETURNING id",
+                &[&domain, &name, &stamp],
+            )
+            .await?
+            .get(0);
+        tx.execute(
+            "INSERT INTO user_identity_links(user_id,source_id,external_subject,purposes,state,link_method)
+             VALUES ($1,$2,$3,ARRAY['provision'],'active','hard_anchor')",
+            &[&id, &source, &name],
+        )
+        .await?;
+        expected.push(id);
+    }
+    expected.rotate_left(1);
+    let seed = tx
+        .query_one(SCIM_USERS_ALL_LIST.sql, &[&source, &1_i64, &1_i64])
+        .await?;
+    let seed = user_row(&seed).expect("list row");
+    assert_eq!(seed.updated_nano, format!("{tied}|{}", expected[0]));
+    let mut token = sync_token(source, "2026-10-01T12:00:00Z");
+    let mut seen = Vec::new();
+    for size in [2, 2, 2, 0] {
+        let cursor = decode_sync_token(&token, source).expect("valid page cursor");
+        let rows = tx
+            .query(SCIM_USERS_SYNC_LIST.sql, &[&source, &cursor, &2_i64])
+            .await?;
+        assert_eq!(rows.len(), size);
+        let page: Vec<_> = rows
+            .iter()
+            .map(|r| user_row(r).expect("SCIM row"))
+            .collect();
+        seen.extend(page.iter().map(|r| r.id));
+        if let Some(last) = page.last() {
+            // Either tied row may supply the adapter's maximum timestamp.
+            for row in page
+                .iter()
+                .filter(|r| r.updated_micros == last.updated_micros)
+            {
+                assert_eq!(row.updated_nano, last.updated_nano);
+            }
+            token = sync_token(source, &last.updated_nano);
+        }
+    }
+    assert_eq!(seen, expected);
+    let legacy = decode_sync_token(&sync_token(source, tied), source).expect("legacy cursor");
+    let row = tx
+        .query_one(SCIM_USERS_SYNC_LIST.sql, &[&source, &legacy, &2_i64])
+        .await?;
+    assert_eq!(row.get::<_, i64>(0), expected[5]);
+    tx.rollback().await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn ca_membership_cannot_grant_directory_access_at_the_same_group_id() -> Result<(), BoxError>

@@ -3,6 +3,7 @@
 //! Transport is implicit TLS on port 636 (the legacy handler path has no other
 //! mode); servers come from `ad_sync_ldap_host` or from DNS SRV discovery of
 //! `_ldap._tcp.<domain>`, and a bind never happens on a plain connection.
+use super::AdCheckpoint;
 use crate::ldap::client::{
     first_value, normalize_dn, search_paged, text_value, validate_scalar, ClientError, LdapClient,
 };
@@ -361,9 +362,42 @@ impl AdClient {
         Err(ClientError::Connect("all AD servers unreachable".into()))
     }
 
-    /// Search every user changed at or after `cursor`, with manager anchors
-    /// resolved; also the highest `uSNChanged` seen.
+    /// A bare USN cannot prove which controller supplied it, even with one
+    /// configured host. Legacy callers must enumerate from zero.
     pub async fn search_users(
+        &self,
+        ldap: &mut Ldap,
+        cursor: i64,
+    ) -> Result<(Vec<AdUser>, i64), ClientError> {
+        if cursor < 0 {
+            return Err(ClientError::Search("invalid AD checkpoint".into()));
+        }
+        self.search_since(ldap, 0).await
+    }
+
+    /// Persist the returned checkpoint only after applying the whole batch.
+    /// Resolve the controller on the same bound connection used for paging.
+    pub async fn search_users_with_checkpoint(
+        &self,
+        ldap: &mut Ldap,
+        previous: Option<AdCheckpoint>,
+    ) -> Result<(Vec<AdUser>, AdCheckpoint), ClientError> {
+        let mut checkpoint = match invocation_id(ldap).await? {
+            Some(id) => AdCheckpoint::resume(previous, id),
+            // A directory without controller metadata can only do full reads.
+            // Never downgrade an existing bound checkpoint on a missing lookup.
+            None if previous.and_then(|saved| saved.invocation_id).is_none() => AdCheckpoint {
+                invocation_id: None,
+                usn: 0,
+            },
+            None => return Err(ClientError::Search("AD: missing dsServiceName".into())),
+        };
+        let (users, high) = self.search_since(ldap, checkpoint.usn).await?;
+        checkpoint.usn = high;
+        Ok((users, checkpoint))
+    }
+
+    async fn search_since(
         &self,
         ldap: &mut Ldap,
         cursor: i64,
@@ -379,7 +413,7 @@ impl AdClient {
             .map(str::to_owned)
             .collect();
         let mut users = vec![];
-        let mut max_usn = 0i64;
+        let mut max_usn = cursor;
         let entries = search_pages(ldap, &self.base_dn, &filter, attrs).await?;
         for entry in &entries {
             let (user, include) = user_from_entry(entry, &self.subject_attribute)?;
@@ -469,17 +503,16 @@ impl AdClient {
                 status.rc, status.text
             )));
         }
-        if entries.is_empty() {
-            return Err(ClientError::Search(
-                "AD user lookup: no entry matched objectGUID".into(),
-            ));
-        }
-        if entries.len() > 1 {
+        let mut entries = entries.into_iter();
+        let entry = entries.next().ok_or_else(|| {
+            ClientError::Search("AD user lookup: no entry matched objectGUID".into())
+        })?;
+        if entries.next().is_some() {
             return Err(ClientError::Search(
                 "AD user lookup: multiple entries matched objectGUID".into(),
             ));
         }
-        let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
+        let entry = SearchEntry::construct(entry);
         if entry.dn.trim().is_empty() {
             return Err(ClientError::Search(
                 "AD user lookup: matched entry has empty DN".into(),
@@ -580,6 +613,58 @@ impl AdClient {
             ))),
         }
     }
+}
+
+/// RootDSE names the local NTDS Settings object. Its invocationId changes
+/// when a controller is restored, even if the server name stays the same.
+async fn invocation_id(ldap: &mut Ldap) -> Result<Option<[u8; 16]>, ClientError> {
+    let Some(root) = read_base(ldap, "", "(dsServiceName=*)", "dsServiceName").await? else {
+        return Ok(None);
+    };
+    let dn = text_value(&root, "dsServiceName")
+        .filter(|dn| !dn.trim().is_empty())
+        .ok_or_else(|| ClientError::Search("AD: missing dsServiceName".into()))?;
+    let settings = read_base(ldap, dn, "(objectClass=nTDSDSA)", "invocationId")
+        .await?
+        .ok_or_else(|| ClientError::Search("AD: missing NTDS settings".into()))?;
+    let id: [u8; 16] = raw_value(&settings, "invocationId")
+        .try_into()
+        .map_err(|_| ClientError::Search("AD: invalid invocationId".into()))?;
+    if id == [0; 16] {
+        return Err(ClientError::Search("AD: nil invocationId".into()));
+    }
+    Ok(Some(id))
+}
+
+async fn read_base(
+    ldap: &mut Ldap,
+    dn: &str,
+    filter: &str,
+    attr: &str,
+) -> Result<Option<SearchEntry>, ClientError> {
+    let result = ldap
+        .with_timeout(TIMEOUT)
+        .with_search_options(SearchOptions::new().timelimit(30).sizelimit(1))
+        .search(dn, Scope::Base, filter, vec![attr])
+        .await
+        .map_err(|e| ClientError::Search(format!("AD controller lookup: {e}")))?;
+    let mut entries = result.0.into_iter();
+    let invalid = || ClientError::Search("AD: cannot identify controller".into());
+    if result.1.rc != 0 {
+        return Err(invalid());
+    }
+    let Some(entry) = entries.next() else {
+        return Ok(None);
+    };
+    if entries.next().is_some() {
+        return Err(invalid());
+    }
+    let entry = SearchEntry::construct(entry);
+    if !entry.dn.eq_ignore_ascii_case(dn) {
+        return Err(invalid());
+    }
+    validate_scalar(&entry, attr)?;
+    Ok(Some(entry))
 }
 
 /// The paged loop of `SearchUsers`, bounded by `MAX_SEARCH_PAGES` requests.

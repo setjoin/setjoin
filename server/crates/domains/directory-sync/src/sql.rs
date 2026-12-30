@@ -471,6 +471,7 @@ pub const SCIM_USERS_FILTER_LIST: SqlContract = SqlContract {
         "u.job_title, u.phone, u.enabled, to_char(u.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ",
         "to_char(u.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ",
         pg_rfc3339!("u.updated_at"),
+        " || '|' || u.id::text",
         ", (extract(epoch FROM u.updated_at) * 1000000)::bigint ",
         "FROM user_identity_links l JOIN users u ON u.id=l.user_id ",
         "WHERE l.source_id=$1 AND l.state='active' AND 'provision'=ANY(l.purposes) AND NOT is_guest_account(u.id) AND ",
@@ -506,15 +507,24 @@ pub const SCIM_USERS_FILTER_LIST: SqlContract = SqlContract {
 pub const SCIM_USERS_SYNC_LIST: SqlContract = SqlContract {
     id: "directory_sync.scim_users_sync_list",
     domain: "directory-sync",
+    // The adapter binds one text cursor. A legacy timestamp excludes the entire
+    // instant. Compute the tie breaker AFTER LIMIT so any row selected for the
+    // page's latest timestamp advances exactly to the last delivered user.
     sql: concat!(
-        "SELECT u.id, l.external_subject, u.username, u.email, u.display_name, u.first_name, u.last_name, ",
+        "SELECT u.id, u.external_subject, u.username, u.email, u.display_name, u.first_name, u.last_name, ",
         "u.job_title, u.phone, u.enabled, to_char(u.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ",
         "to_char(u.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ",
         pg_rfc3339!("u.updated_at"),
+        " || '|' || (max(u.id) OVER (PARTITION BY u.updated_at))::text",
         ", (extract(epoch FROM u.updated_at) * 1000000)::bigint ",
+        "FROM (",
+        "SELECT u.id, l.external_subject, u.username, u.email, u.display_name, u.first_name, u.last_name, ",
+        "u.job_title, u.phone, u.enabled, u.created_at, u.updated_at ",
         "FROM user_identity_links l JOIN users u ON u.id=l.user_id ",
         "WHERE l.source_id=$1 AND l.state='active' AND 'provision'=ANY(l.purposes) AND NOT is_guest_account(u.id) ",
-        "AND u.updated_at > $2::text::timestamptz ORDER BY u.updated_at LIMIT $3"
+        "AND (u.updated_at, u.id) > (split_part($2::text, '|', 1)::timestamptz, ",
+        "COALESCE(NULLIF(split_part($2::text, '|', 2), '')::bigint, 9223372036854775807)) ",
+        "ORDER BY u.updated_at, u.id LIMIT $3) AS u ORDER BY u.updated_at, u.id"
     ),
     params: &[Type::INT8, Type::TEXT, Type::INT8],
     columns: SCIM_USER_COLS,
@@ -543,6 +553,7 @@ pub const SCIM_USERS_ALL_LIST: SqlContract = SqlContract {
         "u.job_title, u.phone, u.enabled, to_char(u.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ",
         "to_char(u.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ",
         pg_rfc3339!("u.updated_at"),
+        " || '|' || u.id::text",
         ", (extract(epoch FROM u.updated_at) * 1000000)::bigint ",
         "FROM user_identity_links l JOIN users u ON u.id=l.user_id ",
         "WHERE l.source_id=$1 AND l.state='active' AND 'provision'=ANY(l.purposes) AND NOT is_guest_account(u.id) ",

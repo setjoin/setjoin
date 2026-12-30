@@ -35,9 +35,8 @@ pub(super) fn response(
         "test" => r.expect(200, &json!({"checked":10})),
         "sync" => {
             let (checked, updated, disabled, skipped) = match case {
-                "success" => (8, 6, 2, 2),
-                "repeat" => (1, 1, 0, 0),
-                "incremental" => (2, 2, 0, 0),
+                "success" | "repeat" => (8, 6, 2, 2),
+                "incremental" => (3, 3, 0, 0),
                 "quarantine" => (4, 1, 0, 3),
                 "source-paused" => (0, 0, 0, 1),
                 "srv" => (4, 4, 0, 0),
@@ -74,14 +73,16 @@ pub(super) fn directory(route: &str, case: &str, ops: &[String]) -> Result<(), B
         };
         expected.push(format!("bind dn=CN=svc,{base} password={outcome}"));
         if case != "bad-password" {
-            let cursor = match case {
-                "repeat" => 1010,
-                "incremental" => 1005,
-                _ => 0,
-            };
+            // The fixture advertises no controller, so even a repeated read starts at zero.
+            expected.push(
+                "search base= scope=0 sizeLimit=1 filter=(dsServiceName=*) attrs=dsServiceName page=0"
+                    .to_owned(),
+            );
+        }
+        if !matches!(case, "bad-password" | "search-failure") {
             let attributes="objectGUID,mail,displayName,givenName,sn,sAMAccountName,userPrincipalName,userAccountControl,department,title,manager,telephoneNumber,proxyAddresses,uSNChanged";
-            expected.push(format!("search base={base} scope=2 sizeLimit=0 filter=(&(&(objectClass=user)(objectCategory=person))(uSNChanged>={cursor})) attrs={attributes} page=500"));
-            if matches!(case, "success" | "srv" | "blocked") {
+            expected.push(format!("search base={base} scope=2 sizeLimit=0 filter=(&(&(objectClass=user)(objectCategory=person))(uSNChanged>=0)) attrs={attributes} page=500"));
+            if matches!(case, "success" | "repeat" | "srv" | "blocked") {
                 expected.push(format!("search base={base} scope=2 sizeLimit=0 filter=(|(distinguishedName=CN=boss,OU=People,{base})) attrs=objectGUID page=0"));
             }
         }
@@ -110,6 +111,7 @@ fn subject(n: u8) -> Result<(&'static str, &'static str), BoxError> {
         8 => ("hank", "Hank Disabled"),
         9 => ("judy", "Judy"),
         12 => ("zed", "Zed Newer"),
+        13 => ("old", "Old Stays Out"),
         14 => ("q1", "Fine"),
         _ => return Err("unknown directory entry".into()),
     })
@@ -179,10 +181,6 @@ fn config_change(config: &mut Value, s: &Scenario, case: &str) -> Result<(), Box
     Ok(())
 }
 
-fn quarantine(subject: &str, reason: &str) -> Value {
-    json!({"object_key":subject,"occurrences":1,"reason":reason})
-}
-
 async fn sync_effects(
     w: &admin::Window<'_>,
     case: &str,
@@ -190,10 +188,10 @@ async fn sync_effects(
     expected: &mut Value,
     actual: &Value,
 ) -> Result<(), BoxError> {
-    let (applied, provisions, cursor): (&[u8], &[u8], Option<&str>) = match case {
+    let (applied, audited, cursor): (&[u8], &[u8], Option<&str>) = match case {
         "success" => (&[1, 2, 3, 4, 8, 9], &[1, 3, 4, 8, 9], Some("1010")),
-        "repeat" => (&[9], &[], Some("1010")),
-        "incremental" => (&[2, 12], &[12], Some("1009")),
+        "repeat" => (&[1, 2, 3, 4, 8, 9], &[4, 8], Some("1010")),
+        "incremental" => (&[2, 12, 13], &[12, 13], Some("1009")),
         "quarantine" => (&[14], &[14], Some("1024")),
         "srv" => (&[1, 2, 3, 9], &[1, 2, 3, 9], Some("1010")),
         "blocked" => (&[1, 2, 3, 7, 9], &[1, 2, 3, 7, 9], None),
@@ -227,6 +225,10 @@ async fn sync_effects(
     if applied.contains(&1) {
         expected["departments"] = json!([{"ldap_ou":"Engineering","path":"Engineering"}]);
     }
+    let occurrences = if case == "repeat" { 2 } else { 1 };
+    let quarantine = |subject: &str, reason: &str| {
+        json!({"object_key":subject,"occurrences":occurrences,"reason":reason})
+    };
     let missing = |name| {
         quarantine(
             &scenarios::dn(name).to_ascii_lowercase(),
@@ -235,7 +237,9 @@ async fn sync_effects(
     };
     let no_mail = |n| quarantine(&guid(n), "NO_USABLE_MAIL_ATTRIBUTE");
     match case {
-        "success" | "blocked" => expected["quarantine"] = json!([missing("ivan"), no_mail(5)]),
+        "success" | "repeat" | "blocked" => {
+            expected["quarantine"] = json!([missing("ivan"), no_mail(5)])
+        }
         "quarantine" => expected["quarantine"] = json!([missing("q3"), no_mail(15), no_mail(16)]),
         _ => {}
     }
@@ -244,7 +248,7 @@ async fn sync_effects(
         let log = expected["sync_log"].as_array_mut().ok_or("no sync log")?;
         directory::batch_log(w, "ad", log, actual, applied.len()).await?;
     }
-    let mutations = provisions
+    let mutations = audited
         .iter()
         .map(|&id| Ok((subject(id)?.0, matches!(id, 4 | 8))))
         .collect::<Result<Vec<_>, BoxError>>()?;

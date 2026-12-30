@@ -116,7 +116,10 @@ impl Connector for ExportPage<'_> {
             .take()
             .expect("unexpected export read");
         assert!(snapshots.len() <= 2);
-        assert_eq!(before, self.previous.to_string());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(before).expect("AD export cursor"),
+            serde_json::json!({"usn": self.previous.to_string()})
+        );
         let mut after = self.previous;
         let objects = snapshots
             .iter()
@@ -141,7 +144,8 @@ impl Connector for ExportPage<'_> {
                 }
             })
             .collect();
-        Ok((objects, after.to_string()))
+        let cursor = serde_json::json!({"usn": after.to_string()});
+        Ok((objects, cursor.to_string()))
     }
 }
 

@@ -595,7 +595,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                         if label == "sync" {
                             use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
                             let token = URL_SAFE_NO_PAD.encode(format!(
-                                r#"{{"sourceId":"{src_a}","updatedAt":"2026-10-01T12:00:03Z"}}"#
+                                r#"{{"sourceId":"{src_a}","updatedAt":"2026-10-01T12:00:03Z","id":"{bob}"}}"#
                             ));
                             location = Some(format!("/scim/v2/Users?syncToken={token}"));
                         }

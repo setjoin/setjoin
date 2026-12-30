@@ -1,6 +1,7 @@
 //! The wire client against the in-process fake directory: both transports,
 //! paging, manager anchors, bind classes and discovery.
 use setjoin_conformance::ldap_fake::{Entry, FakeLdap, Transport, CA_PEM};
+use setjoin_directory_sync::ad::{AdCheckpoint, AdClient, ClientConfig};
 use setjoin_directory_sync::ldap::{ClientError, LdapClient};
 
 /// Written once per process: parallel cases re-truncating one shared file let a
@@ -69,6 +70,117 @@ async fn run(transport: Transport) {
         3,
         "{log:?}"
     );
+}
+
+async fn ad_directory() -> (FakeLdap, AdClient) {
+    trust();
+    let server = FakeLdap::start(Transport::Ldaps).await.unwrap();
+    let config = ClientConfig {
+        host: server.addr.ip().to_string(),
+        port: i64::from(server.addr.port()),
+        transport: "ldaps".into(),
+        base_dn: "dc=example,dc=test".into(),
+        bind_dn: "cn=svc".into(),
+        password: setjoin_directory_sync::ldap::new_uuid(),
+        subject_attribute: "objectGUID".into(),
+        ..Default::default()
+    };
+    server.set_credentials(&config.bind_dn, &config.password);
+    (server, AdClient::configured(&config).unwrap())
+}
+
+#[tokio::test]
+async fn ad_unbound_usn_never_reaches_the_ldap_filter() {
+    let (server, client) = ad_directory().await;
+    let (mut ldap, endpoint) = client.connect().await.unwrap();
+    endpoint.bind(&mut ldap).await.unwrap();
+    let (_, high) = client.search_users(&mut ldap, 900).await.unwrap();
+    assert_eq!(high, 0);
+    let legacy = AdCheckpoint::decode(r#"{"usn":"900"}"#).unwrap();
+    let (_, full) = client
+        .search_users_with_checkpoint(&mut ldap, legacy)
+        .await
+        .unwrap();
+    assert_eq!(full.encode(), r#"{"usn":"0"}"#);
+    // No RootDSE on this server. A bound resume must fail before user search.
+    let previous = AdCheckpoint::decode(
+        r#"{"usn":"900","invocationId":"00112233-4455-6677-8899-aabbccddeeff"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        client.search_users_with_checkpoint(&mut ldap, previous).await,
+        Err(ClientError::Search(_))
+    ));
+    let log = server.log();
+    let searches: Vec<_> = log
+        .iter()
+        .filter(|line| line.contains("uSNChanged>="))
+        .collect();
+    assert_eq!(searches.len(), 2, "{log:?}");
+    for search in searches {
+        assert!(search.contains("(uSNChanged>=0)"), "{log:?}");
+    }
+}
+
+#[tokio::test]
+async fn ad_only_resumes_on_the_same_invocation() {
+    let (server, client) = ad_directory().await;
+    let (mut ldap, endpoint) = client.connect().await.unwrap();
+    endpoint.bind(&mut ldap).await.unwrap();
+    let settings = "CN=NTDS Settings,CN=dc";
+    let directory = |id: u8| {
+        vec![
+            Entry::new("", &[("dsServiceName", settings)]),
+            Entry::new(settings, &[("objectClass", "nTDSDSA")])
+                .with_bin("invocationId", &[id; 16]),
+            Entry::new(
+                "cn=user,dc=example,dc=test",
+                &[
+                    ("objectClass", "user"),
+                    ("objectCategory", "person"),
+                    ("uSNChanged", "12"),
+                ],
+            )
+            .with_bin("objectGUID", &[3; 16]),
+        ]
+    };
+    let saved = AdCheckpoint::decode(
+        r#"{"usn":"900","invocationId":"01010101-0101-0101-0101-010101010101"}"#,
+    )
+    .unwrap();
+    server.set_entries(directory(1));
+    let (users, same) = client
+        .search_users_with_checkpoint(&mut ldap, saved)
+        .await
+        .unwrap();
+    assert!(users.is_empty());
+    assert_eq!(Some(same), saved);
+
+    server.set_entries(directory(2));
+    let (users, next) = client
+        .search_users_with_checkpoint(&mut ldap, saved)
+        .await
+        .unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&next.encode()).unwrap(),
+        serde_json::json!({"usn":"12","invocationId":"02020202-0202-0202-0202-020202020202"})
+    );
+
+    // An advertised but invalid identity must fail even on an initial read.
+    server.set_entries(directory(0));
+    assert!(matches!(
+        client.search_users_with_checkpoint(&mut ldap, None).await,
+        Err(ClientError::Search(_))
+    ));
+    let log = server.log();
+    let searches: Vec<_> = log
+        .iter()
+        .filter(|line| line.contains("uSNChanged>="))
+        .collect();
+    assert_eq!(searches.len(), 2, "{log:?}");
+    assert!(searches[0].contains("(uSNChanged>=900)"), "{log:?}");
+    assert!(searches[1].contains("(uSNChanged>=0)"), "{log:?}");
 }
 
 #[tokio::test]
