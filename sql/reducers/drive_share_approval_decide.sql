@@ -4,9 +4,8 @@
 -- batch-2 #1, BLOCKER — the exact drive_folder_member_grant posture): the
 -- approver is usually not a member of the space being shared, so the member
 -- INSERT below fails drive_space_members_write's WITH CHECK (manager-of-THIS-
--- space OR self) under an un-escalated run. Authorization is entirely
--- approval_decide's SoD/approver-auth (BZ106/107/108); every statement is
--- scoped by the request row's own payload.
+-- space OR self) under an un-escalated run. Bind the caller before the
+-- space lookup. approval_decide checks SoD and approver authority (BZ106/107/108).
 -- Apply = upsert the member row from the payload {space_id, grantee, role}.
 -- audit: EXEMPT ACL mutation on owned Drive objects; carries drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_share_approval_decide(
@@ -24,6 +23,10 @@ DECLARE
   v_acl_mode text;
   v_bump record;
 BEGIN
+  IF NOT public.rls_caller_is_privileged()
+     AND (p_actor IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_actor) THEN
+      RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+  END IF;
   -- approval_decide takes the global audit lock. Reserve the reviewed
   -- space first, then verify that the locked decision still names it.
   SELECT (r.payload->>'space_id')::bigint INTO v_space_id

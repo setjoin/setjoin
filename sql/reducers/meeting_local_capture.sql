@@ -462,7 +462,14 @@ BEGIN
     RETURN v_count;
 END;
 $$;
-SELECT apply_worker_ownership('meeting_local_capture_lease_expire(integer)'::regprocedure);
+-- Keep the ownership helper's default app grant inside this statement.
+DO $worker_only$
+BEGIN
+    PERFORM public.apply_worker_ownership('public.meeting_local_capture_lease_expire(integer)'::regprocedure);
+    REVOKE ALL ON FUNCTION public.meeting_local_capture_lease_expire(integer) FROM PUBLIC, setjoin_app;
+    ALTER FUNCTION public.meeting_local_capture_lease_expire(integer) SET search_path = pg_catalog, public, pg_temp;
+END;
+$worker_only$;
 
 -- ── meeting_local_capture_register ───────────────────────────────────────
 -- The truthful local-package registration (the sjrec-local-v1 descriptor).

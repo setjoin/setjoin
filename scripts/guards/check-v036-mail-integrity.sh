@@ -499,7 +499,10 @@ def check(files):
                 f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC, setjoin_app;",
                 f"GRANT EXECUTE ON FUNCTION {signature} TO setjoin_worker, setjoin_owner;")
     definer_names = {sig.split("(")[0].removeprefix("public.") for sig, _ in definers}
-    require(definer_names == {"blob_live_catalog", "chat_channel_set_classification",
+    require(definer_names == {"admin_reset_password", "agent_mail_draft_pending_approval",
+            "chat_ediscovery_message_json", "guest_active_preview", "guest_transfer",
+            "revoke_user_sessions", "rust_compliance_chat_command",
+            "blob_live_catalog", "chat_channel_set_classification",
             "eas_partnership_apply", "eas_partnership_apply_bound", "drive_bound_chunk_size_matches",
             "drive_member_grant", "drive_share_approval_decide", "drive_worm_pending",
             "erp_bank_statement_import", "erp_intercompany_elimination_post",
@@ -511,7 +514,46 @@ def check(files):
     require({sig for sig,app in definers if app=="false"} ==
             {*projections, "public.blob_live_catalog()", "public.chat_channel_set_classification(bigint,bigint,text)",
              "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)",
+             "public.chat_ediscovery_message_json(bigint)", "public.meeting_local_capture_lease_expire(integer)",
              "public.trg_drive_worm_policy_fn()"}, "unexpected app grant on a V036 private definer")
+    private = "public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text)"
+    require(f"('{private}', false, true, true, false, false, NULL)" in values,
+            "session revocation body must stay worker-only")
+    for signature in (private, "public.chat_ediscovery_message_json(bigint)",
+                      "public.meeting_local_capture_lease_expire(integer)"):
+        require(f"('{signature}')" in exclusions, f"missing worker-only exclusion for {signature}")
+    for path, signature in (
+        ("chat_ediscovery_read", "public.chat_ediscovery_message_json(bigint)"),
+        ("meeting_local_capture", "public.meeting_local_capture_lease_expire(integer)"),
+    ):
+        ordered(files[f"sql/reducers/{path}.sql"], "DO $worker_only$",
+                f"PERFORM public.apply_worker_ownership('{signature}'::regprocedure);",
+                f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC, setjoin_app;", "$worker_only$;")
+    for name, actor in (
+        ("guest_set_status", "p_admin_user_id"), ("guest_active_preview", "p_user_id"),
+        ("guest_transfer", "p_actor_user_id"), ("meeting_join_request_create", "p_user_id"),
+        ("admin_reset_password", "p_actor_id"), ("drive_share_approval_decide", "p_actor"),
+        ("rust_compliance_chat_command", "p_actor"), ("rust_platform_sod_mode_set", "p_actor"),
+        ("revoke_user_sessions", "p_user_id"),
+    ):
+        ordered(installed[name][0], "BEGIN", "NOT public.rls_caller_is_privileged()",
+                f"NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM {actor}",
+                "ERRCODE = '42501'")
+    ordered(installed["guest_set_status"][0], "p_admin_user_id IS NULL AND p_action = 'expire'",
+            "AND public.rls_caller_is_privileged();", "BEGIN", "ERRCODE = '42501'",
+            "PERFORM admin_authority_fence()")
+    ordered(installed["rust_platform_sod_mode_set"][0], "public.admin_authority_fence()",
+            "public.admin_org_wide_grant(p_actor, ARRAY['security.write']) IS NOT TRUE",
+            "ERRCODE = '42501'", "public.feature_registry_lock()")
+    ordered(installed["rust_compliance_chat_command"][0], "p_signed IS TRUE", "ERRCODE = '42501'")
+    ordered(installed["meeting_join_request_create"][0], "IF p_user_id IS NOT NULL AND NOT",
+            "public.meeting_activity_lock(", "state = 'pending'", "expires_at > now()",
+            "(user_id IS NULL) = (p_user_id IS NULL)", "v_pending_count >= 100", "INSERT INTO meeting_join_requests")
+    ordered(installed["agent_mail_upsert_draft"][0], "AND NOT m.is_deleted", "FOR UPDATE;",
+            "public.agent_mail_draft_pending_approval(", "'pending_approval'", "UPDATE public.messages")
+    ordered(installed["agent_mail_draft_pending_approval"][0], "public.rls_mailbox_in_scope(p_mailbox_id)",
+            "a.consumer_type = 'mail.external_send' AND a.status = 'pending'",
+            "a.payload->>'p_mailbox_id' = p_mailbox_id::text", "a.payload->>'p_source_message_id' = p_draft_id::text")
     batch = "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)"
     require(f"('{batch}', false, true, true, true, false, NULL)" in values,
             "direct batch staging requires a private worker definer")
@@ -756,6 +798,10 @@ def check(files):
                 "r.is_local OR split_part(h.email,'@',1)=split_part(r.email,'@',1)", "ORDER BY r.ord,h.priority,h.n")
     extended = [s for s in installed["send"] if "p_mode text," in s.split("$$", 1)[0]]
     require(len(extended)==1, "extended send missing")
+    ordered(extended[0], "IF v_approved AND p_source_message_id IS NOT NULL AND (",
+            "v_evidence->>'source_fingerprint' IS NULL",
+            "v_evidence->>'source_fingerprint' IS DISTINCT FROM p_context->>'source_fingerprint'",
+            "ERRCODE='BZ003'", "IF (v_fire OR v_approved) AND p_context ? 'version'")
     ordered(extended[0], "v_sender_alias := v_smtp_plan->'sender_alias'",
             "v_smtp_plan IS DISTINCT FROM public.smtp_submission_plan(",
             "a.requester_user_id=p_user_id AND a.payload->>'p_mailbox_id'=p_mailbox_id::text",
@@ -995,6 +1041,11 @@ def check(files):
 count, digest_count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
+        (provision, "('public.meeting_local_capture_lease_expire(integer)'),", ""),
+        (ownership, "('public.chat_ediscovery_message_json(bigint)', false", "('public.chat_ediscovery_message_json(bigint)', true"),
+        (migration, "IF v_approved AND p_source_message_id IS NOT NULL AND (", "IF false AND ("),
+        (migration, "(user_id IS NULL) = (p_user_id IS NULL)", "true"),
+        (migration, "p_signed IS TRUE OR p_actor IS NULL", "p_actor IS NULL"),
         (migration, "DROP FUNCTION IF EXISTS public.import_message(", "DROP FUNCTION public.import_message("),
         (provision, "boolean,text,timestamptz,timestamptz)'),", "boolean,text,timestamptz)'),"),
         (ownership, "5b3cd99443b24d3e", "0000000000000000"),

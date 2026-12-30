@@ -46,6 +46,10 @@ DECLARE
     v_secret        text;
     v_pending_count int;
 BEGIN
+    IF p_user_id IS NOT NULL AND NOT public.rls_caller_is_privileged()
+       AND NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_user_id THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
     -- Guest G3: authenticated guest accounts use this same secret-bound knock
     -- rail, but must pass the lifecycle + Meet entitlement belts before a
     -- request exists. Anonymous model-3 callers remain p_user_id IS NULL and
@@ -86,7 +90,10 @@ BEGIN
     END IF;
 
     SELECT count(*) INTO v_pending_count
-      FROM meeting_join_requests WHERE meeting_id = v_meeting.id AND state = 'pending';
+      FROM meeting_join_requests
+     WHERE meeting_id = v_meeting.id AND state = 'pending'
+       AND expires_at > now()
+       AND (user_id IS NULL) = (p_user_id IS NULL);
     IF v_pending_count >= 100 THEN
         RAISE EXCEPTION 'too many pending join requests for meeting %', v_meeting.id
             USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"join-request flood cap reached"}';

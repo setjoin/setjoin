@@ -10,6 +10,7 @@ import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { page } from '$app/state';
 import { tick as flushUI } from 'svelte';
 import MeetApp from './MeetApp.svelte';
+import { t } from '$lib/i18n';
 import { MeetError, type Meeting } from '$lib/meet/api';
 import { toasts, clearToasts } from '$lib/components/ui';
 import { user } from '$lib/stores/auth';
@@ -2327,6 +2328,31 @@ describe('Meet landing interactions (#897)', () => {
 		createMeeting.mockReset().mockResolvedValue(receipt);
 		resolveSlug.mockReset().mockResolvedValue(meeting({ slug: receipt.slug }));
 		getMeeting.mockReset().mockResolvedValue(meeting(receipt));
+	});
+
+	it.each(['', 'one/two', ' Example_73-a '])('rejects a malformed query slug (%s) before lookup', async (slug) => {
+		page.url.searchParams.set('slug', slug);
+		render(MeetApp);
+		await flushUI();
+		expect(resolveSlug).not.toHaveBeenCalled();
+		expect(getMeeting).not.toHaveBeenCalled();
+		expect(link()).toHaveAttribute('aria-invalid', 'true');
+		expect(screen.getByText(t('meet.app.invalidLink'))).toBeVisible();
+	});
+
+	it('closes prejoin for a malformed query slug and accepts the corrected code', async () => {
+		page.url.searchParams.set('slug', receipt.slug);
+		render(MeetApp);
+		await screen.findByTestId('prejoin-preview');
+		page.url.searchParams.set('slug', 'one/two');
+		await screen.findByText(t('meet.app.invalidLink'));
+		expect(screen.queryByTestId('prejoin-preview')).toBeNull();
+		expect(resolveSlug).toHaveBeenCalledExactlyOnceWith(receipt.slug);
+
+		page.url.searchParams.set('slug', receipt.slug);
+		await screen.findByTestId('prejoin-preview');
+		expect(resolveSlug).toHaveBeenCalledTimes(2);
+		expect(resolveSlug).toHaveBeenLastCalledWith(receipt.slug);
 	});
 
 	it.each([

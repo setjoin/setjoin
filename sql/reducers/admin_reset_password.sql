@@ -29,6 +29,10 @@ DECLARE
     v_domain_scope BIGINT := NULLIF(p_domain_scope, 0);
     v_revocation_id BIGINT;
 BEGIN
+    IF NOT public.rls_caller_is_privileged()
+       AND (p_actor_id IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_actor_id) THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
     IF p_actor_id IS NULL OR p_target_id IS NULL OR p_password_hash IS NULL THEN
         RAISE EXCEPTION 'administrator password reset target not found'
             USING ERRCODE='BZ060',
@@ -96,7 +100,7 @@ BEGIN
                   HINT='{"type":"admin_reset_target_not_found"}';
     END IF;
 
-    SELECT revoke_user_sessions(
+    SELECT public.revoke_user_sessions_internal(
         p_target_id,
         'all',
         'admin_password_reset',

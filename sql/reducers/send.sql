@@ -926,6 +926,12 @@ BEGIN
     v_evidence := v_evidence || jsonb_build_object('source_fingerprint',
       public.mail_source_fingerprint(p_mailbox_id,p_source_message_id,p_source_received_at,p_context->>'reply_header'));
   END IF;
+  -- Even an unencrypted owner approval must still name the reviewed draft.
+  IF v_approved AND p_source_message_id IS NOT NULL AND (
+       v_evidence->>'source_fingerprint' IS NULL
+       OR v_evidence->>'source_fingerprint' IS DISTINCT FROM p_context->>'source_fingerprint') THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
   IF (v_fire OR v_approved) AND p_context ? 'version' AND (
        p_context->>'version'<>'17'
        OR (v_delegated OR p_is_encrypted) AND (

@@ -1,10 +1,13 @@
 //! Local setup and restore through real HTTP/1.1 on a private Unix socket.
 mod common;
 
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use common::BoxError;
 use hyper::{body::Incoming, Request, Response};
 use hyper_util::rt::TokioIo;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
+use setjoin_backup::restore::{BlobManifest, Index};
 use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::setup_control::{bind, serve, share_admin_auth, Control};
 use setjoin_pg::WorkerPool;
@@ -205,7 +208,41 @@ fn primary(bytes: &[u8]) -> String {
     format!("/mailblobs/blobs/{}", sha(bytes))
 }
 
-/// A schema-zero backup. Its SHA-256 binds the exact bytes served as config.
+fn fixture_signer() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap()
+}
+
+// The socket reads the operator pin from the environment. Hold SERIAL through teardown.
+struct FixturePin(Option<std::ffi::OsString>);
+
+impl FixturePin {
+    fn install() -> Self {
+        let previous = std::env::var_os("BACKUP_TRUSTED_PUBLIC_KEY");
+        let pin = STANDARD_NO_PAD.encode(fixture_signer().public_key().as_ref());
+        std::env::set_var("BACKUP_TRUSTED_PUBLIC_KEY", pin);
+        Self(previous)
+    }
+}
+
+impl Drop for FixturePin {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(value) => std::env::set_var("BACKUP_TRUSTED_PUBLIC_KEY", value),
+            None => std::env::remove_var("BACKUP_TRUSTED_PUBLIC_KEY"),
+        }
+    }
+}
+
+fn signed_manifest(mut index: Index, signer: &Ed25519KeyPair) -> Vec<u8> {
+    let public = signer.public_key().as_ref();
+    index.signing_key_id = sha(public);
+    index.signing_public_key = STANDARD_NO_PAD.encode(public);
+    index.signature.clear();
+    index.signature = STANDARD_NO_PAD.encode(signer.sign(setjoin_backup::json(&index).as_bytes()));
+    setjoin_backup::json(&index).into_bytes()
+}
+
+/// The signed index binds the exact bytes served as config.
 /// V229 permits the feature value, quarantines the other four settings.
 fn archive() -> Files {
     let config = json!({
@@ -217,15 +254,26 @@ fn archive() -> Files {
     })
     .to_string()
     .into_bytes();
-    let size = A.len() + B.len();
-    let manifest = json!({
-        "schema_version":0,"timestamp":STAMP,
-        "config_size_bytes":config.len(),"config_sha256":sha(&config),
-        "blob_manifest":{"timestamp":STAMP,"type":"full","hashes":[sha(A),sha(B)],"count":2,"total_size":size},
-        "blob_count":2,"blob_total_size_bytes":size,
-    });
+    let size = (A.len() + B.len()) as i64;
+    let manifest = Index {
+        schema_version: 1,
+        timestamp: STAMP.into(),
+        config_size_bytes: config.len() as i64,
+        config_sha256: sha(&config),
+        blob_manifest: BlobManifest {
+            timestamp: STAMP.into(),
+            kind: "full".into(),
+            hashes: vec![sha(A), sha(B)],
+            count: 2,
+            total_size: size,
+            ..Default::default()
+        },
+        blob_count: 2,
+        blob_total_size_bytes: size,
+        ..Default::default()
+    };
     Files::from([
-        (MANIFEST.into(), manifest.to_string().into_bytes()),
+        (MANIFEST.into(), signed_manifest(manifest, &fixture_signer())),
         (CONFIG.into(), config),
         (backup(A), A.to_vec()),
         (backup(B), B.to_vec()),
@@ -809,6 +857,20 @@ impl Fixture {
             case.read(MANIFEST);
             self.check(socket, case).await?;
         }
+        let mut foreign = Case::post(
+            "control-preflight-untrusted-signer",
+            PREFLIGHT,
+            base.to_string(),
+            Reply::Problem(400, "backup manifest missing or unreadable"),
+        );
+        let index = serde_json::from_slice(&foreign.initial[MANIFEST])?;
+        let other = Ed25519KeyPair::from_seed_unchecked(&[43; 32]).unwrap();
+        foreign
+            .initial
+            .insert(MANIFEST.into(), signed_manifest(index, &other));
+        foreign.read(MANIFEST);
+        self.check(socket, foreign).await?;
+
         let mut missing = Case::post(
             "control-preflight-no-manifest",
             PREFLIGHT,
@@ -989,11 +1051,11 @@ impl Fixture {
                 ..Job::new("blobs")
             },
         );
-        let mut manifest: Value = serde_json::from_slice(&inconsistent.initial[MANIFEST])?;
-        manifest["blob_count"] = json!(1);
+        let mut manifest: Index = serde_json::from_slice(&inconsistent.initial[MANIFEST])?;
+        manifest.blob_count = 1;
         inconsistent
             .initial
-            .insert(MANIFEST.into(), serde_json::to_vec(&manifest)?);
+            .insert(MANIFEST.into(), signed_manifest(manifest, &fixture_signer()));
         inconsistent.read(MANIFEST);
         self.check(socket, inconsistent).await?;
 
@@ -1111,15 +1173,15 @@ impl Fixture {
                     ..Job::new("full")
                 },
             );
-            let mut manifest: Value = serde_json::from_slice(&mismatch.initial[MANIFEST])?;
+            let mut manifest: Index = serde_json::from_slice(&mismatch.initial[MANIFEST])?;
             if bad_digest {
-                manifest["config_sha256"] = json!(sha(b"unrelated bytes"));
+                manifest.config_sha256 = sha(b"unrelated bytes");
             } else {
-                manifest["config_size_bytes"] = json!(mismatch.initial[CONFIG].len() + 1);
+                manifest.config_size_bytes += 1;
             }
             mismatch
                 .initial
-                .insert(MANIFEST.into(), serde_json::to_vec(&manifest)?);
+                .insert(MANIFEST.into(), signed_manifest(manifest, &fixture_signer()));
             mismatch.read(CONFIG);
             mismatch.read(MANIFEST);
             self.check(socket, mismatch).await?;
@@ -1142,6 +1204,7 @@ impl Fixture {
 #[tokio::test]
 async fn control_socket_validates_preflight_and_restore_effects() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
+    let _pin = FixturePin::install();
     let Some(db) = Db::for_case("setup-control") else {
         return Ok(());
     };

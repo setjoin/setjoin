@@ -436,7 +436,7 @@ impl Engine {
                 size,
             });
         }
-        let mut prev_manifest: Option<Option<(BTreeSet<String>, BTreeMap<String, String>)>> = None;
+        let mut prev_manifest: Option<(BTreeSet<String>, BTreeMap<String, String>)> = None;
         let mut copied = 0i32;
         let mut skipped = 0i32;
         let mut errors = vec![];
@@ -464,21 +464,25 @@ impl Engine {
                 .is_ok_and(|s| s as i64 == blob.size)
                 && verify(&self.backup, blob).await.is_ok()
             {
-                let prev = match &prev_manifest {
-                    Some(cached) => cached.as_ref(),
-                    None => {
-                        let loaded = crate::restore::download_manifest(&self.backup)
-                            .await
-                            .ok()
-                            .map(|m| {
-                                let hashes: BTreeSet<String> =
-                                    m.blob_manifest.hashes.into_iter().collect();
-                                (hashes, m.blob_manifest.primary_keys)
-                            });
-                        prev_manifest = Some(loaded);
-                        prev_manifest.as_ref().and_then(Option::as_ref)
-                    }
-                };
+                if prev_manifest.is_none() {
+                    let previous = crate::restore::download_previous_manifest(
+                        &self.backup,
+                        self.signer.public_key().as_ref(),
+                    )
+                    .await;
+                    prev_manifest = Some(match previous {
+                        Ok(Some(index)) => {
+                            let manifest = index.blob_manifest;
+                            (manifest.hashes.into_iter().collect(), manifest.primary_keys)
+                        }
+                        Ok(None) => Default::default(),
+                        Err(e) => {
+                            errors.push(e);
+                            break;
+                        }
+                    });
+                }
+                let prev = prev_manifest.as_ref();
                 if resolve_incremental_bare_key(
                     &blob.hash,
                     &preferred_src,
@@ -1348,7 +1352,7 @@ mod tests {
         use setjoin_pg::{Timeouts, WorkerPool};
 
         let fast = WorkerPool::from_dsn_with(
-            "postgres://u:p@127.0.0.1:1/db",
+            "postgres://u@localhost:1/db",
             1,
             Timeouts {
                 pool_wait: Duration::from_millis(20),

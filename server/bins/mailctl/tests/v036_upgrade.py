@@ -1406,6 +1406,12 @@ def check_submission_reads(app, worker, history, full):
                 IF SQLERRM<>'Mail release requires worker authority' THEN RAISE; END IF;
             END;
 
+            result := public.agent_mail_upsert_draft(73614,73604,75119,'{"subject":"Changed"}');
+            IF result IS DISTINCT FROM '{"status":"forbidden","reason":"pending_approval"}'::jsonb
+               OR (SELECT subject FROM public.messages WHERE mailbox_id=73614 AND id=75119)
+                   IS DISTINCT FROM 'Scheduled' THEN
+                RAISE EXCEPTION 'agent modified a pending draft: %',result;
+            END IF;
             result := public.jmap_email_submission_get(73614,ARRAY[75110,75111,75112,75112,75120]::bigint[]);
             IF result->'notFound' IS DISTINCT FROM '["75120"]'::jsonb
                OR (SELECT jsonb_agg(e->>'id' ORDER BY e->>'id') FROM jsonb_array_elements(result->'list') e)
@@ -1425,6 +1431,10 @@ def check_submission_reads(app, worker, history, full):
             IF public.jmap_email_get(73614,ARRAY[75103]::bigint[],ARRAY['replyParentId'])#>'{list,0}'
                 IS DISTINCT FROM '{"id":"75103"}'::jsonb THEN
                 RAISE EXCEPTION 'delegate acquired the personal reply parent';
+            END IF;
+            IF (SELECT public.agent_mail_draft_pending_approval(m.mailbox_id,m.id,m.received_at)
+                  FROM public.messages m WHERE m.mailbox_id=73614 AND m.id=75119) IS NOT TRUE THEN
+                RAISE EXCEPTION 'delegate missed a pending draft hold';
             END IF;
             PERFORM set_config('app.current_user_id','73601',true);
             BEGIN
@@ -1688,6 +1698,26 @@ def exercise_historical_approvals(worker):
         worker,
         SUBMISSION_SCOPE
         + """
+        -- Exercise an independent writer, then replay the unchanged control.
+        SAVEPOINT changed_source;
+        DO $changed$
+        DECLARE request_id bigint; decision text;
+        BEGIN
+            SELECT id INTO STRICT request_id FROM public.approval_requests
+             WHERE requester_user_id=73604 AND consumer_type='mail.external_send'
+               AND status='pending' AND payload->>'p_source_message_id'='75119'
+               AND payload#>>'{evidence,source_fingerprint}' IS NOT NULL;
+            UPDATE public.messages SET body_text='Changed after review'
+             WHERE mailbox_id=73614 AND id=75119 AND is_draft;
+            IF NOT FOUND THEN RAISE EXCEPTION 'missing held draft'; END IF;
+            decision := public.mail_external_approval_decide(request_id,73602,'approve','changed');
+            IF decision IS DISTINCT FROM 'apply_failed'
+               OR EXISTS (SELECT FROM public.scheduled_actions WHERE mailbox_id=73614
+                           AND action_kind='send' AND payload->>'message_id'='75119')
+               OR EXISTS (SELECT FROM public.outbound_queue_hot WHERE mailbox_id=73614)
+            THEN RAISE EXCEPTION 'stale draft approval returned %',decision; END IF;
+        END $changed$;
+        ROLLBACK TO changed_source;
         DO $holds$
         DECLARE
             legacy public.approval_requests%ROWTYPE;
@@ -2103,6 +2133,13 @@ def check_state(dsn, worker, *, upgraded):
 
 DEFINERS = """
     WITH expected(signature, app_entry) AS (VALUES
+        ('public.admin_reset_password(bigint,bigint,bigint,text,boolean)', true),
+        ('public.agent_mail_draft_pending_approval(bigint,bigint,timestamptz)', true),
+        ('public.chat_ediscovery_message_json(bigint)', false),
+        ('public.guest_active_preview(bigint,bigint,text)', true),
+        ('public.guest_transfer(bigint,bigint,bigint)', true),
+        ('public.revoke_user_sessions(bigint,text,text,bigint,text,text)', true),
+        ('public.rust_compliance_chat_command(bigint,boolean,text,jsonb,text)', true),
         ('public.blob_live_catalog()', false),
         ('public.chat_channel_set_classification(bigint,bigint,text)', false),
         ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
@@ -2119,7 +2156,7 @@ DEFINERS = """
         ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
         ('public.meeting_join_request_create(text,text,bigint)', true),
         ('public.meeting_join_request_poll(text,bigint,text)', true),
-        ('public.meeting_local_capture_lease_expire(integer)', true),
+        ('public.meeting_local_capture_lease_expire(integer)', false),
         ('public.meeting_participant_event(uuid,text,text,timestamptz)', true),
         ('public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz)', false),
         ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)', false),
@@ -2128,7 +2165,8 @@ DEFINERS = """
     )
     SELECT count(*)=(SELECT count(*) FROM expected) AND bool_and(
         p.proowner='setjoin_worker'::regrole AND p.prosecdef
-        AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+        AND CASE WHEN p.proname='guest_active_preview' THEN 'search_path=pg_catalog, public'
+            ELSE 'search_path=pg_catalog, public, pg_temp' END=ANY(p.proconfig)
         AND (p.proname<>'identity_source_batch_begin' OR (
             p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
             AND pg_get_expr(p.proargdefaults,0)='NULL::uuid') IS TRUE)
@@ -2177,7 +2215,7 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
      'bigint', '5daf82cf61655bb2eee42cefe14128a29aa8cd2851da0dbd9fdf6666789b1e60'),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
      false, true, true, false, 0, NULL::text,
-     'bigint', 'a2843de6455c6defbd4eee4ed3c023c1e753d88c9a93249c3b8932e50fa2dc3c'),
+     'bigint', 'c17f9257c38f0e62b0d98e7d7ba911f50287ac688d943065ff52d2901f882c60'),
     ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
      false, true, true, false, 0, NULL::text,
      'jsonb', '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e'),
@@ -3685,6 +3723,105 @@ def exercise_smtp_recipients(worker):
     )
 
 
+def exercise_actor_boundaries(app, worker):
+    sql(
+        app,
+        SUBMISSION_SCOPE
+        + """
+        DO $actors$
+        DECLARE command text;
+        BEGIN
+            FOREACH command IN ARRAY ARRAY[
+                $q$SELECT public.guest_set_status(NULL,73601,'expire')$q$,
+                $q$SELECT public.guest_set_status(73602,73601,'disable')$q$,
+                $q$SELECT public.guest_active_preview(73602,73640,'')$q$,
+                $q$SELECT public.guest_transfer(73602,73601,73603)$q$,
+                $q$SELECT public.meeting_join_request_create('absent','member',73602)$q$,
+                $q$SELECT public.admin_reset_password(73602,73601,NULL,NULL,false)$q$,
+                $q$SELECT public.rust_compliance_chat_command(73602,false,'read','{}','')$q$,
+                $q$SELECT public.rust_compliance_chat_command(73604,true,'read','{}','')$q$,
+                $q$SELECT public.drive_share_approval_decide(0,73602,'approve','')$q$,
+                $q$SELECT public.rust_platform_sod_mode_set(73602,false,'')$q$,
+                $q$SELECT public.revoke_user_sessions(73602,'all','test',73604,NULL,NULL)$q$,
+                $q$SELECT public.revoke_user_sessions(73604,'all','test',73602,NULL,NULL)$q$
+            ] LOOP
+                BEGIN
+                    EXECUTE command;
+                    RAISE EXCEPTION 'unbound actor accepted by %',command;
+                EXCEPTION WHEN insufficient_privilege THEN
+                    IF SQLERRM <> 'Forbidden' THEN RAISE; END IF;
+                END;
+            END LOOP;
+            IF public.rust_sessions_revoke_all(73604) IS NULL THEN
+                RAISE EXCEPTION 'self-service revocation failed';
+            END IF;
+            BEGIN
+                PERFORM public.rust_platform_sod_mode_set(73604,false,'');
+                RAISE EXCEPTION 'SoD changed without an organization-wide grant';
+            EXCEPTION WHEN insufficient_privilege THEN
+                IF SQLERRM <> 'Organization-wide security.write grant required' THEN RAISE; END IF;
+            END;
+            PERFORM set_config('app.current_user_id','',true);
+            BEGIN
+                PERFORM public.meeting_join_request_create('absent','member',73604);
+                RAISE EXCEPTION 'unbound member admitted';
+            EXCEPTION WHEN insufficient_privilege THEN
+                IF SQLERRM <> 'Forbidden' THEN RAISE; END IF;
+            END;
+        END $actors$;
+        ROLLBACK;
+        """,
+    )
+    sql(
+        worker,
+        """
+        BEGIN;
+        DO $sod$
+        DECLARE grant_id bigint;
+        BEGIN
+            INSERT INTO public.admin_role_groups(name,permissions,sod_class)
+            VALUES ('V036 security',ARRAY['security.write'],'security') RETURNING id INTO grant_id;
+            INSERT INTO public.admin_role_assignments(user_id,role_group_id,domain_override)
+            VALUES (73604,grant_id,73600);
+            BEGIN
+                PERFORM public.rust_platform_sod_mode_set(73604,false,'');
+                RAISE EXCEPTION 'domain grant changed global SoD';
+            EXCEPTION WHEN insufficient_privilege THEN
+                IF SQLERRM <> 'Organization-wide security.write grant required' THEN RAISE; END IF;
+            END;
+            UPDATE public.admin_role_assignments SET domain_override=NULL
+             WHERE user_id=73604 AND role_group_id=grant_id;
+            IF public.rust_platform_sod_mode_set(73604,false,'') IS DISTINCT FROM '{"enabled":false}'::jsonb THEN
+                RAISE EXCEPTION 'organization-wide grant failed to disable SoD';
+            END IF;
+        END $sod$;
+        UPDATE public.feature_toggles SET enabled=true WHERE key='meet.guest_access';
+        DO $lobby$
+        DECLARE meeting bigint; room text;
+        BEGIN
+            INSERT INTO public.meetings(title,owner_user_id,settings)
+            VALUES ('Lobby limits',73601,'{"guestAllowed":true}') RETURNING id,slug INTO meeting,room;
+            INSERT INTO public.meeting_join_requests(meeting_id,display_name,user_id,expires_at)
+            SELECT meeting,'Waiting',actor,CASE WHEN n=100 THEN now() ELSE now()+interval '1 minute' END
+              FROM generate_series(1,100) n CROSS JOIN (VALUES (NULL::bigint),(73602)) AS callers(actor);
+            PERFORM public.meeting_join_request_create(room,'Guest',NULL);
+            PERFORM public.meeting_join_request_create(room,'Member',73604);
+            BEGIN
+                PERFORM public.meeting_join_request_create(room,'Guest',NULL);
+                RAISE EXCEPTION 'anonymous cap exceeded';
+            EXCEPTION WHEN SQLSTATE 'BZ188' THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.meeting_join_request_create(room,'Member',73603);
+                RAISE EXCEPTION 'authenticated cap exceeded';
+            EXCEPTION WHEN SQLSTATE 'BZ188' THEN NULL;
+            END;
+        END $lobby$;
+        ROLLBACK;
+        """,
+    )
+
+
 def exercise_reducers(app, worker):
     # Separate transactions preserve the submission-before-mailbox lock order.
     sql(
@@ -3985,6 +4122,7 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)
     exercise_smtp_recipients(worker)
+    exercise_actor_boundaries(app, worker)
     exercise_reducers(app, worker)
     inspect_target(owner, True)
     exercise_queue_drift(dsn, owner, run, upgraded=True)

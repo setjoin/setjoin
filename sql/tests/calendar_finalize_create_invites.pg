@@ -4,9 +4,8 @@
 --
 -- DIVERGENT IDS (user 72001 != mailbox 92001). The reducer is mailbox-keyed (ownership
 -- R1). Behavior-preservation notes asserted here:
---   * It does NOT gate on calendar_events.is_meeting — a created event is is_meeting=FALSE
---     (jmap_calendar_event_set_create never sets it), so a meeting-gate would suppress every
---     create-path invite. The fixture event is is_meeting=FALSE yet still yields a payload.
+--   * Creating an event with attendees marks it as a meeting and stores the organizer
+--     identity used by the invite payload.
 --   * start/end are emitted Z-normalized (the gateway's time.Parse needs an instant the
 --     client sent, not a session-offset timestamp).
 --   * ALL stored attendees are emitted in insertion order (organizer-role + resource rows
@@ -42,7 +41,7 @@ INSERT INTO calendars (id, mailbox_id, name, is_default) VALUES
 -- Create the meeting event through the REAL create reducer with a REALISTIC client payload:
 -- attendees carry `participationStatus` only (no status/rsvp keys) — exactly the webmail
 -- EventAttendee wire shape. The reducer fabricates event_attendees.status (from
--- participationStatus) and defaults rsvp=TRUE. is_meeting stays FALSE (create never sets it).
+-- participationStatus) and defaults rsvp=TRUE.
 SELECT jmap_calendar_event_set_create(
   92001, 72001, 'org@inv.test',
   jsonb_build_object('c1', jsonb_build_object(
@@ -98,9 +97,9 @@ SELECT is((SELECT count(*)::int FROM _p), 1, 'one payload (recipient-less event 
 -- (2) eventId is the created event id.
 SELECT is((SELECT (j->>'eventId')::bigint FROM _p), :evt_id::bigint, 'payload carries the event id');
 
--- (3) organizer comes from the PARAMETER (stored organizer_email is NULL on create).
-SELECT is((SELECT j->>'organizerEmail' FROM _p), 'org@inv.test', 'organizerEmail from the param, not the (NULL) stored row');
-SELECT is((SELECT j->>'organizerName' FROM _p), '', 'organizerName from the param (empty, like the gateway)');
+-- (3) The stored organizer identity survives an empty name argument.
+SELECT is((SELECT j->>'organizerEmail' FROM _p), 'org@inv.test', 'payload carries the stored organizer email');
+SELECT is((SELECT j->>'organizerName' FROM _p), 'Org', 'payload carries the stored organizer name');
 
 -- (4) start/end are Z-normalized RFC3339 (UTC instant the client sent).
 SELECT is((SELECT j->>'start' FROM _p), '2026-07-01T15:00:00Z', 'start is Z-normalized');

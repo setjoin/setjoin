@@ -4,7 +4,14 @@ use serde_json::{json, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
 use setjoin_pg::CommandOutcome;
-use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -49,6 +56,8 @@ pub struct ObjectPage {
     pub next_token: Option<String>,
     pub code: u16,
 }
+
+const MAX_SCAN_PAGES: usize = 100_000;
 
 pub struct RefcountDrift {
     pub sha: String,
@@ -458,6 +467,7 @@ impl StorageRuntime {
         let mut counts = [0i64; 4];
         let mut details = vec![];
         let mut token = None;
+        let mut seen_tokens = HashSet::new();
         loop {
             let ObjectPage {
                 contents,
@@ -466,6 +476,15 @@ impl StorageRuntime {
             } = self.objects.list_page(token).await?;
             if code != 200 {
                 return Err(format!("storage listing returned HTTP {code}"));
+            }
+            if let Some(next) = &next_token {
+                if !seen_tokens.insert(next.clone()) {
+                    return Err("storage listing repeated a continuation token".into());
+                }
+                // Each nonterminal page requires one more request.
+                if seen_tokens.len() >= MAX_SCAN_PAGES {
+                    return Err("storage listing exceeded the page limit".into());
+                }
             }
             for (key, size) in contents {
                 counts[0] += 1;
@@ -884,6 +903,161 @@ impl MigrationVisitor for Backfill<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type NextToken = fn(usize, Option<&str>) -> Option<String>;
+
+    struct ScanStore {
+        next_token: NextToken,
+        requests: AtomicUsize,
+        completed: AtomicBool,
+    }
+
+    impl MigrationSource for ScanStore {
+        fn download_source_to_file<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a Path,
+            _: u64,
+            _: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<(u64, String), String>> {
+            unreachable!()
+        }
+    }
+
+    impl StorageObjectStore for ScanStore {
+        fn bucket_name(&self) -> String {
+            "scan".into()
+        }
+
+        fn list_page(&self, token: Option<String>) -> BoxFuture<'_, Result<ObjectPage, String>> {
+            let page = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(page <= MAX_SCAN_PAGES);
+            let next_token = (self.next_token)(page, token.as_deref());
+            Box::pin(async move {
+                Ok(ObjectPage {
+                    contents: vec![],
+                    next_token,
+                    code: 200,
+                })
+            })
+        }
+
+        fn bucket_count(&self) -> BoxFuture<'_, Result<usize, String>> {
+            unreachable!()
+        }
+
+        fn stage_reactivation<'a>(
+            &'a self,
+            _: &'a str,
+            _: [u8; 16],
+        ) -> BoxFuture<'a, Result<String, String>> {
+            unreachable!()
+        }
+
+        fn delete_staging<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            unreachable!()
+        }
+
+        fn head_object<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<ObjectMetadata, String>> {
+            unreachable!()
+        }
+    }
+
+    impl StorageRuntimeStore for ScanStore {
+        fn scan_keys(&self) -> BoxFuture<'_, Result<BTreeSet<String>, String>> {
+            Box::pin(async { Ok(BTreeSet::new()) })
+        }
+
+        fn scan_drift(&self) -> BoxFuture<'_, Result<Vec<RefcountDrift>, String>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn scan_progress<'a>(
+            &'a self,
+            _: i64,
+            _: [i64; 4],
+            _: &'a [Value],
+            complete: bool,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.completed.store(complete, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn scan_failed(&self, _: i64) -> BoxFuture<'_, ()> {
+            unreachable!()
+        }
+
+        fn migration_rows<'a>(
+            &'a self,
+            _: &'a CancellationToken,
+            _: &'a mut dyn MigrationVisitor,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            unreachable!()
+        }
+
+        fn migration_status_write<'a>(
+            &'a self,
+            _: i64,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            unreachable!()
+        }
+
+        fn migration_progress<'a>(
+            &'a self,
+            _: i64,
+            _: i64,
+            _: i64,
+            _: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            unreachable!()
+        }
+
+        fn migration_orphans(&self) -> BoxFuture<'_, Result<Vec<(i64, String)>, String>> {
+            unreachable!()
+        }
+    }
+
+    async fn run_scan(next_token: NextToken) -> (Result<(), String>, usize) {
+        let store = Arc::new(ScanStore {
+            next_token,
+            requests: AtomicUsize::new(0),
+            completed: AtomicBool::new(false),
+        });
+        let runtime = StorageRuntime::new(store.clone(), String::new()).unwrap();
+        let result = runtime.scan(store.as_ref(), 1).await;
+        assert_eq!(store.completed.load(Ordering::Relaxed), result.is_ok());
+        (result, store.requests.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn scan_rejects_continuation_token_cycle() {
+        let (result, requests) = run_scan(|page, token| match (page, token) {
+            (1, None) | (3, Some("B")) => Some("A".into()),
+            (2, Some("A")) => Some("B".into()),
+            _ => unreachable!(),
+        })
+        .await;
+        assert_eq!(requests, 3);
+        assert_eq!(
+            result,
+            Err("storage listing repeated a continuation token".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_enforces_page_limit_only_if_more_pages_remain() {
+        let (result, requests) = run_scan(|page, _| Some(page.to_string())).await;
+        assert_eq!(requests, MAX_SCAN_PAGES);
+        assert_eq!(result, Err("storage listing exceeded the page limit".into()));
+
+        let (result, requests) =
+            run_scan(|page, _| (page < MAX_SCAN_PAGES).then(|| page.to_string())).await;
+        assert_eq!(requests, MAX_SCAN_PAGES);
+        assert_eq!(result, Ok(()));
+    }
 
     #[test]
     fn reconciliation_requires_a_committed_count() {

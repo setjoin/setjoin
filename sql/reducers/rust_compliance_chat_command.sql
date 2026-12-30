@@ -7,10 +7,15 @@ CREATE OR REPLACE FUNCTION rust_compliance_chat_command(
 DECLARE
  v_hold bigint;
  v_result jsonb;
- v_custodian bigint:=(p_data->>'custodianUserId')::bigint;
+ v_custodian bigint;
 BEGIN
+ IF NOT public.rls_caller_is_privileged()
+    AND (p_signed IS TRUE OR p_actor IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_actor) THEN
+     RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+ END IF;
  IF p_actor IS NULL OR p_actor<=0 THEN RETURN '{"status":403}'::jsonb; END IF;
  IF p_action='hold' THEN
+  v_custodian := (p_data->>'custodianUserId')::bigint;
   IF v_custodian IS NOT NULL AND NOT admin_can_reach(p_actor,v_custodian) THEN
    RETURN '{"status":403,"error":"target user is outside your administrative scope"}'::jsonb;
   END IF;

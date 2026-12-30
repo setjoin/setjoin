@@ -5,8 +5,8 @@
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
 use setjoin_compliance::{
     journal_delivery_policy::{
-        plan_replay, DeadLetter, DeadLetterRecord, DeliveryReceipt, Denial, FailureCode,
-        FailurePlan, JournalDeliveryPolicy, JournalFailureMode, ReplayPlan,
+        plan_replay, DeadLetter, DeadLetterRecord, DeliveryReceipt as PolicyReceipt, Denial,
+        FailureCode, FailurePlan, JournalDeliveryPolicy, JournalFailureMode, ReplayPlan,
     },
     journal_rule::JournalCopy,
     journal_wrap_envelope::{
@@ -95,6 +95,16 @@ pub enum DeliveryError {
     Unconfirmed,
 }
 
+/// Durable key for one transport delivery. Distinct transports can produce
+/// byte-identical reports, including the same Internet Message-ID.
+#[derive(Clone, Eq, PartialEq)]
+pub struct DeliveryReceipt {
+    pub tenant_id: i64,
+    pub journal_mailbox_id: i64,
+    pub transport_id: String,
+    pub report_sha256: [u8; 32],
+}
+
 #[derive(Default)]
 pub struct History {
     pub latest: Option<DeadLetterRecord>,
@@ -107,11 +117,11 @@ pub trait JournalClaim {
     fn now_unix(&self) -> u64;
 
     /// Look up the latest record by tenant and selected copy independently
-    /// of the candidate digest. Look up the receipt by its full three-part key.
+    /// of the candidate digest. Look up the receipt by all four key fields.
     fn history(
         &mut self,
         selection: Selection<'_>,
-        key: DeliveryReceipt,
+        key: &DeliveryReceipt,
     ) -> impl Future<Output = Result<History, Rejection>> + Send;
 
     /// Commit delivery to report.journal and the matching receipt atomically.
@@ -249,9 +259,12 @@ impl Prepared<'_> {
         let key = DeliveryReceipt {
             tenant_id: self.policy.tenant_id,
             journal_mailbox_id: self.policy.journal_mailbox_id,
+            transport_id: self.selection.copy.message_id.to_owned(),
             report_sha256: Sha256::digest(&self.report.bytes).into(),
         };
-        let History { latest, receipt } = claim.history(self.selection, key).await?;
+        let History { latest, receipt } = claim.history(self.selection, &key).await?;
+        // The replay policy only knows the report scope. Bind the transport first.
+        let receipt = receipt.filter(|saved| saved.transport_id == key.transport_id);
         let retry = if let Some(record) = &latest {
             if record.rule_id() != self.policy.rule_id {
                 return Err(Rejection::Policy(Denial::InvalidRule));
@@ -260,7 +273,11 @@ impl Prepared<'_> {
                 record,
                 key.tenant_id,
                 &self.report,
-                receipt,
+                receipt.map(|saved| PolicyReceipt {
+                    tenant_id: saved.tenant_id,
+                    journal_mailbox_id: saved.journal_mailbox_id,
+                    report_sha256: saved.report_sha256,
+                }),
                 claim.now_unix(),
             )
             .map_err(Rejection::Policy)?
@@ -410,7 +427,17 @@ mod tests {
     }
 
     fn prepared() -> Result<Prepared<'static>, Rejection> {
-        prepare(selection(), Some(settings()), MESSAGE, fixture_wrap)
+        prepared_for(MESSAGE.transport_id)
+    }
+
+    fn prepared_for(transport_id: &'static str) -> Result<Prepared<'static>, Rejection> {
+        let mut selected = selection();
+        selected.copy.message_id = transport_id;
+        let message = TransportMessage {
+            transport_id,
+            ..MESSAGE
+        };
+        prepare(selected, Some(settings()), message, fixture_wrap)
     }
 
     #[derive(Default)]
@@ -421,7 +448,7 @@ mod tests {
         refuse_commit: bool,
         pinned: Vec<u8>,
         letters: Vec<DeadLetter>,
-        receipt: Option<DeliveryReceipt>,
+        receipts: Vec<DeliveryReceipt>,
     }
 
     impl JournalClaim for Claim {
@@ -431,18 +458,25 @@ mod tests {
 
         async fn history(
             &mut self,
-            _: Selection<'_>,
-            _: DeliveryReceipt,
+            selection: Selection<'_>,
+            key: &DeliveryReceipt,
         ) -> Result<History, Rejection> {
+            assert_eq!(key.transport_id, selection.copy.message_id);
             Ok(History {
                 latest: self.letters.last().map(|letter| letter.record.clone()),
-                receipt: self.receipt,
+                // Also exercise the worker's handling of an unrelated receipt.
+                receipt: self
+                    .receipts
+                    .iter()
+                    .find(|saved| *saved == key)
+                    .or_else(|| self.receipts.last())
+                    .cloned(),
             })
         }
 
         async fn deliver_once(
             &mut self,
-            _: Selection<'_>,
+            selection: Selection<'_>,
             report: &Report<'_>,
             key: DeliveryReceipt,
         ) -> Result<(), DeliveryError> {
@@ -450,6 +484,7 @@ mod tests {
             assert!(report.already_journaled);
             assert_eq!(key.tenant_id, report.journal.tenant_id);
             assert_eq!(key.journal_mailbox_id, report.journal.mailbox_id);
+            assert_eq!(key.transport_id, selection.copy.message_id);
             assert_eq!(
                 key.report_sha256,
                 <[u8; 32]>::from(Sha256::digest(&report.bytes))
@@ -457,7 +492,7 @@ mod tests {
             if let Some(error) = self.fail_next.take() {
                 return Err(error);
             }
-            self.receipt = Some(key);
+            self.receipts.push(key);
             Ok(())
         }
 
@@ -552,29 +587,66 @@ mod tests {
     async fn only_a_scoped_receipt_suppresses_delivery() -> Result<(), Rejection> {
         let mut claim = Claim::default();
         assert_eq!(prepared()?.dispatch(&mut claim).await?, Outcome::Delivered);
-        let key = claim.receipt.ok_or(Rejection::Unconfirmed)?;
         assert_eq!(
             prepared()?.dispatch(&mut claim).await?,
             Outcome::AlreadyDelivered
         );
+        let key = claim.receipts.pop().ok_or(Rejection::Unconfirmed)?;
         for other in [
             DeliveryReceipt {
                 tenant_id: 8,
-                ..key
+                ..key.clone()
             },
             DeliveryReceipt {
                 journal_mailbox_id: 12,
-                ..key
+                ..key.clone()
             },
             DeliveryReceipt {
                 report_sha256: [0; 32],
                 ..key
             },
         ] {
-            claim.receipt = Some(other);
+            claim.receipts = vec![other];
             assert_eq!(prepared()?.dispatch(&mut claim).await?, Outcome::Delivered);
         }
         assert_eq!(claim.calls, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identical_reports_are_delivered_once_per_transport() -> Result<(), Rejection> {
+        let mut claim = Claim::default();
+        for expected in [Outcome::Delivered, Outcome::AlreadyDelivered] {
+            for id in [MESSAGE.transport_id, "transport-43"] {
+                assert_eq!(prepared_for(id)?.dispatch(&mut claim).await?, expected);
+            }
+        }
+        let [first, second] = claim.receipts.as_slice() else {
+            return Err(Rejection::Unconfirmed);
+        };
+        assert_eq!(first.transport_id, MESSAGE.transport_id);
+        assert_eq!(second.transport_id, "transport-43");
+        assert_eq!(first.report_sha256, second.report_sha256);
+        assert!(first != second);
+        assert_eq!(claim.calls, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn receipt_for_another_transport_cannot_suppress_replay() -> Result<(), Rejection> {
+        let mut claim = Claim::default();
+        assert_eq!(prepared()?.dispatch(&mut claim).await?, Outcome::Delivered);
+        claim.fail_next = Some(DeliveryError::Failed(FailureCode::Transient));
+        let retry = || prepared_for("transport-43");
+        assert_eq!(retry()?.dispatch(&mut claim).await?, Outcome::DeadLettered);
+        assert_eq!(retry()?.dispatch(&mut claim).await?, Outcome::NotDue);
+        claim.now = 60;
+        assert_eq!(retry()?.dispatch(&mut claim).await?, Outcome::Delivered);
+        assert_eq!(
+            retry()?.dispatch(&mut claim).await?,
+            Outcome::AlreadyDelivered
+        );
+        assert_eq!(claim.calls, 3);
         Ok(())
     }
 
@@ -680,7 +752,7 @@ mod tests {
                 prepared()?.dispatch(&mut claim).await,
                 Err(Rejection::Unconfirmed)
             );
-            assert!(claim.letters.is_empty() && claim.receipt.is_none());
+            assert!(claim.letters.is_empty() && claim.receipts.is_empty());
         }
         Ok(())
     }

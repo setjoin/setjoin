@@ -1,6 +1,7 @@
 //! F04 chat compliance administration, oversight and evidence export.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use hyper::{Request, Response};
+use hyper::{Request, Response, StatusCode};
+use setjoin_authz::principals::{AdminPermissionProof, AdminPrincipal};
 use setjoin_authz::token::KeySource;
 use setjoin_contracts::rfc3339;
 use setjoin_http_wire::input::read_json_object;
@@ -44,6 +45,16 @@ struct Search {
     date_to: Option<String>,
     before_id: Option<i64>,
     limit: Option<i64>,
+}
+
+fn require_chat_admin(
+    principal: Option<&AdminPrincipal>,
+    required: &[&str],
+) -> Result<AdminPermissionProof, StatusCode> {
+    let admin_principal = principal.ok_or(StatusCode::FORBIDDEN)?;
+    admin_principal
+        .require_global_permission(required)
+        .map_err(|_| StatusCode::FORBIDDEN)
 }
 
 pub struct ChatComplianceRoute<K: KeySource + 'static> {
@@ -117,10 +128,10 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                     c.identity.proto,
                     id,
                 );
-                *reply.status_mut() = hyper::StatusCode::NOT_FOUND;
+                *reply.status_mut() = StatusCode::NOT_FOUND;
                 reply.headers_mut().insert(
                     "content-type",
-                    "text/plain; charset=utf-8".parse().expect("header"),
+                    hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
                 );
                 return reply;
             }
@@ -154,31 +165,21 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
             } else {
                 None
             };
-            let Some(admin_principal) = admin_opt.filter(|v| v.allows_any(required)) else {
-                let _ = setjoin_compliance::console_denied(
-                    &factory,
-                    &user_principal,
-                    &path,
-                    &required.join("|"),
-                    nonce,
-                )
-                .await;
-                let mut reply = crate::chat::problem(403, "Forbidden", "", &c, id);
-                reply.headers_mut().remove("content-language");
-                return reply;
-            };
-            let Ok(admin) = admin_principal.require_any_permission(required) else {
-                let _ = setjoin_compliance::console_denied(
-                    &factory,
-                    &user_principal,
-                    &path,
-                    &required.join("|"),
-                    nonce,
-                )
-                .await;
-                let mut reply = crate::chat::problem(403, "Forbidden", "", &c, id);
-                reply.headers_mut().remove("content-language");
-                return reply;
+            let admin = match require_chat_admin(admin_opt.as_ref(), required) {
+                Ok(admin) => admin,
+                Err(status) => {
+                    let _ = setjoin_compliance::console_denied(
+                        &factory,
+                        &user_principal,
+                        &path,
+                        &required.join("|"),
+                        nonce,
+                    )
+                    .await;
+                    let mut reply = crate::chat::problem(status.as_u16(), "Forbidden", "", &c, id);
+                    reply.headers_mut().remove("content-language");
+                    return reply;
+                }
             };
             let signed_non_admin = !auth.context().signed_admin();
             match exec
@@ -434,26 +435,9 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                     return crate::compliance::json_response(200, body, &c, id);
                 }
                 if path == "/admin/chat-compliance/overview" {
-                    let tz = jiff::tz::TimeZone::system();
-                    let now = jiff::Timestamp::now().to_zoned(tz.clone());
-                    // Recheck the offset at the candidate instant if the local
-                    // purge time crosses a time zone transition.
-                    let naive = jiff::tz::Offset::UTC
-                        .to_timestamp(now.date().at(2, 50, 0, 0))
-                        .expect("valid clock")
-                        .as_second();
-                    let local_offset = |unix| {
-                        tz.to_offset(jiff::Timestamp::from_second(unix).expect("current date"))
-                            .seconds()
+                    let Ok(next) = next_purge() else {
+                        return crate::chat::problem(500, "invalid purge time", &path, &c, id);
                     };
-                    let first = local_offset(naive);
-                    let offset = local_offset(naive - i64::from(first));
-                    let mut next = jiff::Timestamp::from_second(naive - i64::from(offset))
-                        .expect("current date")
-                        .to_zoned(tz.clone());
-                    if next <= now {
-                        next = (next.timestamp() + jiff::SignedDuration::from_hours(24)).to_zoned(tz);
-                    }
                     let next_rfc3339 = if next.offset().seconds() == 0 {
                         format!("{}Z", next.strftime("%Y-%m-%dT%H:%M:%S"))
                     } else {
@@ -481,15 +465,28 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 }
             }
             .await;
-            if response.headers().contains_key("content-language") {
-                response.headers_mut().insert(
-                    "content-language",
-                    language.parse().expect("sanitized language tag"),
-                );
+            if let Some(header) = response.headers_mut().get_mut("content-language") {
+                *header = language
+                    .parse()
+                    .unwrap_or_else(|_| hyper::header::HeaderValue::from_static("en"));
             }
             response
         })
     }
+}
+
+fn next_purge() -> Result<jiff::Zoned, jiff::Error> {
+    let tz = jiff::tz::TimeZone::system();
+    let now = jiff::Timestamp::now().to_zoned(tz.clone());
+    let local = now.date().at(2, 50, 0, 0);
+    let naive = jiff::tz::Offset::UTC.to_timestamp(local)?;
+    // Recheck the offset at the candidate instant across time zone transitions.
+    let candidate = tz.to_offset(naive).to_timestamp(local)?;
+    let mut next = tz.to_offset(candidate).to_timestamp(local)?;
+    if next <= now.timestamp() {
+        next = next.checked_add(jiff::SignedDuration::from_hours(24))?;
+    }
+    Ok(next.to_zoned(tz))
 }
 
 fn command(
@@ -547,25 +544,27 @@ fn rejected(
         }
         _ => None,
     };
+    let Some(code) = code else {
+        return crate::chat::problem(500, "database error", path, c, id);
+    };
     let (status, detail, remediation) = match code {
-        Some("BZ191" | "BZ195" | "BZ197" | "BZ210") => (
+        "BZ191" | "BZ195" | "BZ197" | "BZ210" => (
             422,
             "unprocessable",
             "Correct the requested operation using the documented runbook and retry.",
         ),
-        Some("BZ192" | "BZ193" | "BZ198") => (
+        "BZ192" | "BZ193" | "BZ198" => (
             409,
             "conflict",
             "Refresh current state, resolve the conflict, and retry.",
         ),
-        Some("BZ194") => (
+        "BZ194" => (
             403,
             "forbidden",
             "Complete the required authorization, approval, or recovery step before retrying.",
         ),
         _ => return crate::chat::problem(500, "database error", path, c, id),
     };
-    let code = code.expect("classified error");
     let kind = format!(
         "https://setjoin.com/problems/reducer/{}",
         code.to_ascii_lowercase()
@@ -629,5 +628,75 @@ fn optional_query(r: &Request<Body>, key: &str) -> Result<Option<i64>, ()> {
         .transpose()
 }
 
-// strconv.ParseInt first parses an unsigned 64-bit magnitude; a syntax error
-// before unsigned overflow wins over signed overflow (e.g. maxInt64+1 + "x").
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use setjoin_conformance::fixture;
+    use setjoin_conformance::harness::{request_tx, BoxError, Db};
+
+    #[test]
+    fn missing_chat_admin_is_forbidden() {
+        for required in [
+            &["chat.ediscovery"][..],
+            &["chat.compliance_manage"],
+            &["chat.compliance_view", "chat.compliance_manage"],
+        ] {
+            assert!(matches!(
+                require_chat_admin(None, required),
+                Err(StatusCode::FORBIDDEN)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn domain_scoped_chat_admin_is_forbidden() -> Result<(), BoxError> {
+        let Some(db) = Db::for_case("chat-compliance-scope") else {
+            return Ok(());
+        };
+        let owner = db.connect().await?;
+        let factory = request_tx(db.app_dsn(), 2)?;
+        let account = fixture::account(&owner, "chat-scope").await?;
+        let role = format!("chat-scope-{}", account.user);
+        let principal: Result<AdminPrincipal, BoxError> = async {
+            owner
+                .execute(
+                    "WITH role_group AS (
+                         INSERT INTO admin_role_groups(name, permissions, domain_scope)
+                         VALUES ($1, ARRAY['chat.ediscovery','chat.compliance_manage'], $2)
+                         RETURNING id
+                     )
+                     INSERT INTO admin_role_assignments(role_group_id, user_id)
+                     SELECT id, $3 FROM role_group",
+                    &[&role, &account.domain, &account.user],
+                )
+                .await?;
+            let auth = setjoin_authz::authorize_basic_member(
+                factory.app_pool(),
+                account.user,
+                "chat-scope@example.test".into(),
+            )
+            .await
+            .map_err(|_| "fixture member admission failed")?;
+            Ok(factory.mint_admin_from_authorized(&auth, "").await?)
+        }
+        .await;
+        owner
+            .execute(
+                "DELETE FROM admin_role_groups WHERE name = $1 AND domain_scope = $2",
+                &[&role, &account.domain],
+            )
+            .await?;
+        fixture::remove(&owner, &account).await?;
+
+        let admin = principal?;
+        assert_eq!(admin.enforced_domain_scope(), Some(account.domain));
+        for permission in ["chat.ediscovery", "chat.compliance_manage"] {
+            assert!(admin.has_permission(permission));
+            assert_eq!(
+                require_chat_admin(Some(&admin), &[permission]),
+                Err(StatusCode::FORBIDDEN)
+            );
+        }
+        Ok(())
+    }
+}

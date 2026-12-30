@@ -32,7 +32,7 @@
 	import { DisconnectReason } from 'livekit-client';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type Meeting } from '$lib/meet/api';
-	import { meetingCode } from '$lib/meet/links';
+	import { isMeetingCode, meetingCode } from '$lib/meet/links';
 	import { MeetStore } from '$lib/meet/store.svelte';
 	import type { PresentationCleanup } from '$lib/meet/presentationStore.svelte';
 	import { subscribeEvent } from '$lib/jmap/websocket';
@@ -148,11 +148,6 @@
 		joinLinkInput = '';
 	}
 
-	$effect(() => {
-		void account;
-		void canCreate;
-		untrack(resetLanding);
-	});
 	onMount(() => {
 		// Retire synchronously, even for a logout followed by the same user
 		// signing in again before Svelte flushes. Logout starts before its
@@ -184,6 +179,13 @@
 			attempt++;
 			store.teardownLiveRoom();
 		};
+	});
+
+	// Reset after the initial account subscription and before route validation.
+	$effect(() => {
+		void account;
+		void canCreate;
+		untrack(resetLanding);
 	});
 
 	function landingAttempt() {
@@ -524,7 +526,9 @@
 		// reads out of the effect so publishing a room cannot tear it down.
 		untrack(() => {
 			resetLanding();
-			if (slug && slug !== previousSlug) void owner.openBySlug(slug);
+			const validSlug = slug !== null && isMeetingCode(slug);
+			invalidLink = slug !== null && !validSlug;
+			if (validSlug && slug !== previousSlug) void owner.openBySlug(slug);
 			else owner.teardownRoom();
 			previousSlug = slug;
 		});

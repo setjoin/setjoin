@@ -5,6 +5,7 @@
 	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 	import * as api from '$lib/drive/api';
 	import { mirrorBridge } from '$lib/drive/mirrorBridge.svelte';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { Dialog, Button, Checkbox, EmptyState, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { locale, t } from '$lib/i18n';
@@ -51,6 +52,9 @@
 	let loading = $state(false);
 	let failedLoad = $state.raw<AbortSignal | null>(null);
 	let saving = $state.raw<Promise<void> | null>(null);
+	// Mirror v3 omits exclusions from status. Keep the last confirmed write
+	// across openings of this sheet, scoped to the login that made it.
+	let confirmed: { login: AbortSignal; excludes: SvelteMap<number, string[]> } | undefined;
 
 	/** kebab-case -> camelCase, matching every SyncIssue code / mirror status
 	 *  state to its `drive.sync.{issues,status}.<key>` i18n suffix. */
@@ -80,6 +84,7 @@
 			const spaces = await api.listSpaces();
 			if (saving) await saving;
 			if (signal.aborted) return;
+			const saved = confirmed?.login === mailLoginSignal() ? confirmed.excludes : undefined;
 			const configured = new SvelteMap(mirrorBridge.status.perSpace.map((p): [number, typeof p] => [p.spaceId, p]));
 			const next: SpaceRow[] = spaces.map((s) => {
 				const current = configured.get(s.id);
@@ -87,7 +92,7 @@
 					id: s.id,
 					name: s.name,
 					included: current != null,
-					excludes: [],
+					excludes: [...(saved?.get(s.id) ?? [])],
 					folders: [],
 					foldersLoaded: false,
 					sheet: signal,
@@ -156,7 +161,7 @@
 				return;
 			}
 			attempt.recovering = false;
-			// Status has no folder exclusions. Refresh only the folder choices.
+			// Refresh only the folder choices, preserving edits made during the pass.
 			step = 'folders';
 			await loadFolders(row, current);
 			if (current()) row.recheck = undefined;
@@ -212,11 +217,17 @@
 
 	async function persistConfig(row: SpaceRow, previous: Settings): Promise<void> {
 		try {
-			await mirrorBridge.configure(rows.filter((r) => r.included).map((r) => ({
+			const login = mailLoginSignal();
+			const spaces = rows.filter((r) => r.included).map((r) => ({
 				spaceId: r.id,
 				excludes: [...r.excludes],
 				acceptUnmanagedAclRisk: r.acceptUnmanagedAclRisk,
-			})));
+			}));
+			await mirrorBridge.configure(spaces);
+			confirmed = {
+				login,
+				excludes: new SvelteMap(spaces.map((s) => [s.spaceId, s.excludes] as const)),
+			};
 		} catch {
 			if (!isCurrent(row)) return;
 			Object.assign(row, previous);

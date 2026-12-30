@@ -59,6 +59,51 @@ describe('SelectiveSyncSheet behavior', () => {
 		expect(bridge.resync).toHaveBeenCalledWith(1);
 	});
 
+	it('preserves exclusions by space across reopen, status refresh and an unrelated save', async () => {
+		const { rerender } = render(SelectiveSyncSheet, { open: true, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('checkbox', { name: 'Design' }));
+		await rerender({ open: false });
+		bridge.status = {
+			...bridge.status,
+			perSpace: [{ ...bridge.status.perSpace[0], state: 'idle' }],
+		};
+		await rerender({ open: true });
+		expect(await screen.findByRole('checkbox', { name: 'Design' })).not.toBeChecked();
+		expect(bridge.configure).toHaveBeenCalledOnce();
+
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Archive' }));
+		const archive = within(screen.getByRole('group', { name: 'Archive' }));
+		expect(await archive.findByRole('checkbox', { name: 'Design' })).toBeChecked();
+		expect(bridge.configure).toHaveBeenLastCalledWith([
+			{ spaceId: 1, excludes: ['Design'], acceptUnmanagedAclRisk: false },
+			{ spaceId: 2, excludes: [], acceptUnmanagedAclRisk: false },
+		]);
+	});
+
+	it.each(['accepted', 'rejected'])('reopens with the confirmed exclusions after a pending removal is %s', async outcome => {
+		const { rerender } = render(SelectiveSyncSheet, { open: true, onClose: vi.fn() });
+		const design = await screen.findByRole('checkbox', { name: 'Design' });
+		await fireEvent.click(design);
+		await waitFor(() => expect(design).toBeEnabled());
+		const save = Promise.withResolvers<void>();
+		bridge.configure.mockReturnValueOnce(save.promise);
+		await fireEvent.click(design);
+		expect(design).toBeDisabled();
+		await rerender({ open: false });
+		apiMocks.tree.mockResolvedValueOnce([]);
+		await rerender({ open: true });
+		await waitFor(() => expect(apiMocks.listSpaces).toHaveBeenCalledTimes(2));
+		expect(apiMocks.tree).toHaveBeenCalledOnce();
+		if (outcome === 'accepted') save.resolve();
+		else save.reject(new Error('Rejected'));
+
+		await fireEvent.click(await screen.findByRole('checkbox', { name: /I accept that residual copies/ }));
+		expect(bridge.configure).toHaveBeenCalledTimes(3);
+		expect(bridge.configure).toHaveBeenLastCalledWith([{
+			spaceId: 1, excludes: outcome === 'accepted' ? [] : ['Design'], acceptUnmanagedAclRisk: true,
+		}]);
+	});
+
 	it('rolls back rejected copy acceptance before a pending inclusion saves the whole configuration', async () => {
 		const folders = Promise.withResolvers<{ name: string; kind: string }[]>();
 		const save = Promise.withResolvers<void>();

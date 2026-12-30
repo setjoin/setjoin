@@ -24,7 +24,7 @@
 --     live gate found denied (meeting_create 500'd live), plus the negative
 --     arms (member/stranger denied on every write surface).
 BEGIN;
-SELECT plan(53);
+SELECT plan(55);
 
 -- msg_type widen (V130 §C): 'question' now accepted, a bogus kind still
 -- rejected — the rls_chat_qol.pg:39-47 genre, run as superuser before any
@@ -186,7 +186,15 @@ SELECT lives_ok($$ SELECT meeting_lock(61, $$ || :w4id || $$, true) $$,
   'host locks the meeting (meetings UPDATE, host/cohost arm)');
 SELECT is((SELECT locked FROM meetings WHERE id = :w4id), TRUE, 'meeting is locked');
 
--- knock (the DEFINER lobby create, callable with no special role) + negatives.
+-- Authenticated knocks must identify the caller, even for the host.
+SELECT throws_ok(
+  format($$ SELECT meeting_join_request_create(%L, 'Knocker', 64) $$, :'w4slug'),
+  '42501', 'Forbidden', 'the host cannot knock as user 64');
+SELECT ok((meeting_join_request_create(:'w4slug', 'Host', 61) ->> 'requestId') IS NOT NULL,
+  'the host can knock as user 61');
+
+-- Admit a new participant so the roster and chat membership checks exercise both inserts.
+SELECT set_config('app.current_user_id', '64', true);
 SELECT (r ->> 'requestId')::bigint AS w4req
   FROM (SELECT meeting_join_request_create(:'w4slug', 'Knocker', 64) AS r) s \gset
 

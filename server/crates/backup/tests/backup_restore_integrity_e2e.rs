@@ -130,8 +130,37 @@ fn signed_index(primary_key: &str) -> Index {
     index
 }
 
+fn fixture_signer() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap()
+}
+
+// Exercise the public restore policy without changing the environment of parallel tests.
+fn ran_with_fixture_pin(name: &str) -> bool {
+    let pin = STANDARD_NO_PAD.encode(fixture_signer().public_key().as_ref());
+    if std::env::var("BACKUP_TRUSTED_PUBLIC_KEY").as_deref() == Ok(pin.as_str())
+        && std::env::var_os("BACKUP_ALLOW_UNSIGNED_LEGACY").is_none()
+    {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("BACKUP_TRUSTED_PUBLIC_KEY", pin)
+        .env_remove("BACKUP_ALLOW_UNSIGNED_LEGACY")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+        "{output:?}"
+    );
+    true
+}
+
 fn sign(index: &mut Index) {
-    let signer = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+    sign_with(index, &fixture_signer());
+}
+
+fn sign_with(index: &mut Index, signer: &Ed25519KeyPair) {
     let public = signer.public_key().as_ref();
     index.signing_public_key = STANDARD_NO_PAD.encode(public);
     index.signing_key_id = digest(public);
@@ -190,10 +219,16 @@ async fn duplicate_blob_layouts_fail_before_restore_or_recovery_commit() -> Resu
 
 #[tokio::test]
 async fn restore_rechecks_signature_and_inventory_before_writing() -> Result<(), String> {
+    if ran_with_fixture_pin("restore_rechecks_signature_and_inventory_before_writing") {
+        return Ok(());
+    }
     let workspace = Workspace::new();
     let backup = workspace.store("backup")?;
     let primary = workspace.store("primary")?;
     backup.put(&format!("blobs/{HASH}"), DATA.to_vec()).await?;
+    let mut foreign = signed_index(HASH);
+    let other = Ed25519KeyPair::from_seed_unchecked(&[43; 32]).unwrap();
+    sign_with(&mut foreign, &other);
     let mut changed = signed_index(HASH);
     changed.blob_manifest.primary_keys.clear();
     let mut incomplete = signed_index(HASH);
@@ -213,6 +248,7 @@ async fn restore_rechecks_signature_and_inventory_before_writing() -> Result<(),
         .insert(digest(b"other"), HASH.into());
     sign(&mut orphan);
     for (index, reason) in [
+        (foreign, "does not match the trusted key"),
         (changed, "signature verification failed"),
         (incomplete, "signature metadata is incomplete"),
         (duplicate, "duplicate manifest entry"),
@@ -234,6 +270,9 @@ async fn restore_rechecks_signature_and_inventory_before_writing() -> Result<(),
 
 #[tokio::test]
 async fn restore_counts_verified_existing_and_missing_bytes_together() -> Result<(), String> {
+    if ran_with_fixture_pin("restore_counts_verified_existing_and_missing_bytes_together") {
+        return Ok(());
+    }
     let workspace = Workspace::new();
     let backup = workspace.store("backup")?;
     let primary = workspace.store("primary")?;
@@ -276,6 +315,9 @@ async fn restore_counts_verified_existing_and_missing_bytes_together() -> Result
 
 #[tokio::test]
 async fn signed_restore_refuses_corrupt_source_then_repairs_primary_once() -> Result<(), String> {
+    if ran_with_fixture_pin("signed_restore_refuses_corrupt_source_then_repairs_primary_once") {
+        return Ok(());
+    }
     let workspace = Workspace::new();
     let backup = workspace.store("backup")?;
     let primary = workspace.store("primary")?;
@@ -314,6 +356,9 @@ async fn signed_restore_refuses_corrupt_source_then_repairs_primary_once() -> Re
 
 #[tokio::test]
 async fn signed_traversal_and_posix_aliases_cannot_redirect_io() -> Result<(), String> {
+    if ran_with_fixture_pin("signed_traversal_and_posix_aliases_cannot_redirect_io") {
+        return Ok(());
+    }
     let workspace = Workspace::new();
     let backup = workspace.store("backup")?;
     let primary = workspace.store("primary")?;

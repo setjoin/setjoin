@@ -17,6 +17,7 @@
 	import { parseError } from '$lib/errors';
 	import { adminFetch } from '$lib/admin/client';
 	import { user as authUser } from '$lib/stores/auth';
+	import { downloadBlob } from '$lib/utils/downloadBlob';
 
 	// The promote calls route through the shared admin transport seam
 	// (adminFetch: DPoP proof, timeout/abort, 401/403 handling, /api namespace,
@@ -119,6 +120,7 @@
 	// explicit user action, never an automatic fetch on open.
 	let loadState = $state('idle' as 'idle' | 'loading' | 'error' | 'done');
 	let preview = $state(null as PromotePreview | null);
+	const nonAdminUsers = $derived(preview?.blocked_users.filter((user) => !user.is_admin) ?? []);
 
 	// Client-state TOCTOU guard: every loadPreview/reset writes shared dialog
 	// state across awaits. previewGeneration tokens each request; a response
@@ -253,6 +255,20 @@
 		}
 	}
 
+	function downloadPreviewCsv() {
+		if (!open || targetKey() !== prevKey || !preview || submitted) return;
+		// Only the displayed rows are available. Admins may also occur in the sample.
+		const users = [...preview.admin_users, ...nonAdminUsers];
+		if (!users.length) return;
+		const rows = users.map(({ id, address, is_admin }) => {
+			// CSV quoting alone does not stop spreadsheets from evaluating formulas.
+			const text = /^\s*[=+@\-\t\r\n＝＋＠－]/u.test(address) ? "'" + address : address;
+			return `${id},"${text.replace(/"/g, '""')}",${is_admin}`;
+		});
+		const csv = ['id,address,is_admin', ...rows, ''].join('\r\n');
+		downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `policy-${policyId}-blocked-users-preview.csv`);
+	}
+
 	// Maps a confirm:true failure to the calm copy the dialog shows: the
 	// server's hint/detail/message (e.g. the BZ080 lockout guard) wins, with the
 	// status fallback behind it. Runs inside httpRequest's onError, so the seam
@@ -365,7 +381,6 @@
 				</div>
 			{:else}
 				<!-- CAUTION or DANGER ARC -->
-				{@const nonAdminUsers = preview.blocked_users.filter((user) => !user.is_admin)}
 				{@const shown = preview.admin_users.length + nonAdminUsers.length}
 
 				{#if isDanger}
@@ -441,9 +456,17 @@
 								total: String(preview.total),
 							})}
 						</span>
-						<Button variant="ghost" size="sm" data-testid="promote-csv">
-							{t('admin.ca.promote.download_csv')}
-						</Button>
+						{#if shown > 0}
+							<Button
+								variant="ghost"
+								size="sm"
+								onclick={downloadPreviewCsv}
+								disabled={submitted}
+								data-testid="promote-csv"
+							>
+								{t('admin.audit_review.export.download')} ({formatNumber(shown)})
+							</Button>
+						{/if}
 					</div>
 				{/if}
 

@@ -9,11 +9,36 @@
 -- First-factor possession gate (v7 §2.5, V273): the same boundary deletes the
 -- gate's artifacts — scope all deletes every mfa_reauth_step_ups and
 -- webauthn_ceremonies row for the user; scope family/jti delete the rows
--- whose refresh_family_id / session_jti match. The canonical source here and
--- the V273 migration must stay byte-equivalent in behavior.
+-- whose refresh_family_id / session_jti match.
 --
 -- BZ097: illegal scope.
+-- App invokers include the session settings and credential-change reducers.
+-- Administrative resets and guest lifecycle writes call the private body
+-- after checking their own authority over the target.
 CREATE OR REPLACE FUNCTION revoke_user_sessions(
+  p_user_id    BIGINT,
+  p_scope      TEXT,
+  p_reason     TEXT,
+  p_created_by BIGINT,
+  p_jti        TEXT,
+  p_family_id  TEXT
+) RETURNS BIGINT LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  IF NOT public.rls_caller_is_privileged() AND (
+       p_user_id IS NULL
+       OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_user_id
+       OR (p_created_by IS NOT NULL AND p_created_by IS DISTINCT FROM p_user_id)) THEN
+    RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+  END IF;
+  RETURN public.revoke_user_sessions_internal(p_user_id,p_scope,p_reason,p_created_by,p_jti,p_family_id);
+END;
+$$;
+SELECT apply_worker_ownership(
+  'revoke_user_sessions(bigint,text,text,bigint,text,text)'::regprocedure
+);
+
+CREATE OR REPLACE FUNCTION public.revoke_user_sessions_internal(
   p_user_id    BIGINT,
   p_scope      TEXT,
   p_reason     TEXT,
@@ -150,9 +175,8 @@ BEGIN
   PERFORM app_notify('session_revoke', v_payload::TEXT);
   RETURN v_id;
 END;
-$$ LANGUAGE plpgsql VOLATILE
-SECURITY DEFINER
-SET search_path = pg_catalog, public;
-SELECT apply_worker_ownership(
-  'revoke_user_sessions(bigint,text,text,bigint,text,text)'::regprocedure
-);
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp;
+ALTER FUNCTION public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text) TO setjoin_worker;

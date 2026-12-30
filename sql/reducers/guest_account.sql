@@ -230,16 +230,20 @@ DECLARE
     v_kind text;
     v_host_domain_id bigint;
 BEGIN
+    IF NOT public.rls_caller_is_privileged()
+       AND (p_user_id IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_user_id) THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
     IF is_guest_account(p_user_id) THEN
         RAISE EXCEPTION 'not available to guest accounts'
             USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
     END IF;
     SELECT m.role, c.kind, u.domain_id
       INTO v_role, v_kind, v_host_domain_id
-      FROM chat_channels c
-      JOIN chat_channel_members m
+      FROM public.chat_channels c
+      JOIN public.chat_channel_members m
         ON m.channel_id = c.id AND m.user_id = p_user_id
-      JOIN users u ON u.id = p_user_id
+      JOIN public.users u ON u.id = p_user_id
      WHERE c.id = p_channel_id;
     IF v_role IS NULL OR v_role NOT IN ('owner','admin') THEN
         RAISE EXCEPTION 'owner/admin required'
@@ -252,9 +256,9 @@ BEGIN
 
     RETURN QUERY
     SELECT u.id, u.display_name, COALESCE(gp.history_from_join, true)
-      FROM guest_accounts g
-      JOIN users u ON u.id = g.user_id
-      LEFT JOIN guest_profiles gp ON gp.id = g.profile_id
+      FROM public.guest_accounts g
+      JOIN public.users u ON u.id = g.user_id
+      LEFT JOIN public.guest_profiles gp ON gp.id = g.profile_id
      WHERE lower(g.invited_email) = lower(btrim(COALESCE(p_email, '')))
        AND g.host_domain_id = v_host_domain_id
        AND g.status = 'active'
@@ -279,13 +283,18 @@ DECLARE
     v_prior_channels bigint[] := ARRAY[]::bigint[];
     v_prior_spaces   bigint[] := ARRAY[]::bigint[];
     v_revoke_reason  text;
-    v_system_expire  boolean := p_admin_user_id IS NULL AND p_action = 'expire';
+    v_system_expire  boolean := p_admin_user_id IS NULL AND p_action = 'expire'
+                                AND public.rls_caller_is_privileged();
     v_transition_id  uuid;
     v_eviction_count integer := 0;
     v_revocation_id  bigint;
     v_invite_id      bigint;
     v_federated_identity boolean;
 BEGIN
+    IF NOT public.rls_caller_is_privileged()
+       AND (p_admin_user_id IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_admin_user_id) THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
     -- Universal authority lock order: advisory fence before guest/user rows.
     -- The users.enabled trigger takes the same fence reentrantly.
     PERFORM admin_authority_fence();
@@ -595,7 +604,7 @@ BEGIN
         -- Existing durable denylist + app_notify rail closes WebSocket and
         -- EventSource sessions and blocks subsequent HTTP use. NULL creator is
         -- the explicit system-expiry actor; both audit tables accept it.
-        v_revocation_id := revoke_user_sessions(
+        v_revocation_id := public.revoke_user_sessions_internal(
             p_guest_user_id, 'all', 'guest.' || p_action,
             p_admin_user_id, NULL, NULL);
 
@@ -741,6 +750,10 @@ DECLARE
     v_channel_count integer := 0;
     v_space_count integer := 0;
 BEGIN
+    IF NOT public.rls_caller_is_privileged()
+       AND (p_actor_user_id IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_actor_user_id) THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
     IF p_actor_user_id IS NULL OR p_guest_user_id IS NULL OR p_sponsor_user_id IS NULL
        OR p_guest_user_id = p_sponsor_user_id THEN
         RAISE EXCEPTION 'guest_transfer: distinct positive ids are required'

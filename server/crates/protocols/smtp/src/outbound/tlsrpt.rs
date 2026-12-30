@@ -3,6 +3,17 @@ use crate::mail_auth::{Dns, DnsType};
 use setjoin_pg::{Type, WorkerPool};
 use std::sync::Arc;
 
+fn tlsrpt_dns_name(domain: &str) -> String {
+    format!("_smtp._tls.{}", domain.to_ascii_lowercase())
+}
+
+const RECORD_SESSION: &str = "INSERT INTO tls_rpt_sessions(
+    policy_domain, mx_host, mx_ip, result, failure_reason, report_uri, report_date, session_count
+) VALUES ($1, $2, '', $3, $4, $5, $6::date, 1)
+ON CONFLICT (policy_domain, mx_host, mx_ip, result, report_date) DO UPDATE SET
+    session_count = tls_rpt_sessions.session_count + 1,
+    report_uri = COALESCE(NULLIF(tls_rpt_sessions.report_uri, ''), EXCLUDED.report_uri)";
+
 pub(super) struct Reporter {
     db: WorkerPool,
     dns: Arc<dyn Dns>,
@@ -12,11 +23,7 @@ impl Reporter {
         Self { db, dns }
     }
     pub async fn discover(&self, domain: &str) -> String {
-        if let Ok(records) = self
-            .dns
-            .lookup(DnsType::Txt, &format!("_smtp._tls.{domain}"))
-            .await
-        {
+        if let Ok(records) = self.dns.lookup(DnsType::Txt, &tlsrpt_dns_name(domain)).await {
             for txt in records {
                 if let Some(uri) = parse_tlsrpt_txt(&txt) {
                     return uri;
@@ -35,9 +42,18 @@ impl Reporter {
         let failure = error.unwrap_or("");
         if let Err(err) = crate::worker_query(
             &self.db,
-            "INSERT INTO tls_rpt_sessions(policy_domain,mx_host,mx_ip,result,failure_reason,report_uri,report_date,session_count) VALUES($1,$2,'',$3,$4,$5,$6::date,1) ON CONFLICT(policy_domain,mx_host,mx_ip,result,report_date) DO UPDATE SET session_count=tls_rpt_sessions.session_count+1",
-            &[(&domain,Type::TEXT),(&host,Type::TEXT),(&result,Type::TEXT),(&failure,Type::TEXT),(&uri,Type::TEXT),(&date,Type::TEXT)],
-        ).await {
+            RECORD_SESSION,
+            &[
+                (&domain, Type::TEXT),
+                (&host, Type::TEXT),
+                (&result, Type::TEXT),
+                (&failure, Type::TEXT),
+                (&uri, Type::TEXT),
+                (&date, Type::TEXT),
+            ],
+        )
+        .await
+        {
             eprintln!("tls-rpt: failed to record session domain={domain} host={host} result={result}: {err}");
         }
     }
@@ -118,6 +134,24 @@ pub(crate) fn classify_tls_error(error: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tlsrpt_discovery_lowercases_only_ascii_in_dns_name() {
+        assert_eq!(
+            tlsrpt_dns_name("Mx.ExAmPlE.TEST"),
+            "_smtp._tls.mx.example.test"
+        );
+        assert_eq!(tlsrpt_dns_name("BÜCHER.Test"), "_smtp._tls.bÜcher.test");
+    }
+
+    #[test]
+    fn tlsrpt_upsert_counts_sessions_and_keeps_first_nonempty_uri() {
+        let (_, update) = RECORD_SESSION.split_once("DO UPDATE SET").unwrap();
+        assert!(update.contains("session_count = tls_rpt_sessions.session_count + 1"));
+        assert!(update.contains(
+            "report_uri = COALESCE(NULLIF(tls_rpt_sessions.report_uri, ''), EXCLUDED.report_uri)"
+        ));
+    }
 
     #[test]
     fn tlsrpt_txt_requires_exact_version_tag() {

@@ -16,13 +16,13 @@
 -- invocation must use -X -v ON_ERROR_STOP=1 --single-transaction -f.
 --
 -- 🔒 RUNTIME ROLE BOUNDARY. The gateway's tenant-facing runtime connects ONLY as
--- setjoin_app. It must NEVER connect as setjoin_owner and must NEVER `SET ROLE` to
+-- setjoin_app. It must NEVER connect as setjoin_owner and must NEVER switch roles to
 -- it (the owner is NOSUPERUSER NOBYPASSRLS, yet still holds unconditional table
 -- privileges and the authority to reshape its tables' RLS posture — an
 -- owner-credentialed runtime would bypass tenant policy either way). All DDL,
 -- migrations, and partition creation run as setjoin_owner out of band; cross-tenant
 -- carve-outs (inbound delivery, the cron worker, journaling, admin reads) run as
--- setjoin_worker (BYPASSRLS) on a SEPARATE pool — never via `SET ROLE` on a shared
+-- setjoin_worker (BYPASSRLS) on a SEPARATE pool — never via role switching on a shared
 -- pool (that re-imports the switch/leak hazard the role split exists to remove).
 --
 -- IDEMPOTENT. Roles persist across DB rebuilds (cluster-global), so every CREATE is
@@ -129,9 +129,9 @@ ALTER ROLE setjoin_worker NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE;
 
 -- apply_worker_ownership() transfers SECURITY DEFINER reducer ownership from
 -- the migration identity to the isolated BYPASSRLS worker. PostgreSQL permits
--- ALTER FUNCTION ... OWNER TO only when the current owner can SET ROLE to the
+-- ALTER FUNCTION ... OWNER TO only when the current owner can switch to the
 -- target role. This membership is for the out-of-band DDL identity only; it
--- does not confer BYPASSRLS unless that identity explicitly SET ROLEs, and no
+-- does not confer BYPASSRLS unless that identity explicitly switches roles, and no
 -- runtime pool uses setjoin_owner.
 GRANT setjoin_worker TO setjoin_owner;
 
@@ -173,6 +173,16 @@ BEGIN
    WHERE oid = pg_catalog.to_regclass('public.schema_migrations');
   CREATE TEMP TABLE v036_functions ON COMMIT DROP AS
   SELECT * FROM (VALUES
+    ('public.admin_reset_password(bigint,bigint,bigint,text,boolean)', true, true, true, true, false, NULL),
+    ('public.agent_mail_draft_pending_approval(bigint,bigint,timestamptz)', true, true, true, true, false, NULL),
+    ('public.chat_ediscovery_message_json(bigint)', false, true, true, true, false, NULL),
+    ('public.guest_active_preview(bigint,bigint,text)', true, true, true, true, false, NULL),
+    ('public.guest_transfer(bigint,bigint,bigint)', true, true, true, true, false, NULL),
+    ('public.revoke_user_sessions(bigint,text,text,bigint,text,text)', true, true, true, true, false, NULL),
+    ('public.rust_compliance_chat_command(bigint,boolean,text,jsonb,text)', true, true, true, true, false, NULL),
+    ('public.agent_mail_upsert_draft(bigint,bigint,bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text)', false, true, true, false, false, NULL),
+    ('public.rust_platform_sod_mode_set(bigint,boolean,text)', true, true, false, false, false, NULL),
     ('public.blob_has_live_reference(text)', false, true, true, false, false, NULL),
     ('public.blob_live_catalog()', false, true, true, true, false, NULL),
     ('public.blob_gc_live_sources(text)', false, true, true, false, false, NULL),
@@ -271,7 +281,7 @@ BEGIN
     ('public._meeting_local_lease_lock(bigint,bigint)', true, true, false, false, false, NULL),
     ('public.meeting_local_capture_lease_acquire(bigint,bigint,text,jsonb,jsonb,integer)', true, true, false, false, false, NULL),
     ('public.meeting_local_capture_lease_heartbeat(bigint,bigint,bigint,bigint,bigint,text,bigint)', true, true, false, false, false, NULL),
-    ('public.meeting_local_capture_lease_expire(integer)', true, true, true, true, false, NULL),
+    ('public.meeting_local_capture_lease_expire(integer)', false, true, true, true, false, NULL),
     ('public.meeting_mark_participant_left_if_unchanged(bigint,text,text)', false, true, false, false, false, NULL),
     ('public.meeting_participant_event(uuid,text,text,timestamptz)', true, true, true, true, false, NULL),
     ('public._meeting_presentation_lock(bigint,bigint)', true, true, false, false, false, NULL),
@@ -644,6 +654,9 @@ BEGIN
   FOR v_func IN
     SELECT to_regprocedure(signature)
       FROM (VALUES
+        ('public.chat_ediscovery_message_json(bigint)'),
+        ('public.meeting_local_capture_lease_expire(integer)'),
+        ('public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text)'),
         -- V017 worker-only mail functions.
         ('public.mail_external_ndr(bigint,text)'),
         ('public.mail_submission_held(bigint,bigint,timestamptz)'),
@@ -2014,7 +2027,7 @@ BEGIN
         ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)',
          'cfa24fdca669d080b982b32334c9e70614014efb7ca7cc414559744a58f98227', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
-         'a2843de6455c6defbd4eee4ed3c023c1e753d88c9a93249c3b8932e50fa2dc3c', 0),
+         'c17f9257c38f0e62b0d98e7d7ba911f50287ac688d943065ff52d2901f882c60', 0),
         ('public.drain_outbound_hot()',
          '883bb5abcecc89993837ae364331951a6f0cbfe718effee711442aadb49ede4f', 0),
         ('public.jmap_email_get(bigint,bigint[],text[])',
@@ -2304,7 +2317,11 @@ BEGIN
       EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_fn.fn);
       REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
     END IF;
-    EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, public, pg_temp', v_fn.fn);
+    IF v_fn.signature='public.guest_active_preview(bigint,bigint,text)' THEN
+      EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, public', v_fn.fn);
+    ELSE
+      EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, public, pg_temp', v_fn.fn);
+    END IF;
     -- A function-local synchronous_commit would undo the worker's
     -- transaction-local durability request before the caller commits.
     IF EXISTS (
@@ -2342,7 +2359,9 @@ BEGIN
      OR p.proowner IS DISTINCT FROM CASE WHEN r.worker_owned THEN 'setjoin_worker'::regrole::oid
           ELSE (SELECT relowner FROM pg_catalog.pg_class
                  WHERE oid = pg_catalog.to_regclass('public.schema_migrations')) END
-     OR ('search_path=pg_catalog, public, pg_temp' = ANY(p.proconfig)) IS NOT TRUE
+     OR (CASE WHEN r.signature='public.guest_active_preview(bigint,bigint,text)'
+              THEN 'search_path=pg_catalog, public' ELSE 'search_path=pg_catalog, public, pg_temp' END
+         = ANY(p.proconfig)) IS NOT TRUE
      OR (r.utc AND NOT EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) = 'timezone=utc'))
      OR (r.local_setting IS NOT NULL AND (r.local_setting = ANY(p.proconfig)) IS NOT TRUE)
      OR cardinality(p.proconfig) IS DISTINCT FROM 1 + r.utc::integer + (r.local_setting IS NOT NULL)::integer
