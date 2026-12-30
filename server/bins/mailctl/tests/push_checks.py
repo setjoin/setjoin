@@ -251,7 +251,7 @@ def push(case, requests):
         "push-test-webpush-1": 'webpush send: Post "{HTTP}/[redacted]": URL is not allowed (must be http/https to a public host)',
         "push-fcm-dead": "fcm: HTTP 404: " + dead,
         "push-hms-dead": "hms rejected 80300007: " + dead,
-        "push-hms-http-failure": 'hms: HTTP 503: {"code":"80000000"}',
+        "push-hms-http-failure": "hms: HTTP 503",
     }
     lines = []
     sent = failed = 0

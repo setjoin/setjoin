@@ -229,11 +229,12 @@ async fn verify(
             json!([{"email":"bob@example.com"}]),
         )
     };
-    let modseq = check::row_mut(&mut e.expected["mailboxes"], "id", &json!(mailbox))?
-        ["jmap_email_state"]
+    let mb = check::row_mut(&mut e.expected["mailboxes"], "id", &json!(mailbox))?;
+    let modseq = mb["jmap_email_state"].as_i64().ok_or("no email state")? + 1;
+    let used = mb["used_bytes"]
         .as_i64()
-        .ok_or("no email state")?
-        + 1;
+        .ok_or("missing mailbox used_bytes")?;
+    mb["used_bytes"] = json!(used + size as i64);
     let t = check::row_mut(&mut e.expected["tags"], "id", &json!(tag))?;
     let uid = t["imap_uid_next"].as_i64().ok_or("missing next UID")?;
     t["imap_uid_next"] = json!(uid + 2);
