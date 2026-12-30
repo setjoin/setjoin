@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { deviceHmac, policyFromMap, makeMamHandlers } from './mam';
+import { deviceHmac, policyFromMap, makeMamHandlers, enrolledGatewayOrigin } from './mam';
 import { buildCheckinRequest, reduceCheckinResponse } from './mamLifecycle';
 import type { NativeBinding } from './native';
 
@@ -165,22 +165,58 @@ describe('pure MAM lifecycle transition module', () => {
 });
 
 describe('mam handlers', () => {
-	it('mam_enroll writes the mam:* keys, clears wipe, caches device id', () => {
+	const allowedOrigin = 'https://mdm.example';
+
+	it('refuses enrolment without a valid main-process gateway pin', () => {
+		for (const pin of [undefined, '', 'http://mdm.example', allowedOrigin + '/path']) {
+			const native = fakeNative();
+			const h = makeMamHandlers(native, { allowedOrigin: pin, clearStorage: async () => {} });
+			expect(() => h.mam_enroll(allowedOrigin, 1, 'fixture')).toThrow(/gateway origin/);
+			expect(native.secureStoreGet('mam:server_url')).toBeNull();
+			expect(native.mamStoreDeviceId).not.toHaveBeenCalled();
+		}
+	});
+
+	it('rejects a changed stored origin and cannot re-arm a wiped device', async () => {
+		let wiped = false;
+		const native = fakeNative({ mamIsWiped: () => wiped });
+		const fetch = vi.fn<typeof globalThis.fetch>();
+		const h = makeMamHandlers(native, { allowedOrigin, clearStorage: async () => {}, fetch });
+		h.mam_enroll(allowedOrigin, 1, 'fixture');
+		native.secureStoreSet('mam:server_url', 'https://other.example');
+		expect(() => enrolledGatewayOrigin(native)).toThrow(/gateway origin/);
+		await expect(h.mam_checkin()).rejects.toThrow(/gateway origin/);
+		expect(fetch).not.toHaveBeenCalled();
+		wiped = true;
+		expect(() => h.mam_enroll(allowedOrigin, 2, 'fixture')).toThrow(/wiped/);
+		expect(native.secureStoreGet('mam:device_id')).toBe('1');
+		expect(native.mamClearWiped).not.toHaveBeenCalled();
+	});
+
+	it('mam_enroll stores the canonical gateway and caches the device without clearing wipe', () => {
 		const native = fakeNative();
-		const h = makeMamHandlers(native, { clearStorage: async () => {} });
-		h.mam_enroll('https://mdm.example/', 42, 's3cr3t');
-		expect(native.secureStoreGet('mam:server_url')).toBe('https://mdm.example/');
+		const h = makeMamHandlers(native, { allowedOrigin, clearStorage: async () => {} });
+		h.mam_enroll('https://MDM.example:443/', 42, 'fixture');
+		expect(native.secureStoreGet('mam:server_url')).toBe(allowedOrigin);
+		expect(enrolledGatewayOrigin(native)).toBe(allowedOrigin);
 		expect(native.secureStoreGet('mam:device_id')).toBe('42');
-		expect(native.secureStoreGet('mam:hmac_secret')).toBe('s3cr3t');
-		expect(native.mamClearWiped).toHaveBeenCalled();
+		expect(native.secureStoreGet('mam:hmac_secret')).toBe('fixture');
+		expect(native.mamClearWiped).not.toHaveBeenCalled();
 		expect(native.mamStoreDeviceId).toHaveBeenCalledWith('42');
 	});
 
 	it('mam_enroll rejects renderer-supplied triples that fail endpoint validation (D-CLIENTS-DESKTOP-006)', () => {
 		const native = fakeNative();
-		const h = makeMamHandlers(native, { clearStorage: async () => {} });
+		const h = makeMamHandlers(native, { allowedOrigin, clearStorage: async () => {} });
 		// scheme downgrade / non-https / unparseable / credentialed / host-less
 		for (const bad of [
+			'https://other.example',
+			'https://@mdm.example',
+			allowedOrigin + ':8443',
+			allowedOrigin + '/a/..',
+			allowedOrigin + '?',
+			allowedOrigin + '#',
+			allowedOrigin + '\\',
 			'http://mdm.example/',
 			'ftp://mdm.example/',
 			'not-a-url',
@@ -188,7 +224,7 @@ describe('mam handlers', () => {
 			'',
 			'https://',
 		]) {
-			expect(() => h.mam_enroll(bad, 42, 's3cr3t'), bad).toThrow(/mam_enroll:/);
+			expect(() => h.mam_enroll(bad, 42, 'fixture'), bad).toThrow(/mam_enroll:/);
 		}
 		// invalid device ids and empty secret
 		expect(() => h.mam_enroll('https://mdm.example/', '42abc', 's')).toThrow(/device_id/);
@@ -204,11 +240,11 @@ describe('mam handlers', () => {
 
 	it('device_proof returns {hmac} when enrolled, null when not', () => {
 		const native = fakeNative();
-		const h = makeMamHandlers(native, { clearStorage: async () => {} });
+		const h = makeMamHandlers(native, { allowedOrigin, clearStorage: async () => {} });
 		// not enrolled → null
 		expect(h.device_proof('42', '1700000000')).toBeNull();
 		// enroll then proof matches the golden
-		h.mam_enroll('https://x', 42, 'secret');
+		h.mam_enroll(allowedOrigin, 42, 'secret');
 		const proof = h.device_proof('42', '1700000000') as { hmac: string };
 		expect(proof.hmac).toBe(deviceHmac('secret', 42, '1700000000'));
 	});
@@ -216,7 +252,7 @@ describe('mam handlers', () => {
 	it('device_proof rejects a non-numeric device id', () => {
 		const native = fakeNative();
 		native.secureStoreSet('mam:hmac_secret', 'secret');
-		const h = makeMamHandlers(native, { clearStorage: async () => {} });
+		const h = makeMamHandlers(native, { allowedOrigin, clearStorage: async () => {} });
 		expect(() => h.device_proof('not-a-number', '1')).toThrow(/invalid device_id/);
 	});
 
@@ -224,6 +260,7 @@ describe('mam handlers', () => {
 		const native = fakeNative();
 		const clearStorage = vi.fn(async () => {});
 		const h = makeMamHandlers(native, {
+			allowedOrigin,
 			clearStorage,
 			fetch: (async () =>
 				new Response(JSON.stringify({ policy_version: 5, wipe_requested: true }), {
@@ -233,7 +270,7 @@ describe('mam handlers', () => {
 		// not enrolled → ran:false
 		expect(await h.mam_checkin()).toEqual({ ran: false, policy_version: 0, wiped: false });
 		// enrolled + server asks wipe → latched
-		h.mam_enroll('https://x', 42, 'secret');
+		h.mam_enroll(allowedOrigin, 42, 'secret');
 		const out = (await h.mam_checkin()) as { ran: boolean; wiped: boolean };
 		expect(out.wiped).toBe(true);
 		expect(native.mamMarkWiped).toHaveBeenCalled();
@@ -250,6 +287,7 @@ describe('mam handlers', () => {
 		const now = vi.spyOn(Date, 'now').mockReturnValue(Number(vector.timestamp) * 1000);
 		try {
 			const h = makeMamHandlers(native, {
+				allowedOrigin: new URL(vector.expected_url).origin,
 				clearStorage: async () => {},
 				fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
 					capturedUrl = String(input);
@@ -257,10 +295,11 @@ describe('mam handlers', () => {
 					return new Response(null, { status: 304 });
 				}) as typeof fetch,
 			});
-			h.mam_enroll(vector.server_url, vector.device_id, vector.secret);
+			h.mam_enroll(new URL(vector.server_url).origin, vector.device_id, vector.secret);
 			const out = await h.mam_checkin();
 
 			expect(capturedUrl).toBe(vector.expected_url);
+			expect(capturedInit?.redirect).toBe('error');
 			expect(capturedInit?.headers).toEqual(vector.expected_headers);
 			expect(JSON.parse(String(capturedInit?.body))).toEqual(vector.expected_body);
 			expect(out).toEqual({ ran: true, policy_version: vector.known_policy_version, wiped: false });
@@ -274,10 +313,11 @@ describe('mam handlers', () => {
 		const vector = corpus.response_vectors.find((v) => v.name === 'changed-policy-normalizes-flat-map')!;
 		const native = fakeNative();
 		const h = makeMamHandlers(native, {
+			allowedOrigin,
 			clearStorage: async () => {},
 			fetch: (async () => new Response(JSON.stringify(vector.body), { status: vector.status })) as typeof fetch,
 		});
-		h.mam_enroll('https://x', 42, 'test-only-secret');
+		h.mam_enroll(allowedOrigin, 42, 'test-only-secret');
 		const out = await h.mam_checkin();
 
 		expect(out).toEqual({ ran: true, policy_version: vector.expected.policy_version, wiped: false });
@@ -293,12 +333,13 @@ describe('mam handlers', () => {
 			mamMarkWiped: vi.fn(() => effects.push('latch_wipe')),
 		});
 		const h = makeMamHandlers(native, {
+			allowedOrigin,
 			clearStorage: async () => {
 				effects.push('clear_web_storage');
 			},
 			fetch: (async () => new Response(JSON.stringify(vector.body), { status: vector.status })) as typeof fetch,
 		});
-		h.mam_enroll('https://x', 42, 'test-only-secret');
+		h.mam_enroll(allowedOrigin, 42, 'test-only-secret');
 		effects.length = 0;
 		const out = await h.mam_checkin();
 

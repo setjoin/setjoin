@@ -129,7 +129,7 @@ fn http_agent() -> Result<&'static ureq::Agent, OfflineError> {
                     .tls_config(std::sync::Arc::new(tls))
                     .timeout(std::time::Duration::from_secs(120)) // one 4 MiB chunk, on-prem LAN
                     // Astra desktop-drive-bridge-unconfined item 5 (r2): ureq follows
-                    // redirects by default (up to 5), and `ensure_chunk_origin_allowed`
+                    // redirects by default (up to 5), and `ensure_chunk_url_transport_allowed`
                     // validates only the INITIAL URL — a compromised/approved-adjacent
                     // endpoint could 302 the credentialed GET/PUT to an unapproved
                     // origin or port. redirects(0) makes ureq return the 3xx response
@@ -226,52 +226,51 @@ pub fn drive_set_confinement(import_roots: Vec<String>, approved_origins: Vec<St
     policy.approved_origins = approved_origins;
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    host == "127.0.0.1" || host == "::1" || host == "localhost" || host.ends_with(".localhost")
+struct ChunkUrl {
+    normalized: String,
+    origin: String,
 }
 
-/// Pure transport floor for chunk URLs: absolute http(s) only; http only for
-/// loopback hosts. Returns `Err` with the rejection message otherwise. The
-/// trusted approved-ORIGIN allowlist is enforced separately (see
-/// `ensure_chunk_origin_allowed`) so the scheme/transport floor stays pure.
-fn ensure_chunk_url_transport_allowed(url: &str) -> Result<(), OfflineError> {
-    let reject = |why: String| OfflineError::Http(format!("drive: url rejected: {why}"));
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| reject(format!("not an absolute http(s) URL: {url}")))?;
-    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
-        return Err(reject(format!("scheme '{scheme}:' is not http(s)")));
+/// Use ureq's own url::Url::parse path without sending a request. Keep the
+/// serialization and origin together so authorization and transport agree.
+fn parse_http_origin(raw: &str) -> Result<ChunkUrl, OfflineError> {
+    let invalid = || OfflineError::Http("drive: url rejected: not an absolute http(s) URL".into());
+    if raw.contains('\\') || raw.chars().any(char::is_control) {
+        return Err(invalid());
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // Strip userinfo (everything up to the LAST '@' — '@' may appear in userinfo).
-    let host_port = match authority.rsplit_once('@') {
-        Some((_, h)) => h,
-        None => authority,
-    };
-    // Strip the port. A bracketed IPv6 literal keeps its colons: split inside
-    // the brackets only after the closing ']' has ended the literal.
-    let host = if let Some(literal) = host_port.strip_prefix('[') {
-        match literal.split_once(']') {
-            Some((h, _)) => h,
-            None => host_port, // malformed; the loopback/empty checks reject below
-        }
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((h, _port)) => h,
-            None => host_port,
-        }
-    };
-    if host.is_empty() {
-        return Err(reject("empty host".into()));
+    let request_url = ureq::get(raw).request_url().map_err(|_| invalid())?;
+    let url = request_url.as_url();
+    let host = url.host_str().ok_or_else(invalid)?;
+    // The parser normalizes away empty userinfo and surplus leading slashes.
+    let rest = raw
+        .get(url.scheme().len()..)
+        .and_then(|s| s.strip_prefix("://"))
+        .ok_or_else(invalid)?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if !matches!(url.scheme(), "http" | "https")
+        || host.is_empty()
+        || authority.is_empty()
+        || authority.contains('@')
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
     }
-    if scheme.eq_ignore_ascii_case("http") && !is_loopback_host(host) {
-        return Err(reject(
-            "cleartext http is loopback-only — the drive bearer must not leave the box unencrypted"
-                .into(),
+    let loopback = matches!(host, "127.0.0.1" | "[::1]" | "localhost")
+        || host.ends_with(".localhost");
+    let literal_host = authority
+        .get(..host.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(host))
+        && matches!(authority.as_bytes().get(host.len()), None | Some(b':'));
+    if url.scheme() == "http" && !(loopback && literal_host) {
+        return Err(OfflineError::Http(
+            "drive: url rejected: cleartext http is loopback-only".into(),
         ));
     }
-    Ok(())
+    Ok(ChunkUrl {
+        normalized: url.as_str().to_owned(),
+        origin: url.origin().ascii_serialization(),
+    })
 }
 
 /// Pure path floor for `drive_import_file`. See the module comment above for
@@ -301,77 +300,25 @@ fn ensure_import_path_constrained(src_path: &str) -> Result<(), OfflineError> {
     Ok(())
 }
 
-/// Split an absolute http(s) URL into its parsed-origin triple: lowercased
-/// scheme, lowercased host (userinfo stripped, IPv6 literal unbracketed), and
-/// the EFFECTIVE port (explicit, or the scheme default — `https://gw` and
-/// `https://gw:443` are the same origin, `https://gw:8443` is not). Anything
-/// that is not an absolute http(s) URL with a non-empty host parses as `Err`.
-fn parse_http_origin(url: &str) -> Result<(String, String, u16), ()> {
-    let (scheme_raw, rest) = url.split_once("://").ok_or(())?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "https" => 443u16,
-        "http" => 80u16,
-        _ => return Err(()),
-    };
-    let authority = rest.split(['/', '?', '#']).next().ok_or(())?;
-    // Strip userinfo (everything up to the LAST '@' — '@' may appear in it).
-    let host_port = match authority.rsplit_once('@') {
-        Some((_, h)) => h,
-        None => authority,
-    };
-    let (host_raw, port) = if let Some(literal) = host_port.strip_prefix('[') {
-        match literal.split_once(']') {
-            Some((h, after)) => {
-                let port = match after.strip_prefix(':') {
-                    Some(p) => p.parse::<u16>().map_err(|_| ())?,
-                    None if after.is_empty() => default_port,
-                    None => return Err(()),
-                };
-                (h, port)
-            }
-            None => return Err(()), // unterminated IPv6 literal
-        }
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().map_err(|_| ())?),
-            None => (host_port, default_port),
-        }
-    };
-    if host_raw.is_empty() {
-        return Err(());
-    }
-    Ok((scheme, host_raw.to_ascii_lowercase(), port))
-}
-
-/// Trusted approved-origin policy at the native boundary (Astra item 2): the
-/// chunk URL's parsed origin must equal one of the shell-installed origins —
-/// before ANY network activity (DNS included). Empty allowlist = deny
-/// everything (fail-closed). Runs after the transport floor, before vault
-/// bookkeeping and the dial.
-fn ensure_chunk_origin_allowed(url: &str) -> Result<(), OfflineError> {
-    let reject = |why: String| OfflineError::Http(format!("drive: url rejected: {why}"));
-    let (scheme, host, port) = parse_http_origin(url)
-        .map_err(|()| reject(format!("not an absolute http(s) URL: {url}")))?;
+/// Reject unapproved destinations before vault bookkeeping or DNS.
+fn ensure_chunk_url_transport_allowed(raw: &str) -> Result<String, OfflineError> {
+    let url = parse_http_origin(raw)?;
     let policy = drive_confinement_slot()
         .lock()
         .map_err(|_| OfflineError::Database("drive confinement lock poisoned".into()))?;
     if policy.approved_origins.is_empty() {
-        return Err(reject(
-            "no approved chunk origins are configured (fail-closed; the shell must install \
-             the trusted server origin)"
-                .into(),
+        return Err(OfflineError::Http(
+            "drive: url rejected: no approved chunk origins are configured".into(),
         ));
     }
-    for allowed in &policy.approved_origins {
-        if let Ok((s, h, p)) = parse_http_origin(allowed) {
-            if s == scheme && h == host && p == port {
-                return Ok(());
-            }
-        }
+    if policy.approved_origins.iter().any(|allowed| {
+        parse_http_origin(allowed).is_ok_and(|candidate| candidate.origin == url.origin)
+    }) {
+        return Ok(url.normalized);
     }
-    Err(reject(format!(
-        "origin {scheme}://{host}:{port} is not approved"
+    Err(OfflineError::Http(format!(
+        "drive: url rejected: origin {} is not approved",
+        url.origin
     )))
 }
 
@@ -473,8 +420,7 @@ impl OfflineCore {
         sha256: String,
         size: u64,
     ) -> Result<(), OfflineError> {
-        ensure_chunk_url_transport_allowed(&url)?;
-        ensure_chunk_origin_allowed(&url)?; // trusted origin policy, pre-DNS
+        let url = ensure_chunk_url_transport_allowed(&url)?;
         if size as usize > CHUNK {
             return Err(OfflineError::Integrity(format!(
                 "chunk size {size} exceeds 4 MiB"
@@ -484,7 +430,7 @@ impl OfflineCore {
             return Ok(()); // idempotent — spec §3.6
         }
         let resp = http_agent()?
-            .get(&url)
+            .get(url.as_str())
             .set("Authorization", &format!("Bearer {bearer}"))
             .call()
             .map_err(map_ureq)?;
@@ -518,11 +464,10 @@ impl OfflineCore {
         bearer: String,
         sha256: String,
     ) -> Result<u16, OfflineError> {
-        ensure_chunk_url_transport_allowed(&url)?;
-        ensure_chunk_origin_allowed(&url)?; // trusted origin policy, pre-DNS
+        let url = ensure_chunk_url_transport_allowed(&url)?;
         let bytes = self.read_chunk(&app_key, &sha256)?;
         match http_agent()?
-            .put(&url)
+            .put(url.as_str())
             .set("Authorization", &format!("Bearer {bearer}"))
             .set("Content-Type", "application/octet-stream")
             .send_bytes(&bytes)
@@ -841,6 +786,37 @@ impl Read for ManifestReader {
     }
 }
 
+fn streaming_media_type(value: &str) -> bool {
+    let Some((kind, subtype)) = value.split_once('/') else {
+        return false;
+    };
+    (kind.eq_ignore_ascii_case("audio") || kind.eq_ignore_ascii_case("video"))
+        && subtype.len() <= 127
+        && subtype
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+}
+
+fn send_loopback<R: Read>(
+    req: tiny_http::Request,
+    response: tiny_http::Response<R>,
+) -> Result<(), ()> {
+    let response = response
+        .with_header(tiny_http::Header::from_bytes(
+            b"X-Content-Type-Options",
+            b"nosniff",
+        )?)
+        .with_header(tiny_http::Header::from_bytes(
+            b"Content-Security-Policy",
+            b"default-src 'none'; sandbox",
+        )?);
+    req.respond(response).map_err(|_| ())
+}
+
 fn respond(
     req: tiny_http::Request,
     core: &Weak<OfflineCore>,
@@ -849,15 +825,13 @@ fn respond(
 ) -> Result<(), ()> {
     let url = req.url().to_string();
     let Some(ticket) = url.strip_prefix("/t/") else {
-        let _ = req.respond(tiny_http::Response::empty(404));
-        return Ok(());
+        return send_loopback(req, tiny_http::Response::empty(404));
     };
     let Some((size, content_type)) = tickets.lock().ok().and_then(|t| {
         let m = &t.get(ticket)?.manifest;
         Some((m.size, m.content_type.clone()))
     }) else {
-        let _ = req.respond(tiny_http::Response::empty(404));
-        return Ok(());
+        return send_loopback(req, tiny_http::Response::empty(404));
     };
     let range = req
         .headers()
@@ -884,8 +858,7 @@ fn respond(
             for h in common {
                 resp.add_header(h);
             }
-            let _ = req.respond(resp);
-            return Ok(());
+            return send_loopback(req, resp);
         }
         None => (200, 0, size, None),
     };
@@ -910,8 +883,7 @@ fn respond(
     if let Some(h) = extra {
         resp.add_header(h);
     }
-    let _ = req.respond(resp);
-    Ok(())
+    send_loopback(req, resp)
 }
 
 impl OfflineCore {
@@ -991,12 +963,13 @@ impl OfflineCore {
         app_key: String,
         manifest_json: String,
     ) -> Result<String, OfflineError> {
-        let m: Manifest = serde_json::from_str(&manifest_json)?;
+        let mut m: Manifest = serde_json::from_str(&manifest_json)?;
         if m.content_type.as_deref().is_some_and(|value| {
             value.trim().is_empty() || value.bytes().any(|b| !matches!(b, b'\t' | b' '..=b'~'))
         }) {
             return Err(OfflineError::Integrity("invalid content type".into()));
         }
+        m.content_type = m.content_type.filter(|value| streaming_media_type(value));
         for c in &m.chunks {
             if !self.drive_has_chunk(app_key.clone(), c.sha256.clone())? {
                 return Err(OfflineError::Database(format!(
@@ -1073,6 +1046,81 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn shell_drive_sql_protects_native_tables_and_releases_authorizer() {
+        let guard = guard_core::GuardCore::new_with_key(":memory:".into(), [7; 32]).unwrap();
+        let core = OfflineCore::for_shell(guard);
+        core.open_store("drive".into(), ":memory:".into(), "standard".into())
+            .unwrap();
+        let exec = |sql: &str| core.exec("drive".into(), sql.into(), "[]".into());
+        let mirror_exec = |sql: &str, params: &str| {
+            core.exec(
+                "drive".into(),
+                sql.into(),
+                format!(r#"{{"mirror":{params}}}"#),
+            )
+        };
+        exec("CREATE TABLE local_state (v INTEGER)").unwrap();
+        exec("INSERT INTO local_state VALUES (1)").unwrap();
+        for table in ["dc_chunks", "dc_mirror", "dc_branch_mirror", "dc_outbound"] {
+            let create = format!("CREATE TABLE {table} (v INTEGER)");
+            assert!(exec(&create).is_err());
+            assert!(core.exec_schema_init("drive".into(), create.clone()).is_err());
+            if table == "dc_chunks" {
+                assert!(mirror_exec(&create, "[]").is_err());
+                core.with_drive_conn("drive", |_| Ok(())).unwrap();
+                assert!(mirror_exec("DELETE FROM dc_chunks", "[]").is_err());
+            } else {
+                mirror_exec(&create, "[]").unwrap();
+                let insert = format!("INSERT INTO {table} VALUES (?1)");
+                assert_eq!(mirror_exec(&insert, "[1]").unwrap(), 1);
+                assert!(core.exec("drive".into(), insert, "[1]".into()).is_err());
+                let update = format!("UPDATE {table} SET v = ?1");
+                assert_eq!(mirror_exec(&update, "[2]").unwrap(), 1);
+                let delete = format!("DELETE FROM {table} WHERE v = ?1");
+                assert_eq!(mirror_exec(&delete, "[2]").unwrap(), 1);
+            }
+            let column = if table == "dc_chunks" { "size" } else { "v" };
+            let insert = if table == "dc_chunks" {
+                "INSERT INTO dc_chunks (sha256, size, bytes) VALUES ('id', 1, x'78')".into()
+            } else {
+                format!("INSERT INTO {table} VALUES (1)")
+            };
+            for sql in [
+                insert,
+                format!("UPDATE {table} SET {column} = 2"),
+                format!("DELETE FROM {}", table.to_ascii_uppercase()),
+                format!("DROP TABLE {table}"),
+            ] {
+                assert!(exec(&sql).is_err(), "{sql}");
+            }
+            assert!(core
+                .exec_schema_init("drive".into(), format!("ALTER TABLE {table} ADD extra TEXT"))
+                .is_err());
+            core.query("drive".into(), format!("SELECT * FROM {table}"), "[]".into())
+                .unwrap();
+        }
+        core.exec_schema_init("drive".into(), "CREATE TABLE extra (v)".into())
+            .unwrap();
+        for table in ["dc_chunks", "dc_mirror", "dc_branch_mirror", "dc_outbound"] {
+            let batch = serde_json::json!([
+                {"sql": "DELETE FROM local_state"},
+                {"sql": format!("DELETE FROM {table}")},
+            ]);
+            assert!(core
+                .transaction_batch(
+                    "drive".into(),
+                    batch.to_string(),
+                    r#"{"maxStatements":2,"maxParamBytes":256}"#.into(),
+                )
+                .is_err());
+        }
+        assert_eq!(exec("DELETE FROM local_state").unwrap(), 1);
+        core.with_drive_conn("drive", |conn| OfflineCore::insert_chunk(conn, "id", b"x"))
+            .unwrap();
+        assert_eq!(core.read_chunk("drive", "id").unwrap(), b"x");
+    }
+
+    #[test]
     fn single_byte_ranges_require_digits_and_clamp_large_bounds() {
         assert_eq!(byte_range_spec("items=1-2"), None);
         assert_eq!(byte_range_spec("Bytes=1-2"), Some("1-2"));
@@ -1097,6 +1145,53 @@ mod lifecycle_tests {
                 core.drive_serve_grant("drive".into(), manifest.to_string()),
                 Err(OfflineError::Integrity(_))
             ));
+        }
+    }
+
+    #[test]
+    fn loopback_restricts_media_and_sandboxes_success_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open(&dir);
+        let path = grant(&core, b"x", 1);
+        let port = core.serves.lock().unwrap()["drive"].port;
+        let get = |path: &str, range: Option<&str>, status: u16| {
+            let mut req = ureq::get(&format!("http://127.0.0.1:{port}{path}"))
+                .timeout(Duration::from_secs(5));
+            if let Some(range) = range {
+                req = req.set("Range", range);
+            }
+            let resp = match req.call() {
+                Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+                Err(e) => return Err(e),
+            };
+            assert_eq!(resp.status(), status);
+            assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
+            assert_eq!(
+                resp.header("Content-Security-Policy"),
+                Some("default-src 'none'; sandbox")
+            );
+            Ok(resp.header("Content-Type").map(str::to_owned))
+        };
+        get("/missing", None, 404).unwrap();
+        get("/t/unknown", None, 404).unwrap();
+        get(&path, Some("bytes=5-"), 416).unwrap();
+        get(&path, Some("bytes=0-0"), 206).unwrap();
+        for (input, expected) in [
+            ("audio/ogg", "audio/ogg"),
+            ("video/mp4", "video/mp4"),
+            ("text/html", "application/octet-stream"),
+            ("image/svg+xml", "application/octet-stream"),
+            ("video/mp4; text/html", "application/octet-stream"),
+            ("audio/*", "application/octet-stream"),
+        ] {
+            let manifest = serde_json::json!({
+                "size": 1, "contentType": input,
+                "chunks": [{"sha256": hex::encode(Sha256::digest(b"x"))}],
+            });
+            let path = core
+                .drive_serve_grant("drive".into(), manifest.to_string())
+                .unwrap();
+            assert_eq!(get(&path, None, 200).unwrap().as_deref(), Some(expected));
         }
     }
 
@@ -1229,7 +1324,7 @@ mod confinement_tests {
             "http://build.localhost/ch",
         ] {
             assert!(
-                ensure_chunk_url_transport_allowed(url).is_ok(),
+                parse_http_origin(url).is_ok(),
                 "must pass the transport floor: {url}"
             );
         }
@@ -1239,7 +1334,7 @@ mod confinement_tests {
     fn chunk_url_floor_rejects_cleartext_nonloopback_and_non_http() {
         for url in [
             "http://gateway.corp.example/api/drive/chunks/abc", // cleartext off-box
-            "http://192.168.1.5/ch",
+            "http://external.example/ch",
             "http://127.0.0.1.evil.example/ch", // loopback lookalike is NOT loopback
             "http://0x7f000001/ch",
             "file:///etc/passwd",
@@ -1250,57 +1345,44 @@ mod confinement_tests {
             "https://", // empty host
         ] {
             assert!(
-                ensure_chunk_url_transport_allowed(url).is_err(),
+                parse_http_origin(url).is_err(),
                 "must be rejected by the transport floor: {url}"
             );
         }
     }
 
     #[test]
-    fn chunk_url_floor_strips_userinfo_and_ipv6_ports() {
-        // userinfo must not mask the real host
-        assert!(ensure_chunk_url_transport_allowed("http://user@127.0.0.1/ch").is_ok());
-        assert!(ensure_chunk_url_transport_allowed("http://user@evil.example/ch").is_err());
-        // bracketed IPv6 with port: the port split must not mangle the host
-        assert!(ensure_chunk_url_transport_allowed("http://[::1]:8080/ch").is_ok());
-        assert!(ensure_chunk_url_transport_allowed("http://[fe80::1]:8080/ch").is_err());
-        assert!(ensure_chunk_url_transport_allowed("https://[fe80::1]:8080/ch").is_ok());
+    fn chunk_url_floor_rejects_userinfo_and_raw_backslashes() {
+        for bad in [
+            "http://user@127.0.0.1/ch",
+            "https://@gw.example/ch",
+            "https://user:pass@gw.example/ch",
+            r"https://gw.example\other/ch",
+            r"https://gw.example/ch?q=\",
+        ] {
+            assert!(parse_http_origin(bad).is_err(), "{bad}");
+        }
+        let url = parse_http_origin("https://gw.example/a@b?q=@").unwrap();
+        assert_eq!(url.origin, "https://gw.example");
     }
 
     #[test]
     fn parse_http_origin_normalizes_scheme_host_and_effective_port() {
-        let (s, h, p) = parse_http_origin("HTTPS://Gw.Example:443/api/x").unwrap();
-        assert_eq!((s.as_str(), h.as_str(), p), ("https", "gw.example", 443));
-        // default ports are elided: explicit 443 == no port
-        assert_eq!(
-            parse_http_origin("https://gw.example/api/x").unwrap(),
-            parse_http_origin("https://gw.example:443/api/x").unwrap()
-        );
-        assert_eq!(
-            parse_http_origin("http://gw.example/x").unwrap(),
-            parse_http_origin("http://gw.example:80/x").unwrap()
-        );
-        // an explicit non-default port is part of the origin
-        let (_, _, p) = parse_http_origin("https://gw.example:8443/x").unwrap();
-        assert_eq!(p, 8443);
-        // userinfo and paths never contaminate the host
-        assert_eq!(
-            parse_http_origin("https://u:p@gw.example:8443/a?b#c").unwrap(),
-            ("https".into(), "gw.example".into(), 8443)
-        );
-        // IPv6 literals keep their host, drop their brackets
-        assert_eq!(
-            parse_http_origin("http://[::1]:9000/x").unwrap(),
-            ("http".into(), "::1".into(), 9000)
-        );
-        // malformed shapes parse as Err
+        let url = parse_http_origin("HTTPS://Gw.Example:443/a/../chunk?q=1").unwrap();
+        assert_eq!(url.normalized, "https://gw.example/chunk?q=1");
+        assert_eq!(url.origin, "https://gw.example");
+        for (raw, expected) in [
+            ("https://gw.example:8443/x", "https://gw.example:8443"),
+            ("http://localhost:80/x", "http://localhost"),
+            ("http://[::1]:9000/x", "http://[::1]:9000"),
+        ] {
+            assert_eq!(parse_http_origin(raw).unwrap().origin, expected);
+        }
         for bad in [
-            "ftp://gw.example/x",
-            "file:///etc/passwd",
-            "/relative/path",
-            "https://",
+            "https:///gw.example",
             "https://gw.example:notaport/x",
             "https://[::1/x",
+            "http://[::2]:8080/ch",
         ] {
             assert!(parse_http_origin(bad).is_err(), "must not parse: {bad}");
         }

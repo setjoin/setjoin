@@ -92,7 +92,10 @@ function registerProductionHandlerMaps(): Set<string> {
     }),
   );
   registerHandlers(
-    makeMamHandlers(native, { clearStorage: async () => undefined }),
+    makeMamHandlers(native, {
+      allowedOrigin: undefined,
+      clearStorage: async () => undefined,
+    }),
   );
   registerHandlers(makeDriveMirrorHandlers({} as MirrorService));
   return new Set(registeredChannelList());

@@ -779,7 +779,7 @@ mod secfix11_tests {
         assert!(
             stage4
                 .iter()
-                .any(|j| j.command.contains("'-master=[::1]:2222:9333'")),
+                .any(|j| j.command.contains("'-master=[::1]:9333'")),
             "the primary host must be one quoted shell word"
         );
         assert_eq!(sh_quote("it's"), "'it'\\''s'");

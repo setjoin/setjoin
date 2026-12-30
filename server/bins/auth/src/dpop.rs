@@ -1,7 +1,18 @@
 //! Native DPoP admission and token-binding helpers (#352).
 use super::*;
 use setjoin_identity::session::Session;
+use sha2::{Digest, Sha256};
 use std::net::Ipv6Addr;
+
+/// Only the credentials checked for this request can pass synchronous factor handlers.
+#[derive(Clone, Default)]
+struct LiveAccess(Vec<[u8; 32]>);
+
+impl LiveAccess {
+    fn permits(&self, token: &str) -> bool {
+        self.0.contains(&Sha256::digest(token.as_bytes()).into())
+    }
+}
 
 pub(super) enum AccessError {
     Unauthorized,
@@ -38,8 +49,10 @@ fn valid_port(port: &str) -> bool {
 pub(super) fn sanitized_forwarded_host(v: &str) -> Option<&str> {
     let v = v.trim();
     if v.is_empty()
-        || v.chars()
-            .any(|c| matches!(c, ' ' | ',' | '\t' | '/' | '\\' | '@' | '?' | '#'))
+        || v.len() > 255
+        || !v.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+        })
         || v.contains("..")
     {
         return None;
@@ -74,48 +87,70 @@ pub(super) fn sanitized_forwarded_host(v: &str) -> Option<&str> {
 impl AuthServer {
     /// Reconstructs the client-facing `htu` URI (scheme + host + escaped path,
     /// without query string), mirroring Go `token.dpopClientFacingURI`.
-    pub(super) fn dpop_client_facing_uri(req: &Request<Body>) -> String {
-        if let Some(auth_meta) = req
-            .extensions()
-            .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
-        {
-            let host = req
-                .uri()
-                .authority()
-                .map(|a| a.as_str())
-                .or_else(|| req.headers().get("host").and_then(|v| v.to_str().ok()))
-                .unwrap_or("");
-            let path = req.uri().path();
-            let path = if path.is_empty() { "/" } else { path };
-            return format!("{}://{host}{path}", auth_meta.proto);
-        }
-        let mut scheme = if req
-            .extensions()
-            .get::<ConnectionMeta>()
-            .is_some_and(|m| m.tls)
-        {
-            "https"
-        } else {
-            "http"
-        };
-        if let Some(proto) = single_header(req, "x-forwarded-proto").and_then(forwarded_proto_token)
-        {
-            scheme = proto;
-        }
-        let mut host = req
-            .uri()
-            .authority()
-            .map(|a| a.as_str())
-            .or_else(|| req.headers().get("host").and_then(|v| v.to_str().ok()))
+    pub(super) fn dpop_client_facing_uri(&self, req: &Request<Body>) -> String {
+        let origin = self.client_origin(req);
+        let scheme = origin.scheme;
+        let host = origin
+            .forwarded_host
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| single_header(req, "host"))
+            .or_else(|| req.uri().authority().map(|a| a.as_str()))
             .unwrap_or("");
-        if let Some(forwarded) =
-            single_header(req, "x-forwarded-host").and_then(sanitized_forwarded_host)
-        {
-            host = forwarded;
-        }
         let path = req.uri().path();
         let path = if path.is_empty() { "/" } else { path };
         format!("{scheme}://{host}{path}")
+    }
+
+    // Factor and OIDC handlers verify access synchronously. Check revocation at
+    // dispatch, then require a token-specific result before consuming DPoP.
+    pub(super) async fn prepare_access(&self, req: &mut Request<Body>) {
+        req.extensions_mut().remove::<LiveAccess>();
+        // Public sign-in and recovery do not use an ambient access cookie.
+        // Device bootstrap authenticates its explicit bearer separately.
+        let path = req.uri().path();
+        if req.method() == Method::OPTIONS
+            || matches!(
+                path,
+                "/device/register" | "/auth/login" | "/auth/refresh" | "/auth/oidc/callback"
+            )
+            || path.starts_with("/auth/forgot-password/")
+            || path.starts_with("/auth/webauthn/login/")
+            || (path.starts_with("/auth/saml/") && path.ends_with("/acs"))
+        {
+            return;
+        }
+        let Some(token) = Self::presented_access_token(req.headers()) else {
+            return;
+        };
+        // Possession may fall back from a failed bearer to a separate cookie.
+        let fallback = if req.uri().path().starts_with("/auth/mfa/possession/") {
+            let mut cookies = req.headers().clone();
+            cookies.remove("authorization");
+            Self::presented_access_token(&cookies).filter(|cookie| cookie != &token)
+        } else {
+            None
+        };
+        let mut live = LiveAccess::default();
+        for candidate in std::iter::once(token).chain(fallback) {
+            if let Some(session) = self.signed_access(&candidate) {
+                if session.text("typ") == "access"
+                    && self.revocations.allows(&self.app_db, session.claims()).await
+                {
+                    live.0.push(Sha256::digest(candidate.as_bytes()).into());
+                }
+            }
+        }
+        req.extensions_mut().insert(live);
+    }
+
+    fn signed_access(&self, token: &str) -> Option<Session> {
+        Session::verify(
+            token,
+            self.keys.as_deref(),
+            self.legacy.as_ref(),
+            &self.config.issuer,
+        )
     }
 
     pub(super) fn dpop_admission_denied(path: &str) -> Response<Body> {
@@ -128,7 +163,7 @@ impl AuthServer {
     }
 
     /// Runs the full session-acceptance funnel once per presented token:
-    /// signature, access-type parity, positive-match revocation snapshot, and
+    /// signature, access type, request-bound revocation decision, and
     /// DPoP proof-of-possession for `cnf`-bound tokens.
     pub(super) fn verify_presented_access(
         &self,
@@ -139,21 +174,19 @@ impl AuthServer {
         if token.is_empty() {
             return Err(AccessError::Unauthorized);
         }
-        let session = Session::verify(
-            token,
-            self.keys.as_deref(),
-            self.legacy.as_ref(),
-            &self.config.issuer,
-        )
-        .ok_or(AccessError::Unauthorized)?;
+        let session = self.signed_access(token).ok_or(AccessError::Unauthorized)?;
         if session.text("typ") != "access" {
             return Err(AccessError::WrongType);
         }
-        if self.revocations.contains(&session) {
+        if !req
+            .extensions()
+            .get::<LiveAccess>()
+            .is_some_and(|live| live.permits(token))
+        {
             return Err(AccessError::Unauthorized);
         }
         if let Some(jkt) = session.bound_jkt() {
-            let uri = Self::dpop_client_facing_uri(req);
+            let uri = self.dpop_client_facing_uri(req);
             let proof = single_header(req, "dpop").ok_or(AccessError::TokenBinding)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -219,17 +252,94 @@ mod tests {
             builder = builder.header(*k, *v);
         }
         let mut req = builder.body(body("")).unwrap();
-        if tls {
-            req.extensions_mut().insert(ConnectionMeta {
-                peer: "127.0.0.1:40000".parse().unwrap(),
-                tls: true,
-            });
-        }
+        req.extensions_mut().insert(ConnectionMeta {
+            peer: "192.0.2.10:40000".parse().unwrap(),
+            tls,
+        });
         req
     }
 
     #[test]
+    fn live_access_is_bound_to_the_checked_credential() {
+        let mut live = LiveAccess::default();
+        assert!(!live.permits("first"));
+        live.0.push(Sha256::digest(b"first").into());
+        assert!(live.permits("first"));
+        assert!(!live.permits("second"));
+    }
+
+    fn proxy_server() -> AuthServer {
+        let mut config = Config::for_secret(String::new());
+        config.trusted_proxies.push("192.0.2.0/24".parse().unwrap());
+        crate::unit_tests::test_server(config)
+    }
+
+    #[test]
+    fn dpop_and_csrf_require_a_trusted_forwarding_peer() {
+        let mut server = proxy_server();
+        let mut req = req_with(
+            "/auth/me",
+            &[
+                ("host", "mail.test"),
+                ("origin", "http://proxy.test"),
+                ("x-forwarded-proto", "http"),
+                ("x-forwarded-host", "proxy.test"),
+            ],
+            true,
+        );
+        assert_eq!(
+            server.dpop_client_facing_uri(&req),
+            "http://proxy.test/auth/me"
+        );
+        assert!(server.csrf_failure(&req).is_none());
+        server.config.trusted_proxies.clear();
+        assert_eq!(
+            server.dpop_client_facing_uri(&req),
+            "https://mail.test/auth/me"
+        );
+        assert_eq!(server.csrf_failure(&req).unwrap().status(), 403);
+        req.headers_mut()
+            .insert("origin", "https://mail.test".parse().unwrap());
+        assert!(server.csrf_failure(&req).is_none());
+        server.config.trust_proxy = true;
+        assert_eq!(
+            server.dpop_client_facing_uri(&req),
+            "http://proxy.test/auth/me"
+        );
+        req.extensions_mut().remove::<ConnectionMeta>();
+        assert_eq!(
+            server.dpop_client_facing_uri(&req),
+            "http://mail.test/auth/me"
+        );
+        assert_eq!(server.csrf_failure(&req).unwrap().status(), 403);
+    }
+
+    #[test]
+    fn csrf_falls_back_to_direct_tls_for_invalid_forwarding() {
+        let server = proxy_server();
+        let oversized = "a".repeat(256);
+        for host in ["bad!host", "host:bad", oversized.as_str()] {
+            let req = req_with(
+                "/terms/accept",
+                &[
+                    ("host", "mail.test"),
+                    ("origin", "https://mail.test"),
+                    ("x-forwarded-host", host),
+                    ("x-forwarded-proto", "http,https"),
+                ],
+                true,
+            );
+            assert!(server.csrf_failure(&req).is_none());
+            assert_eq!(
+                server.dpop_client_facing_uri(&req),
+                "https://mail.test/terms/accept"
+            );
+        }
+    }
+
+    #[test]
     fn repeated_forwarding_fields_do_not_override_the_dpop_uri() {
+        let server = proxy_server();
         let req = req_with(
             "/auth/me",
             &[
@@ -242,15 +352,16 @@ mod tests {
             false,
         );
         assert_eq!(
-            AuthServer::dpop_client_facing_uri(&req),
+            server.dpop_client_facing_uri(&req),
             "http://mail.test/auth/me"
         );
     }
 
     #[test]
     fn client_facing_uri_matches_go_sanitization() {
+        let server = proxy_server();
         assert_eq!(
-            AuthServer::dpop_client_facing_uri(&req_with(
+            server.dpop_client_facing_uri(&req_with(
                 "/auth/me?ignored=1",
                 &[("host", "mail.example.com")],
                 false
@@ -258,7 +369,7 @@ mod tests {
             "http://mail.example.com/auth/me"
         );
         assert_eq!(
-            AuthServer::dpop_client_facing_uri(&req_with(
+            server.dpop_client_facing_uri(&req_with(
                 "/auth/me",
                 &[("host", "mail.example.com")],
                 true
@@ -266,7 +377,7 @@ mod tests {
             "https://mail.example.com/auth/me"
         );
         assert_eq!(
-            AuthServer::dpop_client_facing_uri(&req_with(
+            server.dpop_client_facing_uri(&req_with(
                 "/auth/webauthn/credential/a%2Fb/name?x=1",
                 &[
                     ("host", "internal:8443"),
@@ -278,7 +389,7 @@ mod tests {
             "https://[::1]:8443/auth/webauthn/credential/a%2Fb/name"
         );
         assert_eq!(
-            AuthServer::dpop_client_facing_uri(&req_with(
+            server.dpop_client_facing_uri(&req_with(
                 "/auth/me",
                 &[
                     ("host", "fallback.test:8080"),
@@ -306,7 +417,7 @@ mod tests {
             "example.com]",
         ] {
             assert_eq!(
-                AuthServer::dpop_client_facing_uri(&req_with(
+                server.dpop_client_facing_uri(&req_with(
                     "http://safe.test",
                     &[("host", "safe.test"), ("x-forwarded-host", bad_host)],
                     true

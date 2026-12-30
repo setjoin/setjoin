@@ -468,8 +468,10 @@ fn access_cookie_headers(headers: &hyper::HeaderMap) -> Vec<String> {
         .collect()
 }
 
-fn load_config(secret: String, dsn: &str) -> Config {
+fn load_config(secret: String, dsn: &str, proxy_ip: &str) -> Config {
     let mut cfg = Config::for_secret(secret);
+    cfg.trusted_proxies
+        .push(format!("{proxy_ip}/32").parse().unwrap());
     cfg.signing_alg = "ES256".into();
     cfg.dsn = dsn.to_owned();
     cfg.direct_dsn = dsn.to_owned();
@@ -613,7 +615,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
     let mut device_hashes = Vec::new();
     let mut policy_ids = Vec::new();
     let secret = master_secret();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn);
+    let mk_cfg = || load_config(secret.clone(), &db.dsn, ip);
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, true).await?;
@@ -914,7 +916,7 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
     let mut device_hashes = Vec::new();
     let mut policy_ids = Vec::new();
     let secret = master_secret();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn);
+    let mk_cfg = || load_config(secret.clone(), &db.dsn, ip);
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
@@ -1167,7 +1169,7 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
 }
 
 #[tokio::test]
-async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), Err> {
+async fn ca_351_webauthn_threat_gate_before_ca_mfa_and_device_claim() -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("CA351-webauthn") else {
         return Ok(());
@@ -1215,14 +1217,14 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
     };
     let mut device_hashes = Vec::new();
     let mut policy_ids = Vec::new();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn);
+    let mk_cfg = || load_config(secret.clone(), &db.dsn, ip);
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
         let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
 
-        // 1. gate == None: blocking CA policy STILL blocks with 403 + X-CA-Correlation-Id AND runs BEFORE second-factor challenge.
+        // 1. A missing threat gate refuses before CA. With admission, CA blocks before MFA.
         insert_policy(
             &c,
             &mut policy_ids,
@@ -1232,26 +1234,31 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
             "user",
             &a.user.to_string(),
             json!({}),
-            json!({"action":"block","reason":"wa gate-none block"}),
+            json!({"action":"block","reason":"wa block"}),
             json!({}),
         )
         .await?;
         let server_nogate = AuthServer::load(exec.clone(), mk_cfg()).await?;
         let wa_body = vec0["assertions"]["success"]["request"].to_string();
-        let (st, hdrs, raw) = read_body(
-            server_nogate
-                .handle(build_request(
-                    "POST",
-                    "/auth/webauthn/login/finish",
-                    ip,
-                    UA,
-                    wa_body.clone().into_bytes(),
-                    &[("cookie", &make_cookies()?)],
-                )?)
-                .await,
-        )
-        .await?;
-        check_eq!(st, 403, "gate=None block before second-factor: {raw}");
+        let finish = || {
+            build_request(
+                "POST",
+                "/auth/webauthn/login/finish",
+                ip,
+                UA,
+                wa_body.clone().into_bytes(),
+                &[("cookie", &make_cookies()?)],
+            )
+        };
+        let (st, _, raw) = read_body(server_nogate.handle(finish()?).await).await?;
+        check_eq!(st, 503, "missing threat gate: {raw}");
+        check!(raw.contains("threat admission unavailable"));
+        check_eq!(ca_log_count(&c, a.user).await?, 0);
+        let server = server_nogate
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
+        let (st, hdrs, raw) = read_body(server.handle(finish()?).await).await?;
+        check_eq!(st, 403, "CA block before second-factor: {raw}");
         check!(hdrs.get("x-ca-correlation-id").is_some());
         check!(
             !raw.contains("mfa_token"),
@@ -1284,20 +1291,11 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
             json!({}),
         )
         .await?;
-        let server_su = AuthServer::load(exec.clone(), mk_cfg()).await?;
-        let (st_su, hdrs_su, raw_su) = read_body(
-            server_su
-                .handle(build_request(
-                    "POST",
-                    "/auth/webauthn/login/finish",
-                    ip,
-                    UA,
-                    wa_body.clone().into_bytes(),
-                    &[("cookie", &make_cookies()?)],
-                )?)
-                .await,
-        )
-        .await?;
+        let server_su = AuthServer::load(exec.clone(), mk_cfg())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
+        let (st_su, hdrs_su, raw_su) = read_body(server_su.handle(finish()?).await).await?;
         check_eq!(st_su, 202, "CA stepup precedes standard 2FA: {raw_su}");
         check!(hdrs_su.get("x-ca-correlation-id").is_some());
         check_eq!(ca_log_count(&c, a.user).await?, 2);
@@ -1333,20 +1331,11 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
             json!({"sign_in_frequency":{"value":1,"unit":"hours"},"persistent_session":"never"}),
         )
         .await?;
-        let server_allow = AuthServer::load(exec, mk_cfg()).await?;
-        let (st_ok, hdrs_ok, raw_ok) = read_body(
-            server_allow
-                .handle(build_request(
-                    "POST",
-                    "/auth/webauthn/login/finish",
-                    ip,
-                    UA,
-                    wa_body.into_bytes(),
-                    &[("cookie", &make_cookies()?)],
-                )?)
-                .await,
-        )
-        .await?;
+        let server_allow = AuthServer::load(exec, mk_cfg())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
+        let (st_ok, hdrs_ok, raw_ok) = read_body(server_allow.handle(finish()?).await).await?;
         check_eq!(st_ok, 200, "direct webauthn allow: {raw_ok}");
         check_eq!(ca_log_count(&c, a.user).await?, 3);
         check!(access_cookie_headers(&hdrs_ok)[0].contains(&format!("Max-Age={access_secs}")));
@@ -1437,7 +1426,7 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
     let mut policy_ids = Vec::new();
     let secret = master_secret();
     let mk_cfg = || {
-        let mut cfg = load_config(secret.clone(), &db.dsn);
+        let mut cfg = load_config(secret.clone(), &db.dsn, ip);
         cfg.oidc_rp_enabled = true;
         cfg
     };
@@ -1513,8 +1502,10 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
             json!({}),
         )
         .await?;
-        let server2 =
-            AuthServer::load_with_rp_http(exec.clone(), mk_cfg(), fake_idp.clone()).await?;
+        let server2 = AuthServer::load_with_rp_http(exec.clone(), mk_cfg(), fake_idp.clone())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let (st_su, hdrs_su, raw_su) =
             start_oidc_flow(&server2, &fake_idp, ip, &email, vec![]).await?;
         check_eq!(st_su, 202, "oidc step-up: {raw_su}");
@@ -1543,7 +1534,10 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
             json!({"sign_in_frequency":{"value":1,"unit":"hours"},"persistent_session":"never"}),
         )
         .await?;
-        let server3 = AuthServer::load_with_rp_http(exec, mk_cfg(), fake_idp.clone()).await?;
+        let server3 = AuthServer::load_with_rp_http(exec, mk_cfg(), fake_idp.clone())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let (st_ok, hdrs_ok, raw_ok) =
             start_oidc_flow(&server3, &fake_idp, ip, &email, vec![]).await?;
         check_eq!(st_ok, 303, "oidc allow: {raw_ok}");
@@ -1628,7 +1622,7 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
     let saml_cert = saml_dir.join("sp-cert.pem").display().to_string();
     let saml_key = saml_dir.join("sp-key.pem").display().to_string();
     let mk_cfg = || {
-        let mut cfg = load_config(secret.clone(), &db.dsn);
+        let mut cfg = load_config(secret.clone(), &db.dsn, ip);
         cfg.saml_enabled = true;
         cfg.saml_cert_file = saml_cert.clone();
         cfg.saml_key_file = saml_key.clone();
@@ -1655,7 +1649,10 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
             json!({"persistent_session":"never"}),
         )
         .await?;
-        let srv1 = AuthServer::load(exec.clone(), mk_cfg()).await?;
+        let srv1 = AuthServer::load(exec.clone(), mk_cfg())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let (st1, hdrs1, raw1) = post_saml_flow(&srv1, ip, &email).await?;
         check_eq!(st1, 303, "saml allow: {raw1}");
         let scs = access_cookie_headers(&hdrs1);
@@ -1678,7 +1675,10 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
             json!({}),
         )
         .await?;
-        let srv2 = AuthServer::load(exec.clone(), mk_cfg()).await?;
+        let srv2 = AuthServer::load(exec.clone(), mk_cfg())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let (st2, hdrs2, raw2) = post_saml_flow(&srv2, ip, &email).await?;
         check_eq!(st2, 403, "saml block: {raw2}");
         check!(hdrs2.get("x-ca-correlation-id").is_some());
@@ -1818,7 +1818,7 @@ async fn ca_351_foreign_fingerprint_isolation_and_fail_closed_faults() -> Result
     };
     let mut flag_guard: Option<revoke::Revoked> = None;
     let secret = master_secret();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn);
+    let mk_cfg = || load_config(secret.clone(), &db.dsn, ip);
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
         let dh = insert_managed_device(&c, a.user, UA, ip, "compliant").await?;

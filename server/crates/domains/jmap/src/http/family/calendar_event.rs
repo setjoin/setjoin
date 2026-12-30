@@ -7,8 +7,8 @@ use serde_json::{value::RawValue, Value};
 
 use super::args::{decode, Kind};
 use super::seam::{
-    self, ics, not_found, parse_id_list, query, read, read_rows, read_sql, rsvp_on_behalf,
-    send_imip, since_state, write, write_sql, Object, ScopedQuery, Type,
+    self, ics, not_found, parse_id_list, query, read, read_sql, rsvp_on_behalf, send_imip,
+    since_state, write, write_sql, Object, ScopedQuery, Type,
 };
 use super::{compact_json, parse_id, Answer, Cx, Gate, Handled, Method, MethodError, Reply};
 
@@ -277,7 +277,19 @@ fn is_json_object_raw(raw: Option<&str>) -> Option<&str> {
     text.starts_with('{').then_some(text)
 }
 
+pub(super) const EVENT_STATEMENTS: seam::EventStatements = seam::EventStatements {
+    create: write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_CREATE),
+    bookings: write_sql!(FAMILY_CALENDAR_FINALIZE_CREATE_BOOKINGS),
+    invites: read_sql!(FAMILY_CALENDAR_FINALIZE_CREATE_INVITES),
+    update: write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_UPDATE),
+    destroy: write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_DESTROY),
+};
+
 fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
+    set_events(cx, EVENT_STATEMENTS)
+}
+
+pub(super) fn set_events<'a>(cx: &'a Cx<'a>, statements: seam::EventStatements) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
@@ -293,52 +305,12 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let update_raw = is_json_object_raw(args.raw("update"));
         let destroy_ids = args.strings("destroy").filter(|ids| !ids.is_empty());
 
-        let mut create_out = None;
-        if let Some(creates) = create_raw {
-            let raw = write(
-                cx,
-                &scope,
-                write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_CREATE),
-                &[(&cx.email(), Type::TEXT), (&creates, Type::TEXT)],
-            )
-            .await?;
-            create_out = Some(finalize_create(cx, &scope, creates, &raw).await);
+        let (merged, invitations) =
+            seam::event_batch(cx, &scope, statements, create_raw, update_raw, destroy_ids).await?;
+        // Only a confirmed commit may release invitations to iMIP.
+        for payload in invitations {
+            send_invite_from_payload(cx, &payload);
         }
-
-        let mut update_out = None;
-        if let Some(updates) = update_raw {
-            let raw = write(
-                cx,
-                &scope,
-                write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_UPDATE),
-                &[(&updates, Type::TEXT)],
-            )
-            .await?;
-            update_out = Some(raw);
-        }
-
-        let mut destroy_out = None;
-        if let Some(ids) = destroy_ids {
-            let (pg_ids, bad) = parse_id_list(ids);
-            let raw = write(
-                cx,
-                &scope,
-                write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_DESTROY),
-                &[(&pg_ids, Type::INT8_ARRAY)],
-            )
-            .await?;
-            destroy_out = Some(if bad.is_empty() {
-                raw
-            } else {
-                add_not_destroyed(&raw, &bad)
-            });
-        }
-
-        let merged = merge_set_results(
-            create_out.as_deref(),
-            update_out.as_deref(),
-            destroy_out.as_deref(),
-        );
         Ok(Answer {
             name: cx.method().name,
             args: merged,
@@ -346,76 +318,48 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     })
 }
 
-async fn finalize_create(cx: &Cx<'_>, scope: &seam::Scope, creates_raw: &str, raw: &str) -> String {
-    let Ok(mut resp_obj) = serde_json::from_str::<BTreeMap<String, Value>>(raw) else {
-        return raw.to_owned();
-    };
-    let Some(created_obj) = resp_obj.get("created").and_then(Value::as_object) else {
-        return raw.to_owned();
-    };
+pub(super) struct CreatedEvents {
+    response: BTreeMap<String, Value>,
+    id_to_client: BTreeMap<String, String>,
+    pub ids: Vec<i64>,
+}
 
-    let mut id_to_client: BTreeMap<String, String> = BTreeMap::new();
-    let mut event_ids: Vec<i64> = Vec::new();
-    for (client_key, val) in created_obj {
-        if let Some(id_str) = val.as_str() {
-            if let Some(id_num) = parse_id(id_str) {
-                id_to_client.insert(id_str.to_owned(), client_key.clone());
-                event_ids.push(id_num);
+impl CreatedEvents {
+    pub(super) fn parse(raw: &str) -> Option<Self> {
+        let response = serde_json::from_str::<BTreeMap<String, Value>>(raw).ok()?;
+        let mut id_to_client = BTreeMap::new();
+        let mut ids = Vec::new();
+        if let Some(created) = response.get("created").filter(|v| !v.is_null()) {
+            for (client, value) in created.as_object()? {
+                // Calendar uses string IDs. The shared JMAP creation shape wraps an ID.
+                let id = value.as_str().or_else(|| value.get("id")?.as_str())?;
+                ids.push(parse_id(id)?);
+                id_to_client.insert(id.to_owned(), client.clone());
             }
         }
-    }
-    if event_ids.is_empty() {
-        return raw.to_owned();
+        Some(Self {
+            response,
+            id_to_client,
+            ids,
+        })
     }
 
-    if let Ok(bookings_raw) = write(
-        cx,
-        scope,
-        write_sql!(FAMILY_CALENDAR_FINALIZE_CREATE_BOOKINGS),
-        &[(&event_ids, Type::INT8_ARRAY)],
-    )
-    .await
-    {
-        if let Some(remapped) = merge_resource_bookings(&bookings_raw, &id_to_client) {
-            resp_obj.insert("resourceBookings".to_owned(), remapped);
+    pub(super) fn with_bookings(mut self, raw: &str) -> Option<String> {
+        let bookings = serde_json::from_str::<Option<BTreeMap<String, Value>>>(raw).ok()?;
+        if let Some(bookings) = bookings.filter(|b| !b.is_empty()) {
+            let mut remapped = serde_json::Map::new();
+            for (id, booking) in bookings {
+                let key = self.id_to_client.get(&id).cloned().unwrap_or(id);
+                remapped.insert(key, booking);
+            }
+            self.response
+                .insert("resourceBookings".to_owned(), Value::Object(remapped));
         }
+        serde_json::to_string(&self.response).ok()
     }
-
-    let org_email = extract_delegated_from(creates_raw).unwrap_or_else(|| cx.email().to_owned());
-    if let Ok(invite_rows) = read_rows(
-        cx,
-        scope,
-        read_sql!(FAMILY_CALENDAR_FINALIZE_CREATE_INVITES),
-        &[
-            (&event_ids, Type::INT8_ARRAY),
-            (&org_email, Type::TEXT),
-            (&"", Type::TEXT),
-        ],
-    )
-    .await
-    {
-        for payload in invite_rows {
-            send_invite_from_payload(cx, &payload);
-        }
-    }
-
-    serde_json::to_string(&resp_obj).unwrap_or_else(|_| raw.to_owned())
 }
 
-fn merge_resource_bookings(
-    bookings_raw: &str,
-    id_to_client: &BTreeMap<String, String>,
-) -> Option<Value> {
-    let parsed = serde_json::from_str::<BTreeMap<String, Value>>(bookings_raw).ok()?;
-    let mut remapped = serde_json::Map::new();
-    for (event_id, booking) in parsed {
-        let key = id_to_client.get(&event_id).cloned().unwrap_or(event_id);
-        remapped.insert(key, booking);
-    }
-    (!remapped.is_empty()).then_some(Value::Object(remapped))
-}
-
-fn extract_delegated_from(creates_raw: &str) -> Option<String> {
+pub(super) fn extract_delegated_from(creates_raw: &str) -> Option<String> {
     let parsed = serde_json::from_str::<BTreeMap<String, Value>>(creates_raw).ok()?;
     for val in parsed.values() {
         if let Some(email) = val
@@ -429,52 +373,19 @@ fn extract_delegated_from(creates_raw: &str) -> Option<String> {
     None
 }
 
-fn add_not_destroyed(raw: &str, bad: &[String]) -> String {
-    let Ok(mut obj) = serde_json::from_str::<BTreeMap<String, Value>>(raw) else {
-        return raw.to_owned();
-    };
-    let mut err_map = obj
-        .get("notDestroyed")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for id in bad {
-        let mut entry = serde_json::Map::new();
-        entry.insert("type".to_owned(), Value::String("notFound".to_owned()));
-        err_map.insert(id.clone(), Value::Object(entry));
-    }
-    obj.insert("notDestroyed".to_owned(), Value::Object(err_map));
-    serde_json::to_string(&obj).unwrap_or_else(|_| raw.to_owned())
-}
-
-fn merge_set_results(create: Option<&str>, update: Option<&str>, destroy: Option<&str>) -> String {
-    let parts: Vec<&str> = [create, update, destroy].into_iter().flatten().collect();
-    if parts.is_empty() {
-        return "{}".to_owned();
-    }
+pub(super) fn merge_set_results(
+    create: Option<&str>,
+    update: Option<&str>,
+    destroy: Option<&str>,
+    bad: &[String],
+) -> Option<String> {
     let mut merged: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
-    for part in parts {
-        let Ok(obj) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(part) else {
-            continue;
-        };
-        for (k, v) in obj {
-            merged.insert(k, v);
-        }
+    for part in [create, update, destroy].into_iter().flatten() {
+        let obj = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(part).ok()?;
+        merged.extend(obj);
     }
-    let mut out = String::from("{");
-    for (i, (k, v)) in merged.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let Ok(encoded_key) = serde_json::to_string(k) else {
-            continue;
-        };
-        out.push_str(&encoded_key);
-        out.push(':');
-        out.push_str(v.get());
-    }
-    out.push('}');
-    compact_json(&out).unwrap_or(out)
+    let raw = compact_json(&serde_json::to_string(&merged).ok()?)?;
+    seam::add_not_destroyed(&raw, bad)
 }
 
 fn import_ics<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
@@ -1452,21 +1363,30 @@ mod tests {
             Some(r#"{"accountId":"1","oldState":"4","newState":"5","created":{"c1":"10"}}"#),
             Some(r#"{"accountId":"1","oldState":"5","newState":"6","updated":{"10":null}}"#),
             None,
-        );
+            &[],
+        )
+        .unwrap();
         let parsed: Value = serde_json::from_str(&merged).unwrap();
         assert_eq!(parsed["oldState"], "5");
         assert_eq!(parsed["newState"], "6");
         assert_eq!(parsed["created"]["c1"], "10");
         assert!(parsed["updated"]["10"].is_null());
-        assert_eq!(merge_set_results(None, None, None), "{}");
+        assert_eq!(
+            merge_set_results(None, None, None, &[]).as_deref(),
+            Some("{}")
+        );
+        assert!(merge_set_results(Some("{}"), Some("null"), None, &[]).is_none());
     }
 
     #[test]
     fn add_not_destroyed_populates_not_found() {
-        let out = add_not_destroyed(
-            r#"{"accountId":"1","destroyed":["5"]}"#,
+        let out = merge_set_results(
+            None,
+            None,
+            Some(r#"{"accountId":"1","destroyed":["5"]}"#),
             &["bad-id".to_owned()],
-        );
+        )
+        .unwrap();
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["notDestroyed"]["bad-id"]["type"], "notFound");
         assert_eq!(parsed["destroyed"][0], "5");
@@ -1474,11 +1394,25 @@ mod tests {
 
     #[test]
     fn merge_resource_bookings_remaps_event_ids_to_client_keys() {
-        let mut map = BTreeMap::new();
-        map.insert("16000001".to_owned(), "k1".to_owned());
-        let remapped =
-            merge_resource_bookings(r#"{"16000001":{"status":"confirmed"}}"#, &map).unwrap();
-        assert_eq!(remapped["k1"]["status"], "confirmed");
+        let created = CreatedEvents::parse(r#"{"created":{"k1":"16000001"}}"#).unwrap();
+        assert_eq!(created.ids, [16000001]);
+        let out = created
+            .with_bookings(r#"{"16000001":{"status":"confirmed"}}"#)
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["resourceBookings"]["k1"]["status"], "confirmed");
+        assert_eq!(parsed["created"]["k1"], "16000001");
+    }
+
+    #[test]
+    fn create_finalization_distinguishes_per_item_errors_from_invalid_results() {
+        let rejected =
+            CreatedEvents::parse(r#"{"notCreated":{"k":{"type":"invalidProperties"}}}"#).unwrap();
+        assert!(rejected.ids.is_empty());
+        assert!(CreatedEvents::parse(r#"{"created":{"k":"bad-id"}}"#).is_none());
+        let created = CreatedEvents::parse(r#"{"created":{"k":{"id":"1"}}}"#).unwrap();
+        assert_eq!(created.ids, [1]);
+        assert!(created.with_bookings("[]").is_none());
     }
 
     #[test]

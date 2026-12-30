@@ -166,14 +166,19 @@ impl World {
         let mut config = flows::config()?;
         config.issuer = "mailserver".into();
         let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
-        let native = Arc::new(match http {
+        let native = match http {
             Some(http) => {
                 let native = AuthServer::load_with_rp_http(exec, config, http.clone()).await?;
                 http.check_fetches("initial registry load");
                 native
             }
             None => AuthServer::load(exec, config).await?,
-        });
+        };
+        let native = Arc::new(
+            native
+                .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+                .await?,
+        );
         let srv = auth_server(native.clone()).await;
         let audit_base: i64 = c
             .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
@@ -1015,7 +1020,9 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
             .body(interrupted)?;
         let rejected = w.native.handle(post).await;
         assert_eq!(rejected.status(), 400);
-        assert_eq!(w.audit().await?, ["saml.acs.malformed"; 3]);
+        assert_eq!(rejected.headers()["x-threat-reason"], "invalid_body");
+        // The threat reader rejects interrupted bodies before the ACS handler runs.
+        assert_eq!(w.audit().await?, ["saml.acs.malformed"; 2]);
         let r = request(w.srv.addr, "POST", &acs_path(), "SAMLResponse=".into(), &h).await?;
         assert_eq!(r.0, 400);
         let r = request(
@@ -1048,15 +1055,18 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
         let big = format!("SAMLResponse={}", "A".repeat(2 << 20));
         let r = request(w.srv.addr, "POST", &acs_path(), big, &h).await?;
         assert_eq!(r.0, 413);
+        assert!(r.1.get("x-threat-reason").is_none());
+        let audit = w.audit().await?;
+        assert_eq!(audit.len(), 7);
+        assert_eq!(audit[..6], ["saml.acs.malformed"; 6]);
+        assert_eq!(audit[6], "saml.acs.oversize");
         let huge = format!("SAMLResponse={}", "A".repeat(5 << 20));
         let r = request(w.srv.addr, "POST", &acs_path(), huge, &h).await?;
         assert_eq!(r.0, 413);
+        assert_eq!(r.1["x-threat-reason"], "body_too_large");
         let r = request(w.srv.addr, "GET", &acs_path(), String::new(), &[]).await?;
         assert_eq!(r.0, 405);
-        let audit = w.audit().await?;
-        assert_eq!(audit.len(), 9);
-        assert_eq!(audit[..7], ["saml.acs.malformed"; 7]);
-        assert_eq!(audit[7..], ["saml.acs.oversize"; 2]);
+        assert_eq!(w.audit().await?, audit);
         Ok::<_, Err>(())
     }
     .await;

@@ -108,16 +108,18 @@ def apns(case, device, encoded=ENCODED):
 
 
 def webpush(payload=PAYLOAD):
+    fixture = Path(__file__).with_name("fixtures") / "push-web-public.der"
+    public = fixture.read_bytes()[-65:]
     claims = {
         "aud": "{HTTP}",
         "exp": "{EXPIRY}",
-        "sub": "mailto:mailto:admin@localhost",
+        "sub": "mailto:admin@localhost",
     }
     vapid = {
         "header": {"typ": "JWT", "alg": "ES256"},
         "signature_verified": True,
         "claims": claims,
-        "public_key": "",
+        "public_key": base64.urlsafe_b64encode(public).rstrip(b"=").decode("ascii"),
     }
     # Salt, size, uncompressed point length and key, final record marker, GCM tag.
     overhead = 16 + 4 + 1 + 65 + 1 + 16

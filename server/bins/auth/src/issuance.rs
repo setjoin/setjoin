@@ -192,36 +192,13 @@ impl AuthServer {
     }
 }
 impl AuthServer {
-    fn csrf_failure(req: &Request<Body>) -> Option<Response<Body>> {
-        if let Some(meta) = req
-            .extensions()
-            .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
-        {
-            if meta.csrf_verified {
-                return None;
-            }
-            return (!setjoin_authz::csrf::allows(req.headers(), meta.proto))
-                .then(crate::csrf_forbidden);
-        }
-        let mut headers = req.headers().clone();
-        if let Some(host) = req.headers().get("x-forwarded-host") {
-            headers.insert("host", host.clone());
-        }
-        let scheme = req
-            .headers()
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| v.eq_ignore_ascii_case("https"))
-            .map_or("http", |_| "https");
-        (!setjoin_authz::csrf::allows(&headers, scheme)).then(crate::csrf_forbidden)
-    }
     pub(super) async fn accept(&self, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_owned();
         let proof = match self.session(&req).await {
             Ok(p) => p,
             Err(r) => return r,
         };
-        if let Some(r) = Self::csrf_failure(&req) {
+        if let Some(r) = self.csrf_failure(&req) {
             return r;
         }
         let ip = self.client_ip(&req).to_string();
@@ -410,7 +387,7 @@ impl AuthServer {
             Ok(p) => p,
             Err(r) => return r,
         };
-        if let Some(r) = Self::csrf_failure(&req) {
+        if let Some(r) = self.csrf_failure(&req) {
             return r;
         }
         let ip = self.client_ip(&req).to_string();
@@ -440,27 +417,7 @@ impl AuthServer {
             Err(_) => return Self::failure(500, "token issue failed", req.uri().path()),
         };
         setjoin_identity::impersonation::record(&self.auth_db, &proof, &target, &ip).await;
-        let meta = req.extensions().get::<ConnectionMeta>();
-        let trusted = meta.is_some_and(|m| {
-            self.config
-                .trusted_proxies
-                .iter()
-                .any(|n| n.contains(&m.peer.ip()))
-        });
-        let secure = if let Some(auth_meta) =
-            req.extensions()
-                .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
-        {
-            self.config.cookie_secure || auth_meta.tls || auth_meta.proto == "https"
-        } else {
-            self.config.cookie_secure
-                || meta.is_some_and(|m| m.tls)
-                || ((self.config.trust_proxy || trusted)
-                    && req
-                        .headers()
-                        .get("x-forwarded-proto")
-                        .is_some_and(|v| v == "https"))
-        };
+        let secure = self.secure_cookie(&req, self.client_origin(&req).scheme);
         let mut response = finish_response(
             Response::builder().header("content-type", "application/json"),
             body(format!(
@@ -534,12 +491,12 @@ impl AuthServer {
         // Owner-approved security fix 2026-11-05 (#495): a revoked token gets no
         // device secret, and a sender-constrained (cnf-bound) token needs a valid
         // DPoP proof bound to this exact token, method and URL.
-        if self.revocations.contains_claims(proof.claims()) {
+        if !self.revocations.allows(&self.app_db, proof.claims()).await {
             return Self::unauthorized_bearer();
         }
         if let Some(jkt) = proof.bound_jkt() {
             {
-                let uri = Self::dpop_client_facing_uri(&req);
+                let uri = self.dpop_client_facing_uri(&req);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64());
@@ -559,7 +516,7 @@ impl AuthServer {
                 }
             }
         }
-        if let Some(r) = Self::csrf_failure(&req) {
+        if let Some(r) = self.csrf_failure(&req) {
             return r;
         }
         let raw = match Limited::new(req.into_body(), body_cap()).collect().await {
@@ -684,7 +641,7 @@ impl AuthServer {
             Ok(p) => p,
             Err(r) => return r,
         };
-        if let Some(r) = Self::csrf_failure(&req) {
+        if let Some(r) = self.csrf_failure(&req) {
             return r;
         }
         let fields = match ingress::typed_fields(

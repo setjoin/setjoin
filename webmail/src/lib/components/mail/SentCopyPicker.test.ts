@@ -324,7 +324,7 @@ describe('Sent copy picker in Compose', () => {
 		await fireEvent.click(undo);
 		await cancel?.();
 		expect(emailSubmissionCancel).toHaveBeenCalledOnce();
-		expect(emailSubmissionCancel).toHaveBeenCalledWith('draft', null);
+		expect(emailSubmissionCancel).toHaveBeenCalledWith('draft', 'owner');
 		expect(emailSubmissionSet).toHaveBeenCalledOnce();
 		expect(emailSet).toHaveBeenCalledOnce();
 		expect(screen.queryByRole('button', { name: t('compose.sentCopyRetry') })).toBeNull();

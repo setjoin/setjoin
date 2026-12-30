@@ -764,18 +764,14 @@ async fn build_with_keys<K: KeySource + 'static>(
     )
     .with_tx_factory(tx_factory.clone())
     .with_worker(worker_exec.clone());
-    // Register /rtc when LiveKit is configured, deriving its signal upstream from LIVEKIT_URL
-    // with fallback to SFU_SIGNAL (127.0.0.1:7880) (#215).
-    let rtc = crate::rtc::RtcRoute::new(
+    // Reject an invalid explicit LIVEKIT_URL before installing the signal proxy.
+    let rtc = crate::rtc::RtcRoute::from_signal_upstream(
         exec.clone(),
         keys.clone(),
         issuer.clone(),
         crate::meet_livekit::LiveKit::from_env().configured(),
-        crate::rtc::SFU_SIGNAL
-            .parse()
-            .expect("fixed SFU signal address"),
+        crate::rtc::signal_upstream_from_env()?,
     )
-    .with_signal_upstream(crate::rtc::signal_upstream_from_env())
     .without_guest_belt();
     let (assist_exec, assist_keys, assist_issuer) = (exec.clone(), keys.clone(), issuer.clone());
     let commands = Arc::new(JmapCommands {

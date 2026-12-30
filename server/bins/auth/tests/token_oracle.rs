@@ -2115,6 +2115,18 @@ async fn send_direct_dpop(
     headers: &[(&str, &str)],
     payload: &str,
 ) -> (u16, Option<String>, String) {
+    send_dpop_from(server, "192.0.2.10:44444", tls, method, path, headers, payload).await
+}
+
+async fn send_dpop_from(
+    server: &AuthServer,
+    peer: &str,
+    tls: bool,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: &str,
+) -> (u16, Option<String>, String) {
     let mut b = Request::builder().method(method).uri(path);
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
         b = b.header("host", "auth.idlogin3.test");
@@ -2131,7 +2143,7 @@ async fn send_direct_dpop(
     }
     let mut req = b.body(body(payload.to_owned())).unwrap();
     req.extensions_mut().insert(setjoin_auth::ConnectionMeta {
-        peer: "127.0.0.1:44444".parse().unwrap(),
+        peer: peer.parse().unwrap(),
         tls,
     });
     let resp = server.handle(req).await;
@@ -2197,6 +2209,7 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
     let result: Result<(), Err> = async {
         seed.impersonation_seed(&c, "success").await?;
         let mut cfg = Config::for_secret(secret.into());
+        cfg.trusted_proxies.push("192.0.2.10/32".parse()?);
         cfg.dsn = db.app_dsn().to_owned();
         cfg.worker_dsn = Some(db.worker_dsn().to_owned());
         cfg.db_encryption_key = "22".repeat(32);
@@ -2590,20 +2603,25 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
             Some(&token),
             "j-xf",
         );
-        let (s, _, b) = send_direct_dpop(
+        let forwarded = [
+            ("authorization", auth.as_str()),
+            ("x-forwarded-proto", "HTTPS"),
+            ("x-forwarded-host", "edge.idlogin3.test:9443"),
+            ("dpop", p.as_str()),
+        ];
+        let (s, w, b) = send_dpop_from(
             &srv,
+            "192.0.2.11:44444",
             false,
             "GET",
             "/terms/pending",
-            &[
-                ("authorization", &auth),
-                ("x-forwarded-proto", "HTTPS"),
-                ("x-forwarded-host", "edge.idlogin3.test:9443"),
-                ("dpop", &p),
-            ],
+            &forwarded,
             "",
         )
         .await;
+        common::dpop::assert_dpop_401(s, w.as_deref(), &b);
+        let (s, _, b) =
+            send_direct_dpop(&srv, false, "GET", "/terms/pending", &forwarded, "").await;
         assert_eq!(s, 200, "valid x-forwarded-proto/host: {b}");
 
         let (p, _) = common::dpop::proof(

@@ -49,14 +49,20 @@ pub struct OfflineCore {
     pub(crate) serves: Mutex<HashMap<String, drive::ServeHandle>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SqlCaller {
+    Renderer,
+    Mirror,
+}
+
 impl OfflineCore {
     /// Create the engine with a pre-opened GuardCore for key provisioning.
     pub fn new(guard: Arc<GuardCore>) -> Arc<Self> {
         Self::create(guard, false)
     }
 
-    /// Shell callers can only open a registered mail store. Unlike native
-    /// fixture/bootstrap callers they cannot supply schema SQL or access chunks.
+    /// Shell SQL is restricted for managed mail and main-owned Drive tables.
+    /// Native fixture/bootstrap callers use `new`.
     pub fn for_shell(guard: Arc<GuardCore>) -> Arc<Self> {
         Self::create(guard, true)
     }
@@ -154,20 +160,45 @@ impl OfflineCore {
             .unwrap_or(false)
     }
 
-    /// Keep the SQLite authorizer scoped to the renderer operation while
+    /// Keep the SQLite authorizer scoped to one shell operation while
     /// holding the connection lock. This includes nested reads and job batches.
     /// Native migrations and verified cache writes use their own fixed SQL.
-    fn renderer_sql<T>(
+    fn shell_sql<T>(
         &self,
+        caller: SqlCaller,
         app_key: &str,
         conn: &Connection,
         execute: impl FnOnce() -> Result<T, OfflineError>,
     ) -> Result<T, OfflineError> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        if !self.registered || app_key != "mail" {
+        if !self.registered || !matches!(app_key, "mail" | "drive") {
             return execute();
         }
-        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        let drive = app_key == "drive";
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { .. } if drive => Authorization::Allow,
+            AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+            | AuthAction::CreateTable { table_name }
+            | AuthAction::DropTable { table_name }
+            | AuthAction::CreateIndex { table_name, .. }
+            | AuthAction::DropIndex { table_name, .. }
+                if drive =>
+            {
+                match table_name.to_ascii_lowercase().as_str() {
+                    "dc_chunks" => Authorization::Deny,
+                    "dc_mirror" | "dc_branch_mirror" | "dc_outbound"
+                        if caller != SqlCaller::Mirror =>
+                    {
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                }
+            }
+            // ALTER exposes only the old name. Deny it, triggers, views and
+            // temporary objects by default so they cannot shadow native tables.
+            AuthAction::Reindex { .. } if drive => Authorization::Allow,
             AuthAction::Read { table_name, .. }
             | AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. }
@@ -209,6 +240,22 @@ impl OfflineCore {
         sql: String,
         params_json: String,
     ) -> Result<u64, OfflineError> {
+        // main.ts reserves the object form for the main-process mirror.
+        // Renderer dbExec accepts only arrays. Never infer authority from SQL.
+        let mirror = self.registered && app_key == "drive" && params_json.starts_with('{');
+        let (caller, params) = if mirror {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct MirrorParams {
+                mirror: Vec<serde_json::Value>,
+            }
+            let args: MirrorParams = serde_json::from_str(&params_json)
+                .map_err(|_| OfflineError::Database("invalid mirror parameters".into()))?;
+            let params = serde_json::Value::Array(args.mirror).to_string();
+            (SqlCaller::Mirror, params)
+        } else {
+            (SqlCaller::Renderer, params_json)
+        };
         let guard = self
             .stores
             .lock()
@@ -216,7 +263,7 @@ impl OfflineCore {
         let (conn, _) = guard
             .get(&app_key)
             .ok_or_else(|| OfflineError::Database(format!("store '{app_key}' not open")))?;
-        self.renderer_sql(&app_key, conn, || store::exec(conn, &sql, &params_json))
+        self.shell_sql(caller, &app_key, conn, || store::exec(conn, &sql, &params))
     }
 
     /// One-shot schema initialization for unmanaged stores. Ordinary
@@ -243,7 +290,9 @@ impl OfflineCore {
                 "mail requires bundled migrations".into(),
             ));
         }
-        store::exec_schema_init(conn, &sql)
+        self.shell_sql(SqlCaller::Renderer, &app_key, conn, || {
+            store::exec_schema_init(conn, &sql)
+        })
     }
 
     pub fn query(
@@ -259,7 +308,9 @@ impl OfflineCore {
         let (conn, _) = guard
             .get(&app_key)
             .ok_or_else(|| OfflineError::Database(format!("store '{app_key}' not open")))?;
-        self.renderer_sql(&app_key, conn, || store::query(conn, &sql, &params_json))
+        self.shell_sql(SqlCaller::Renderer, &app_key, conn, || {
+            store::query(conn, &sql, &params_json)
+        })
     }
 
     /// E4-I authorized atomic job batch (connectivity-native-transaction-
@@ -291,7 +342,7 @@ impl OfflineCore {
         let (conn, _) = guard
             .get(&app_key)
             .ok_or_else(|| OfflineError::Database(format!("store '{app_key}' not open")))?;
-        self.renderer_sql(&app_key, conn, || {
+        self.shell_sql(SqlCaller::Renderer, &app_key, conn, || {
             store::exec_transaction_batch(conn, &statements, &budget)
         })
     }

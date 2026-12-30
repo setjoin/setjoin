@@ -5,6 +5,7 @@ import { buildBridge } from "./bridge";
 import type { DriveMirrorSpaceStatus } from "../../../../webmail/src/lib/native/types.js";
 import type { MirrorServiceDeps } from "./drive/service";
 import type { DriveTokenOwner } from "./handlers/drive";
+import type { NativeBinding } from "./native";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -37,6 +38,7 @@ const tray = vi.hoisted(() => ({
   setContextMenu: vi.fn<(items: Electron.MenuItemConstructorOptions[]) => void>(),
 }));
 let mirrorDeps: MirrorServiceDeps;
+let rendererDb: NativeBinding;
 let chunkOwner: DriveTokenOwner;
 const handoff = vi.hoisted(() => vi.fn());
 const setWakeupConnected = vi.hoisted(() => vi.fn());
@@ -53,6 +55,7 @@ const mamOwner = vi.hoisted(() => ({
 const enrollment = new Map<string, string>();
 const nativeBindingMock = vi.hoisted(() => ({
   driveSetConfinement: vi.fn(),
+  dbExec: vi.fn<NativeBinding["dbExec"]>(() => 1),
   attachmentCacheOffset: vi.fn(() => 1),
   attachmentCacheAppend: vi.fn(() => 3),
   secureStoreGet: (key: string) => enrollment.get(key) ?? null,
@@ -119,7 +122,10 @@ vi.mock("./handlers/securestore", () => ({
   makeSecureStoreHandlers: () => ({ secure_store_get: () => {} }),
 }));
 vi.mock("./handlers/db", () => ({
-  makeDbHandlers: () => ({ db_open: () => {} }),
+  makeDbHandlers: (native: NativeBinding) => {
+    rendererDb = native;
+    return { db_open: () => {} };
+  },
 }));
 vi.mock("./handlers/drive", () => ({
   makeDriveHandlers: (_native: unknown, _policy: unknown, owner: DriveTokenOwner) => {
@@ -271,6 +277,23 @@ it("reports Drive folder open failures without forwarding OS details", async () 
 // pin the REQUIRED wiring: the call is direct on the binding, and the real
 // composition root actually invokes it at mirror construction.
 describe("main.ts drive confinement composition (Astra r2 item 1)", () => {
+  it("reserves Drive mirror writes for the main-process binding", async () => {
+    vi.resetModules();
+    nativeBindingMock.dbExec.mockClear();
+    await import("./main");
+    await flushMicrotasks();
+
+    const sql = "INSERT INTO dc_mirror (rel_path) VALUES (?)";
+    const params = '["file.txt"]';
+    const mirrorParams = '{"mirror":["file.txt"]}';
+    mirrorDeps.native.dbExec("drive", sql, params);
+    expect(nativeBindingMock.dbExec).toHaveBeenLastCalledWith("drive", sql, mirrorParams);
+    rendererDb.dbExec("drive", sql, params);
+    expect(nativeBindingMock.dbExec).toHaveBeenLastCalledWith("drive", sql, params);
+    expect(() => rendererDb.dbExec("drive", sql, mirrorParams)).toThrow(/array/);
+    expect(nativeBindingMock.dbExec).toHaveBeenCalledTimes(2);
+  });
+
   it("uses only tokens accepted by the mirror for the admitted chunk origin", async () => {
     vi.resetModules();
     const origin = "https://drive.example.test";
@@ -351,6 +374,8 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
   const resources = Object.getOwnPropertyDescriptor(process, "resourcesPath");
   Object.defineProperty(process, "resourcesPath", { configurable: true, value: "/packaged/resources" });
   vi.spyOn(app, "isPackaged", "get").mockReturnValue(true);
+  const origin = "https://gateway.example:9443";
+  vi.stubEnv("SETJOIN_GATEWAY_ORIGIN", origin);
   vi.stubEnv("ELECTRON_DEV_SERVER_URL", "https://ignored.example");
   vi.mocked(ipcMain.handle).mockClear();
   enrollment.clear();
@@ -377,7 +402,8 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
     await expect(dispatch(entryUrl + ".other", "attachment_transfer_context")).rejects.toThrow(/sender origin/);
     await expect(dispatch("https://ignored.example", "attachment_transfer_context")).rejects.toThrow(/sender origin/);
     await expect(transfer.context()).rejects.toThrow(/enrollment/);
-    const origin = "https://gateway.example:9443";
+    await expect(invoke("mam_enroll", "https://ignored.example", 5, "fixture")).rejects.toThrow(/gateway origin/);
+    expect(enrollment.size).toBe(0);
     await invoke("mam_enroll", origin, 5, "fixture-secret");
     const sha = "a".repeat(64);
     const etag = '"' + sha + '"';

@@ -1796,6 +1796,8 @@ describe('ComposeScreen', () => {
 
 	describe('Send and Undo retain the initiating mailbox', () => {
 		const originalJmapCall = vi.mocked(jmapCall).getMockImplementation()!;
+		const originalLoad = vi.mocked(loadSession).getMockImplementation()!;
+		const originalFolders = vi.mocked(mailboxGet).getMockImplementation()!;
 		beforeEach(() => {
 			clearToasts();
 			vi.mocked(emailSubmissionCancel).mockClear();
@@ -1808,14 +1810,21 @@ describe('ComposeScreen', () => {
 
 		afterEach(() => {
 			vi.mocked(jmapCall).mockImplementation(originalJmapCall);
+			vi.mocked(loadSession).mockImplementation(originalLoad);
+			vi.mocked(mailboxGet).mockImplementation(originalFolders);
 			clearToasts();
 		});
 
-		async function sentMessage(shared = false, bodyText?: string) {
+		async function sentMessage(mailbox: 'personal' | 'shared' | 'undiscovered' = 'personal', bodyText?: string) {
+			if (mailbox === 'personal') {
+				vi.mocked(loadSession).mockResolvedValue(replyDiscovery());
+				vi.mocked(mailboxGet).mockResolvedValue([{ id: 'drafts-mb', name: 'Drafts', role: 'drafts', accountId: '71' }]);
+				emailSetMock.mockResolvedValueOnce({ accountId: '71', created: { 'email-1': { id: 'eid-1' } } });
+			}
 			openCompose({ to: 'recipient@example.test', subject: 'For approval' });
 			render(ComposeScreen);
 			const alias = await screen.findByRole('option', { name: 'sales@example.test' });
-			if (shared) {
+			if (mailbox === 'shared') {
 				await fireEvent.change(screen.getByLabelText('From'), { target: { value: (alias as HTMLOptionElement).value } });
 			}
 			if (bodyText) {
@@ -1831,7 +1840,7 @@ describe('ComposeScreen', () => {
 			}
 			emailSubmissionSetMock.mockImplementationOnce(async (create, account) => {
 				const { emailId, sendAt } = create['sub-1'] as { emailId: string; sendAt?: string };
-				return { accountId: account ?? 'personal', created: { 'sub-1': pendingReceipt(emailId, sendAt) } };
+				return { accountId: account ?? '71', created: { 'sub-1': pendingReceipt(emailId, sendAt) } };
 			});
 			await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
 			const undo = await screen.findByRole('button', { name: /^Undo$/ });
@@ -1843,7 +1852,7 @@ describe('ComposeScreen', () => {
 
 		it.each([false, true])('restores the accepted draft exactly once (shared = %s)', async (shared) => {
 			const stagedBody = 'For approval body';
-			const { undo, cancel } = await sentMessage(shared, stagedBody);
+			const { undo, cancel } = await sentMessage(shared ? 'shared' : 'personal', stagedBody);
 			await fireEvent.click(undo);
 			await cancel();
 			await waitFor(() => expect(get(composeStore).sessions).toHaveLength(2));
@@ -1852,7 +1861,7 @@ describe('ComposeScreen', () => {
 				? { draftId: 'eid-1', restored: true, accountId: '9200', from: 'sales@example.test', delegateMode: 'send_as' }
 				: { draftId: 'eid-1', restored: true });
 			expect(emailSubmissionCancel).toHaveBeenCalledTimes(1);
-			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', shared ? '9200' : null);
+			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', shared ? '9200' : '71');
 			if (!restored) throw new Error('Expected a restored draft');
 			const sender = shared ? 'sales@example.test' : 'alice@test.local';
 			const staged = lastEmailCreatePayload();
@@ -1873,7 +1882,8 @@ describe('ComposeScreen', () => {
 			const subject = editor.getByLabelText('Subject');
 			await waitFor(() => expect(subject).toHaveValue('For approval'));
 			await waitFor(() => expect(view.container.querySelector('.tiptap-editor')).toHaveTextContent(stagedBody));
-			expect(emailGet).toHaveBeenCalledWith(['eid-1'], expect.anything(), expect.any(AbortSignal), shared ? '9200' : null);
+			expect(emailGet).toHaveBeenCalledWith(['eid-1'], expect.anything(), expect.any(AbortSignal),
+				shared ? '9200' : { accountId: '71', stillCurrent: expect.any(Function) });
 			await waitFor(() => expect(composeStore.collectLiveSnapshots().some(d => d.editingDraftId === 'eid-1')).toBe(true));
 			const from = editor.getByLabelText('From') as HTMLSelectElement;
 			expect(from.selectedOptions[0]).toHaveTextContent(sender);
@@ -1892,12 +1902,22 @@ describe('ComposeScreen', () => {
 			expect(emailSubmissionCancel).toHaveBeenCalledTimes(1);
 		});
 
+		it('never cancels against the current mailbox when the sending primary was missing', async () => {
+			const { cancel } = await sentMessage('undiscovered');
+			vi.mocked(loadSession).mockResolvedValue(replyDiscovery('72'));
+			await cancel();
+			expect(emailSubmissionCancel).not.toHaveBeenCalled();
+			expect(await screen.findByText(t('mail.cancel_failed'))).toBeVisible();
+			expect(get(composeStore).sessions).toHaveLength(1);
+		});
+
 		it.each(['subject', 'mailbox'])('does not reopen an old draft when the %s changes during Undo', async (field) => {
 			const pending = deferred<JmapMethodResponse>();
 			vi.mocked(emailSubmissionCancel).mockReturnValueOnce(pending.promise);
 			const { cancel } = await sentMessage();
+			vi.mocked(loadSession).mockResolvedValue(replyDiscovery('72'));
 			const done = cancel();
-			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', null);
+			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', '71');
 			if (field === 'subject') {
 				await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'New message' } });
 			} else {

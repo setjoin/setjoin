@@ -77,6 +77,8 @@ impl Env {
                 cfg,
                 idp::http()?,
             )
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
             .await?,
         );
         let auth=auth_server(native).await;

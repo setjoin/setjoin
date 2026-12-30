@@ -92,6 +92,21 @@ const driveTokenOwner: DriveTokenOwner = {
 			: null,
 };
 
+// Only the main-process mirror can send offline-core's mirror parameter object.
+// Reject non-array IPC parameters before crossing the shared dbExec binding.
+function sqlBinding(native: NativeBinding, caller: "renderer" | "mirror"): NativeBinding {
+	return {
+		...native,
+		dbExec(appKey, sql, paramsJson) {
+			if (appKey !== "drive") return native.dbExec(appKey, sql, paramsJson);
+			const params: unknown = JSON.parse(paramsJson);
+			if (!Array.isArray(params)) throw new Error("Drive SQL parameters must be an array");
+			const args = caller === "mirror" ? JSON.stringify({ mirror: params }) : paramsJson;
+			return native.dbExec(appKey, sql, args);
+		},
+	};
+}
+
 /** Lazily open the same drive metadata store MirrorService uses and wrap it
  * in the shared mirror index (dc_*), so the membership checker consults the
  * authoritative disk index. Locked/failed opens deny (fail-closed). */
@@ -100,8 +115,9 @@ function driveMetadataIndex(native: NativeBinding, userDataDir: string): SqlMirr
 	try {
 		native.dbOpen(path.join(userDataDir, appKeyDbFile("drive")), "drive", "standard");
 		// Mirrors service.ts's nativeDbLike glue (private there; one tiny adapter).
+		const db = sqlBinding(native, "mirror");
 		driveIndex = new SqlMirrorIndex({
-			exec: async (sql, params = []) => native.dbExec("drive", sql, JSON.stringify(params)),
+			exec: async (sql, params = []) => db.dbExec("drive", sql, JSON.stringify(params)),
 			query: async (sql, params = []) =>
 				JSON.parse(native.dbQuery("drive", sql, JSON.stringify(params))) as never,
 		});
@@ -420,7 +436,7 @@ function createWindow(): void {
 		ipcHandlersRegistered = true;
 		registerHandlers(makeVaultHandlers(native, userDataDir));
 		registerHandlers(makeSecureStoreHandlers(native));
-		registerHandlers(makeDbHandlers(native, userDataDir));
+		registerHandlers(makeDbHandlers(sqlBinding(native, "renderer"), userDataDir));
 		registerHandlers(makeAttachmentTransferHandlers(native, session.defaultSession, ipcSenderSignal));
 		// Trusted wiring (Astra item 3): the confinement provider is consulted per
 		// call — production is NOT permanently empty; it widens when the mirror
@@ -444,6 +460,7 @@ function createWindow(): void {
 			}),
 		);
 		const mamHandlers = makeMamHandlers(native, {
+			allowedOrigin: process.env.SETJOIN_GATEWAY_ORIGIN,
 			clearStorage: async () => {
 				await session.defaultSession.clearStorageData();
 				await session.defaultSession.clearCache();
@@ -500,7 +517,7 @@ function createWindow(): void {
 		mirrorBaseDir = path.join(app.getPath("home"), "setjoin Drive");
 		trayLocale = normalizeLocale(app.getLocale());
 		mirrorService = new MirrorService({
-			native,
+			native: sqlBinding(native, "mirror"),
 			userDataDir,
 			// Raw, un-authenticated fetch — main has no server-origin cookie
 			// (C3/C14/C15: the renderer mints a bearer token via

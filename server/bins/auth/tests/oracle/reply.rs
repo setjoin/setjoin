@@ -88,6 +88,9 @@ pub(super) fn expected(id: &str, index: usize) -> Expected {
         | "session-token-invalid-quote"
         | "session-token-bearer-precedence"
         | "session-token-invalid-input" => Unauthorized,
+        "logout-repeat" | "password-repeat" | "password-connector-repeat" if index == 1 => {
+            Unauthorized
+        }
         "logout-success" | "logout-repeat" | "logout-cross-tenant" => Logout,
         "refresh-repeat" | "refresh-success" => Refresh,
         "refresh-cross-tenant"
@@ -98,7 +101,6 @@ pub(super) fn expected(id: &str, index: usize) -> Expected {
         | "change-password-invalid-input"
         | "change-password-cross-tenant"
         | "change-password-repeat" => Retired,
-        "password-connector-repeat" | "password-repeat" if index == 1 => BadCurrent,
         "password-success"
         | "password-repeat"
         | "password-connector-success"

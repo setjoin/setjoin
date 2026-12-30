@@ -45,6 +45,7 @@ filter = '''
   | (binary_id(=setjoin-jmap) & (
       test(=http::family::seam::account::db::resolve_matches_parse_account_id)
       | test(=http::family::seam::call::db::actor_arguments_are_seam_bound)
+      | test(=http::family::seam::call::db::mixed_calendar_events_commit_together_before_invitation_egress)
       | test(=http::family::seam::call::db::scoped_queries_bind_the_session_actor)
       | test(=http::family::seam::call::db::rsvp_on_behalf_requires_a_calendar_grant)
     ))
@@ -99,6 +100,7 @@ filter = '''not(
   | (binary_id(=setjoin-jmap) & (
       test(=http::family::seam::account::db::resolve_matches_parse_account_id)
       | test(=http::family::seam::call::db::actor_arguments_are_seam_bound)
+      | test(=http::family::seam::call::db::mixed_calendar_events_commit_together_before_invitation_egress)
       | test(=http::family::seam::call::db::scoped_queries_bind_the_session_actor)
       | test(=http::family::seam::call::db::rsvp_on_behalf_requires_a_calendar_grant)
     ))

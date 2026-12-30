@@ -112,9 +112,10 @@ pub fn parse(
             });
         }
         let value = match kind {
-            Some("Int" | "Int64") => parse_integer(value)
-                .unwrap_or_else(|reason| {
-                    if command == "exchange-a0 attest" && name == "retention-days" {
+            Some("Int" | "Int64") => {
+                let retention = command == "exchange-a0 attest" && name == "retention-days";
+                let number = parse_integer(value).unwrap_or_else(|reason| {
+                    if retention {
                         usage(
                             command,
                             &format!("{}\n", crate::exchange_a0::INVALID_RETENTION),
@@ -126,8 +127,14 @@ pub fn parse(
                         &format!("invalid value {value:?} for flag -{name}: {reason}\n"),
                         2,
                     )
-                })
-                .to_string(),
+                });
+                if retention {
+                    // Attestation checks the original spelling, including signs and radix prefixes.
+                    value.to_owned()
+                } else {
+                    number.to_string()
+                }
+            }
             Some("Duration") => {
                 let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
                 let valid = crate::part_b::duration(unsigned).is_some_and(|d| {

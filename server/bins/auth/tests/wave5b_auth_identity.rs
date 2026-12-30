@@ -363,7 +363,10 @@ async fn wave5b_286_expired_webauthn_cookie_refused() {
         cfg.worker_dsn = Some(db.worker_dsn().to_owned());
         cfg.webauthn_rp_id = "localhost".into();
         cfg.webauthn_rp_origin = "http://localhost".into();
-        let server = AuthServer::load(exec, cfg).await?;
+        let server = AuthServer::load(exec, cfg)
+            .await?
+            .with_threat_gate_dsns(app_dsn, db.worker_dsn())
+            .await?;
 
         let codec = setjoin_identity::webauthn::CookieCipher::new(secret.as_bytes());
         for bad_expires in ["0001-01-01T00:00:00Z", "2020-01-01T00:00:00Z"] {
@@ -1007,7 +1010,10 @@ async fn wave5b_331_oidc_providers_single_default_and_303_return_to() {
         cfg.oidc_rp_enabled = true;
         cfg.signing_alg = "ES256".into();
         let idp = Arc::new(MockOidcIdp::new(issuer));
-        let server = AuthServer::load_with_rp_http(exec, cfg, idp.clone()).await?;
+        let server = AuthServer::load_with_rp_http(exec, cfg, idp.clone())
+            .await?
+            .with_threat_gate_dsns(app_dsn, db.worker_dsn())
+            .await?;
 
         // 1. GET /auth/oidc/providers lists configured provider
         let (st, hdrs, raw) = read(server.handle(req("GET", "/auth/oidc/providers", "", &[])).await).await;

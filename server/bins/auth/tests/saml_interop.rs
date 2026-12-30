@@ -323,7 +323,14 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     let mut config = flows::config().unwrap();
     config.issuer = "mailserver".into();
     let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
-    let auth = Arc::new(AuthServer::load(exec, config).await.unwrap());
+    let auth = Arc::new(
+        AuthServer::load(exec, config)
+            .await
+            .unwrap()
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await
+            .unwrap(),
+    );
     let sp_addr = sp_listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel::<()>();
     let serving = tokio::spawn(setjoin_auth::serve_until(auth, sp_listener, None, async {

@@ -16,72 +16,51 @@ pub type Body = BoxBody<Bytes, BoxError>;
 
 const MAX_SIGNAL_BODY: usize = 4 << 20;
 
-/// Default SFU signal address when `LIVEKIT_URL` is unset or does not name a valid authority.
+/// Default SFU signal address when `LIVEKIT_URL` is unset or empty.
 pub const SFU_SIGNAL: &str = "127.0.0.1:7880";
 
-/// Derive the `/rtc` upstream `host:port` authority from a configured `LIVEKIT_URL`
-/// (e.g. `ws://127.0.0.1:7880`, `wss://sfu.internal`, `http://[::1]:17880/rtc`),
-/// preserving scheme default ports (`ws`/`http` -> `80`, `wss`/`https` -> `443`) and
-/// falling back to [`SFU_SIGNAL`] when empty, port 0, or unparseable (#215).
-pub fn signal_upstream_from_url(livekit_url: &str) -> String {
-    let trimmed = livekit_url.trim();
-    if trimmed.is_empty() {
-        return SFU_SIGNAL.to_owned();
+/// Keep invalid explicit settings distinct from an absent upstream.
+pub fn signal_upstream_from_url(livekit_url: &str) -> Result<String, &'static str> {
+    if livekit_url.is_empty() {
+        return Ok(SFU_SIGNAL.to_owned());
     }
-    let (default_port, rest) = if let Some(idx) = trimmed.find("://") {
-        let scheme = &trimmed[..idx];
-        let port = if scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("http") {
-            80u16
-        } else if scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("https") {
-            443u16
-        } else {
-            return SFU_SIGNAL.to_owned();
-        };
-        (Some(port), &trimmed[idx + 3..])
-    } else {
-        if trimmed.contains(['/', '?', '#']) {
-            return SFU_SIGNAL.to_owned();
-        }
-        (None, trimmed)
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = if default_port.is_some() {
-        authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, hostport)| hostport)
-    } else {
-        if authority.contains('@') {
-            return SFU_SIGNAL.to_owned();
-        }
-        authority
-    };
-    if authority.is_empty() || authority.ends_with(':') {
-        return SFU_SIGNAL.to_owned();
-    }
-    let Ok(parsed) = authority.parse::<hyper::http::uri::Authority>() else {
-        return SFU_SIGNAL.to_owned();
-    };
-    let host = parsed.host();
-    if host.is_empty() {
-        return SFU_SIGNAL.to_owned();
-    }
-    let port = match parsed.port_u16() {
-        Some(0) => return SFU_SIGNAL.to_owned(),
-        Some(p) => p,
-        None if authority != host => return SFU_SIGNAL.to_owned(),
-        None => match default_port {
-            Some(p) => p,
-            None => return SFU_SIGNAL.to_owned(),
-        },
-    };
-    format!("{host}:{port}")
+    signal_origin(livekit_url).ok_or("invalid LIVEKIT_URL: expected TLS or a loopback endpoint")
 }
 
-/// Resolve the `/rtc` signal upstream authority from `LIVEKIT_URL`, defaulting to [`SFU_SIGNAL`] (#215).
-pub fn signal_upstream_from_env() -> String {
+fn signal_origin(url: &str) -> Option<String> {
+    let uri = url.parse::<Uri>().ok()?;
+    let (tls, authority) = if let Some(scheme) = uri.scheme_str() {
+        let tls = if scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("http") {
+            false
+        } else if scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("https") {
+            true
+        } else {
+            return None;
+        };
+        let authority = uri.authority()?.as_str().rsplit('@').next()?;
+        (tls, authority)
+    } else {
+        // Legacy direct callers supply a bare loopback host:port.
+        (false, url)
+    };
+    let authority = authority.parse::<hyper::http::uri::Authority>().ok()?;
+    if !crate::livekit::valid_sidecar_authority(&authority, tls) {
+        return None;
+    }
+    let (scheme, default_port) = if tls { ("https", 443) } else { ("http", 80) };
+    let port = match authority.port_u16() {
+        Some(port) => port,
+        None if uri.scheme().is_some() => default_port,
+        None => return None,
+    };
+    Some(format!("{scheme}://{}:{port}", authority.host()))
+}
+
+pub fn signal_upstream_from_env() -> Result<String, &'static str> {
     match std::env::var("LIVEKIT_URL") {
         Ok(url) => signal_upstream_from_url(&url),
-        Err(_) => SFU_SIGNAL.to_owned(),
+        Err(std::env::VarError::NotPresent) => signal_upstream_from_url(""),
+        Err(std::env::VarError::NotUnicode(_)) => Err("LIVEKIT_URL must be valid Unicode"),
     }
 }
 
@@ -166,6 +145,7 @@ pub fn empty(status: StatusCode, mut headers: HeaderMap) -> Response<Body> {
 
 fn rewrite_request_headers(h: &mut HeaderMap, client_ip: &str, scheme: &'static str) {
     let host = h.remove(hyper::header::HOST);
+    h.remove(hyper::header::COOKIE);
     // Strip incoming Connection options before adding the proxy's own fields.
     strip_hop_by_hop(h);
     for name in [
@@ -183,6 +163,47 @@ fn rewrite_request_headers(h: &mut HeaderMap, client_ip: &str, scheme: &'static 
         h.insert("x-forwarded-host", host);
     }
     h.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
+}
+
+fn signal_path(decoded: &[u8]) -> Option<&'static str> {
+    match decoded.strip_prefix(b"/rtc")? {
+        b"" | b"/" => Some("/"),
+        b"/rtc" => Some("/rtc"),
+        b"/rtc/validate" => Some("/rtc/validate"),
+        b"/rtc/v1" => Some("/rtc/v1"),
+        b"/rtc/v1/validate" => Some("/rtc/v1/validate"),
+        b"/settings/regions" => Some("/settings/regions"),
+        _ => None,
+    }
+}
+
+async fn send_signal(
+    client: &Client<HttpConnector, Body>,
+    request: Request<Body>,
+) -> Result<Response<Body>, BoxError> {
+    if request.uri().scheme_str() == Some("http") {
+        let response = client.request(request).await?;
+        return Ok(response.map(|body| body.map_err(Into::into).boxed()));
+    }
+
+    // The gateway's HttpConnector cannot negotiate TLS. Keep HTTP/1 upgrades
+    // and let the proxy below handle gzip and redirects on both transports.
+    static TLS: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let tls = TLS.get_or_init(|| {
+        setjoin_tls::install_default_provider();
+        reqwest::Client::builder()
+            .https_only(true)
+            .http1_only()
+            .no_proxy()
+            .no_gzip()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()
+    });
+    let tls = tls.as_ref().ok_or("RTC TLS client unavailable")?;
+    let request = reqwest::Request::try_from(request.map(reqwest::Body::wrap))?;
+    let response: Response<reqwest::Body> = tls.execute(request).await?.into();
+    Ok(response.map(|body| body.map_err(Into::into).boxed()))
 }
 
 pub async fn serve(
@@ -205,11 +226,13 @@ pub async fn serve(
     } else {
         decoded
     };
-    let out_path: &[u8] = match target_decoded.strip_prefix(b"/rtc") {
-        Some(b"") | None => b"/",
-        Some(rest) => rest,
+    let Some(path) = signal_path(target_decoded) else {
+        return empty(StatusCode::NOT_FOUND, headers);
     };
-    let mut target = escape_path(out_path);
+    let Some(origin) = signal_origin(upstream) else {
+        return empty(StatusCode::SERVICE_UNAVAILABLE, headers);
+    };
+    let mut target = format!("{origin}{path}");
     if let Some(q) = req.uri().query() {
         let cleaned = clean_query_params(q);
         if !cleaned.is_empty() || q.is_empty() {
@@ -217,7 +240,7 @@ pub async fn serve(
             target.push_str(&cleaned);
         }
     }
-    let uri: Uri = match format!("http://{upstream}{target}").parse() {
+    let uri: Uri = match target.parse() {
         Ok(u) => u,
         Err(_) => return empty(StatusCode::BAD_GATEWAY, headers),
     };
@@ -244,10 +267,11 @@ pub async fn serve(
     parts.version = hyper::Version::HTTP_11;
     parts.extensions = Default::default();
 
-    let mut resp = match client.request(Request::from_parts(parts, body)).await {
+    let mut resp = match send_signal(client, Request::from_parts(parts, body)).await {
         Ok(resp) => resp,
         Err(_) => return empty(StatusCode::BAD_GATEWAY, headers),
     };
+    resp.headers_mut().remove(hyper::header::SET_COOKIE);
 
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         let answered = upgrade_type(resp.headers());
@@ -301,7 +325,7 @@ pub async fn serve(
         };
         Full::new(decoded).map_err(|n| match n {}).boxed()
     } else {
-        body.map_err(Into::into).boxed()
+        body
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = parts.status;
@@ -750,56 +774,177 @@ mod tests {
     }
 
     #[test]
-    fn signal_upstream_parses_livekit_url_with_fallback() {
-        assert_eq!(signal_upstream_from_url(""), SFU_SIGNAL);
-        assert_eq!(signal_upstream_from_url("   "), SFU_SIGNAL);
-        assert_eq!(
-            signal_upstream_from_url("ws://127.0.0.1:17880"),
-            "127.0.0.1:17880"
+    fn signal_upstream_preserves_transport_and_rejects_remote_plaintext() {
+        assert_eq!(signal_upstream_from_url("").as_deref(), Ok(SFU_SIGNAL));
+        for (url, origin) in [
+            ("ws://localhost:17880", "http://localhost:17880"),
+            ("http://[::1]", "http://[::1]:80"),
+            ("http://[::1]:7881/path", "http://[::1]:7881"),
+            ("localhost:9999", "http://localhost:9999"),
+            ("wss://sfu.example", "https://sfu.example:443"),
+            ("https://[::1]", "https://[::1]:443"),
+            ("WSS://sfu.example:80/rtc?x=1", "https://sfu.example:80"),
+            ("https://user@sfu.example:7882", "https://sfu.example:7882"),
+        ] {
+            let upstream = signal_upstream_from_url(url).unwrap();
+            assert_eq!(upstream, origin);
+            assert_eq!(signal_origin(&upstream).as_deref(), Some(origin));
+        }
+        for url in [
+            "   ",
+            "ws://sfu.example",
+            "http://sfu.example:7880",
+            "wss://sfu.example/bad path",
+            "http://localhost.example:7880",
+            "sfu.example:7880",
+            "ws://localhost:0",
+            "localhost:0",
+            "ws://localhost:",
+            "ws://[::1]:",
+            "not-a-url",
+            "foo/bar",
+            "mailto:user@example.com",
+            "ftp://bad:1234",
+            "ws://",
+            "ws://bad host:7880",
+            "ws://localhost:65536",
+            "wss://sfu.example:bad",
+        ] {
+            assert!(signal_origin(url).is_none(), "{url}");
+            assert!(signal_upstream_from_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn signal_paths_are_exact_after_decoding() {
+        for (path, expected) in [
+            ("/rtc", "/"),
+            ("/rtc/", "/"),
+            ("/rtc/rtc", "/rtc"),
+            ("/rtc/rtc/validate", "/rtc/validate"),
+            ("/rtc/rtc/v1", "/rtc/v1"),
+            ("/rtc/rtc/v1/validate", "/rtc/v1/validate"),
+            ("/rtc/settings/regions", "/settings/regions"),
+        ] {
+            assert_eq!(signal_path(path.as_bytes()), Some(expected));
+        }
+        for path in [
+            "/rtc/metrics",
+            "/rtc/twirp",
+            "/rtc/twirp/livekit.RoomService/ListRooms",
+            "/rtc/%74wirp/service",
+            "/rtc/rtc/%2e%2e/metrics",
+            "/rtc/rtc/other",
+            "/rtc/rtc/validate/extra",
+            "/rtc/rtc/v10",
+            "/rtc/rtc/v1/metrics",
+            "/rtc/rtc/v1/twirp/service",
+            "/rtc/rtc/v1/validate/extra",
+            "/rtc/rtc/v1/%2e%2e/metrics",
+            "/rtcx",
+        ] {
+            assert_eq!(signal_path(&unescape(path).unwrap()), None, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn signal_wss_starts_tls_and_fails_closed() -> Result<(), BoxError> {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let upstream = signal_upstream_from_url(&format!("wss://{}", listener.local_addr()?))?;
+        let peer = async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut prefix = [0; 2];
+            socket.read_exact(&mut prefix).await?;
+            assert_eq!(prefix, [0x16, 0x03]); // TLS handshake record
+            Ok::<_, std::io::Error>(())
+        };
+        let client = Client::builder(hyper_util::rt::TokioExecutor::new()).build_http::<Body>();
+        let request = Request::builder()
+            .uri("/rtc/rtc")
+            .body(empty(StatusCode::OK, HeaderMap::new()).into_body())?;
+        let proxy = serve(
+            request,
+            "http",
+            "",
+            String::new(),
+            b"/rtc/rtc",
+            &upstream,
+            &client,
         );
-        assert_eq!(
-            signal_upstream_from_url("ws://sfu.internal"),
-            "sfu.internal:80"
-        );
-        assert_eq!(
-            signal_upstream_from_url("wss://sfu.internal"),
-            "sfu.internal:443"
-        );
-        assert_eq!(
-            signal_upstream_from_url("wss://sfu.internal:8888/rtc?x=1"),
-            "sfu.internal:8888"
-        );
-        assert_eq!(signal_upstream_from_url("http://[::1]"), "[::1]:80");
-        assert_eq!(signal_upstream_from_url("https://[::1]"), "[::1]:443");
-        assert_eq!(
-            signal_upstream_from_url("http://[::1]:7881/path"),
-            "[::1]:7881"
-        );
-        assert_eq!(
-            signal_upstream_from_url("https://user:pass@livekit.example:7882"),
-            "livekit.example:7882"
-        );
-        assert_eq!(signal_upstream_from_url("127.0.0.1:9999"), "127.0.0.1:9999");
-        assert_eq!(signal_upstream_from_url("ws://127.0.0.1:0"), SFU_SIGNAL);
-        assert_eq!(signal_upstream_from_url("127.0.0.1:0"), SFU_SIGNAL);
-        assert_eq!(signal_upstream_from_url("ws://127.0.0.1:"), SFU_SIGNAL);
-        assert_eq!(signal_upstream_from_url("ws://[::1]:"), SFU_SIGNAL);
-        assert_eq!(signal_upstream_from_url("not-a-url"), SFU_SIGNAL);
-        assert_eq!(signal_upstream_from_url("foo/bar"), SFU_SIGNAL);
-        assert_eq!(
-            signal_upstream_from_url("mailto:user@example.com"),
-            SFU_SIGNAL
-        );
-        assert_eq!(signal_upstream_from_url("ftp://bad:1234"), SFU_SIGNAL);
-        assert_eq!(signal_upstream_from_url("ws://"), SFU_SIGNAL);
-        assert_eq!(signal_upstream_from_url("ws://bad host:7880"), SFU_SIGNAL);
-        assert_eq!(
-            signal_upstream_from_url("ws://sfu.example:65536"),
-            SFU_SIGNAL
-        );
-        assert_eq!(
-            signal_upstream_from_url("wss://sfu.example:bad"),
-            SFU_SIGNAL
-        );
+        let (result, response) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(peer, proxy)
+        })
+        .await?;
+        result?;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signal_strips_cookies_on_http_and_upgrade() -> Result<(), BoxError> {
+        use hyper_util::rt::TokioExecutor;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let client = Client::builder(TokioExecutor::new()).build_http::<Body>();
+        for (path, status) in [
+            ("/rtc", StatusCode::OK),
+            ("/rtc", StatusCode::SWITCHING_PROTOCOLS),
+            ("/rtc/v1/validate", StatusCode::OK),
+            ("/rtc/v1", StatusCode::SWITCHING_PROTOCOLS),
+        ] {
+            let mounted = format!("/api/rtc{path}");
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            let upstream = listener.local_addr()?.to_string();
+            let peer = async {
+                let (mut socket, _) = listener.accept().await?;
+                let mut lines = BufReader::new(&mut socket).lines();
+                assert_eq!(
+                    lines.next_line().await?,
+                    Some(format!("GET {path}?protocol=15 HTTP/1.1"))
+                );
+                while let Some(line) = lines.next_line().await? {
+                    if line.is_empty() {
+                        break;
+                    }
+                    assert!(!line.to_ascii_lowercase().starts_with("cookie:"));
+                }
+                let reply = if status == StatusCode::SWITCHING_PROTOCOLS {
+                    "101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket"
+                } else {
+                    "200 OK\r\nContent-Length: 0"
+                };
+                let wire =
+                    format!("HTTP/1.1 {reply}\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n");
+                socket.write_all(wire.as_bytes()).await
+            };
+            let mut req = Request::builder()
+                .uri(format!("{mounted}?protocol=15"))
+                .header("cookie", "a=1")
+                .header("cookie", "b=2");
+            if status == StatusCode::SWITCHING_PROTOCOLS {
+                req = req.header(CONNECTION, "Upgrade").header(UPGRADE, "websocket");
+            }
+            let req = req.body(empty(StatusCode::OK, HeaderMap::new()).into_body())?;
+            let proxy = serve(
+                req,
+                "https",
+                "",
+                String::new(),
+                mounted.as_bytes(),
+                &upstream,
+                &client,
+            );
+            let (result, response) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(peer, proxy)
+                })
+                .await?;
+            result?;
+            assert_eq!(response.status(), status);
+            assert!(!response.headers().contains_key(hyper::header::SET_COOKIE));
+        }
+        Ok(())
     }
 }

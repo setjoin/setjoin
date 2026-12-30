@@ -30,6 +30,35 @@ fn subscription_key<const N: usize>(value: &serde_json::Value) -> Option<[u8; N]
     (decoder.decode_slice(encoded, &mut key).ok()? == N).then_some(key)
 }
 
+pub(crate) fn vapid_subject(value: &str) -> Option<String> {
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let address = match value.split_once(':') {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => {
+            let authority = rest.strip_prefix("//")?.split(['/', '?', '#']).next()?;
+            if authority.is_empty() || authority.contains('@') || rest.contains('\\') {
+                return None;
+            }
+            url::Url::parse(value).ok()?.host_str()?;
+            return Some(value.to_owned());
+        }
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("mailto") => rest,
+        Some(_) => return None,
+        None => value,
+    };
+    let mailbox = address.split_once('?').map_or(address, |(to, _)| to);
+    let (local, domain) = mailbox.split_once('@')?;
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || mailbox.contains([':', '/', '\\', '#'])
+    {
+        return None;
+    }
+    Some(format!("mailto:{address}"))
+}
+
 pub(crate) async fn send(
     private: &[u8],
     subject: &str,
@@ -116,11 +145,6 @@ pub(crate) async fn send(
     }
     let authority = parsed[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
     let audience = format!("{}://{authority}", parsed.scheme());
-    let subject = if subject.starts_with("https:") {
-        subject.to_owned()
-    } else {
-        format!("mailto:{subject}")
-    };
     let vapid = p256::SecretKey::from_slice(private)
         .map_err(|_| "webpush send: invalid VAPID private key")?;
     let public = vapid.public_key().to_sec1_point(false);
@@ -139,10 +163,11 @@ pub(crate) async fn send(
     let sig = vapid
         .sign(&rng, unsigned.as_bytes())
         .map_err(|_| "webpush send: could not sign VAPID")?;
-    // Existing deployments supply only a private key and advertise an empty public key.
+    // RFC 8292 uses the uncompressed signing point, distinct from the record's ECDH key.
     let authorization = format!(
-        "vapid t={unsigned}.{}, k=",
-        URL_SAFE_NO_PAD.encode(sig.as_ref())
+        "vapid t={unsigned}.{}, k={}",
+        URL_SAFE_NO_PAD.encode(sig.as_ref()),
+        URL_SAFE_NO_PAD.encode(public.as_bytes())
     );
     let denied = || {
         format!(
@@ -265,6 +290,36 @@ fn blocked_v6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vapid_subject_preserves_contact_uris_and_prefixes_bare_mailboxes_once() {
+        let email = "mailto:ops@example.org";
+        let https = "https://example.org/contact?team=push";
+        for (input, expected) in [
+            ("ops@example.org", email),
+            (email, email),
+            ("MAILTO:ops@example.org", email),
+            (https, https),
+        ] {
+            assert_eq!(vapid_subject(input).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn vapid_subject_rejects_ambiguous_or_unsupported_contacts() {
+        for input in [
+            "mailto:",
+            "mailto:mailto:ops@example.org",
+            "ops@",
+            "ops@@example.org",
+            "ops@example.org\n",
+            "http://example.org/contact",
+            "https:/example.org",
+            "https://ops@example.org",
+        ] {
+            assert_eq!(vapid_subject(input), None);
+        }
+    }
 
     #[test]
     fn only_explicit_loopback_peers_can_use_cleartext() {

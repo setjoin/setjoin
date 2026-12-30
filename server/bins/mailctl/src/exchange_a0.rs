@@ -5,6 +5,16 @@ use serde_json::value::RawValue;
 use setjoin_contracts::json::Object;
 const REGISTRY: &[u8] = include_bytes!("exchange_a0_registry_v0.json");
 pub(super) const INVALID_RETENTION: &str = "--retention-days must be an integer in 0..3650";
+
+fn parse_retention_days(value: Option<&str>) -> Result<i64, &'static str> {
+    let value = value.ok_or("--retention-days is required")?;
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|days| (0..=3650).contains(days) && days.to_string() == value)
+        .ok_or(INVALID_RETENTION)
+}
+
 pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
     if action == "registry" {
         let f = crate::flags::parse("exchange-a0 registry", args, &["output"], &[], false);
@@ -152,15 +162,8 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
                 "organization, actor, or purpose contains invalid or excessive text".into(),
             );
         }
-        if !f.set("retention-days") {
-            return Err("--retention-days is required".into());
-        }
-        let days = f
-            .get("retention-days")
-            .parse::<i64>()
-            .ok()
-            .filter(|days| (0..=3650).contains(days))
-            .ok_or(INVALID_RETENTION)?;
+        let retention = f.set("retention-days").then(|| f.get("retention-days"));
+        let days = parse_retention_days(retention)?;
         if !crate::offline::utc_second(f.get("issued-at")) {
             return Err("issued-at must be canonical UTC RFC3339".into());
         }
@@ -708,4 +711,62 @@ fn valid_report(r: &Report) -> Result<(), Failure> {
         return Err("invalid report generation time".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_retention_days, INVALID_RETENTION};
+
+    #[test]
+    fn retention_days_accepts_canonical_values_including_bounds() {
+        for (value, days) in [("0", 0), ("30", 30), ("3650", 3650)] {
+            let args = [format!("--retention-days={value}")];
+            let flags = crate::flags::parse("exchange-a0 attest", &args, &[], &[], false);
+            let raw = flags.get("retention-days");
+            assert_eq!(parse_retention_days(Some(raw)), Ok(days));
+        }
+    }
+
+    #[test]
+    fn retention_days_rejects_noncanonical_cli_integers() {
+        for value in ["+1", "-0", "00", "01", "010", "0x10", "0o10", "0b10", "1_0"] {
+            for args in [
+                vec!["--retention-days".to_owned(), value.to_owned()],
+                vec![format!("--retention-days={value}")],
+            ] {
+                let flags = crate::flags::parse("exchange-a0 attest", &args, &[], &[], false);
+                let raw = flags.get("retention-days");
+                assert_eq!(raw, value, "{args:?}");
+                assert_eq!(parse_retention_days(Some(raw)), Err(INVALID_RETENTION));
+            }
+        }
+    }
+
+    #[test]
+    fn retention_days_rejects_missing_or_invalid_values() {
+        assert_eq!(
+            parse_retention_days(None),
+            Err("--retention-days is required")
+        );
+        for value in [
+            "",
+            "abc",
+            "1.5",
+            " 1",
+            "1 ",
+            "+1",
+            "-0",
+            "00",
+            "01",
+            "-1",
+            "3651",
+            "9223372036854775808",
+        ] {
+            assert_eq!(
+                parse_retention_days(Some(value)),
+                Err(INVALID_RETENTION),
+                "{value:?}"
+            );
+        }
+    }
 }

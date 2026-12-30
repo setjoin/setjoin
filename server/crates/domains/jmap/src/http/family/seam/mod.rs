@@ -130,12 +130,13 @@ mod call;
 #[cfg(test)]
 mod literals;
 
+pub(super) use crate::http::set::add_not_destroyed;
 pub(in crate::http) use account::app_allowed;
 pub(crate) use account::resolve;
 pub(crate) use call::{
-    not_found, parse_id_list, query, read, read_rows, rsvp_on_behalf, send_imip, set_batch,
-    since_state, worker_read, worker_write, write, ScopedQuery, SetSql, Sql, WorkerRead,
-    WorkerWrite,
+    event_batch, not_found, parse_id_list, query, read, rsvp_on_behalf, send_imip, set_batch,
+    since_state, worker_read, worker_write, write, EventStatements, ScopedQuery, SetSql, Sql,
+    WorkerRead, WorkerWrite,
 };
 
 /// Pure iCalendar helpers (Go `caldav`) family files may call. `load_location`
@@ -394,8 +395,15 @@ mod tests {
     const WORKER_FILES: &[&str] = &["calendar_delegate.rs", "task_list.rs"];
     /// The files whose methods own a `ScopedQuery` variant (#369, #371, #376).
     const SCOPED_QUERY_FILES: &[&str] = &["calendar.rs", "calendar_event.rs", "vendor_mail.rs"];
-    /// Delegate RSVP and iMIP egress: CalendarEvent/* only (#369).
-    const CALENDAR_EVENT_TOKENS: &[&str] = &["rsvp_on_behalf", "send_imip", "prepare_imip", "Imip"];
+    /// Event mutations, delegate RSVP and iMIP egress: CalendarEvent/* only (#369).
+    const CALENDAR_EVENT_TOKENS: &[&str] = &[
+        "event_batch",
+        "EventStatements",
+        "rsvp_on_behalf",
+        "send_imip",
+        "prepare_imip",
+        "Imip",
+    ];
 
     // The reviewed core files next to the stubs.
     use literals::CORE_FILES;
@@ -692,7 +700,7 @@ mod tests {
         for clean in [
             "use super::Method;",
             "use super::seam::{read, resolve, write, write_sql, Type};",
-            "use super::seam::{query, read, read_rows, read_sql, resolve, write, write_sql};",
+            "use super::seam::{query, read, read_sql, resolve, write, write_sql};",
             "use super::seam::ics::{load_location, parse_component};",
             "const S: &str = read_sql!(\"SELECT f($1,$3::bigint[])::text\");",
             "const S: &str = read_sql!(\"\\\n    SELECT f($1,$3)::text\");",
@@ -720,7 +728,7 @@ mod tests {
         for file in ["calendar.rs", "calendar_event.rs", "vendor_mail.rs"] {
             assert!(violations(file, scoped).is_empty(), "{file}");
         }
-        for token in ["rsvp_on_behalf", "send_imip", "prepare_imip", "Imip"] {
+        for token in CALENDAR_EVENT_TOKENS {
             let fixture = format!("use super::seam::{token};");
             assert!(!violations("calendar.rs", &fixture).is_empty(), "{token}");
             assert!(

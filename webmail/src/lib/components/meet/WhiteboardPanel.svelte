@@ -16,7 +16,7 @@
 	// contract. Everything OUTSIDE the canvas (this panel's own header/
 	// loading state) stays token-styled like every other Meet surface.
 	import type { MeetRoom } from '$lib/meet/room.svelte';
-	import type { WhiteboardHandle, WhiteboardTheme } from '$lib/meet/whiteboard';
+	import type { MountedWhiteboardHandle, WhiteboardTheme } from '$lib/meet/whiteboard';
 	import { chatStore } from '$lib/chat/store.svelte';
 	import { IconButton, Spinner, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -38,28 +38,38 @@
 	} = $props();
 
 	let canvasEl = $state<HTMLDivElement | undefined>();
-	let handle: WhiteboardHandle | null = null;
+	let handle: MountedWhiteboardHandle | null = null;
 	let loading = $state(true);
 	let mountFailed = $state(false);
-	let prevKey: { room: MeetRoom; channelId: number | null; exporting: boolean } | undefined;
+	type ExportGrant = { room: MeetRoom; channelId: number | null; exporting: boolean };
+	let activeGrant: ExportGrant | undefined;
 	$effect.pre(() => {
-		if (prevKey && prevKey.room === room && prevKey.channelId === chatChannelId) return;
-		if (prevKey?.room !== room) {
+		if (activeGrant?.room === room && activeGrant.channelId === chatChannelId) return;
+		const sameRoom = activeGrant?.room === room;
+		activeGrant = { room, channelId: chatChannelId, exporting: false };
+		if (sameRoom) {
+			// Keep the live scene, files and undo history across chat changes.
+			handle?.setExport(exportCallback(activeGrant));
+		} else {
 			loading = true;
 			mountFailed = false;
 		}
-		prevKey = { room, channelId: chatChannelId, exporting: false };
 	});
+
+	function exportCallback(grant: ExportGrant | undefined) {
+		if (!grant || grant.channelId == null) return undefined;
+		return (blob: Blob) => void exportToChat(blob, grant);
+	}
 
 	/** "Export PNG to chat" (spec §4.4): the PNG rides the EXISTING A2 chat
 	 *  attachment upload rail (chunked hash/upload + chat_message_send) — the
 	 *  same rail Composer's file-picker uses — so it inherits Drive
 	 *  governance/retention for free, no bespoke upload path. `send('', ...)`
 	 *  mirrors Composer's own attachment-only-message shape (design C2). */
-	async function exportToChat(blob: Blob, owner: MeetRoom, channelId: number): Promise<void> {
-		const grant = prevKey;
-		const current = () => handle !== null && grant === prevKey && room === owner && chatChannelId === channelId;
-		if (!grant || !current() || grant.exporting) return;
+	async function exportToChat(blob: Blob, grant: ExportGrant): Promise<void> {
+		const { room: owner, channelId } = grant;
+		const current = () => handle !== null && grant === activeGrant && room === owner && chatChannelId === channelId;
+		if (channelId == null || !current() || grant.exporting) return;
 		grant.exporting = true;
 		try {
 			if (chatStore.activeChannelId !== channelId) await chatStore.openChannel(channelId);
@@ -89,13 +99,10 @@
 				// anywhere in the app, and it is dynamic — see the test guard.
 				const { mountWhiteboard, wireRoomSync } = await import('$lib/meet/whiteboard');
 				if (cancelled || owner !== room || !canvasEl) return;
-				const channelId = chatChannelId;
 				handle = mountWhiteboard(canvasEl, {
 					theme,
 					onChange: (elements) => !cancelled && owner === room && owner.sendWhiteboard(elements),
-					onExport: channelId != null ? (blob) => {
-						if (!cancelled) void exportToChat(blob, owner, channelId);
-					} : undefined,
+					onExport: exportCallback(activeGrant),
 					onFull: () => {
 						if (!cancelled) showToast(t('meet.wb.full'));
 					},

@@ -12,6 +12,22 @@ impl AuthServer {
     fn recovery_json(status: u16, value: Value) -> Response<Body> {
         Self::wire_json(status, value.to_string() + "\n")
     }
+    fn recovery_failure(&self, req: &Request<Body>) -> Option<Response<Body>> {
+        let (headers, scheme) = self.client_origin(req).csrf_context(req);
+        if !setjoin_authz::csrf::allows(&headers, scheme) {
+            return Some(csrf_forbidden());
+        }
+        let json = dpop::single_header(req, "content-type")
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+        (!json).then(|| {
+            Self::failure(
+                415,
+                "this endpoint requires Content-Type: application/json",
+                req.uri().path(),
+            )
+        })
+    }
     fn recovery_absent() -> Response<Body> {
         Self::not_found()
     }
@@ -38,6 +54,9 @@ impl AuthServer {
         self.threat_tail(admitted, reply).await
     }
     async fn recovery_begin_admitted(&self, req: Request<Body>) -> Response<Body> {
+        if let Some(reply) = self.recovery_failure(&req) {
+            return reply;
+        }
         let start = std::time::Instant::now();
         let ip = self.client_ip(&req).to_string();
         if !self.recovery_ip.allow(&ip) {
@@ -117,6 +136,9 @@ impl AuthServer {
     }
     async fn recovery_verify_admitted(&self, req: Request<Body>) -> Response<Body> {
         use setjoin_pg::CommandOutcome;
+        if let Some(reply) = self.recovery_failure(&req) {
+            return reply;
+        }
         let ip = self.client_ip(&req).to_string();
         if !self.recovery_ip.allow(&ip) {
             return Self::recovery_json(
@@ -207,6 +229,37 @@ impl AuthServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_requires_same_origin_and_one_json_media_type() -> Result<(), Error> {
+        let server = crate::unit_tests::test_server(Config::for_secret(String::new()));
+        for begin in [true, false] {
+            for (origin, media, status) in [
+                ("http://other.test", &["application/json"][..], 403),
+                ("http://mail.test", &[], 415),
+                ("http://mail.test", &["text/plain"], 415),
+                ("http://mail.test", &["application/jsonp"], 415),
+                ("http://mail.test", &["application/json", "text/plain"], 415),
+                ("http://mail.test", &["Application/JSON; charset=utf-8"], 400),
+            ] {
+                let mut req = Request::post("/")
+                    .header("host", "mail.test")
+                    .header("origin", origin);
+                for value in media {
+                    req = req.header("content-type", *value);
+                }
+                // A valid origin and media type reach the malformed JSON decoder.
+                let req = req.body(body("{"))?;
+                let reply = if begin {
+                    server.recovery_begin_admitted(req).await
+                } else {
+                    server.recovery_verify_admitted(req).await
+                };
+                assert_eq!(reply.status(), status, "{begin} {origin} {media:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn recovery_delay_stops_at_the_floor() {

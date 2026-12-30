@@ -26,7 +26,7 @@ use setjoin_pg::{
 use sha2::{Digest as _, Sha256};
 
 use super::{Cx, Scope, CALENDAR_A3_METHODS, WORKER_METHODS};
-use crate::http::family::{reducer_error, Gate, MethodError};
+use crate::http::family::{calendar_event, reducer_error, Gate, MethodError};
 use crate::http::imip::Imip;
 use crate::ports::JmapScope;
 
@@ -48,7 +48,7 @@ fn reducer_call() -> &'static Regex {
 /// The seam call a statement is checked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
-    /// `read`, `read_rows` and `set_batch`: the seam binds `$1` mailbox and `$2` actor.
+    /// Reads and `set_batch`: the seam binds `$1` mailbox and `$2` actor.
     Read,
     /// `write`: the seam binds `$1` mailbox, `$2` actor and `$3` operation.
     Write,
@@ -184,28 +184,6 @@ pub(crate) async fn read(
         return Err(refuse(cx, "read"));
     }
     scoped_read(cx, scope, sql, params).await
-}
-
-/// A set-returning read reducer (Go `pool.Query` + `rows.Next`): column 0 of
-/// every row in order, SQL NULL as `null`; same shape and bindings as [`read`].
-pub(crate) async fn read_rows(
-    cx: &Cx<'_>,
-    scope: &Scope,
-    sql: Sql,
-    params: &[Param<'_>],
-) -> Result<Vec<String>, MethodError> {
-    let Sql(sql) = sql;
-    if !owner_bound(sql, Shape::Read, params.len()) {
-        return Err(refuse(cx, "read rows"));
-    }
-    let rows = scoped_rows(cx, scope, sql, params).await?;
-    rows.iter()
-        .map(|row| {
-            row.try_get::<_, Option<String>>(0)
-                .map(|value| value.unwrap_or_else(|| "null".to_owned()))
-                .map_err(|_| MethodError::server_fail())
-        })
-        .collect()
 }
 
 /// The rows of one READ ONLY scoped statement with the seam's `$1` and `$2`.
@@ -382,6 +360,157 @@ async fn phase(
 ) -> Result<String, StatementFailure> {
     let rows = tx.query(sql, params).await?;
     first_text(&rows)
+}
+
+/// The five catalog calls used by CalendarEvent/set. The invitation read
+/// sees the pending creates and bookings on the same mailbox transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct EventStatements {
+    pub create: Sql,
+    pub bookings: Sql,
+    pub invites: Sql,
+    pub update: Sql,
+    pub destroy: Sql,
+}
+
+fn invalid_event_result() -> StatementFailure {
+    StatementFailure {
+        sqlstate: None,
+        message: "invalid calendar event result".to_owned(),
+        hint: None,
+    }
+}
+
+/// Per-item errors are ordinary reducer results. A failed statement or
+/// malformed response aborts the command, including any pending bookings.
+pub(crate) async fn event_batch(
+    cx: &Cx<'_>,
+    scope: &Scope,
+    sql: EventStatements,
+    create: Option<&str>,
+    update: Option<&str>,
+    destroy: Option<&[String]>,
+) -> Result<(String, Vec<String>), MethodError> {
+    if cx.method.name != "CalendarEvent/set"
+        || cx.method.gate != Gate::Personal
+        || !owner_bound(sql.create.0, Shape::Write, 2)
+        || !owner_bound(sql.bookings.0, Shape::Write, 1)
+        || !owner_bound(sql.invites.0, Shape::Read, 3)
+        || !owner_bound(sql.update.0, Shape::Write, 1)
+        || !owner_bound(sql.destroy.0, Shape::Write, 1)
+    {
+        return Err(refuse(cx, "calendar event batch"));
+    }
+    if create.is_none() && update.is_none() && destroy.is_none() {
+        return Ok(("{}".to_owned(), Vec::new()));
+    }
+    let project = projection(cx.method.name);
+    let principal = scope.principal().map_err(|failure| project(&failure))?;
+    let forbidden = || {
+        MethodError::new(
+            "forbidden",
+            "insufficient delegate permission for this method",
+        )
+    };
+    principal.require_owner().map_err(|_| forbidden())?;
+    let cap = principal.require_mutate().map_err(|_| forbidden())?;
+    let operation = crate::http::random_bytes().map_err(|_| MethodError::server_fail())?;
+    let envelope = envelope(cx, scope, operation);
+    let mailbox = scope.mailbox;
+    let actor = scope.auth.actor().get();
+    let op_hex = operation_hex(envelope.operation);
+    let email = cx.email().to_owned();
+    let create = create.map(str::to_owned);
+    let update = update.map(str::to_owned);
+    let (ids, bad) = destroy.map(parse_id_list).unwrap_or_default();
+    let deadline = Instant::now() + crate::http::COMMAND_DEADLINE;
+    let body = async move |tx: &mut MailboxTx<ReadWrite>| {
+        let owner: Param<'_> = (&mailbox, Type::INT8);
+        let user: Param<'_> = (&actor, Type::INT8);
+        let op: Param<'_> = (&op_hex, Type::TEXT);
+        let mut invitations = Vec::<String>::new();
+        let mut created = None;
+        if let Some(creates) = &create {
+            let mut raw = phase(
+                tx,
+                sql.create.0,
+                &[
+                    owner.clone(),
+                    user.clone(),
+                    op.clone(),
+                    (&email, Type::TEXT),
+                    (creates, Type::TEXT),
+                ],
+            )
+            .await?;
+            let events =
+                calendar_event::CreatedEvents::parse(&raw).ok_or_else(invalid_event_result)?;
+            if !events.ids.is_empty() {
+                let bookings = phase(
+                    tx,
+                    sql.bookings.0,
+                    &[
+                        owner.clone(),
+                        user.clone(),
+                        op.clone(),
+                        (&events.ids, Type::INT8_ARRAY),
+                    ],
+                )
+                .await?;
+                let organizer = calendar_event::extract_delegated_from(creates);
+                let organizer = organizer.as_deref().unwrap_or(&email);
+                let rows = tx
+                    .query(
+                        sql.invites.0,
+                        &[
+                            owner.clone(),
+                            user.clone(),
+                            (&events.ids, Type::INT8_ARRAY),
+                            (&organizer, Type::TEXT),
+                            (&"", Type::TEXT),
+                        ],
+                    )
+                    .await?;
+                for row in rows {
+                    invitations.push(row.try_get(0).map_err(|_| invalid_event_result())?);
+                }
+                raw = events
+                    .with_bookings(&bookings)
+                    .ok_or_else(invalid_event_result)?;
+            }
+            created = Some(raw);
+        }
+        let mut updated = None;
+        if let Some(updates) = &update {
+            updated = Some(
+                phase(
+                    tx,
+                    sql.update.0,
+                    &[owner.clone(), user.clone(), op.clone(), (updates, Type::TEXT)],
+                )
+                .await?,
+            );
+        }
+        let mut destroyed = None;
+        if let Some(ids) = &ids {
+            destroyed = Some(
+                phase(tx, sql.destroy.0, &[owner, user, op, (ids, Type::INT8_ARRAY)]).await?,
+            );
+        }
+        let merged = calendar_event::merge_set_results(
+            created.as_deref(),
+            updated.as_deref(),
+            destroyed.as_deref(),
+            &bad,
+        )
+        .ok_or_else(invalid_event_result)?;
+        Ok((merged, invitations))
+    };
+    let outcome = cx
+        .tx_factory
+        .run_mailbox_effect_write(&cap, &envelope, deadline, body)
+        .await;
+    settle(outcome, project)
 }
 
 /// Go `dispatchSet` (handler.go:1754): present phases in one scoped
@@ -1779,25 +1908,23 @@ mod tests {
             start + 11,
             "another method's worker statement refused"
         );
-        assert!(
-            read_rows(&cx, &scope, Sql("SELECT f($1) UNION SELECT g($1)"), &[])
-                .await
-                .is_err()
-        );
+        let method = crate::http::family::find("CalendarEvent/set").unwrap();
+        let event_cx = Cx::new(exec.clone(), None, &auth, 1, 2, method, "{}");
+        let sql = calendar_event::EVENT_STATEMENTS;
+        let rogue = EventStatements {
+            invites: Sql("SELECT f($1) UNION SELECT g($1)"),
+            ..sql
+        };
+        assert!(event_batch(&event_cx, &scope, rogue, None, None, None)
+            .await
+            .is_err());
         assert_eq!(refusals(), start + 12, "rogue set-returning read refused");
-        assert!(read_rows(
-            &cx,
-            &scope,
-            read_sql!("SELECT f($1,$3::bigint[])::text"),
-            &[(&ids, Type::INT8_ARRAY)]
-        )
-        .await
-        .is_err());
         assert_eq!(
-            refusals(),
-            start + 12,
-            "well-formed read_rows passed the seam"
+            event_batch(&event_cx, &scope, sql, None, None, None).await,
+            Ok(("{}".to_owned(), Vec::new())),
+            "valid empty event batch needs no transaction"
         );
+        assert_eq!(refusals(), start + 12, "event statements passed the seam");
         assert!(rsvp_on_behalf(&cx, "o@x.test", 1, "accepted")
             .await
             .is_err());
@@ -3604,6 +3731,203 @@ mod db {
             "the void reducer ran"
         );
         assert!(is_read(owner, a.inbox_only).await, "mark_read committed");
+    }
+
+    /// Probe reducers in the disposable clone make failures deterministic,
+    /// independent of which event properties produce per-item rejections.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mixed_calendar_events_commit_together_before_invitation_egress() {
+        let Some(db) =
+            Db::for_case("mixed_calendar_events_commit_together_before_invitation_egress")
+        else {
+            return;
+        };
+        let owner = db.connect().await.unwrap();
+        let a = fixture::account(&owner, "famseamevent").await.unwrap();
+        // The app pool needs committed probes. Install them in one implicit
+        // transaction so a failed setup never leaves a partial set to drop.
+        let setup = owner
+            .batch_execute(
+                r#"
+                CREATE TABLE public.seam_event_log (
+                    mailbox_id bigint, phase text, xid bigint DEFAULT txid_current()
+                );
+                GRANT SELECT, INSERT ON public.seam_event_log TO setjoin_app;
+                CREATE FUNCTION public.seam_event_create(bigint,bigint,text,text,jsonb)
+                RETURNS text LANGUAGE sql AS $$
+                    INSERT INTO public.seam_event_log VALUES ($1,'create');
+                    SELECT '{"created":{"k":"7"}}'::text
+                $$;
+                CREATE FUNCTION public.seam_event_book(bigint,bigint[]) RETURNS text LANGUAGE sql AS $$
+                    INSERT INTO public.seam_event_log VALUES ($1,'book');
+                    SELECT '{"7":{"status":"confirmed"}}'::text
+                $$;
+                CREATE FUNCTION public.seam_event_invite(bigint,bigint[],text,text)
+                RETURNS SETOF text LANGUAGE sql AS $$
+                    SELECT '{"id":"7"}'::text FROM public.seam_event_log
+                    WHERE mailbox_id = $1 AND xid = txid_current() AND phase = 'book'
+                      AND $2 = ARRAY[7]::bigint[] AND $3 = 'org@example.test'
+                $$;
+                CREATE FUNCTION public.seam_event_update(bigint,jsonb) RETURNS text LANGUAGE sql AS $$
+                    INSERT INTO public.seam_event_log VALUES ($1,'update');
+                    SELECT '{"updated":{"8":null}}'::text
+                $$;
+                CREATE FUNCTION public.seam_event_destroy(bigint,bigint[]) RETURNS text LANGUAGE sql AS $$
+                    INSERT INTO public.seam_event_log VALUES ($1,'destroy');
+                    SELECT '{"destroyed":["9"]}'::text WHERE $2 = ARRAY[9]::bigint[]
+                $$;
+                CREATE FUNCTION public.seam_event_fail(bigint,text,text DEFAULT NULL,text DEFAULT NULL)
+                RETURNS text LANGUAGE plpgsql AS $$
+                    BEGIN
+                        RAISE EXCEPTION 'event probe' USING ERRCODE = 'BZ040';
+                    END;
+                $$;
+                GRANT EXECUTE ON FUNCTION public.seam_event_create, public.seam_event_book,
+                    public.seam_event_invite, public.seam_event_update, public.seam_event_destroy,
+                    public.seam_event_fail TO setjoin_app;
+                "#,
+            )
+            .await;
+        if setup.is_err() {
+            fixture::remove(&owner, &a).await.unwrap();
+        }
+        setup.unwrap();
+
+        // Await both cleanups before propagating any assertion failure.
+        let outcome = std::panic::AssertUnwindSafe(mixed_calendar_event_cases(&db, &owner, &a))
+            .catch_unwind()
+            .await;
+        let dropped = owner
+            .batch_execute(
+                r#"
+                DROP FUNCTION public.seam_event_create(bigint,bigint,text,text,jsonb),
+                    public.seam_event_book(bigint,bigint[]),
+                    public.seam_event_invite(bigint,bigint[],text,text),
+                    public.seam_event_update(bigint,jsonb),
+                    public.seam_event_destroy(bigint,bigint[]),
+                    public.seam_event_fail(bigint,text,text,text);
+                DROP TABLE public.seam_event_log;
+                "#,
+            )
+            .await;
+        fixture::remove(&owner, &a).await.unwrap();
+        dropped.unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    async fn mixed_calendar_event_cases(db: &Db, owner: &Client, a: &Account) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Invitations(AtomicUsize);
+        impl crate::ports::CalendarEgress for Invitations {
+            fn prepare(&self, payload: &str, counter: bool) -> Option<Imip> {
+                assert!(!counter);
+                assert_eq!(payload, r#"{"id":"7"}"#);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+
+            fn send(&self, _: crate::TxFactory, _: ActorId, _: &'static str, _: Imip) {
+                unreachable!("prepare returns no message")
+            }
+        }
+
+        let tx = setjoin_conformance::harness::request_tx(db.app_dsn(), 2).unwrap();
+        let primary = JmapScope::for_mailbox(
+            ActorId::new(a.user).unwrap(),
+            MailboxId::new(a.mailbox).unwrap(),
+            Generation(1),
+        );
+        let method = crate::http::family::find("CalendarEvent/set").unwrap();
+        let invitations = Invitations(AtomicUsize::new(0));
+        let sql = EventStatements {
+            create: Sql(
+                "SELECT seam_event_create($1,$2,$3,$4,$5::text::jsonb) WHERE $2::bigint>0 AND $3::text<>''",
+            ),
+            bookings: Sql(
+                "SELECT seam_event_book($1,$4::bigint[]) WHERE $2::bigint>0 AND $3::text<>''",
+            ),
+            invites: Sql("SELECT seam_event_invite($1,$3::bigint[],$4,$5) WHERE $2::bigint>0"),
+            update: Sql(
+                "SELECT seam_event_update($1,$4::text::jsonb) WHERE $2::bigint>0 AND $3::text<>''",
+            ),
+            destroy: Sql(
+                "SELECT seam_event_destroy($1,$4::bigint[]) WHERE $2::bigint>0 AND $3::text<>''",
+            ),
+        };
+        let fail_ids = Sql(
+            "SELECT seam_event_fail($1,$4::bigint[]::text) WHERE $2::bigint>0 AND $3::text<>''",
+        );
+        let args = serde_json::json!({
+            "accountId": a.mailbox.to_string(), "create": {"k": {}},
+            "update": {"8": {}}, "destroy": ["9", "bad-id"]
+        })
+        .to_string();
+        let context = || {
+            Cx::new(tx.clone(), None, &primary, a.user, a.mailbox, method, &args)
+                .with_email("org@example.test")
+                .with_calendar(&invitations)
+        };
+        for failed in [
+            EventStatements {
+                bookings: fail_ids,
+                ..sql
+            },
+            EventStatements {
+                invites: Sql(
+                    "SELECT seam_event_fail($1,$3::bigint[]::text,$4,$5) WHERE $2::bigint>0",
+                ),
+                ..sql
+            },
+            EventStatements {
+                update: Sql("SELECT seam_event_fail($1,$4) WHERE $2::bigint>0 AND $3::text<>''"),
+                ..sql
+            },
+            EventStatements {
+                destroy: fail_ids,
+                ..sql
+            },
+        ] {
+            let cx = context();
+            let error = calendar_event::set_events(&cx, failed).await.err().unwrap();
+            assert_eq!(error.kind, "invalidArguments");
+            assert_eq!(invitations.0.load(Ordering::Relaxed), 0);
+            let rows = owner
+                .query(
+                    "SELECT phase FROM public.seam_event_log WHERE mailbox_id = $1",
+                    &[&a.mailbox],
+                )
+                .await
+                .unwrap();
+            assert!(rows.is_empty(), "a failed batch committed {rows:?}");
+        }
+
+        let cx = context();
+        let answer = calendar_event::set_events(&cx, sql).await.unwrap();
+        assert_eq!(invitations.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer.args).unwrap(),
+            serde_json::json!({
+                "created": {"k": "7"}, "resourceBookings": {"k": {"status": "confirmed"}},
+                "updated": {"8": null}, "destroyed": ["9"],
+                "notDestroyed": {"bad-id": {"type":"notFound"}}
+            })
+        );
+        let log = owner
+            .query_one(
+                "SELECT array_agg(phase ORDER BY phase), count(DISTINCT xid) \
+                 FROM public.seam_event_log WHERE mailbox_id = $1",
+                &[&a.mailbox],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            log.get::<_, Vec<String>>(0),
+            ["book", "create", "destroy", "update"]
+        );
+        assert_eq!(log.get::<_, i64>(1), 1);
     }
 
     async fn rsvp_cases(db: &Db, owner: &Client, a: &Account, f: &Account) {

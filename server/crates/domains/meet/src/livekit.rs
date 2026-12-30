@@ -58,8 +58,25 @@ pub struct LiveKit {
     client: Option<reqwest::Client>,
 }
 
-/// Go's `meet.EgressS3`: the staging sink the recording start embeds
-/// per request. `endpoint` carries its scheme exactly as Go composes it.
+/// Both signaling and recording may use plaintext only on loopback.
+pub(crate) fn valid_sidecar_authority(authority: &hyper::http::uri::Authority, tls: bool) -> bool {
+    let host = authority.host();
+    if host.is_empty()
+        || authority.as_str().contains('@')
+        || (authority.as_str() != host && authority.port_u16().unwrap_or(0) == 0)
+    {
+        return false;
+    }
+    tls || host.eq_ignore_ascii_case("localhost")
+        || host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host)
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Staging sink for recording starts. The empty default disables submission.
 #[derive(Clone, Default)]
 pub struct EgressS3 {
     access_key: String,
@@ -78,17 +95,25 @@ impl EgressS3 {
         secret_key: &str,
         bucket: &str,
     ) -> Self {
-        let has_scheme = endpoint
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-            || endpoint
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
-        let endpoint = if has_scheme {
-            endpoint.into()
+        let endpoint = if endpoint.contains("://") {
+            endpoint.to_owned()
         } else {
             format!("{}{endpoint}", if secure { "https://" } else { "http://" })
         };
+        let Ok(uri) = endpoint.parse::<hyper::Uri>() else {
+            return Self::default();
+        };
+        let tls = match uri.scheme_str() {
+            Some(scheme) if scheme.eq_ignore_ascii_case("https") => true,
+            Some(scheme) if scheme.eq_ignore_ascii_case("http") => false,
+            _ => return Self::default(),
+        };
+        if !uri
+            .authority()
+            .is_some_and(|authority| valid_sidecar_authority(authority, tls))
+        {
+            return Self::default();
+        }
         Self {
             access_key: access_key.into(),
             secret_key: secret_key.into(),
@@ -97,17 +122,20 @@ impl EgressS3 {
         }
     }
 
-    /// `S3_*` with the legacy `MINIO_*` fallback and Go's defaults.
+    /// Match the object store's precedence, including the MINIO_SECURE override.
     pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let value = |name: &str, legacy: &str, default: &str| {
-            std::env::var(name)
-                .ok()
+            lookup(name)
                 .filter(|s| !s.is_empty())
-                .or_else(|| std::env::var(legacy).ok().filter(|s| !s.is_empty()))
+                .or_else(|| lookup(legacy).filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| default.into())
         };
         let secure = matches!(
-            value("S3_SECURE", "MINIO_SECURE", "false").as_str(),
+            value("MINIO_SECURE", "S3_SECURE", "false").as_str(),
             "true" | "True" | "TRUE" | "1" | "t" | "T"
         );
         let local = format!("{}:9000", std::net::Ipv4Addr::LOCALHOST);
@@ -355,6 +383,9 @@ impl LiveKit {
         room: &str,
         staging_key: &str,
     ) -> Result<String, PeripheralError> {
+        if self.s3.endpoint.is_empty() {
+            return Err(PeripheralError::Failed);
+        }
         let out = self
             .twirp_call(
                 "Egress",
@@ -1240,6 +1271,7 @@ mod tests {
             invalid.into_iter().chain(valid),
         )
         .await;
+        let client = client.with_s3(EgressS3::from_values("localhost:9000", false, "", "", ""));
         for body in invalid {
             assert_eq!(
                 client.start_room_composite("main", "file.mp4").await,
@@ -1360,20 +1392,74 @@ mod tests {
 
     #[test]
     fn egress_s3_does_not_double_prepend_scheme() {
-        let http = EgressS3::from_values("http://s3.example.com:9000", false, "a", "b", "c");
-        assert_eq!(http.endpoint, "http://s3.example.com:9000");
+        let http = EgressS3::from_values("http://localhost:9000", false, "a", "b", "c");
+        assert_eq!(http.endpoint, "http://localhost:9000");
 
         let https = EgressS3::from_values("https://s3.example.com:9000", false, "a", "b", "c");
         assert_eq!(https.endpoint, "https://s3.example.com:9000");
 
-        let upper = EgressS3::from_values("HTTP://s3.example.com:9000", true, "a", "b", "c");
-        assert_eq!(upper.endpoint, "HTTP://s3.example.com:9000");
+        let upper = EgressS3::from_values("HTTP://[::1]:9000", true, "a", "b", "c");
+        assert_eq!(upper.endpoint, "HTTP://[::1]:9000");
 
-        let bare_insecure = EgressS3::from_values("s3.example.com:9000", false, "a", "b", "c");
-        assert_eq!(bare_insecure.endpoint, "http://s3.example.com:9000");
+        let bare_insecure = EgressS3::from_values("localhost:9000", false, "a", "b", "c");
+        assert_eq!(bare_insecure.endpoint, "http://localhost:9000");
 
         let bare_secure = EgressS3::from_values("s3.example.com:9000", true, "a", "b", "c");
         assert_eq!(bare_secure.endpoint, "https://s3.example.com:9000");
+    }
+
+    #[test]
+    fn egress_s3_minio_secure_overrides_s3_secure() {
+        let sink = |minio: &str, s3: &str| {
+            EgressS3::from_lookup(|name| match name {
+                "S3_ENDPOINT" => Some("s3.example:9000".into()),
+                "MINIO_SECURE" => Some(minio.into()),
+                "S3_SECURE" => Some(s3.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(sink("true", "false").endpoint, "https://s3.example:9000");
+        assert!(sink("false", "true").endpoint.is_empty());
+        assert_eq!(sink("", "true").endpoint, "https://s3.example:9000");
+        let local = EgressS3::from_lookup(|_| None);
+        assert_eq!(
+            local.endpoint,
+            format!("http://{}:9000", std::net::Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_s3_rejects_remote_plaintext_before_recording_start() {
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.Egress/StartRoomCompositeEgress",
+            std::iter::once(r#"{"egressId":"EG_live"}"#),
+        )
+        .await;
+        for (endpoint, secure) in [
+            ("s3.example:9000", false),
+            ("http://s3.example:9000", true),
+            ("HTTP://localhost.example:9000", false),
+            ("http://localhost@s3.example", false),
+            ("http://localhost:bad", false),
+            ("ftp://localhost", true),
+        ] {
+            let sink = EgressS3::from_values(endpoint, secure, "a", "b", "c");
+            assert!(sink.endpoint.is_empty(), "{endpoint}");
+            assert!(sink.access_key.is_empty() && sink.secret_key.is_empty());
+            let rejected = client.clone().with_s3(sink);
+            assert_eq!(
+                rejected.start_room_composite("main", "file.mp4").await,
+                Err(PeripheralError::Failed)
+            );
+        }
+        // Only the valid sink may consume the peer's single success response.
+        let sink = EgressS3::from_values("https://s3.example", false, "a", "b", "c");
+        let client = client.with_s3(sink);
+        assert_eq!(
+            client.start_room_composite("main", "file.mp4").await,
+            Ok("EG_live".into())
+        );
+        peer.await.unwrap();
     }
 
     #[tokio::test]

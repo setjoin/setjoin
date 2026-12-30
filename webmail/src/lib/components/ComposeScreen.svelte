@@ -92,7 +92,8 @@
 	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
 	let cancelTicket = $state.raw<{
-		id: string; account: string | null; from: string; parent: string; replyAccountId: string | null; deadline: number;
+		id: string; account: string | null; cancelAccountId: string; from: string; parent: string;
+		replyAccountId: string | null; deadline: number;
 		mode: ComposeOpts['delegateMode']; encryptionMode: EncryptionMode; current: Current;
 	} | null>(null);
 	// Keep the window identity stable through edits. Server IDs are scoped to
@@ -1535,6 +1536,7 @@
 		const encryptionMode = compose.encryptionMode;
 		const parent = compose.inReplyTo;
 		const replyAccountId = compose.replyAccountId;
+		const cancelAccountId = account ?? replyAccountId ?? compose.primaryId;
 		let outcome: ReplyOutcome = 'failed';
 		sending = true;
 		if (draftTimer) clearTimeout(draftTimer);
@@ -1575,7 +1577,8 @@
 			const afterReset = captureEditor();
 			const grant = sharedAccounts.find((entry) => entry.id === account);
 			const valid = () => afterReset() && (!account || (!!grant && sharedAccounts.includes(grant)));
-			const ticket = { id: emailId, account, from, mode, parent, replyAccountId, deadline, encryptionMode, current: valid } as const;
+			const ticket = { id: emailId, account, cancelAccountId, from, mode, parent, replyAccountId,
+				deadline, encryptionMode, current: valid } as const;
 			if (filing) {
 				cancelTicket = ticket;
 				void fileSentCopy();
@@ -1703,6 +1706,7 @@
 		undoSendEmailId = null;
 		try {
 			cancellingInline = pendingInline;
+			if (!nonempty(ticket.cancelAccountId)) throw new MailWriteIssue('unavailable');
 			if (ticket.replyAccountId) {
 				const discovery = await loadSession({ signal: mailLoginSignal(), fresh: true });
 				if (!ticket.current()) return;
@@ -1710,7 +1714,7 @@
 					throw new MailWriteIssue('stale');
 				}
 			}
-			const result = await emailSubmissionCancel(ticket.id, ticket.account ?? ticket.replyAccountId);
+			const result = await emailSubmissionCancel(ticket.id, ticket.cancelAccountId);
 			if (!ticket.current()) return;
 			if (result?.cancelled !== true) throw new MailWriteIssue('rejected');
 			if (pendingInline) {

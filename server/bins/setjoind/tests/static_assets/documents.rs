@@ -27,7 +27,9 @@ pub(crate) fn login(profile: &str, field: &str, hint: Option<&str>) -> Expected 
 
 pub(crate) fn autoconfig(domain: &str, tls: bool) -> Expected {
     let (port, security) = if tls { (993, "SSL") } else { (143, "STARTTLS") };
-    let mut xml=format!("&lt;?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<clientConfig version=\"1.1\">\n  <emailProvider id=\"{domain}\">\n    <domain>{domain}</domain>\n    <displayName>{domain}</displayName>\n");
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<clientConfig version=\"1.1\">\n  <emailProvider id=\"{domain}\">\n    <domain>{domain}</domain>\n    <displayName>{domain}</displayName>\n"
+    );
     for (direction, protocol, port, tls) in [
         ("incoming", "imap", port, security),
         ("outgoing", "smtp", 587, "STARTTLS"),

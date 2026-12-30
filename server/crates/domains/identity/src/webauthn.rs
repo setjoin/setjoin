@@ -490,6 +490,17 @@ impl RelyingParty {
                 .to_vec();
             (0, handle, vec![id])
         };
+        self.login_options(uid, &handle, &ids)
+    }
+
+    fn login_options(
+        &self,
+        uid: i64,
+        handle: &[u8],
+        ids: &[Vec<u8>],
+    ) -> Result<LoginBegin, &'static str> {
+        use base64::engine::general_purpose::STANDARD;
+
         let challenge = random_challenge()?;
         let credentials = ids
             .iter()
@@ -501,8 +512,21 @@ impl RelyingParty {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let options=format!("{{\"publicKey\":{{\"challenge\":{},\"timeout\":300000,\"rpId\":{},\"allowCredentials\":[{credentials}]}}}}",serde_json::json!(challenge),serde_json::json!(self.rp_id));
-        let session=serde_json::json!({"challenge":challenge,"rpId":self.rp_id,"user_id":base64::engine::general_purpose::STANDARD.encode(handle),"allowed_credentials":ids.iter().map(|id|base64::engine::general_purpose::STANDARD.encode(id)).collect::<Vec<_>>(),"expires":session_expiry_rfc3339()}).to_string().into_bytes();
+        let options = format!(
+            r#"{{"publicKey":{{"challenge":{},"timeout":300000,"rpId":{},"allowCredentials":[{credentials}],"userVerification":"required"}}}}"#,
+            serde_json::json!(challenge),
+            serde_json::json!(self.rp_id)
+        );
+        let session = serde_json::json!({
+            "challenge": challenge,
+            "rpId": self.rp_id,
+            "user_id": STANDARD.encode(handle),
+            "allowed_credentials": ids.iter().map(|id| STANDARD.encode(id)).collect::<Vec<_>>(),
+            "userVerification": "required",
+            "expires": session_expiry_rfc3339()
+        })
+        .to_string()
+        .into_bytes();
         Ok(LoginBegin {
             user: uid,
             options,
@@ -547,6 +571,10 @@ pub struct LoginProof {
 pub enum LoginFailure {
     Refused(String),
     Unknown(setjoin_contracts::ids::OperationId),
+}
+enum Ceremony {
+    Assertion,
+    Registration,
 }
 impl RelyingParty {
     pub fn login_transport(
@@ -628,7 +656,7 @@ impl RelyingParty {
             })?;
         self.verify_client(&parsed.client, &session, "webauthn.get")
             .map_err(LoginFailure::Refused)?;
-        self.verify_auth_data(&parsed.auth, &session, true)
+        self.verify_auth_data(&parsed.auth, &session, Ceremony::Assertion)
             .map_err(LoginFailure::Refused)?;
         use sha2::{Digest, Sha256};
         let mut message = parsed.auth.clone();
@@ -745,15 +773,19 @@ impl RelyingParty {
         &self,
         auth: &[u8],
         session: &serde_json::Value,
-        presence: bool,
+        ceremony: Ceremony,
     ) -> Result<(), String> {
         use sha2::{Digest, Sha256};
         if auth.len() < 37 {
             return Err("Error unmarshalling auth data".into());
         }
+        // Assertions require UV even for login cookies issued before the policy change.
+        let assertion = matches!(ceremony, Ceremony::Assertion);
+        let presence = assertion || session["mediation"] != "conditional";
+        let verification = assertion || session["userVerification"] == "required";
         if auth[..32] != Sha256::digest(self.rp_id.as_bytes())[..]
             || presence && auth[32] & 1 == 0
-            || session["userVerification"] == "required" && auth[32] & 4 == 0
+            || verification && auth[32] & 4 == 0
         {
             return Err("Error validating the authenticator response".into());
         }
@@ -1062,7 +1094,7 @@ impl RelyingParty {
             return Err("Session has Expired".into());
         }
         self.verify_client(&client, session, "webauthn.create")?;
-        self.verify_auth_data(auth, session, session["mediation"] != "conditional")?;
+        self.verify_auth_data(auth, session, Ceremony::Registration)?;
         let backup_eligible = auth[32] & 8 != 0;
         let backup_state = auth[32] & 16 != 0;
         if backup_state && !backup_eligible {
@@ -1537,7 +1569,9 @@ impl RelyingParty {
         if self
             .verify_client(&parsed.client, &session, "webauthn.get")
             .is_err()
-            || self.verify_auth_data(&parsed.auth, &session, true).is_err()
+            || self
+                .verify_auth_data(&parsed.auth, &session, Ceremony::Assertion)
+                .is_err()
         {
             return ManagementResult::Rejected;
         }
@@ -1689,6 +1723,36 @@ mod wave5b_tests {
     };
     use serde_cbor_2::Value as C;
     use serde_json::json;
+
+    #[test]
+    fn login_requires_user_verification_in_options_and_session() {
+        use super::Ceremony;
+        use sha2::{Digest, Sha256};
+
+        let rp =
+            RelyingParty::new(&[0; 32], "example.com", "Example", "https://example.com").unwrap();
+        for uid in [0, 1] {
+            let begin = rp.login_options(uid, &[1], &[vec![2]]).unwrap();
+            let options: serde_json::Value = serde_json::from_str(&begin.options).unwrap();
+            let session: serde_json::Value = serde_json::from_slice(&begin.session).unwrap();
+            assert_eq!(options["publicKey"]["userVerification"], "required");
+            assert_eq!(session["userVerification"], "required");
+
+            let mut auth = [0; 37];
+            auth[..32].copy_from_slice(&Sha256::digest(b"example.com"));
+            auth[32] = 0x01;
+            assert!(rp
+                .verify_auth_data(&auth, &session, Ceremony::Assertion)
+                .is_err());
+            assert!(rp
+                .verify_auth_data(&auth, &json!({}), Ceremony::Assertion)
+                .is_err());
+            auth[32] = 0x05;
+            assert!(rp
+                .verify_auth_data(&auth, &session, Ceremony::Assertion)
+                .is_ok());
+        }
+    }
 
     #[test]
     fn credential_id_must_match_the_raw_id_and_fit_the_authenticator_limit() {

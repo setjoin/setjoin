@@ -7380,10 +7380,16 @@ paths:
     x-visibility: public
     post:
       tags: [generated]
-      summary: "Create assist stream"
+      summary: "Assist streaming (not implemented)"
       responses:
-        "201": { description: Created }
-        "401": { description: Not authenticated }
+        "401":
+          description: Not authenticated
+        "501":
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+          description: Streaming is not implemented. Use POST /api/assist/complete instead.
 
   /auth/admin/users/{id}/impersonate:
     x-visibility: admin

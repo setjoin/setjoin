@@ -83,7 +83,12 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(if work{dsn.clone()}else{db.worker_dsn().to_owned()});cfg.oidc_rp_enabled=true;
         let duration=std::time::Duration::from_secs(3);
         let exec=setjoin_pg::AppPool::from_dsn_with(if work{db.app.as_deref().unwrap_or(&db.dsn)}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
-        let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?)).await;let gw=gateway(auth.addr,false).await;
+        let native = AuthServer::load_with_rp_http(exec, cfg, idp::http()?)
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
+        let auth = auth_server(Arc::new(native)).await;
+        let gw = gateway(auth.addr, false).await;
         let path=setjoin_identity::oidc::query_response("/auth/oidc/callback",&[("state",&flow["oidc_state"]),("code",&code)],false);
         let response=request(gw.addr,"GET",&path,String::new(),&[("cookie",&cookie)]).await;
         gw.close().await;auth.close().await;let response=response?;
@@ -196,7 +201,12 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let (dsn,task)=wire::multiplex_commit_cut_proxy(db.worker_dsn(),cut,marker).await;let mut proxy=Proxy(task);
         let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(dsn);cfg.oidc_rp_enabled=true;
         let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
-        let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?)).await;let gw=gateway(auth.addr,false).await;
+        let native = AuthServer::load_with_rp_http(exec, cfg, idp::http()?)
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
+        let auth = auth_server(Arc::new(native)).await;
+        let gw = gateway(auth.addr, false).await;
         let response=request(gw.addr,method,&path,String::new(),&[("cookie",&cookie)]).await;
         gw.close().await;auth.close().await;let response=response?;
         if tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???!=cut{return Err("wrong link COMMIT cut".into());}

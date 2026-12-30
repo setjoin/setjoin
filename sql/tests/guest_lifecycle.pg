@@ -126,7 +126,7 @@ SELECT ok(position('guest_require_grantable(p_user_id)' IN
 SELECT ok(position('guest_require_grantable(p_user_id)' IN
               pg_get_functiondef('meeting_breakout_join(bigint,bigint,bigint)'::regprocedure)) > 0,
   'meeting_breakout_join serializes guest token re-mint with lifecycle transitions');
-SELECT ok(position('guest_require_grantable(v_req.user_id)' IN
+SELECT ok(position('guest_require_grantable(v_guest_id)' IN
               pg_get_functiondef('meeting_join_request_poll(text,bigint,text)'::regprocedure)) > 0,
   'admitted guest poll serializes token re-mint with lifecycle transitions');
 SELECT ok(position('guest_require_meet_ready(p_user_id)' IN

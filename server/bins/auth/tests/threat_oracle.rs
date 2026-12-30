@@ -238,24 +238,24 @@ fn plan(name: &str) -> Result<Plan, Err> {
     use Extra as E;
     use Payload as P;
     Ok(match name {
-        "off-login-unmounted-ip-block" => single(
+        "off-login-rate-limit-off-ip-block" => single(
             false,
             Setup::IpRule("block"),
             LOGIN,
             P::LoginBad,
             E::CaptchaBogus,
-            401,
-            None,
+            403,
+            Some("ip_blocked"),
             &[],
         ),
-        "off-refresh-unmounted-ip-block" => single(
+        "off-refresh-rate-limit-off-ip-block" => single(
             false,
             Setup::IpRule("block"),
             REFRESH,
             P::RefreshJwtEmail,
             E::None,
-            401,
-            None,
+            403,
+            Some("ip_blocked"),
             &[],
         ),
         "off-login-ip-block" => single(
@@ -1538,8 +1538,8 @@ macro_rules! cases {
 }
 
 cases! {
-    http_off_login_unmounted_ip_block => "off-login-unmounted-ip-block";
-    http_off_refresh_unmounted_ip_block => "off-refresh-unmounted-ip-block";
+    http_off_login_rate_limit_off_ip_block => "off-login-rate-limit-off-ip-block";
+    http_off_refresh_rate_limit_off_ip_block => "off-refresh-rate-limit-off-ip-block";
     http_off_login_ip_block => "off-login-ip-block";
     http_off_login_ip_allow => "off-login-ip-allow";
     http_off_login_rate_limited => "off-login-rate-limited";
@@ -3238,7 +3238,7 @@ async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
             return Err("push_status must not run http_threat or WithUserID".into());
         }
 
-        // 5. POST /auth/webauthn/login/finish ignores feature.rate_limit = true and stays native.
+        // 5. WebAuthn login finish records one success with an empty target username.
         let vectors: Value = serde_json::from_str(include_str!(
             "../../../tests/conformance/identity-webauthn/vectors.json"
         ))?;
@@ -3282,7 +3282,9 @@ async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
             &wa_headers,
         )
         .await?;
-        if r_wa.status != 200 || !outcomes(&n.c, "127.0.0.154").await?.is_empty() {
+        if r_wa.status != 200
+            || outcomes(&n.c, "127.0.0.154").await? != vec![("success".into(), String::new())]
+        {
             return Err(format!("webauthn_login_finish mismatch: {}", r_wa.status).into());
         }
 

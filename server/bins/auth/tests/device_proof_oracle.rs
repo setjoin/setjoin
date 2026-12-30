@@ -1153,7 +1153,10 @@ async fn sso_oidc_callback_and_saml_acs_device_proof_parity() -> Result<(), Err>
         cfg.db_encryption_key = SAML_ENC.into();
         let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
-        let server = AuthServer::load_with_rp_http(exec, cfg, fake_idp.clone()).await?;
+        let server = AuthServer::load_with_rp_http(exec, cfg, fake_idp.clone())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let ts = now_secs().to_string();
 
         // 1. GET /auth/oidc/callback: staged query URI + empty body consumes nonce.

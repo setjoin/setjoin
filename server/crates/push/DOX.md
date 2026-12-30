@@ -15,8 +15,14 @@ per-device pruning, retries and the exact encoded notification payload.
 Web Push implements aes128gcm RFC 8291 and signed VAPID. It resolves and pins
 allowed addresses, rejects private/reserved destinations, disables proxies and
 redirects, and scrubs capability paths and queries from transport failures.
-The current wire contract includes an empty advertised VAPID public key and doubled
-default mailto prefix. Tests verify the signature with the known fixture key.
+RFC 8292 `Authorization: vapid t=<JWT>, k=<key>` advertises the 65-byte
+uncompressed P-256 signing point derived from `VAPID_PRIVATE_KEY`, encoded as
+unpadded base64url. The RFC 8291 record uses a separate ephemeral key.
+`VAPID_SUBJECT` defaults to `mailto:admin@localhost`. A bare mailbox gets one
+`mailto:` prefix. Explicit mailto and HTTPS contacts need no added prefix.
+Unsupported schemes and duplicate prefixes invalidate Web Push configuration.
+The [loopback fixture](tests/push_delivery_policy_e2e.rs) matches the advertised
+key to the configured signer and uses it to verify the ES256 JWT and its claims.
 
 The nondefault `test-loopback` feature allows explicit literal-loopback APNs
 dial substitution and Web Push peer injection while keeping TLS, SNI, mTLS

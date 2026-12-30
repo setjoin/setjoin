@@ -10,7 +10,13 @@ async fn existing_legacy_rsa_key_keeps_working(){
     cfg.saml_key_file=service::corpus().join("legacy-sp-key.pem").display().to_string();
     let db=Db::for_case("IDFED3-legacy").expect("assigned DB required");
     let exec=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).unwrap();
-    let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await.unwrap())).await;
+    let native = AuthServer::load(exec, cfg)
+        .await
+        .unwrap()
+        .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+        .await
+        .unwrap();
+    let auth = auth_server(Arc::new(native)).await;
     let gw=gateway(auth.addr,false).await;
     let result=async{
         let watch=observation::Watch::start(&env,&[]).await?;

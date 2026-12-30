@@ -40,8 +40,9 @@ owns the SPA fallback and API mount.
 
 The download index and Setjoin discovery document use
 [HTTP wire JSON quoting](../../http-wire/DOX.md#errors-and-json-output).
-Keep field order, omitted fields and the final LF. Autoconfig uses its
-own HTML template escaping, including numeric escapes for plus signs.
+Keep field order, omitted fields and the final LF. Autoconfig starts with
+`<?xml version="1.0" encoding="UTF-8"?>`. Only domain values use HTML
+template escaping, including numeric escapes for plus signs.
 
 ## Admission and output
 
@@ -67,7 +68,10 @@ Completion accepts one JSON object up to 1 MiB. Provide a nonempty
 and nonempty `content`. `locale` and `context` are optional. Message content
 and context together may use at most 512 KiB. Reject unknown or repeated
 keys, invalid UTF-8 and trailing values before looking up a provider.
-Streaming returns 501. V311 retired `feature.assist`.
+`POST /api/assist/stream` returns 401 for unauthenticated requests. After
+member admission it returns 501 Not Implemented (`application/problem+json`)
+before reading the body or contacting a provider. Use `POST /api/assist/complete`
+for non-streaming requests. V311 retired `feature.assist`.
 
 Translation checks the message ID and body, requires `targetLocale` (422
 when empty) and verifies thread access for the authenticated user before

@@ -1,4 +1,6 @@
-use crate::config::{normalize_server_url, now_epoch_secs, save_session, AuthKind, SessionConfig};
+use crate::config::{
+    normalize_server_url, now_epoch_secs, oauth_url, save_session, AuthKind, SessionConfig,
+};
 use crate::error::CliError;
 use crate::http::{HttpClient, HttpResponse};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -25,6 +27,22 @@ struct AuthServerMeta {
     issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
+}
+
+impl AuthServerMeta {
+    fn endpoints(
+        &self,
+        issuer: &str,
+        require_https: bool,
+    ) -> Result<(url::Url, url::Url), CliError> {
+        if self.issuer != issuer {
+            return Err(CliError::Auth("OAuth issuer mismatch".into()));
+        }
+        Ok((
+            oauth_url(&self.authorization_endpoint, require_https)?,
+            oauth_url(&self.token_endpoint, require_https)?,
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -150,7 +168,7 @@ pub fn login_with_oauth(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_OAUTH_CLIENT_ID);
 
-    let (resource, as_meta) = discover_oauth(http, &base)?;
+    let (resource, mut auth_url, token_endpoint) = discover_oauth(http, &base)?;
 
     let listener = Server::http(("127.0.0.1", params.redirect_port)).map_err(|e| {
         CliError::Auth(format!(
@@ -168,8 +186,6 @@ pub fn login_with_oauth(
     let challenge = pkce_challenge_s256(&verifier);
     let state = random_state();
 
-    let mut auth_url = url::Url::parse(&as_meta.authorization_endpoint)
-        .map_err(|e| CliError::Auth(format!("invalid authorization_endpoint from server: {e}")))?;
     {
         let mut qp = auth_url.query_pairs_mut();
         qp.append_pair("response_type", "code")
@@ -207,7 +223,7 @@ pub fn login_with_oauth(
 
     let tok_resp = http.request(
         "POST",
-        &as_meta.token_endpoint,
+        token_endpoint.as_str(),
         &[("Accept", "application/json")],
         Some(("application/x-www-form-urlencoded", form.as_bytes())),
     )?;
@@ -237,7 +253,7 @@ pub fn login_with_oauth(
         refresh_token: tok.refresh_token,
         client_id: Some(client_id.to_owned()),
         resource: Some(resource.clone()),
-        token_endpoint: Some(as_meta.token_endpoint),
+        token_endpoint: Some(token_endpoint.into()),
         expires_at_epoch_secs: expires_at,
         scopes: scopes.clone(),
     };
@@ -278,14 +294,16 @@ pub fn refresh_session(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_OAUTH_CLIENT_ID);
+    let base = normalize_server_url(&session.server_url)?;
     let resource = session
         .resource
         .clone()
-        .unwrap_or_else(|| format!("{}/mcp", session.server_url));
+        .unwrap_or_else(|| format!("{base}/mcp"));
     let token_endpoint = session
         .token_endpoint
         .clone()
-        .unwrap_or_else(|| format!("{}/api/v1/agent/oauth/token", session.server_url));
+        .unwrap_or_else(|| format!("{base}/api/v1/agent/oauth/token"));
+    let token_endpoint = oauth_url(&token_endpoint, base.starts_with("https://"))?;
 
     let form = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
@@ -296,7 +314,7 @@ pub fn refresh_session(
 
     let resp = http.request(
         "POST",
-        &token_endpoint,
+        token_endpoint.as_str(),
         &[("Accept", "application/json")],
         Some(("application/x-www-form-urlencoded", form.as_bytes())),
     )?;
@@ -378,7 +396,10 @@ impl AuthedClient {
     }
 }
 
-fn discover_oauth(http: &HttpClient, base: &str) -> Result<(String, AuthServerMeta), CliError> {
+fn discover_oauth(
+    http: &HttpClient,
+    base: &str,
+) -> Result<(String, url::Url, url::Url), CliError> {
     let prm_urls = [
         format!("{base}/.well-known/oauth-protected-resource/mcp"),
         format!("{base}/.well-known/oauth-protected-resource"),
@@ -407,17 +428,12 @@ fn discover_oauth(http: &HttpClient, base: &str) -> Result<(String, AuthServerMe
         CliError::Auth("protected-resource metadata missing authorization_servers".into())
     })?;
 
-    let parsed_as = url::Url::parse(auth_server)
-        .map_err(|e| CliError::Auth(format!("invalid authorization_server URL: {e}")))?;
-    let as_origin = format!(
-        "{}://{}{}",
-        parsed_as.scheme(),
-        parsed_as.host_str().unwrap_or("localhost"),
-        parsed_as
-            .port()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default()
-    );
+    let require_https = base.starts_with("https://");
+    let parsed_as = oauth_url(auth_server, require_https)?;
+    if parsed_as.query().is_some() {
+        return Err(CliError::Auth("invalid OAuth issuer URL".into()));
+    }
+    let as_origin = parsed_as.origin().ascii_serialization();
     let as_path = parsed_as.path().trim_end_matches('/');
     let mut candidates = Vec::new();
     if as_path.is_empty() || as_path == "/" {
@@ -437,10 +453,8 @@ fn discover_oauth(http: &HttpClient, base: &str) -> Result<(String, AuthServerMe
         let resp = http.request("GET", &url, &[("Accept", "application/json")], None)?;
         if resp.status == 200 {
             let meta: AuthServerMeta = serde_json::from_slice(&resp.body)?;
-            if &meta.issuer != auth_server {
-                return Err(CliError::Auth("OAuth issuer mismatch".into()));
-            }
-            return Ok((prm.resource, meta));
+            let (authorization, token) = meta.endpoints(auth_server, require_https)?;
+            return Ok((prm.resource, authorization, token));
         }
     }
 
@@ -527,19 +541,7 @@ h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 16px; }
 }
 
 fn validate_browser_url(raw: &str) -> Result<String, CliError> {
-    if raw.chars().any(|c| c.is_control()) {
-        return Err(CliError::Auth(
-            "authorization URL contains control characters".into(),
-        ));
-    }
-    let parsed = url::Url::parse(raw)
-        .map_err(|e| CliError::Auth(format!("invalid authorization URL: {e}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(CliError::Auth(
-            "refusing to open non-http(s) authorization URL".into(),
-        ));
-    }
-    Ok(parsed.to_string())
+    Ok(oauth_url(raw, false)?.into())
 }
 
 fn open_browser(url: &str) -> Result<(), CliError> {
@@ -577,7 +579,28 @@ fn extract_scopes(me: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_browser_url;
+    use super::{validate_browser_url, AuthServerMeta};
+
+    #[test]
+    fn oauth_metadata_checks_both_endpoints_before_browser_login() {
+        let issuer = "https://id.example";
+        let valid = "https://id.example/endpoint";
+        for bad in [
+            "http://localhost/token",
+            "http://id.example/token",
+            "https:///token",
+            "https://user@id.example/token",
+        ] {
+            for (authorization, token) in [(bad, valid), (valid, bad)] {
+                let meta = AuthServerMeta {
+                    issuer: issuer.into(),
+                    authorization_endpoint: authorization.into(),
+                    token_endpoint: token.into(),
+                };
+                assert!(meta.endpoints(issuer, true).is_err());
+            }
+        }
+    }
 
     #[test]
     fn validate_browser_url_preserves_oauth_query_ampersands_and_blocks_unsafe_schemes() {

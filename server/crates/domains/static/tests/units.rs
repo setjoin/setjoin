@@ -142,10 +142,7 @@ fn autoconfig_domain_is_the_lowercase_host_without_port() {
 #[test]
 fn autoconfig_escapes_like_html_template() {
     let xml = wellknown::autoconfig_xml("a+b&\"c'.test", true);
-    assert!(
-        xml.starts_with("&lt;?xml version"),
-        "html/template escapes the prolog"
-    );
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
     assert!(xml.contains("id=\"a&#43;b&amp;&#34;c&#39;.test\""));
 }
 
@@ -235,6 +232,70 @@ fn public_reference_has_a_named_document_and_embedded_asset_links() {
     assert!(DOCS_HTML.contains(r#"src="/api/redoc.standalone.js""#));
     for weight in ["400", "500"] {
         assert!(DOCS_HTML.contains(&format!("/api/fonts/ibm-plex-sans-{weight}.woff2")));
+    }
+}
+
+#[test]
+fn published_specs_report_assist_stream_as_unimplemented() {
+    use setjoin_static::openapi::{FULL_JSON, FULL_YAML, PUBLIC_JSON, PUBLIC_YAML};
+
+    let summary = "Assist streaming (not implemented)";
+    let description = "Streaming is not implemented. Use POST /api/assist/complete instead.";
+    for (name, bytes) in [("public JSON", PUBLIC_JSON), ("full JSON", FULL_JSON)] {
+        let spec: serde_json::Value = serde_json::from_slice(bytes).expect("OpenAPI JSON");
+        let post = &spec["paths"]["/api/assist/stream"]["post"];
+        assert_eq!(post["summary"], summary, "{name}");
+        assert_eq!(
+            post["responses"],
+            serde_json::json!({
+                "401": {"description": "Not authenticated"},
+                "501": {
+                    "content": {"application/problem+json": {
+                        "schema": {"$ref": "#/components/schemas/Problem"}
+                    }},
+                    "description": description
+                }
+            }),
+            "{name}"
+        );
+    }
+
+    // Scope the snapshot to this path in each YAML indentation style.
+    for (name, bytes, indent) in [
+        ("public YAML", PUBLIC_YAML, "    "),
+        ("full YAML", FULL_YAML, "  "),
+    ] {
+        let spec = std::str::from_utf8(bytes).expect("UTF-8 OpenAPI");
+        let (_, path) = spec
+            .split_once(&format!("\n{indent}/api/assist/stream:\n"))
+            .expect("Assist stream path");
+        let child = indent.repeat(2);
+        let mut operation = path.lines().take_while(|line| line.starts_with(&child));
+        let method = format!("{child}post:");
+        assert!(operation.any(|line| line == method), "{name}");
+        let field = indent.repeat(3);
+        let mut post = operation.take_while(|line| line.starts_with(&field));
+        assert!(post.clone().any(|line| line.contains(summary)), "{name}");
+        assert!(post.any(|line| line.trim() == "responses:"), "{name}");
+        let status_indent = indent.repeat(4);
+        let lines: Vec<_> = post
+            .take_while(|line| line.starts_with(&status_indent))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "\"401\":",
+                "description: Not authenticated",
+                "\"501\":",
+                "content:",
+                "application/problem+json:",
+                "schema:",
+                "$ref: '#/components/schemas/Problem'",
+                &format!("description: {description}"),
+            ],
+            "{name}"
+        );
     }
 }
 

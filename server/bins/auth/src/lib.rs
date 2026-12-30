@@ -196,6 +196,37 @@ impl setjoin_authz::token::KeySource for AuthKeySource {
     }
 }
 
+#[derive(Clone)]
+struct ClientOrigin {
+    scheme: &'static str,
+    forwarded_host: Option<hyper::header::HeaderValue>,
+}
+
+impl ClientOrigin {
+    fn direct(req: &Request<Body>) -> Self {
+        let tls = req.extensions().get::<ConnectionMeta>().is_some_and(|m| m.tls);
+        Self {
+            scheme: if tls { "https" } else { "http" },
+            forwarded_host: None,
+        }
+    }
+
+    fn csrf_context(&self, req: &Request<Body>) -> (hyper::HeaderMap, &'static str) {
+        let mut headers = req.headers().clone();
+        if let Some(host) = &self.forwarded_host {
+            headers.insert("host", host.clone());
+        }
+        (headers, self.scheme)
+    }
+}
+
+enum LoginFlow {
+    WebauthnBegin,
+    WebauthnFinish,
+    SamlAcs,
+    RpCallback,
+}
+
 pub struct AuthServer {
     saml: Option<Arc<setjoin_identity::saml::Registry>>,
     rp: Option<Arc<setjoin_identity::rp::Registry>>,
@@ -226,9 +257,10 @@ pub struct AuthServer {
     geo: Option<Arc<setjoin_authz::geoip::CountryDb>>,
     push_ip: setjoin_identity::push::IpBudget,
     native_push: setjoin_identity::push_delivery::Dispatch,
-    /// Shared threat gate (#349): watcher-fed in production; credential routes
-    /// answer 503 without one.
+    /// Shared threat and conditional access gate, watcher-fed in production.
     gate: Option<Arc<setjoin_threat::Gate>>,
+    /// HTTP admission for embeddings that run their own CA listener.
+    local_http_gate: Option<Arc<setjoin_threat::Gate>>,
     /// Fallback CA policy engine when `ThreatGate` is absent (#351).
     ca_engine: Arc<setjoin_authz::policy::eval::Engine>,
     /// Captcha tokens already accepted by this process (#349 single-use).
@@ -353,6 +385,7 @@ impl AuthServer {
             push_ip: Default::default(),
             native_push: Default::default(),
             gate: None,
+            local_http_gate: None,
             ca_engine,
             captcha_used: Default::default(),
             unified: false,
@@ -683,6 +716,7 @@ impl AuthServer {
             push_ip: Default::default(),
             native_push,
             gate: None,
+            local_http_gate: None,
             ca_engine,
             captcha_used: Default::default(),
             boot_posture: None,
@@ -751,6 +785,26 @@ impl AuthServer {
         request_dsn: &str,
         worker_dsn: &str,
     ) -> Result<Self, Error> {
+        let gate = self.load_threat_gate(request_dsn, worker_dsn).await?;
+        Ok(self.with_gate(gate))
+    }
+
+    /// Keep the server's own CA engine and listeners while enforcing HTTP admission.
+    /// An installed shared gate always takes precedence.
+    pub async fn with_local_http_threat_gate_dsns(
+        mut self,
+        request_dsn: &str,
+        worker_dsn: &str,
+    ) -> Result<Self, Error> {
+        self.local_http_gate = Some(self.load_threat_gate(request_dsn, worker_dsn).await?);
+        Ok(self)
+    }
+
+    async fn load_threat_gate(
+        &self,
+        request_dsn: &str,
+        worker_dsn: &str,
+    ) -> Result<Arc<setjoin_threat::Gate>, Error> {
         let request = setjoin_pg::AppPool::from_dsn(request_dsn, 4).map_err(|e| e.0)?;
         let worker = setjoin_threat::WorkerPools::from_dsn(worker_dsn)?;
         let geo = if self.config.geoip_path.is_empty() {
@@ -761,11 +815,10 @@ impl AuthServer {
                 bytes, false, "",
             )?)
         };
-        let gate = boxed_local(|| {
+        boxed_local(|| {
             setjoin_threat::Gate::load(request, worker, self.config.threat.clone(), geo)
         })
-        .await?;
-        Ok(self.with_gate(gate))
+        .await
     }
     /// Embed a native provider transport without granting it identity authority.
     pub fn with_native_push(
@@ -907,7 +960,10 @@ impl AuthServer {
         };
         Self::mux_reply(&req, allow)
     }
-    pub async fn handle(&self, req: Request<Body>) -> Response<Body> {
+    pub async fn handle(&self, mut req: Request<Body>) -> Response<Body> {
+        let origin = self.client_origin(&req);
+        req.extensions_mut().insert(origin);
+        boxed(|| self.prepare_access(&mut req)).await;
         let head = req.method() == Method::HEAD;
         let mut reply = boxed(|| self.handle_inner(req)).await;
         if head && !reply.body().is_end_stream() {
@@ -915,6 +971,37 @@ impl AuthServer {
         }
         reply
     }
+    async fn guarded_login(&self, req: Request<Body>, flow: LoginFlow) -> Response<Body> {
+        let route = match flow {
+            LoginFlow::SamlAcs => http_threat::Route::SamlAcs,
+            _ => http_threat::Route::Anonymous,
+        };
+        let staged = match self.threat_stage(req, route).await {
+            Ok(staged) => staged,
+            Err(reply) => return reply,
+        };
+        let (req, admitted) = match self.threat_admit(staged).await {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let reply = match flow {
+            LoginFlow::WebauthnBegin => {
+                Self::threat_unproven(boxed(|| self.webauthn_login_begin(req)).await)
+            }
+            LoginFlow::WebauthnFinish => boxed(|| self.webauthn_login_finish(req)).await,
+            LoginFlow::SamlAcs => boxed(|| self.saml_request(req)).await,
+            LoginFlow::RpCallback => boxed(|| self.rp_callback(req)).await,
+        };
+        let reply = if matches!(flow, LoginFlow::SamlAcs | LoginFlow::RpCallback)
+            && reply.status() == 303
+        {
+            Self::threat_redirect(reply)
+        } else {
+            reply
+        };
+        self.threat_tail(admitted, reply).await
+    }
+
     async fn handle_inner(&self, req: Request<Body>) -> Response<Body> {
         if req.uri().path() == "/auth/identity-links"
             && matches!(req.method(), &Method::GET | &Method::HEAD)
@@ -924,7 +1011,12 @@ impl AuthServer {
         if req.uri().path().starts_with("/auth/identity-links/") && req.method() == Method::DELETE {
             return boxed(|| self.identity_unlink(req)).await;
         }
-        if req.uri().path().starts_with("/auth/saml/") {
+        if let Some(path) = req.uri().path().strip_prefix("/auth/saml/") {
+            if req.method() == Method::POST
+                && path.strip_suffix("/acs").is_some_and(|id| !id.contains('/'))
+            {
+                return boxed(|| self.guarded_login(req, LoginFlow::SamlAcs)).await;
+            }
             return boxed(|| self.saml_request(req)).await;
         }
         if req.method() == Method::POST && req.uri().path() == "/auth/oidc/link" {
@@ -946,7 +1038,7 @@ impl AuthServer {
         if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/oidc/callback"
         {
-            return boxed(|| self.rp_callback(req)).await;
+            return boxed(|| self.guarded_login(req, LoginFlow::RpCallback)).await;
         }
         if req.uri().path() == "/oauth" && self.config.oidc_enabled {
             return self.oidc_bare_oauth(&req);
@@ -1175,12 +1267,12 @@ impl AuthServer {
             return boxed(|| self.webauthn_register_begin(req)).await;
         }
         if req.method() == Method::POST && req.uri().path() == "/auth/webauthn/login/finish" {
-            return boxed(|| self.webauthn_login_finish(req)).await;
+            return boxed(|| self.guarded_login(req, LoginFlow::WebauthnFinish)).await;
         }
         if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/webauthn/login/begin"
         {
-            return boxed(|| self.webauthn_login_begin(req)).await;
+            return boxed(|| self.guarded_login(req, LoginFlow::WebauthnBegin)).await;
         }
         if req.method() == Method::PUT {
             if let Some(id) = req
@@ -1481,7 +1573,7 @@ impl AuthServer {
         let reply = boxed(|| self.refresh_admitted(req)).await;
         self.threat_tail(admitted, reply).await
     }
-    /// Go CSRF(Refresh) inside the dynamic threat mount. No stamp: the tail keys
+    /// Go CSRF(Refresh) inside threat admission. No stamp: the tail keys
     /// the verified token's identity (divergence refresh-username-verified-token).
     async fn refresh_admitted(&self, req: Request<Body>) -> Response<Body> {
         use setjoin_pg::CommandOutcome;
@@ -1911,46 +2003,62 @@ impl AuthServer {
             .ok_or("signing keys unavailable")?
             .sign(&text)
     }
-    // shared/middleware/csrf.go: malformed proxy values fall back to the
-    // actual connection/Host, including a direct TLS deployment.
-    fn csrf_context(req: &Request<Body>) -> (hyper::HeaderMap, &'static str) {
+    fn client_origin(&self, req: &Request<Body>) -> ClientOrigin {
         if let Some(meta) = req
             .extensions()
             .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
         {
-            return (req.headers().clone(), meta.proto);
+            return ClientOrigin {
+                scheme: meta.proto,
+                forwarded_host: None,
+            };
         }
-        let mut headers = req.headers().clone();
-        if let Some(host) = req.headers().get("x-forwarded-host").filter(|v| {
-            let b = v.as_bytes();
-            !b.is_empty()
-                && b.len() <= 255
-                && b.iter().all(|c| {
-                    c.is_ascii_alphanumeric()
-                        || matches!(c, b'.' | b'-' | b'_' | b':' | b'[' | b']')
-                })
+        let mut origin = ClientOrigin::direct(req);
+        if req.extensions().get::<ConnectionMeta>().is_some_and(|m| {
+            let peer = m.peer.ip().to_canonical();
+            self.config.trust_proxy
+                || self.config.trusted_proxies.iter().any(|n| n.contains(&peer))
         }) {
-            headers.insert("host", host.clone());
+            origin.scheme = dpop::single_header(req, "x-forwarded-proto")
+                .and_then(dpop::forwarded_proto_token)
+                .unwrap_or(origin.scheme);
+            origin.forwarded_host = dpop::single_header(req, "x-forwarded-host")
+                .and_then(dpop::sanitized_forwarded_host)
+                .and_then(|host| host.parse().ok());
         }
-        let proto = req
-            .headers()
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim);
-        let scheme = match proto {
-            Some(p) if p.eq_ignore_ascii_case("http") => "http",
-            Some(p) if p.eq_ignore_ascii_case("https") => "https",
-            _ if req
-                .extensions()
-                .get::<ConnectionMeta>()
-                .is_some_and(|m| m.tls) =>
-            {
-                "https"
-            }
-            _ => "http",
-        };
-        (headers, scheme)
+        origin
     }
+
+    // Sibling handlers with no server argument only consume the resolved origin.
+    fn csrf_context(req: &Request<Body>) -> (hyper::HeaderMap, &'static str) {
+        match req.extensions().get::<ClientOrigin>() {
+            Some(origin) => origin.csrf_context(req),
+            None => ClientOrigin::direct(req).csrf_context(req),
+        }
+    }
+
+    fn secure_cookie(&self, req: &Request<Body>, scheme: &str) -> bool {
+        self.config.cookie_secure
+            || scheme == "https"
+            || req.extensions().get::<ConnectionMeta>().is_some_and(|m| m.tls)
+            || req
+                .extensions()
+                .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
+                .is_some_and(|m| m.tls)
+    }
+
+    fn csrf_failure(&self, req: &Request<Body>) -> Option<Response<Body>> {
+        if req
+            .extensions()
+            .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
+            .is_some_and(|meta| meta.csrf_verified)
+        {
+            return None;
+        }
+        let (headers, scheme) = self.client_origin(req).csrf_context(req);
+        (!setjoin_authz::csrf::allows(&headers, scheme)).then(csrf_forbidden)
+    }
+
     async fn resolve_device(
         &self,
         user_id: i64,
@@ -1989,7 +2097,7 @@ impl AuthServer {
         let reply = boxed(|| self.login_admitted(req, ca_enabled, dt_enabled)).await;
         self.threat_tail(admitted, reply).await
     }
-    /// Go CSRF(Login): the handler behind the dynamic threat mount.
+    /// Go CSRF(Login): the handler behind threat admission.
     async fn login_admitted(
         &self,
         req: Request<Body>,
@@ -2001,25 +2109,7 @@ impl AuthServer {
         if !setjoin_authz::csrf::allows(&csrf_headers, scheme) {
             return csrf_forbidden();
         }
-        let meta = req.extensions().get::<ConnectionMeta>();
-        let trusted = meta.is_some_and(|m| {
-            m.peer.ip().is_loopback()
-                || self
-                    .config
-                    .trusted_proxies
-                    .iter()
-                    .any(|n| n.contains(&m.peer.ip()))
-        });
-        let secure = if let Some(auth_meta) =
-            req.extensions()
-                .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
-        {
-            self.config.cookie_secure || auth_meta.tls || auth_meta.proto == "https"
-        } else {
-            self.config.cookie_secure
-                || meta.is_some_and(|m| m.tls)
-                || ((self.config.trust_proxy || trusted) && scheme == "https")
-        };
+        let secure = self.secure_cookie(&req, scheme);
         let ip = self.client_ip(&req).to_string();
         let agent = req
             .headers()
@@ -2431,7 +2521,7 @@ mod unit_tests {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
     use setjoin_config_secret::CryptoProfile;
 
-    fn test_server(mut config: Config) -> AuthServer {
+    pub(super) fn test_server(mut config: Config) -> AuthServer {
         if config.secret.is_empty() {
             config.secret = "unit-test-secret-at-least-32-bytes!".into();
         }
@@ -2443,20 +2533,46 @@ mod unit_tests {
     }
 
     #[tokio::test]
+    async fn webauthn_and_federation_logins_require_threat_admission() -> Result<(), Error> {
+        let server = test_server(Config::for_secret(String::new()));
+        for (method, path) in [
+            (Method::GET, "/auth/webauthn/login/begin"),
+            (Method::POST, "/auth/webauthn/login/finish"),
+            (Method::POST, "/auth/saml/example/acs"),
+            (Method::GET, "/auth/oidc/callback"),
+        ] {
+            let req = Request::builder().method(method).uri(path).body(body(""))?;
+            let reply = server.handle(req).await;
+            assert_eq!(reply.status(), 503, "{path}");
+            let raw = reply.into_body().collect().await?.to_bytes();
+            let error: Value = serde_json::from_slice(&raw)?;
+            assert_eq!(error["detail"], "threat admission unavailable", "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn oidc_cors_requires_one_origin() -> Result<(), Error> {
         let mut config = Config::for_secret(String::new());
         config.oidc_enabled = true;
         let origin = "https://client.example";
         config.oidc_origins = origin.into();
         let server = test_server(config);
-        for extra in [None, Some(origin), Some("https://other.example")] {
+        for (first, extra, allowed) in [
+            (origin, None, true),
+            (origin, Some(origin), false),
+            (origin, Some("https://other.example"), false),
+            ("https://other.example", Some(origin), false),
+            ("https://client.example, https://other.example", None, false),
+            ("https://client.example https://other.example", None, false),
+        ] {
             let mut get = Request::builder()
                 .uri("/.well-known/openid-configuration")
-                .header("origin", origin);
+                .header("origin", first);
             let mut preflight = Request::builder()
                 .method(Method::OPTIONS)
                 .uri("/oauth/token")
-                .header("origin", origin)
+                .header("origin", first)
                 .header("access-control-request-method", "POST")
                 .header("access-control-request-headers", "content-type");
             if let Some(value) = extra {
@@ -2472,7 +2588,7 @@ mod unit_tests {
                 preflight.headers()["vary"],
                 "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
             );
-            if extra.is_none() {
+            if allowed {
                 assert_eq!(get.headers()["access-control-allow-origin"], origin);
                 assert_eq!(preflight.headers()["access-control-allow-origin"], origin);
             } else {
@@ -2571,7 +2687,7 @@ mod unit_tests {
         fixture["sm2_pem"].as_str().expect("sm2_pem").to_owned()
     }
 
-    fn sample_claims() -> Value {
+    pub(super) fn sample_claims() -> Value {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2990,24 +3106,24 @@ mod unit_tests {
         assert_eq!(status_no_body(1000).status().as_u16(), 500);
     }
 
-    #[tokio::test]
-    async fn auth_server_app_pool_and_key_source_traits() {
-        let cfg = Config::for_secret("unit-test-secret-at-least-32-bytes!".into());
-        let s = test_server(cfg);
-        let _ = s.app_pool();
-
+    pub(super) fn test_keys(secret: &[u8]) -> setjoin_authz::signing_keys::KeySet {
         let rng = ring::rand::SystemRandom::new();
         let der = ring::signature::EcdsaKeyPair::generate_pkcs8(
             &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             &rng,
         )
         .unwrap();
-        let secret = b"unit-test-secret-at-least-32-bytes!";
         let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard)
             .unwrap();
-        let ks = setjoin_authz::signing_keys::KeySet::from_sealed("k-test", &enc, secret).unwrap();
+        setjoin_authz::signing_keys::KeySet::from_sealed("k-test", &enc, secret).unwrap()
+    }
+
+    #[tokio::test]
+    async fn auth_server_app_pool_and_key_source_traits() {
+        let s = test_server(Config::for_secret(String::new()));
+        let _ = s.app_pool();
         let aks = AuthKeySource {
-            keys: Arc::new(ks),
+            keys: Arc::new(test_keys(s.config.secret.as_bytes())),
             profile: None,
         };
         assert!(setjoin_authz::token::KeySource::profile_keys(&aks).is_none());

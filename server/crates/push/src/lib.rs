@@ -119,15 +119,45 @@ pub fn build() -> (Set, Vec<Status>) {
         .collect::<Vec<_>>();
     let vapid = env("VAPID_PRIVATE_KEY");
     if !vapid.is_empty() {
-        statuses[0]=match raw_url_decode(&vapid) {
-            Err(e)=>status("webpush","invalid",format!("VAPID_PRIVATE_KEY is not valid base64url: {e}")),
-            Ok(raw) if raw.len()!=32=>status("webpush","invalid",format!("VAPID_PRIVATE_KEY must decode to the 32-byte P-256 private scalar; got {} bytes",raw.len())),
+        statuses[0] = match raw_url_decode(&vapid) {
+            Err(e) => status(
+                "webpush",
+                "invalid",
+                format!("VAPID_PRIVATE_KEY is not valid base64url: {e}"),
+            ),
+            Ok(raw) if raw.len() != 32 => status(
+                "webpush",
+                "invalid",
+                format!(
+                    "VAPID_PRIVATE_KEY must decode to the 32-byte P-256 private scalar; got {} bytes",
+                    raw.len()
+                ),
+            ),
             Ok(raw) if p256::SecretKey::from_slice(&raw).is_err() => status(
                 "webpush",
                 "invalid",
                 "VAPID_PRIVATE_KEY is not a valid P-256 private scalar".into(),
             ),
-            Ok(private)=> {let subject=env("VAPID_SUBJECT");let subject=if subject.is_empty() {"mailto:admin@localhost".into()} else {subject};statuses[0].detail=format!("VAPID subject {subject}");set.providers.insert("webpush",Provider::Webpush{private,subject});status("webpush","configured",statuses[0].detail.clone())},
+            Ok(private) => {
+                let configured = env("VAPID_SUBJECT");
+                let contact = if configured.is_empty() {
+                    "mailto:admin@localhost"
+                } else {
+                    &configured
+                };
+                match webpush::vapid_subject(contact) {
+                    Some(subject) => {
+                        set.providers
+                            .insert("webpush", Provider::Webpush { private, subject });
+                        status("webpush", "configured", format!("VAPID subject {contact}"))
+                    }
+                    None => status(
+                        "webpush",
+                        "invalid",
+                        "VAPID_SUBJECT must be an email address, mailto URI or HTTPS URL".into(),
+                    ),
+                }
+            }
         };
     }
     let production = production();

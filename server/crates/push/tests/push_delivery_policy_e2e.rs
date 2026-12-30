@@ -6,13 +6,15 @@ use serde_json::json;
 use setjoin_push::{build, Set};
 use std::{env, future::Future, process::Command, time::Duration};
 
+const SIGNING_KEY: [u8; 32] = [7; 32];
+
 // build() reads process-wide settings. Run the same Rust case in a clean provider
 // environment so parallel cases never mutate or use the operator's credentials.
 fn isolated(name: &str, case: impl Future<Output = ()>) {
-    isolated_with_vapid(name, [7; 32], case);
+    isolated_with_vapid(name, SIGNING_KEY, "ops@example.org", case);
 }
 
-fn isolated_with_vapid(name: &str, key: [u8; 32], case: impl Future<Output = ()>) {
+fn isolated_with_vapid(name: &str, key: [u8; 32], subject: &str, case: impl Future<Output = ()>) {
     const CHILD: &str = "SETJOIN_PUSH_POLICY_CASE";
     if env::var(CHILD).as_deref() == Ok(name) {
         tokio::runtime::Builder::new_current_thread()
@@ -30,7 +32,7 @@ fn isolated_with_vapid(name: &str, key: [u8; 32], case: impl Future<Output = ()>
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, name)
         .env("VAPID_PRIVATE_KEY", URL_SAFE_NO_PAD.encode(key))
-        .env("VAPID_SUBJECT", "ops@example.org")
+        .env("VAPID_SUBJECT", subject)
         .env_remove("APNS_CERT_PATH")
         .env_remove("APNS_PRODUCTION")
         .env_remove("FCM_SERVICE_ACCOUNT_FILE")
@@ -69,11 +71,28 @@ fn invalid_vapid_scalar_cannot_configure_webpush() {
     isolated_with_vapid(
         "invalid_vapid_scalar_cannot_configure_webpush",
         [0; 32],
+        "ops@example.org",
         async {
             let (set, statuses) = build();
             assert!(!set.any());
             assert_eq!(statuses[0].provider, "webpush");
             assert_eq!(statuses[0].state, "invalid");
+        },
+    );
+}
+
+#[test]
+fn invalid_vapid_subject_cannot_configure_webpush() {
+    isolated_with_vapid(
+        "invalid_vapid_subject_cannot_configure_webpush",
+        SIGNING_KEY,
+        "mailto:mailto:ops@example.org",
+        async {
+            let (set, statuses) = build();
+            assert!(!set.any());
+            assert_eq!(statuses[0].provider, "webpush");
+            assert_eq!(statuses[0].state, "invalid");
+            assert!(!statuses[0].detail.contains("ops@example.org"));
         },
     );
 }
@@ -229,19 +248,69 @@ fn malformed_subscriptions_fail_before_delivery() {
     });
 }
 
+#[cfg(feature = "test-loopback")]
+fn assert_vapid(headers: &str, origin: &str, subject: &str) {
+    use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+
+    let mut values = headers.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim())
+    });
+    let authorization = values.next().unwrap();
+    assert!(values.next().is_none());
+    let (token, key) = authorization
+        .strip_prefix("vapid t=")
+        .unwrap()
+        .split_once(", k=")
+        .unwrap();
+    let advertised = URL_SAFE_NO_PAD.decode(key).unwrap();
+    let signer = p256::SecretKey::from_slice(&SIGNING_KEY).unwrap();
+    let expected = signer.public_key().to_sec1_point(false);
+    assert_eq!(advertised.as_slice(), expected.as_bytes());
+
+    let (signed, signature) = token.rsplit_once('.').unwrap();
+    let signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, advertised)
+        .verify(signed.as_bytes(), &signature)
+        .unwrap();
+    let (header, claims) = signed.split_once('.').unwrap();
+    let decode = |part: &str| {
+        let bytes = URL_SAFE_NO_PAD.decode(part).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    assert_eq!(decode(header), json!({"typ": "JWT", "alg": "ES256"}));
+    let claims = decode(claims);
+    assert_eq!(claims["aud"], origin);
+    assert_eq!(claims["sub"], subject);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expiry = claims["exp"].as_u64().unwrap();
+    assert!(now < expiry && expiry <= now + 86400);
+}
+
+#[cfg(feature = "test-loopback")]
+async fn deliver_once(status: u16, payload: &[u8]) -> Result<(), String> {
+    deliver_with_subject(status, payload, "mailto:ops@example.org").await
+}
+
 // The production build refuses local peers. With the crate's explicit opt-in,
 // receive one real encrypted POST and close the listener before responding.
 #[cfg(feature = "test-loopback")]
-async fn deliver_once(status: u16, payload: &[u8]) -> Result<(), String> {
+async fn deliver_with_subject(
+    status: u16,
+    payload: &[u8],
+    expected_subject: &'static str,
+) -> Result<(), String> {
     use std::net::Ipv4Addr;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let device = subscription(&format!(
-        "http://{}/channel",
-        listener.local_addr().unwrap()
-    ));
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let device = subscription(&format!("{origin}/channel"));
     let peer = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         drop(listener);
@@ -250,6 +319,7 @@ async fn deliver_once(status: u16, payload: &[u8]) -> Result<(), String> {
         while !headers.ends_with("\r\n\r\n") {
             assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
         }
+        assert_vapid(&headers, &origin, expected_subject);
         let headers = headers.to_ascii_lowercase();
         assert!(headers.starts_with("post /channel http/1.1\r\n"));
         assert!(headers.contains("\r\ncontent-encoding: aes128gcm\r\n"));
@@ -271,6 +341,21 @@ async fn deliver_once(status: u16, payload: &[u8]) -> Result<(), String> {
         .windows(payload.len())
         .any(|window| window == payload));
     result
+}
+
+#[cfg(feature = "test-loopback")]
+#[test]
+fn vapid_advertises_signing_key_and_signs_default_contact() {
+    isolated_with_vapid(
+        "vapid_advertises_signing_key_and_signs_default_contact",
+        SIGNING_KEY,
+        "",
+        async {
+            deliver_with_subject(201, b"notification", "mailto:admin@localhost")
+                .await
+                .unwrap();
+        },
+    );
 }
 
 #[cfg(feature = "test-loopback")]

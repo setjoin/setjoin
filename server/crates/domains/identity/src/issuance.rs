@@ -428,6 +428,30 @@ mod tests {
     use super::update_type;
 
     #[test]
+    fn introspection_requires_live_access_or_refresh_token() {
+        let sql = crate::sql::ISSUANCE_L178.sql;
+        assert!(sql.contains("AND o.token_type IN ('access', 'refresh')"));
+        assert!(sql.contains("AND o.revoked_at IS NULL AND o.rotated_at IS NULL"));
+        assert!(sql.contains("AND (o.expires_at IS NULL OR o.expires_at>now())"));
+    }
+
+    #[test]
+    fn introspection_excludes_live_revocations_for_the_token_owner() {
+        let sql = crate::sql::ISSUANCE_L178
+            .sql
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(sql.contains(
+            "AND NOT EXISTS ( SELECT 1 FROM session_revocations r \
+             WHERE r.user_id = o.user_id AND r.expires_at > now() \
+             AND ((r.scope = 'all' AND r.not_before >= o.issued_at) \
+             OR (r.scope = 'family' AND r.family_id = o.family_id::text) \
+             OR (r.scope = 'jti' AND r.jti = left(encode(sha256(o.token_hash), 'hex'), 32))))"
+        ));
+    }
+
+    #[test]
     fn minor_version_gap_cannot_overflow() {
         let oldest = format!("2.{}.0", i64::MIN);
         assert_eq!(update_type(&oldest, "2.5.0"), "update_required");

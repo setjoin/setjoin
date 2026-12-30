@@ -212,7 +212,18 @@ pub const ISSUANCE_L147: SqlContract = SqlContract {
 pub const ISSUANCE_L178: SqlContract = SqlContract {
     id: "identity.issuance_l178",
     domain: "identity",
-    sql: "SELECT o.user_id,u.email,o.client_id,COALESCE(o.scope,'{}'),extract(epoch FROM o.issued_at)::bigint,extract(epoch FROM o.expires_at)::bigint FROM oauth_tokens o JOIN users u ON u.id=o.user_id AND u.enabled=true WHERE o.token_hash=$1 AND o.revoked_at IS NULL AND (o.expires_at IS NULL OR o.expires_at>now())",
+    sql: "SELECT o.user_id,u.email,o.client_id,COALESCE(o.scope,'{}'),
+                 extract(epoch FROM o.issued_at)::bigint,extract(epoch FROM o.expires_at)::bigint
+            FROM oauth_tokens o JOIN users u ON u.id=o.user_id AND u.enabled=true
+           WHERE o.token_hash=$1 AND o.token_type IN ('access', 'refresh')
+             AND o.revoked_at IS NULL AND o.rotated_at IS NULL
+             AND (o.expires_at IS NULL OR o.expires_at>now())
+             AND NOT EXISTS (
+                 SELECT 1 FROM session_revocations r
+                  WHERE r.user_id = o.user_id AND r.expires_at > now()
+                    AND ((r.scope = 'all' AND r.not_before >= o.issued_at)
+                      OR (r.scope = 'family' AND r.family_id = o.family_id::text)
+                      OR (r.scope = 'jti' AND r.jti = left(encode(sha256(o.token_hash), 'hex'), 32))))",
     params: &[Type::BYTEA],
     columns: &[ColumnSpec::unnamed(Type::INT8), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT_ARRAY), ColumnSpec::unnamed(Type::INT8), ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::WorkerBypass,

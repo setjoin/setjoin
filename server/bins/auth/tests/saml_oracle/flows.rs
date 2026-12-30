@@ -72,6 +72,8 @@ impl Env {
                 setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap(),
                 config,
             )
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
             .await?,
         );
         let auth = auth_server(native.clone()).await;
