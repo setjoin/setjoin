@@ -42,15 +42,72 @@ async fn request(
     common::http::receive(resp, method).await
 }
 
-async fn run(route: &str, kind: &str) -> Result<(), Err> {
-    let _serial = SERIAL.lock().await;
-    let db = Db::for_case("IDMFA2").expect("assigned DB required");
+// Call under the catalog advisory lock, before creating either account. The
+// signed vectors and outcome checks require fixed IDs. A previous assertion
+// can unwind before fixture::remove cascades to these globally keyed rows.
+async fn prepare_fixture(c: &tokio_postgres::Client) -> Result<(), Err> {
+    c.batch_execute(
+        "WITH stale AS (
+             SELECT u.id FROM users u JOIN domains d ON d.id=u.domain_id
+             WHERE u.display_name IN ('idmfa2-actor','idmfa2-foreign','idmfa2-dpop-actor')
+               AND d.name ~ '^oracle-[0-9a-f]{32}[.]test$'
+               AND u.username=u.email AND u.email=u.display_name || '@' || d.name
+         ), grants AS (
+             DELETE FROM mfa_reauth_step_ups WHERE user_id IN (SELECT id FROM stale)
+         ), ceremonies AS (
+             DELETE FROM webauthn_ceremonies WHERE user_id IN (SELECT id FROM stale)
+         )
+         DELETE FROM passkey_credentials WHERE user_id IN (SELECT id FROM stale);
+         DELETE FROM auth_lockouts WHERE lockout_key='ip:127.0.0.1';",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn lock_fixture(db: &Db) -> Result<tokio_postgres::Client, Err> {
     let c = db.connect().await?;
     c.query_one(
         "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
         &[],
     )
     .await?;
+    prepare_fixture(&c).await?;
+    Ok(c)
+}
+
+#[tokio::test]
+async fn stale_dpop_credential_cleanup_preserves_unrelated_owner() -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("IDMFA2-cleanup").expect("assigned DB required");
+    let c = lock_fixture(&db).await?;
+    let stale = fixture::account(&c, "idmfa2-dpop-actor").await?;
+    let other = fixture::account(&c, "idmfa2-unrelated").await?;
+    let result = async {
+        let actor = b"actor-credential".as_slice();
+        let retained = uuid::Uuid::new_v4().into_bytes();
+        let insert = "INSERT INTO passkey_credentials(id,user_id,public_key) VALUES($1,$2,$1)";
+        c.execute(insert, &[&actor, &stale.user]).await?;
+        c.execute(insert, &[&retained.as_slice(), &other.user])
+            .await?;
+        prepare_fixture(&c).await?;
+        c.execute(insert, &[&actor, &stale.user]).await?;
+        c.query_one(
+            "SELECT id FROM passkey_credentials WHERE user_id=$1 AND id=$2",
+            &[&other.user, &retained.as_slice()],
+        )
+        .await?;
+        Ok::<(), Err>(())
+    }
+    .await;
+    fixture::remove(&c, &stale).await?;
+    fixture::remove(&c, &other).await?;
+    result
+}
+
+async fn run(route: &str, kind: &str) -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("IDMFA2").expect("assigned DB required");
+    let c = lock_fixture(&db).await?;
     common::signing_key(&c).await;
     let saved_rate = c
         .query_opt(
@@ -670,13 +727,7 @@ async fn dpop_webauthn_bound_management_and_login_finish_issuance() {
     use sha2::{Digest, Sha256};
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDMFA2-dpop").expect("assigned DB required");
-    let c = db.connect().await.unwrap();
-    c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
-        &[],
-    )
-    .await
-    .unwrap();
+    let c = lock_fixture(&db).await.unwrap();
     common::signing_key(&c).await;
     let receipts = common::receipt_ids(&c).await;
     let saved_rate = c

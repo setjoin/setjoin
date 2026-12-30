@@ -6,25 +6,56 @@ mod link_begin;
 mod public;
 #[path = "saml_oracle/unlink.rs"]
 mod unlink;
+
+// Both gateway mounts use the same loopback peer. Reset only the disposable
+// catalog's HTTP counters while holding the identity fixture lock. Keep the
+// gate active, including between repeated requests on the same mount.
+async fn reset_acs_peer(c: &tokio_postgres::Client) -> Result<(), Err> {
+    c.batch_execute(
+        "DELETE FROM auth_lockouts WHERE lockout_key='ip:127.0.0.1';
+         DELETE FROM rate_limit_counters WHERE key='auth:http:127.0.0.1';
+         DELETE FROM auth_attempts
+         WHERE source_ip='127.0.0.1'::inet AND protocol='http'
+           AND outcome IN ('failure','captcha_needed')
+           AND device_fingerprint IN (
+             'DEVICE341 oracle|127.0.0.0', 'GUESTACCEPT oracle|127.0.0.0',
+             'IDFED1 oracle|127.0.0.0', 'IDFED3 oracle|127.0.0.0',
+             'IDLOGIN1 oracle|127.0.0.0', 'IDMFA1 oracle|127.0.0.0',
+             'IDMFA2 oracle|127.0.0.0', 'IDMFA3 oracle|127.0.0.0'
+           )",
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn disabled_saml_routes_are_native_not_found() {
+async fn disabled_saml_routes_are_native_not_found() -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDFED3-saml").expect("assigned disposable DB required");
-    let auth = auth_server(Arc::new(AuthServer::new_with_worker(
+    let c = db.connect().await?;
+    c.query_one(
+        "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
+        &[],
+    )
+    .await?;
+    reset_acs_peer(&c).await?;
+    let native = AuthServer::new_with_worker(
         setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).unwrap(),
         setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
-    )))
-    .await;
+    )
+    .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+    .await?;
+    let auth = auth_server(Arc::new(native)).await;
     for (method, path) in [
         ("GET", "/auth/saml/missing/login"),
         ("GET", "/auth/saml/missing/metadata"),
         ("POST", "/auth/saml/missing/acs"),
     ] {
-        let response = request(auth.addr, method, path, String::new(), &[])
-            .await
-            .unwrap();
-        verify(path, response, not_found()).unwrap();
+        let response = request(auth.addr, method, path, String::new(), &[]).await?;
+        verify(path, response, not_found())?;
     }
     auth.close().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -92,9 +123,91 @@ async fn login_existing_sp_session() {
     public::login("session").await.unwrap();
 }
 
+// Each mount needs a fresh failure window. In particular, the fourth anonymous
+// POST in the repeat case would otherwise require a CAPTCHA before ACS runs.
+async fn acs(kind: &str) -> Result<(), Err> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use setjoin_conformance::fixture;
+
+    let _serial = SERIAL.lock().await;
+    let path = if kind == "invalid-input" {
+        "/auth/saml/missing/acs"
+    } else {
+        "/auth/saml/idfed3/acs"
+    };
+    let xml = if kind == "wrapping" {
+        concat!(
+            r#"<Response xmlns="urn:oasis:names:tc:SAML:2.0:protocol">"#,
+            r#"<Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="idfed3-repeated"/>"#,
+            r#"<Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="idfed3-repeated"/>"#,
+            "</Response>",
+        )
+    } else {
+        concat!(
+            r#"<Response xmlns="urn:oasis:names:tc:SAML:2.0:protocol" ID="idfed3-response">"#,
+            r#"<Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="idfed3-repeated">"#,
+            "<Issuer>https://idp.idfed3.test</Issuer><Subject><NameID>actor@idfed3.test</NameID>",
+            "</Subject></Assertion></Response>",
+        )
+    };
+    let encoded = STANDARD.encode(xml);
+    let payload = format!(
+        "SAMLResponse={}",
+        percent_encoding::utf8_percent_encode(&encoded, percent_encoding::NON_ALPHANUMERIC)
+    );
+    let attempts = if kind == "repeat" { 2 } else { 1 };
+    for outer in [false, true] {
+        let env = flows::Env::start(outer).await?;
+        let mut foreign = None;
+        let result = async {
+            reset_acs_peer(&env.c).await?;
+            let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
+            let cookie;
+            if kind == "cross-tenant" {
+                let owner = fixture::account(&env.c, "idfed3-foreign-public").await?;
+                let user = owner.user;
+                foreign = Some(owner);
+                let token = flows::access(&env.c, user, "aal2", "idfed3-public").await?;
+                cookie = format!("access_token={token}");
+                headers.push(("cookie", cookie.as_str()));
+            }
+            let owners = foreign.iter().collect::<Vec<_>>();
+            for _ in 0..attempts {
+                let watch = observation::Watch::start(&env, &owners).await?;
+                let reply = request(env.gw.addr, "POST", path, payload.clone(), &headers).await?;
+                let mut observed = watch.finish(&env).await?;
+                if kind == "invalid-input" {
+                    verify(path, reply, not_found())?;
+                } else {
+                    verify(
+                        path,
+                        reply,
+                        problem(401, path, "SAML authentication failed"),
+                    )?;
+                    let entry = json!({
+                        "actor":null,"type":"saml_registration","target":34101,
+                        "action":"saml.acs.idp_initiated_refused","ip":"127.0.0.1",
+                        "before":null,"after":null,"notes":"IdP-initiated SSO is not enabled"
+                    });
+                    observed.audit(&env, entry).await?;
+                }
+                observed.verify(&[])?;
+            }
+            Ok::<(), Err>(())
+        }
+        .await;
+        if let Some(owner) = foreign {
+            fixture::remove(&env.c, &owner).await?;
+        }
+        env.close().await?;
+        result?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
-async fn acs_success() {
-    public::route("acs", "success").await.unwrap();
+async fn acs_success() -> Result<(), Err> {
+    acs("success").await
 }
 
 #[tokio::test]
@@ -103,6 +216,12 @@ async fn mux_success() {
 }
 
 macro_rules! floor_public {
+    ($name:ident,"acs",$kind:literal) => {
+        #[tokio::test]
+        async fn $name() -> Result<(), Err> {
+            acs($kind).await
+        }
+    };
     ($name:ident,$group:literal,$kind:literal) => {
         #[tokio::test]
         async fn $name() {
@@ -238,6 +357,7 @@ async fn reload_withdraws_only_the_idp_with_an_unusable_sso_endpoint() -> Result
             (metadata("Artifact"), destination),
             (metadata("Redirect"), "/invalid-override"),
         ] {
+            reset_acs_peer(&env.c).await?;
             env.c.execute(
                 "UPDATE saml_sp_registrations SET idp_metadata_url=$1,idp_sso_url=$2 WHERE id=34101",
                 &[&xml, &stored],

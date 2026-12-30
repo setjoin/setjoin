@@ -37,7 +37,7 @@ async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> 
         Err("is_guest_account is not pristine after restore; refusing to run".into())
     }
 }
-use common::listener::{auth_server,gateway};
+use common::listener::{auth_server, gateway};
 async fn request(
     addr: std::net::SocketAddr,
     method: &str,
@@ -51,14 +51,15 @@ async fn request(
     let mut req = Request::builder()
         .method(method)
         .uri(format!("http://{addr}{path}"))
-        .header("host", "auth.idlogin1.test").header("x-request-id","auth-contract")
+        .header("host", "auth.idlogin1.test")
+        .header("x-request-id", "auth-contract")
         .header("content-type", "application/json")
         .header("user-agent", "IDLOGIN1 oracle");
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
     let resp = client.request(req.body(body(payload))?).await?;
-    common::http::receive(resp,method).await
+    common::http::receive(resp, method).await
 }
 struct Seed {
     a: fixture::Account,
@@ -76,8 +77,12 @@ async fn seed(c: &tokio_postgres::Client, id: &str) -> Result<Seed, Err> {
         .get(0);
     let flags:String=c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]')::text FROM feature_toggles t WHERE key='feature.rate_limit'",&[]).await?.get(0);
     c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
-    // #349: always-mounted reset failures escalate the gateway peer's key.
-    c.execute("DELETE FROM auth_lockouts WHERE lockout_key='ip:127.0.0.1' OR lockout_key LIKE 'ip_user:127.0.0.1:%'", &[]).await?;
+    // Only the gateway peer and unknown login address are reused across runs.
+    c.execute(
+        "DELETE FROM auth_lockouts WHERE lockout_key=ANY($1::text[])",
+        &[&lockout_keys(&["nobody@idlogin1.test"])],
+    )
+    .await?;
     let a = fixture::account(c, "idlogin1-actor").await?;
     let b = fixture::account(c, "idlogin1-foreign").await?;
     c.execute(
@@ -132,7 +137,23 @@ async fn seed(c: &tokio_postgres::Client, id: &str) -> Result<Seed, Err> {
         since,
     })
 }
+
+fn lockout_keys(emails: &[&str]) -> Vec<String> {
+    let mut keys = vec!["ip:127.0.0.1".to_owned()];
+    for email in emails {
+        keys.push(format!("user:{email}"));
+        keys.push(format!("ip_user:127.0.0.1:{email}"));
+    }
+    keys
+}
+
 async fn cleanup(c: &tokio_postgres::Client, s: &Seed) -> Result<(), Err> {
+    let keys = lockout_keys(&[&s.email, &s.foreign, "nobody@idlogin1.test"]);
+    c.execute(
+        "DELETE FROM auth_lockouts WHERE lockout_key=ANY($1::text[])",
+        &[&keys],
+    )
+    .await?;
     c.execute(
         "DELETE FROM auth_event_log WHERE email=ANY($1::text[])",
         &[&vec![
@@ -160,21 +181,26 @@ mod account;
 #[path = "oracle/reply.rs"]
 mod reply;
 
-async fn run(id:&str)->Result<(),Err>{
-    let _serial=SERIAL.lock().await;
-    let mounts:&[bool]=if id.starts_with("change-password-"){
+async fn run(id: &str) -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let mounts: &[bool] = if id.starts_with("change-password-") {
         &[true]
-    }else if ["password-","reset-","health-","ready-"].iter().any(|prefix|id.starts_with(prefix)){
+    } else if ["password-", "reset-", "health-", "ready-"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+    {
         &[false]
-    }else{
-        &[false,true]
+    } else {
+        &[false, true]
     };
-    for &public in mounts{
-        run_on(id,public).await.map_err(|e|format!("{id} public={public}: {e}"))?;
+    for &public in mounts {
+        run_on(id, public)
+            .await
+            .map_err(|e| format!("{id} public={public}: {e}"))?;
     }
     Ok(())
 }
-async fn run_on(id:&str,public:bool)->Result<(),Err>{
+async fn run_on(id: &str, public: bool) -> Result<(), Err> {
     let db = Db::for_case(id).unwrap();
     let c = db.connect().await?;
     c.query_one(
@@ -342,7 +368,8 @@ async fn run_case(
         cfg.sm2_pem = Some(f["sm2_pem"].as_str().unwrap().into());
     }
     let exec =
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required for login")?, 4).map_err(|e| e.0)?;
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required for login")?, 4)
+            .map_err(|e| e.0)?;
     let auth = auth_server(Arc::new(
         AuthServer::load(exec, cfg)
             .await?
@@ -350,228 +377,342 @@ async fn run_case(
             .await?,
     ))
     .await;
-    let gw=gateway(auth.addr,public).await;
-    let mut scenario=Scenario{id,public,c,s,db,gw:gw.addr,revocations:db.listen("session_revoke").await?,
-        keys:&f,presented:None,reset_hash:None};
-    let result=scenario.exercise().await;
+    let gw = gateway(auth.addr, public).await;
+    let mut scenario = Scenario {
+        id,
+        public,
+        c,
+        s,
+        db,
+        gw: gw.addr,
+        revocations: db.listen("session_revoke").await?,
+        keys: &f,
+        presented: None,
+        reset_hash: None,
+    };
+    let result = scenario.exercise().await;
     gw.close().await;
     auth.close().await;
     result
 }
 
-struct Scenario<'a>{
-    id:&'a str,
-    public:bool,
-    c:&'a tokio_postgres::Client,
-    s:&'a Seed,
-    gw:std::net::SocketAddr,
-    db:&'a Db,
-    revocations:setjoin_conformance::harness::Listener,
-    keys:&'a Value,
-    presented:Option<String>,
-    reset_hash:Option<String>,
+struct Scenario<'a> {
+    id: &'a str,
+    public: bool,
+    c: &'a tokio_postgres::Client,
+    s: &'a Seed,
+    gw: std::net::SocketAddr,
+    db: &'a Db,
+    revocations: setjoin_conformance::harness::Listener,
+    keys: &'a Value,
+    presented: Option<String>,
+    reset_hash: Option<String>,
 }
 
-impl Scenario<'_>{
-    async fn exercise(&mut self)->Result<(),Err>{
-    let (id,s,c)=(self.id,self.s,self.c);
-    let (route, uri, mut payload, headers, count) = case(id, s);
-    let mut headers_owned: Vec<(String, String)> = headers
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    if id.starts_with("me-")
-        || id.starts_with("session-token-")
-        || id.starts_with("logout-")
-        || id.starts_with("refresh-")
-        || id.starts_with("password-")
-        || id.starts_with("reset-")
-    {
-        let v=self.login("Password1!",reply::Expected::Login).await?;
-        let mut access = v["access_token"].as_str().unwrap().to_owned();
-        if id == "password-legacy-email" {
-            let keys = common::fixture_keyset();
-            let mut claims = Value::Object(
-                keys.validate(
-                    &access,
-                    "mailserver",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_secs_f64(),
-                )
-                .ok_or("fixture access token")?,
-            );
-            claims["email"] = json!(format!("\"Display\" <{}>", s.email.to_uppercase()));
-            access = common::sign_es256_fixture(&claims.to_string());
-        }
-        if id.starts_with("refresh-") {
-            let token = &v["refresh_token"];
-            if id == "refresh-success" {
-                // Both rejected requests must preserve the session for the valid rotation below.
-                for malformed in [
-                    json!({"refresh_token":token,"user_id":s.b.user}).to_string(),
-                    format!(r#"{{"refresh_token":{token},"refresh_token":{token}}}"#),
-                ] {
-                    self.send("POST", "/auth/refresh", malformed, &[], reply::Expected::InvalidJson)
+impl Scenario<'_> {
+    async fn exercise(&mut self) -> Result<(), Err> {
+        let (id, s, c) = (self.id, self.s, self.c);
+        let (route, uri, mut payload, headers, count) = case(id, s);
+        let mut headers_owned: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        if id.starts_with("me-")
+            || id.starts_with("session-token-")
+            || id.starts_with("logout-")
+            || id.starts_with("refresh-")
+            || id.starts_with("password-")
+            || id.starts_with("reset-")
+        {
+            let v = self.login("Password1!", reply::Expected::Login).await?;
+            let mut access = v["access_token"].as_str().unwrap().to_owned();
+            if id == "password-legacy-email" {
+                let keys = common::fixture_keyset();
+                let mut claims = Value::Object(
+                    keys.validate(
+                        &access,
+                        "mailserver",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_secs_f64(),
+                    )
+                    .ok_or("fixture access token")?,
+                );
+                claims["email"] = json!(format!("\"Display\" <{}>", s.email.to_uppercase()));
+                access = common::sign_es256_fixture(&claims.to_string());
+            }
+            if id.starts_with("refresh-") {
+                let token = &v["refresh_token"];
+                if id == "refresh-success" {
+                    // Both rejected requests must preserve the session for the valid rotation below.
+                    for malformed in [
+                        json!({"refresh_token":token,"user_id":s.b.user}).to_string(),
+                        format!(r#"{{"refresh_token":{token},"refresh_token":{token}}}"#),
+                    ] {
+                        self.send(
+                            "POST",
+                            "/auth/refresh",
+                            malformed,
+                            &[],
+                            reply::Expected::InvalidJson,
+                        )
                         .await?;
+                    }
+                }
+                payload = json!({"refresh_token":token}).to_string();
+            }
+            self.presented = Some(access.clone());
+            if id.starts_with("reset-") {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs() as i64;
+                let mut claims = json!({"uid":s.a.user,"email":s.email,"typ":"password_reset","jti":format!("{}{}",setjoin_identity::login::random_jti()?,setjoin_identity::login::random_jti()?),"iss":"mailserver","sub":s.a.user.to_string(),"aud":["mailserver-gateway"],"iat":now,"nbf":now,"exp":now+300});
+                if id == "reset-wrong-type" {
+                    claims["typ"] = json!("refresh");
+                }
+                if id == "reset-expired" {
+                    claims["iat"] = json!(now - 1000);
+                    claims["nbf"] = json!(now - 1000);
+                    claims["exp"] = json!(now - 1);
+                }
+                let reset = common::sign_es256_fixture(&claims.to_string());
+                payload=json!({"email":s.email,"reset_token":reset,"new_password":"NewPassword2!","user_id":s.b.user}).to_string();
+                self.reset_hash = Some(digest(&reset));
+                if id == "reset-cross-tenant" {
+                    let mut input: Value = serde_json::from_str(&payload)?;
+                    input["email"] = json!(s.foreign);
+                    payload = input.to_string();
+                }
+                if id == "reset-invalid-input" {
+                    payload = "{".into();
+                }
+                if id == "reset-policy-consumes-token" {
+                    let mut input: Value = serde_json::from_str(&payload)?;
+                    input["new_password"] = json!("short");
+                    payload = input.to_string();
+                }
+                if id == "reset-unicode-email" {
+                    let mut input: Value = serde_json::from_str(&payload)?;
+                    input["email"] = json!(s.email.replace("-k@", "-K@"));
+                    payload = input.to_string();
                 }
             }
-            payload = json!({"refresh_token":token}).to_string();
-        }
-        self.presented=Some(access.clone());
-        if id.starts_with("reset-") {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs() as i64;
-            let mut claims = json!({"uid":s.a.user,"email":s.email,"typ":"password_reset","jti":format!("{}{}",setjoin_identity::login::random_jti()?,setjoin_identity::login::random_jti()?),"iss":"mailserver","sub":s.a.user.to_string(),"aud":["mailserver-gateway"],"iat":now,"nbf":now,"exp":now+300});
-            if id == "reset-wrong-type" {
-                claims["typ"] = json!("refresh");
+            if id == "refresh-cross-tenant" {
+                c.execute(
+                    "UPDATE oauth_tokens SET user_id=$1 WHERE user_id=$2",
+                    &[&s.b.user, &s.a.user],
+                )
+                .await?;
             }
-            if id == "reset-expired" {
-                claims["iat"] = json!(now - 1000);
-                claims["nbf"] = json!(now - 1000);
-                claims["exp"] = json!(now - 1);
+            if id == "refresh-cross-tenant" {
+                // A mismatched anchor belongs to the signed token. A different
+                // token in that same tenant must remain usable.
+                c.execute("INSERT INTO oauth_tokens(user_id,token_hash,token_type,expires_at,family_id) VALUES($1,sha256('unrelated'::bytea),'refresh',now()+interval '1 hour',gen_random_uuid())",&[&s.b.user]).await?;
             }
-            let reset = common::sign_es256_fixture(&claims.to_string());
-            payload=json!({"email":s.email,"reset_token":reset,"new_password":"NewPassword2!","user_id":s.b.user}).to_string();
-            self.reset_hash=Some(digest(&reset));
-            if id == "reset-cross-tenant" {
-                let mut input: Value = serde_json::from_str(&payload)?;
-                input["email"] = json!(s.foreign);
-                payload = input.to_string();
-            }
-            if id == "reset-invalid-input" {
+            if id == "refresh-invalid-input" {
                 payload = "{".into();
             }
-            if id == "reset-policy-consumes-token" {
-                let mut input: Value = serde_json::from_str(&payload)?;
-                input["new_password"] = json!("short");
-                payload = input.to_string();
+            if matches!(
+                id,
+                "refresh-late-reuse" | "refresh-revoked-grace" | "refresh-expired-grace"
+            ) {
+                self.send(
+                    "POST",
+                    "/auth/refresh",
+                    json!({"refresh_token":v["refresh_token"]}).to_string(),
+                    &[],
+                    reply::Expected::Refresh,
+                )
+                .await?;
+                let sql=match id {"refresh-late-reuse"=>"UPDATE oauth_tokens SET rotated_at=now()-interval '31 seconds' WHERE user_id=$1 AND previous_token_hash IS NULL","refresh-revoked-grace"=>"UPDATE oauth_tokens SET revoked_at=now() WHERE user_id=$1 AND previous_token_hash IS NULL",_=>"UPDATE oauth_tokens SET expires_at=now()-interval '1 second' WHERE user_id=$1 AND previous_token_hash IS NULL"};
+                c.execute(sql, &[&s.a.user]).await?;
             }
-            if id == "reset-unicode-email" {
-                let mut input: Value = serde_json::from_str(&payload)?;
-                input["email"] = json!(s.email.replace("-k@", "-K@"));
-                payload = input.to_string();
-            }
-        }
-        if id == "refresh-cross-tenant" {
-            c.execute(
-                "UPDATE oauth_tokens SET user_id=$1 WHERE user_id=$2",
-                &[&s.b.user, &s.a.user],
-            )
-            .await?;
-        }
-        if id=="refresh-cross-tenant"{
-            // A mismatched anchor belongs to the signed token. A different
-            // token in that same tenant must remain usable.
-            c.execute("INSERT INTO oauth_tokens(user_id,token_hash,token_type,expires_at,family_id) VALUES($1,sha256('unrelated'::bytea),'refresh',now()+interval '1 hour',gen_random_uuid())",&[&s.b.user]).await?;
-        }
-        if id == "refresh-invalid-input" {
-            payload = "{".into();
+            headers_owned.push((
+                "authorization".into(),
+                format!(
+                    "Bearer {}",
+                    if (id.starts_with("me-")
+                        || id.starts_with("session-token-")
+                        || id.starts_with("logout-"))
+                        && id.ends_with("-invalid-input")
+                    {
+                        "invalid"
+                    } else {
+                        access.as_str()
+                    }
+                ),
+            ));
         }
         if matches!(
             id,
-            "refresh-late-reuse" | "refresh-revoked-grace" | "refresh-expired-grace"
+            "session-token-cookie"
+                | "session-token-empty-cookie"
+                | "session-token-invalid-quote"
+                | "session-token-bearer-precedence"
+                | "session-token-space-before-equals"
         ) {
-            self.send("POST","/auth/refresh",json!({"refresh_token":v["refresh_token"]}).to_string(),&[],reply::Expected::Refresh).await?;
-            let sql=match id {"refresh-late-reuse"=>"UPDATE oauth_tokens SET rotated_at=now()-interval '31 seconds' WHERE user_id=$1 AND previous_token_hash IS NULL","refresh-revoked-grace"=>"UPDATE oauth_tokens SET revoked_at=now() WHERE user_id=$1 AND previous_token_hash IS NULL",_=>"UPDATE oauth_tokens SET expires_at=now()-interval '1 second' WHERE user_id=$1 AND previous_token_hash IS NULL"};
-            c.execute(sql, &[&s.a.user]).await?;
+            let access = self.presented.as_deref().ok_or("fixture access")?;
+            headers_owned.retain(|(k, _)| k != "authorization");
+            let cookie = match id {
+                "session-token-cookie" => format!("before=x; access_token=\"{access}\"; after=y"),
+                "session-token-space-before-equals" => format!("access_token =\"{access}\""),
+                "session-token-empty-cookie" => format!("access_token=; access_token={access}"),
+                "session-token-invalid-quote" => format!("access_token=\"{access}"),
+                _ => format!("access_token={access}"),
+            };
+            headers_owned.push(("cookie".into(), cookie));
+            if id == "session-token-bearer-precedence" {
+                headers_owned.push(("authorization".into(), "Bearer invalid".into()));
+            }
         }
-        headers_owned.push((
-            "authorization".into(),
-            format!(
-                "Bearer {}",
-                if (id.starts_with("me-")
-                    || id.starts_with("session-token-")
-                    || id.starts_with("logout-"))
-                    && id.ends_with("-invalid-input")
-                {
-                    "invalid"
-                } else {
-                    access.as_str()
-                }
-            ),
-        ));
-    }
-    if matches!(
-        id,
-        "session-token-cookie"
-            | "session-token-empty-cookie"
-            | "session-token-invalid-quote"
-            | "session-token-bearer-precedence"
-            | "session-token-space-before-equals"
-    ) {
-        let access=self.presented.as_deref().ok_or("fixture access")?;
-        headers_owned.retain(|(k,_)|k!="authorization");
-        let cookie = match id {
-            "session-token-cookie" => format!("before=x; access_token=\"{access}\"; after=y"),
-            "session-token-space-before-equals" => format!("access_token =\"{access}\""),
-            "session-token-empty-cookie" => format!("access_token=; access_token={access}"),
-            "session-token-invalid-quote" => format!("access_token=\"{access}"),
-            _ => format!("access_token={access}"),
-        };
-        headers_owned.push(("cookie".into(), cookie));
-        if id == "session-token-bearer-precedence" {
-            headers_owned.push(("authorization".into(), "Bearer invalid".into()));
+        let headers: Vec<(&str, &str)> = headers_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if id == "login-disabled" {
+            c.execute("UPDATE users SET enabled=false WHERE id=$1", &[&s.a.user])
+                .await?;
         }
-    }
-    let headers: Vec<(&str, &str)> = headers_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    if id == "login-disabled" {
-        c.execute("UPDATE users SET enabled=false WHERE id=$1", &[&s.a.user])
+        if id == "login-force-change" {
+            c.execute(
+                "UPDATE users SET must_change_password=true WHERE id=$1",
+                &[&s.a.user],
+            )
             .await?;
-    }
-    if id == "login-force-change" {
-        c.execute(
-            "UPDATE users SET must_change_password=true WHERE id=$1",
-            &[&s.a.user],
+        }
+
+        let method = route.split_once(' ').ok_or("method")?.0;
+        for index in 0..count {
+            let sent = if id == "login-lockout-disabled" && index < count - 1 {
+                json!({"email":s.email,"password":"wrong"}).to_string()
+            } else {
+                payload.clone()
+            };
+            self.send(method, &uri, sent, &headers, reply::expected(id, index))
+                .await?;
+            // Disabling the minute limit leaves mandatory lockout active. Check
+            // both five-failure windows before starting the next login attempt.
+            if id == "login-lockout-disabled" && matches!(index, 4 | 9) {
+                let keys = lockout_keys(&[&s.email]);
+                let armed = c
+                    .execute(
+                        "DELETE FROM auth_lockouts WHERE lockout_key=ANY($1::text[])
+                     AND failed_count=5 AND locked_until>now() AND escalation_level=1",
+                        &[&keys],
+                    )
+                    .await?;
+                if armed != 3 {
+                    return Err(
+                        format!("expected three active login lockouts, found {armed}").into(),
+                    );
+                }
+            }
+        }
+        // The closed login object rejects supplied identity fields. Also exercise
+        // the ordinary wrong password against the other tenant’s actual address.
+        if id == "login-cross-tenant" {
+            self.send(
+                "POST",
+                "/auth/login",
+                json!({"email":s.foreign,"password":"Password1!"}).to_string(),
+                &[],
+                reply::Expected::BadPassword,
+            )
+            .await?;
+        }
+        if id.starts_with("password-") || id.starts_with("reset-") {
+            let changed = matches!(
+                id,
+                "password-success"
+                    | "password-repeat"
+                    | "password-connector-success"
+                    | "password-legacy-email"
+                    | "password-connector-repeat"
+                    | "reset-success"
+                    | "reset-repeat"
+                    | "reset-unicode-email"
+            );
+            use reply::Expected::{BadPassword, Login};
+            self.login("Password1!", if changed { BadPassword } else { Login })
+                .await?;
+            self.login("NewPassword2!", if changed { Login } else { BadPassword })
+                .await?;
+        }
+        let (status, _, metrics) = request(
+            self.gw,
+            "GET",
+            setjoin_http_adapters::metrics::PATH,
+            String::new(),
+            &[],
         )
         .await?;
+        if status != 200 || !setjoin_conformance::active_metrics(&metrics) {
+            return Err("missing host metrics".into());
+        }
+        Ok(())
     }
-
-    let method=route.split_once(' ').ok_or("method")?.0;
-    for index in 0..count {
-        let sent=if id=="login-lockout-disabled" && index<count-1 {
-            json!({"email":s.email,"password":"wrong"}).to_string()
-        } else {
-            payload.clone()
-        };
-        self.send(method,&uri,sent,&headers,reply::expected(id,index)).await?;
+    async fn login(&mut self, password: &str, want: reply::Expected) -> Result<Value, Err> {
+        self.send(
+            "POST",
+            "/auth/login",
+            json!({"email":self.s.email,"password":password}).to_string(),
+            &[],
+            want,
+        )
+        .await
     }
-    // The closed login object rejects supplied identity fields. Also exercise
-    // the ordinary wrong password against the other tenant’s actual address.
-    if id=="login-cross-tenant"{
-        self.send("POST","/auth/login",json!({"email":s.foreign,"password":"Password1!"}).to_string(),&[],reply::Expected::BadPassword).await?;
-    }
-    if id.starts_with("password-") || id.starts_with("reset-") {
-        let changed=matches!(id,"password-success"|"password-repeat"|"password-connector-success"|
-            "password-legacy-email"|"password-connector-repeat"|"reset-success"|"reset-repeat"|"reset-unicode-email");
-        use reply::Expected::{Login,BadPassword};
-        self.login("Password1!",if changed {BadPassword}else{Login}).await?;
-        self.login("NewPassword2!",if changed {Login}else{BadPassword}).await?;
-    }
-    let (status,_,metrics)=request(self.gw,"GET",setjoin_http_adapters::metrics::PATH,String::new(),&[]).await?;
-    if status!=200 || !setjoin_conformance::active_metrics(&metrics){return Err("missing host metrics".into())}
-    Ok(())
-    }
-    async fn login(&mut self,password:&str,want:reply::Expected)->Result<Value,Err>{
-        self.send("POST","/auth/login",json!({"email":self.s.email,"password":password}).to_string(),&[],want).await
-    }
-    async fn send(&mut self,method:&str,path:&str,payload:String,headers:&[(&str,&str)],expected:reply::Expected)->Result<Value,Err>{
-        let mut tokens=self.db.listen(&format!("token_revoked:{}",self.s.a.user)).await?;
-        let mut foreign=self.db.listen(&format!("token_revoked:{}",self.s.b.user)).await?;
-        let before=account::snapshot(self.c,self.s).await?;
-        let started=jiff::Timestamp::now().as_second();
-        let reply=request(self.gw,method,path,payload.clone(),headers).await?;
-        let uri=path.split('?').next().ok_or("path")?;
-        let response=self.verify(method,uri,reply,expected,started)?;
-        let notices=self.revocations.drain(self.c).await?.into_iter().map(|s|serde_json::from_str(&s)).collect::<Result<Vec<Value>,_>>()?;
-        let after=account::snapshot(self.c,self.s).await?;
-        let notifications=tokens.drain(self.c).await?.into_iter().map(|s|serde_json::from_str(&s)).collect::<Result<Vec<Value>,_>>()?;
-        let foreign=foreign.drain(self.c).await?.into_iter().map(|s|serde_json::from_str(&s)).collect::<Result<Vec<Value>,_>>()?;
-        self.effects(before,&after,expected,&response,started,&payload,&notices,&notifications,&foreign)?;
+    async fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        payload: String,
+        headers: &[(&str, &str)],
+        expected: reply::Expected,
+    ) -> Result<Value, Err> {
+        let mut tokens = self
+            .db
+            .listen(&format!("token_revoked:{}", self.s.a.user))
+            .await?;
+        let mut foreign = self
+            .db
+            .listen(&format!("token_revoked:{}", self.s.b.user))
+            .await?;
+        let before = account::snapshot(self.c, self.s).await?;
+        let started = jiff::Timestamp::now().as_second();
+        let reply = request(self.gw, method, path, payload.clone(), headers).await?;
+        let uri = path.split('?').next().ok_or("path")?;
+        let response = self.verify(method, uri, reply, expected, started)?;
+        let notices = self
+            .revocations
+            .drain(self.c)
+            .await?
+            .into_iter()
+            .map(|s| serde_json::from_str(&s))
+            .collect::<Result<Vec<Value>, _>>()?;
+        let after = account::snapshot(self.c, self.s).await?;
+        let notifications = tokens
+            .drain(self.c)
+            .await?
+            .into_iter()
+            .map(|s| serde_json::from_str(&s))
+            .collect::<Result<Vec<Value>, _>>()?;
+        let foreign = foreign
+            .drain(self.c)
+            .await?
+            .into_iter()
+            .map(|s| serde_json::from_str(&s))
+            .collect::<Result<Vec<Value>, _>>()?;
+        self.effects(
+            before,
+            &after,
+            expected,
+            &response,
+            started,
+            &payload,
+            &notices,
+            &notifications,
+            &foreign,
+        )?;
         Ok(response)
     }
 }
@@ -832,6 +973,7 @@ async fn dpop_session_routes_and_session_token_recovery() {
         let (_, jkt) = common::dpop::jwk_and_jkt(&key);
         let other_key = common::dpop::key(32);
         let tok1 = common::dpop::bound_access_jwt(secret, s.a.user, &s.email, "dpop-sess-1", &jkt);
+        let stale = common::dpop::bound_access_jwt(secret, s.a.user, &s.email, "dpop-stale", &jkt);
         let cookie1 = format!("access_token={tok1}");
         let auth1 = format!("Bearer {tok1}");
 
@@ -992,11 +1134,23 @@ async fn dpop_session_routes_and_session_token_recovery() {
         .await?;
         assert_eq!(st, 204, "POST /auth/logout with DPoP: {raw}");
 
-        // PUT /auth/password requires DPoP with ath (fresh token jti since logout revoked tok1).
-        let tok2 = common::dpop::bound_access_jwt(secret, s.a.user, &s.email, "dpop-sess-2", &jkt);
+        // Logout revokes every prior session for this account, even with a different JTI.
+        let rejected = request(
+            srv.addr,
+            "PUT",
+            "/auth/password",
+            "{}".into(),
+            &[("authorization", &format!("Bearer {stale}"))],
+        )
+        .await?;
+        common::factors::verify("/auth/password", rejected, common::factors::unauthorized())?;
+
+        // Exercise DPoP with ath on the second account's live session.
+        let tok2 =
+            common::dpop::bound_access_jwt(secret, s.b.user, &s.foreign, "dpop-sess-2", &jkt);
         let auth2 = format!("Bearer {tok2}");
         let pw_body =
-            json!({"old_password": "Password1!", "new_password": "NewPassword2!"}).to_string();
+            json!({"old_password": "Foreign1!", "new_password": "NewPassword2!"}).to_string();
         let (st, hs, raw) = request(
             srv.addr,
             "PUT",
@@ -1031,8 +1185,8 @@ async fn dpop_session_routes_and_session_token_recovery() {
 
     let _ = c
         .execute(
-            "DELETE FROM session_revocations WHERE user_id=$1",
-            &[&s.a.user],
+            "DELETE FROM session_revocations WHERE user_id IN ($1, $2)",
+            &[&s.a.user, &s.b.user],
         )
         .await;
     let _ = c
