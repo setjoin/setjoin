@@ -169,7 +169,9 @@ BEGIN
     ('public.jmap_email_purge(bigint,bigint[],boolean)', true, true, false, false, false, NULL),
     ('public.purge_deleted_messages()', false, true, false, false, false, NULL),
     ('public.jmap_email_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_email_set_destroy(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, false, false, false, NULL),
+    ('public.set_message_location(bigint,timestamptz,text,bigint,text)', true, true, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
@@ -17419,6 +17421,168 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
+
+-- Source: sql/reducers/jmap_email.sql
+
+CREATE OR REPLACE FUNCTION jmap_email_set_destroy(
+  p_mailbox_id BIGINT,
+  p_ids        BIGINT[]
+) RETURNS JSONB AS $$
+DECLARE
+  v_destroyed      JSONB    := '[]'::JSONB;
+  v_notDestroyed   JSONB    := '{}'::JSONB;
+  v_old_state      BIGINT;
+  v_new_state      BIGINT;
+  v_id             BIGINT;
+  v_received_at    TIMESTAMPTZ;
+  v_trash_id       BIGINT;
+  -- ponytail: collect successful ids → ONE bump + N journal rows + ONE push after loop.
+  v_destroyed_ids  BIGINT[] := '{}'::BIGINT[];
+  v_destroyed_tags BIGINT[] := '{}'::BIGINT[];
+  v_destroyed_uids BIGINT[] := '{}'::BIGINT[];
+  v_primary_tag    BIGINT;
+  v_imap_uid       BIGINT;
+  v_size_bytes     BIGINT;
+  v_idx            INT;
+BEGIN
+  -- Capture oldState and lock mailbox before any tag/message reads or writes.
+  SELECT jmap_email_state INTO v_old_state FROM public.mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  v_new_state := v_old_state;
+
+  SELECT id INTO v_trash_id FROM public.tags
+  WHERE name = 'Trash' AND mailbox_id = p_mailbox_id;
+
+  -- Capture oldState + acquire canonical #481 mailbox lock BEFORE mutating messages.
+  SELECT jmap_email_state INTO v_old_state FROM public.mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  v_new_state := v_old_state;
+
+  FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
+  LOOP
+    BEGIN
+      -- Verify message exists and get metadata
+      SELECT received_at, size_bytes, imap_uid INTO v_received_at, v_size_bytes, v_imap_uid
+      FROM public.messages
+      WHERE id = v_id AND mailbox_id = p_mailbox_id AND NOT is_deleted FOR UPDATE;
+
+      IF NOT FOUND THEN
+        v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'notFound'));
+        CONTINUE;
+      END IF;
+
+      UPDATE public.messages SET flag_reminder_at = NULL
+      WHERE mailbox_id = p_mailbox_id AND id = v_id AND received_at = v_received_at;
+      PERFORM public.cancel_source_reminders(p_mailbox_id, 'flag', v_id);
+
+      -- Archive and mute can leave a label primary, even alongside Trash.
+      -- Use the pre-destroy location for both the decision and the journal.
+      SELECT mt.tag_id INTO v_primary_tag
+      FROM public.message_tags mt
+      JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
+      WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+        AND t.exclusive_group = 'location'
+      ORDER BY mt.is_primary DESC, mt.tag_id
+      LIMIT 1;
+
+      IF v_trash_id IS NOT NULL AND v_primary_tag IS DISTINCT FROM v_trash_id THEN
+        -- Move to Trash through the single location seam. p_notify=FALSE: the
+        -- post-loop batch bump below owns the single bump + push.
+        PERFORM public.transition_message_location(v_id, v_received_at, 'Trash', p_mailbox_id, 'user', FALSE);
+      ELSE
+        -- Already in Trash (or no Trash tag exists) → soft-delete
+        DELETE FROM public.message_tags mt
+        USING public.messages m
+        WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+          AND m.id = mt.message_id AND m.received_at = mt.received_at
+          AND m.mailbox_id = p_mailbox_id;
+
+        UPDATE public.messages SET is_deleted = TRUE, deleted_at = NOW()
+        WHERE id = v_id AND received_at = v_received_at
+          AND mailbox_id = p_mailbox_id;
+
+        -- Adjust quota: soft-deleted messages don't count
+        UPDATE public.mailboxes SET used_bytes = GREATEST(0, used_bytes - v_size_bytes)
+        WHERE id = p_mailbox_id;
+      END IF;
+
+      -- Collect id + pre-destroy folder/UID for the post-loop batch bump.
+      v_destroyed_ids  := array_append(v_destroyed_ids,  v_id);
+      v_destroyed_tags := array_append(v_destroyed_tags, v_primary_tag);
+      v_destroyed_uids := array_append(v_destroyed_uids, v_imap_uid);
+      v_destroyed := v_destroyed || to_jsonb(v_id::TEXT);
+    EXCEPTION WHEN OTHERS THEN
+      v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+        jsonb_build_object('type', 'invalidArguments', 'description', 'Destroy failed'));
+    END;
+  END LOOP;
+
+  -- Batch-collapse (offline #3, #554): ONE bump + N precise journal rows at that seq + ONE push.
+  IF array_length(v_destroyed_ids, 1) IS NOT NULL THEN
+    v_new_state := public.bump_email_state(p_mailbox_id);
+    FOR v_idx IN 1..array_length(v_destroyed_ids, 1) LOOP
+      PERFORM public.append_email_change(
+        p_mailbox_id, v_new_state, v_destroyed_ids[v_idx], 'destroyed',
+        v_destroyed_tags[v_idx], v_destroyed_uids[v_idx]
+      );
+    END LOOP;
+    PERFORM public.app_notify('tag:' || p_mailbox_id, json_build_object(
+      'event', 'state_change', 'tag_id', NULL, 'state', v_new_state)::TEXT);
+    PERFORM public.emit_wakeup_bell('sync', 'mailbox:' || p_mailbox_id || ':0:Email');
+  END IF;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', v_old_state::TEXT,
+    'newState', v_new_state::TEXT,
+    'destroyed', v_destroyed,
+    'notDestroyed', v_notDestroyed
+  );
+END;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
+
+-- Source: sql/reducers/utils_tags.sql
+
+CREATE OR REPLACE FUNCTION set_message_location(
+    p_message_id    BIGINT,
+    p_received_at   TIMESTAMPTZ,
+    p_tag_name      TEXT,
+    p_mailbox_id    BIGINT,
+    p_added_by      TEXT DEFAULT 'user'
+) RETURNS VOID AS $$
+BEGIN
+    -- tag_message scopes the tag alone. Lock the owning message before
+    -- changing memberships, even when another mailbox also has this tag.
+    PERFORM 1 FROM public.messages
+    WHERE id = p_message_id AND received_at = p_received_at
+      AND mailbox_id = p_mailbox_id
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Tag % unavailable for message in mailbox %', p_tag_name, p_mailbox_id
+          USING ERRCODE = 'BZ019',
+                HINT = jsonb_build_object('type', 'tag_not_found', 'tag_name', p_tag_name,
+                                          'mailbox_id', p_mailbox_id)::TEXT;
+    END IF;
+
+    -- Remove all existing location tags
+    DELETE FROM public.message_tags mt
+    USING public.tags t
+    WHERE mt.message_id = p_message_id
+      AND mt.received_at = p_received_at
+      AND mt.tag_id = t.id
+      AND t.mailbox_id = p_mailbox_id
+      AND t.exclusive_group = 'location';
+
+    -- Preserve surviving labels and their membership UIDs. Only the new
+    -- location should be primary, even after a label-only Archive.
+    UPDATE public.message_tags mt
+    SET is_primary = FALSE
+    FROM public.tags t
+    WHERE mt.message_id = p_message_id AND mt.received_at = p_received_at
+      AND mt.is_primary AND mt.tag_id = t.id AND t.mailbox_id = p_mailbox_id;
+
+    PERFORM public.tag_message(p_message_id, p_received_at, p_tag_name, p_mailbox_id, p_added_by, TRUE);
+END;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 -- End V036 canonical reducers.
 

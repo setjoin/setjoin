@@ -1023,10 +1023,14 @@ BEGIN
       WHERE mailbox_id = p_mailbox_id AND id = v_id AND received_at = v_received_at;
       PERFORM public.cancel_source_reminders(p_mailbox_id, 'flag', v_id);
 
-      -- Find current primary (location) tag
-      SELECT tag_id INTO v_primary_tag
-      FROM public.message_tags
-      WHERE message_id = v_id AND received_at = v_received_at AND is_primary = TRUE
+      -- Archive and mute can leave a label primary, even alongside Trash.
+      -- Use the pre-destroy location for both the decision and the journal.
+      SELECT mt.tag_id INTO v_primary_tag
+      FROM public.message_tags mt
+      JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
+      WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+        AND t.exclusive_group = 'location'
+      ORDER BY mt.is_primary DESC, mt.tag_id
       LIMIT 1;
 
       IF v_trash_id IS NOT NULL AND v_primary_tag IS DISTINCT FROM v_trash_id THEN
@@ -1035,8 +1039,11 @@ BEGIN
         PERFORM public.transition_message_location(v_id, v_received_at, 'Trash', p_mailbox_id, 'user', FALSE);
       ELSE
         -- Already in Trash (or no Trash tag exists) → soft-delete
-        DELETE FROM public.message_tags
-        WHERE message_id = v_id AND received_at = v_received_at;
+        DELETE FROM public.message_tags mt
+        USING public.messages m
+        WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+          AND m.id = mt.message_id AND m.received_at = mt.received_at
+          AND m.mailbox_id = p_mailbox_id;
 
         UPDATE public.messages SET is_deleted = TRUE, deleted_at = NOW()
         WHERE id = v_id AND received_at = v_received_at
@@ -1080,7 +1087,7 @@ BEGIN
     'notDestroyed', v_notDestroyed
   );
 END;
-$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 -- jmap_email_query_deleted: list soft-deleted emails for recovery.
 CREATE OR REPLACE FUNCTION jmap_email_query_deleted(
