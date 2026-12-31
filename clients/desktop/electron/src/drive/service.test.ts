@@ -1128,6 +1128,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			return base(input, init);
 		};
 		const initial = await bootSpace(native, fetch);
+		await initial.resync(1);
 		const root = rootOf(initial);
 		await initial.stop();
 		await writeFile(path.join(root, 'before'), 'content');
@@ -2055,6 +2056,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const native = sqliteBackedNative();
 		const state = { locks: [] as LockRowFixture[] };
 		const svc = await bootSpace(native, fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], state, []));
+		await svc.resync(1);
 
 		const filePath = path.join(rootOf(svc), 'readme.txt');
 		await writeFile(filePath, 'hello');
@@ -2090,6 +2092,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const native = sqliteBackedNative();
 		const state = { locks: [] as LockRowFixture[] };
 		const svc = await bootSpace(native, fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], state, []));
+		await svc.resync(1);
 
 		const filePath = path.join(rootOf(svc), 'plan.txt');
 		await writeFile(filePath, 'hi');
@@ -2137,18 +2140,20 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const native = sqliteBackedNative();
 		const state = { locks: [] as LockRowFixture[] };
 		const svc = await bootSpace(native, fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], state, []));
+		await svc.resync(1);
 
 		// Sentinel OUTSIDE the mirror root that a ../-escaping relPath would reach.
-		const sentinel = path.join(path.dirname(mirrorBase), `${path.basename(mirrorBase)}-sentinel.txt`);
+		const sentinel = path.join(path.dirname(rootOf(svc)), 'sentinel.txt');
+		const relPath = path.relative(rootOf(svc), sentinel);
 		await writeFile(sentinel, 'must survive');
 		const sentinelModeBefore = (await stat(sentinel)).mode & 0o777;
 		try {
 			native.db
 				.prepare(
 					`INSERT INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
-					 VALUES (23, 1, '../${path.basename(sentinel)}', 'sha', 12, 0, 1, NULL)`
+					 VALUES (23, 1, ?, 'sha', 12, 0, 1, NULL)`
 				)
-				.run();
+				.run(relPath);
 
 			state.locks = [
 				{
@@ -2179,6 +2184,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const native = sqliteBackedNative();
 		const state = { locks: [] as LockRowFixture[] };
 		const svc = await bootSpace(native, fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], state, []));
+		await svc.resync(1);
 
 		const filePath = path.join(rootOf(svc), 'readme.txt');
 		await writeFile(filePath, 'hello');
@@ -2238,7 +2244,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		});
 		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
-		await flush();
+		await svc.resync(1);
 
 		const filePath = path.join(rootOf(svc), 'report.xlsx');
 		native.db
@@ -2282,7 +2288,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		});
 		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
-		await flush();
+		await svc.resync(1);
 
 		try {
 			const filePath = path.join(rootOf(svc), file);

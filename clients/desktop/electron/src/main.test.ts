@@ -31,7 +31,7 @@ let activeWindow: {
 function senderEvent(url: string): Electron.IpcMainInvokeEvent {
   const sender = activeWindow.webContents;
   sender.mainFrame.url = url;
-  return { sender, senderFrame: sender.mainFrame } as Electron.IpcMainInvokeEvent;
+  return { sender, senderFrame: sender.mainFrame } as unknown as Electron.IpcMainInvokeEvent;
 }
 const tray = vi.hoisted(() => ({
   setToolTip: vi.fn(),
