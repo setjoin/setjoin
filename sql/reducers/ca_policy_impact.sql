@@ -157,6 +157,9 @@ SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
     v_cutoff timestamptz;
 BEGIN
+    IF NOT public.rls_caller_is_privileged() THEN
+        RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+    END IF;
     IF public.admin_org_wide_grant(p_actor, p_perms) THEN
         RETURN true;
     END IF;

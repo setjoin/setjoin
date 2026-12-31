@@ -3205,6 +3205,8 @@ invoker's visibility of user records. A missing, nonpositive or invisible
 blocked identity raises SQLSTATE `22000` even outside the sample.
 
 The worker calls `rust_ca_policy_impact_reach` in the same statement.
+The function rejects unprivileged callers with SQLSTATE `42501` even if
+a stale grant permits execution.
 Only an organization-wide grant can pass for a missing policy. Scoped
 admins need reach to the current target. For a list they also need reach
 to every blocked person in that window, including prior targets. GET accepts
