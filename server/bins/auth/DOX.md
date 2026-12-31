@@ -36,6 +36,14 @@ to SM2 for sessions unless an EC algorithm is explicit. The `smx` profile
 requires SM2 sessions and a separate ES256 agent signer. It rejects
 explicit EC selection. HS256 user sessions remain unavailable.
 
+`Config::signing_alg` uses `SigningSelection`. A decoded automatic EC
+selection displays the ES256 bootstrap default while
+`selected_ec_algorithm()` returns `None` to preserve an existing store.
+Assigning `"ES256".into()` or `"ES384".into()` explicitly selects that
+algorithm. Use `.into()` for an owned Rust string as well. An empty value
+restores automatic selection. After opening the store, report the active
+algorithm with `AuthServer::signing_alg()`.
+
 Native routes: POST /auth/login, GET /auth/password-policy (HEAD returns 405),
 GET/HEAD /.well-known/jwks.json, /.well-known/setjoin, /api/v1/version, /health and /ready; GET/HEAD /auth/me and
 /auth/session/token, POST /auth/logout and /auth/refresh, PUT /auth/password,
@@ -660,10 +668,21 @@ and the [independent oracle](tests/threat_oracle.rs).
 - `threat_admit` runs `Gate::decide_with` and records bounded refusals.
 - `threat_tail` records the handler result using `ThreatOutcome`.
 
-Password recovery uses its own route variants. Guest invites, WebPush,
-TOTP and backup management, WebAuthn registration, push challenges,
-password grants, possession checks and the OIDC OP endpoints that use
-`Route::Anonymous` pass an empty threat username.
+Password recovery uses `Begin`, `Verify` and `Reset`. `Route::Anonymous`
+uses an empty threat username. The #349b handler inventory includes
+
+- `guest_invite_post`, `webpush` and `password_grant`
+- `totp_setup`, `totp_confirm`, `totp_bootstrap_setup`, `totp_verify` and
+  `totp_bootstrap_confirm`, including the enroll/setup and enroll/confirm routes
+- `generate_backups`, `backup_verify`, `push_verify`, `push_approve` and `push_send`
+- `webauthn_register_begin`, `webauthn_register_finish`, `possession_totp`,
+  `possession_webauthn_begin` and `possession_webauthn_finish`
+- `oidc_authorize`, `oidc_callback` and `oidc_oauth_with_admission`, covering
+  `/authorize`, `/authorize/callback`, `/oauth/`, `/userinfo`, `/revoke` and
+  `/end_session` after CORS preflight
+
+`guarded_login` also uses the anonymous route for WebAuthn login begin and
+finish and the relying-party callback. SAML ACS uses the dedicated size limit.
 CA, device trust, rate limits, device proof and DPoP run on the host.
 `AuthServer::mux_fallback` handles unknown paths and wrong methods,
 including `Allow` and HEAD behavior. `WithUserID` device recording runs

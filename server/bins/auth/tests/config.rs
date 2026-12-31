@@ -60,6 +60,33 @@ fn go_boolean_spellings_preserve_enabled_security_controls() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+fn check_explicit_selection(mut cfg: setjoin_auth::Config) {
+    // An assignment is explicit even if it spells the automatic default.
+    for (value, selected) in [
+        ("ES256", Some(EcAlgorithm::Es256)),
+        ("ES384", Some(EcAlgorithm::Es384)),
+        ("ES256", Some(EcAlgorithm::Es256)),
+        ("", None),
+    ] {
+        cfg.signing_alg = value.into();
+        assert_eq!(cfg.selected_ec_algorithm().unwrap(), selected);
+        assert_eq!(cfg.signing_alg.to_string(), cfg.effective_signing_alg());
+    }
+    cfg.signing_alg = String::from("ES256").into();
+    assert_eq!(
+        cfg.selected_ec_algorithm().unwrap(),
+        Some(EcAlgorithm::Es256)
+    );
+    cfg.profile = setjoin_config_secret::CryptoProfile::Smx;
+    assert!(cfg.selected_ec_algorithm().is_err());
+    cfg.signing_alg = "ES384".into();
+    assert!(cfg.selected_ec_algorithm().is_err());
+    cfg.signing_alg = "".into();
+    assert_eq!(cfg.selected_ec_algorithm().unwrap(), None);
+    assert_eq!(cfg.effective_signing_alg(), "SM2");
+}
+
 #[test]
 fn smx_profile_keeps_go_s_sixteen_byte_secret_floor() {
     if std::env::var_os("IDLOGIN1_CONFIG_PROBE").is_some() {
@@ -102,6 +129,7 @@ fn smx_profile_keeps_go_s_sixteen_byte_secret_floor() {
         assert_eq!(hybrid_no_sm2.signing_alg, "ES256");
         assert_eq!(hybrid_no_sm2.effective_signing_alg(), "ES256");
         assert_eq!(hybrid_no_sm2.selected_ec_algorithm().unwrap(), None);
+        check_explicit_selection(hybrid_no_sm2);
         std::env::set_var("JWT_SIGNING_ALG", "ES384");
         let hybrid_es384 = setjoin_auth::Config::from_env().unwrap();
         assert_eq!(hybrid_es384.effective_signing_alg(), "ES384");
@@ -119,6 +147,7 @@ fn smx_profile_keeps_go_s_sixteen_byte_secret_floor() {
         assert_eq!(standard_es256.signing_alg, "ES256");
         assert_eq!(standard_es256.effective_signing_alg(), "ES256");
         assert_eq!(standard_es256.selected_ec_algorithm().unwrap(), None);
+        check_explicit_selection(standard_es256);
         std::env::set_var("JWT_SIGNING_ALG", "ES384");
         let standard_es384 = setjoin_auth::Config::from_env().unwrap();
         assert_eq!(standard_es384.signing_alg, "ES384");

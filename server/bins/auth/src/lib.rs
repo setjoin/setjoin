@@ -25,7 +25,7 @@ mod webauthn;
 pub use authority::InProcessAuthAuthority;
 use bytes::Bytes;
 pub use ca::CaListener;
-pub use config::Config;
+pub use config::{Config, SigningSelection};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::body::Body as _;
 use hyper::{Method, Request, Response};

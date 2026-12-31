@@ -2,6 +2,46 @@
 use setjoin_authz::es256::EcAlgorithm;
 use setjoin_boot::HostConfig;
 use setjoin_config_secret::CryptoProfile;
+/// An omitted EC setting preserves the active key. Assigning "ES256"
+/// explicitly also selects ES256 when the current signer is ES384.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SigningSelection(Option<String>);
+
+impl SigningSelection {
+    /// The configured name or the fallback for a new EC keystore.
+    pub fn as_str(&self) -> &str {
+        self.requested().unwrap_or("ES256")
+    }
+
+    fn requested(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl From<String> for SigningSelection {
+    fn from(value: String) -> Self {
+        Self((!value.is_empty()).then_some(value))
+    }
+}
+
+impl From<&str> for SigningSelection {
+    fn from(value: &str) -> Self {
+        Self::from(value.to_owned())
+    }
+}
+
+impl PartialEq<&str> for SigningSelection {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl std::fmt::Display for SigningSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 pub struct Config {
     pub saml_enabled: bool,
     pub saml_cert_file: String,
@@ -27,8 +67,7 @@ pub struct Config {
     pub client_proxy: String,
     pub secret: String,
     pub issuer: String,
-    pub signing_alg: String,
-    defaulted_es256: bool,
+    pub signing_alg: SigningSelection,
     pub profile: CryptoProfile,
     pub sm2_pem: Option<String>,
     pub access_seconds: i64,
@@ -71,8 +110,7 @@ impl Config {
             client_proxy: String::new(),
             secret,
             issuer: "mailserver".into(),
-            signing_alg: String::new(),
-            defaulted_es256: false,
+            signing_alg: SigningSelection::default(),
             profile: CryptoProfile::Standard,
             sm2_pem: None,
             access_seconds: 3600,
@@ -204,7 +242,9 @@ impl Config {
             .unwrap_or_else(|| c.dsn.clone());
         c.geoip_path = get("GEOIP_DB_PATH", "geoip.db_path").unwrap_or_default();
         c.issuer = get("JWT_ISSUER", "jwt.issuer").unwrap_or(c.issuer);
-        c.signing_alg = get("JWT_SIGNING_ALG", "jwt.signing_alg").unwrap_or_default();
+        c.signing_alg = get("JWT_SIGNING_ALG", "jwt.signing_alg")
+            .unwrap_or_default()
+            .into();
         let profile =
             get("CRYPTO_ALGORITHM_PROFILE", "crypto.algorithm_profile").unwrap_or_default();
         if !matches!(profile.as_str(), "" | "standard" | "smx" | "hybrid") {
@@ -221,9 +261,8 @@ impl Config {
             }
         }
         c.selected_ec_algorithm()?;
-        if c.signing_alg.is_empty() {
-            c.signing_alg = c.effective_signing_alg().into();
-            c.defaulted_es256 = c.signing_alg == "ES256";
+        if c.signing_alg.requested().is_none() && c.effective_signing_alg() == "SM2" {
+            c.signing_alg = "SM2".into();
         }
         c.access_seconds = duration(&get("JWT_EXPIRY", "jwt.expiry").unwrap_or("1h".into()))?;
         c.refresh_seconds =
@@ -333,9 +372,10 @@ impl Config {
 
     /// Only an explicit EC selection requests a change to the stored key.
     pub fn selected_ec_algorithm(&self) -> Result<Option<EcAlgorithm>, String> {
-        match self.signing_alg.as_str() {
-            "" => Ok(None),
-            "ES256" if self.defaulted_es256 => Ok(None),
+        let Some(alg) = self.signing_alg.requested() else {
+            return Ok(None);
+        };
+        match alg {
             "HS256" => Err("JWT_SIGNING_ALG=HS256 is retired; use ES256, ES384 or SM2".into()),
             "SM2" if self.profile == CryptoProfile::Standard => {
                 Err("JWT_SIGNING_ALG=SM2 requires CRYPTO_ALGORITHM_PROFILE=smx or hybrid".into())
@@ -359,7 +399,7 @@ impl Config {
 
     /// Configured default before opening the keystore. See `AuthServer::signing_alg` at runtime.
     pub fn effective_signing_alg(&self) -> &str {
-        let ec = EcAlgorithm::from_alg(&self.signing_alg);
+        let ec = self.signing_alg.requested().and_then(EcAlgorithm::from_alg);
         if self.profile == CryptoProfile::Smx
             || (self.profile == CryptoProfile::Hybrid && self.sm2_pem.is_some() && ec.is_none())
         {
