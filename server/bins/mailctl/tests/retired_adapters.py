@@ -172,7 +172,7 @@ _FORWARD_COLUMNS = {
 }
 
 
-def _strip_forward_columns(data, before_ver, after_ver):
+def strip_forward_columns(data, before_ver, after_ver):
     if after_ver <= before_ver:
         return data
     normalized = {k: v for k, v in data.items()}
@@ -200,7 +200,7 @@ def verify_step(dsn, before, applied):
     before_ver = max(row["version"] for row in before["ledger"])
     after_ver = max(row["version"] for row in after["ledger"])
     after_data = (
-        _strip_forward_columns(after["data"], before_ver, after_ver)
+        strip_forward_columns(after["data"], before_ver, after_ver)
         if applied
         else after["data"]
     )

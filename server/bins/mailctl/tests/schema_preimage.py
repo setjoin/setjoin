@@ -709,7 +709,14 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     elif v005:
                         retained = adapters.snapshot(dsn, legacy=False, applied=True)
                         assert retained["routines"] == original["routines"]
-                        assert retained["data"] == original["data"]
+                        before_ver = max(row["version"] for row in original["ledger"])
+                        after_ver = max(row["version"] for row in retained["ledger"])
+                        assert (
+                            adapters.strip_forward_columns(
+                                retained["data"], before_ver, after_ver
+                            )
+                            == original["data"]
+                        )
                     if v006:
                         identity.verify_step(dsn, people, versions if applied else [])
                     if check_retention:
