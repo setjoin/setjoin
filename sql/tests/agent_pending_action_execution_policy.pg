@@ -12,7 +12,7 @@ $$;
 ROLLBACK;
 
 BEGIN;
-SELECT plan(46);
+SELECT plan(47);
 
 UPDATE public.feature_toggles SET enabled = (key = 'feature.agent_access')
  WHERE key IN ('feature.agent_access','feature.conditional_access','feature.device_lockdown',
@@ -169,6 +169,8 @@ UPDATE public.user_risk SET signals='[42]' WHERE user_id=:actor;
 SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) FROM _approval$$,
   '42501', NULL, 'active risk rejects a non-text signal');
 UPDATE public.user_risk SET signals='["reviewed"]' WHERE user_id=:actor;
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) = snap
+             FROM _approval), 'valid text signals preserve the risk level without exposing details');
 DELETE FROM public.user_risk WHERE user_id=:actor;
 SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
   '42501', NULL, 'the same projection cannot outlive a change in the associated user risk');

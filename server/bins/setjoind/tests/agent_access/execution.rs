@@ -21,25 +21,37 @@ use tokio::net::TcpListener;
 mod policy;
 
 async fn gateway(db: &Db, app: &str, worker: &str) -> Result<String, BoxError> {
+    gateway_with_geo(db, app, worker, None).await
+}
+
+async fn gateway_with_geo(
+    db: &Db,
+    app: &str,
+    worker: &str,
+    geo: Option<setjoin_authz::geoip::CountryDb>,
+) -> Result<String, BoxError> {
+    let trusted_proxies = TrustedProxies::parse(if geo.is_some() { "127.0.0.1" } else { "" })?;
     let exec = common::patient_exec(app, 1)?;
     let keys = Arc::new(common::recovery_keys());
     let issuer = "mailserver";
     let admin = common::patient_worker(db.worker_dsn(), 2)?;
     let tx_factory = common::tx_factory_with(&exec, &admin);
-    let gate = Arc::new(
-        PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), issuer)
-            .with_denylist(common::loaded_denylist(db).await?)
-            .with_device_revocation(
-                Arc::new(setjoin_authz::device_cache::DeviceCache::default())
-                    .into_revocation_view(exec.clone(), Some(admin.admin_pool())),
-            )
-            .with_device_resolver(Arc::new(setjoin_authz::device::DeviceResolver::new(
-                exec.clone(),
-                policy::MASTER.to_vec(),
-                setjoin_config_secret::CryptoProfile::Standard,
-            )))
-            .with_guest_allowlist(Arc::new(GatewayGuestAllowlist)),
-    );
+    let gate = PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), issuer)
+        .with_denylist(common::loaded_denylist(db).await?)
+        .with_device_revocation(
+            Arc::new(setjoin_authz::device_cache::DeviceCache::default())
+                .into_revocation_view(exec.clone(), Some(admin.admin_pool())),
+        )
+        .with_device_resolver(Arc::new(setjoin_authz::device::DeviceResolver::new(
+            exec.clone(),
+            policy::MASTER.to_vec(),
+            setjoin_config_secret::CryptoProfile::Standard,
+        )))
+        .with_guest_allowlist(Arc::new(GatewayGuestAllowlist));
+    let gate = Arc::new(match geo {
+        Some(db) => gate.with_geo(Arc::new(db)),
+        None => gate,
+    });
     gate.engine().initialize().await;
     let route = AgentRoute {
         exec,
@@ -57,7 +69,7 @@ async fn gateway(db: &Db, app: &str, worker: &str) -> Result<String, BoxError> {
         .with_policy_gate(PolicyGateHttpAdapter::new(gate));
     let gateway = Gateway::new(
         Config {
-            trusted_proxies: TrustedProxies::parse("")?,
+            trusted_proxies,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },

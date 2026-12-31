@@ -619,7 +619,35 @@ async fn run_race(
         assert_eq!(response.status(), 200, "{kind} at admission");
         action.check(owner, true).await?;
     }
-    Ok(())
+
+    // The database lookup at HTTP admission must use the canonical ISO code.
+    // A 403 at execution would be too late to deliver the step-up challenge.
+    let mut bytes = include_bytes!("../../../../tests/conformance/authzgates/us.mmdb").to_vec();
+    let offset = bytes
+        .windows(2)
+        .position(|v| v == b"US")
+        .ok_or("missing fixture code")?;
+    bytes[offset..offset + 2].copy_from_slice(b"bY");
+    let geo = setjoin_authz::geoip::CountryDb::from_bytes(bytes, false, "")?;
+    assert_eq!(geo.country("203.0.113.5".parse()?), "bY");
+    owner
+        .execute(
+            r#"UPDATE conditional_access_policies SET state='on',
+           conditions='{"geo_risk_tier":"high"}',
+           actions='{"grants":[{"type":"require_acr","acr":"aal2"}]}' WHERE id=$1"#,
+            &[&policy],
+        )
+        .await?;
+    let country = super::gateway_with_geo(db, db.app_dsn(), db.worker_dsn(), Some(geo)).await?;
+    let action = stage_action(owner, alice, bob, grant, tool, &format!("Country {grant}")).await?;
+    let request =
+        |jwt: &str| approve_at(&country, &action, jwt).header("x-forwarded-for", "203.0.113.5");
+    let response = request(&low).send().await?;
+    assert_eq!(response.status(), 401);
+    assert_eq!(response.json::<Value>().await?["title"], "step_up_required");
+    action.check(owner, false).await?;
+    assert_eq!(request(&token("aal2")).send().await?.status(), 200);
+    action.check(owner, true).await
 }
 
 // Invert the order. Pause the claim at receipt insertion, observe a real
