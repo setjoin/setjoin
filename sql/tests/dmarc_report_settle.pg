@@ -1,0 +1,149 @@
+-- One DMARC report covers exactly the versions rendered for one stored RUA.
+BEGIN;
+SELECT plan(30);
+
+INSERT INTO public.dmarc_reports (domain, report_uri, begin_time, end_time, total_count, created_at)
+SELECT domain, uri, now() - n * interval '1 day', now() - (n - 1) * interval '1 day', n, created
+FROM (VALUES
+  ('dmarc-settle-2126.test', 'mailto:Reports@dest.test!2M,mailto:next@dest.test', 1, now() - interval '2 hours'),
+  ('dmarc-settle-2126.test', 'mailto:Reports@dest.test!2M,mailto:next@dest.test', 2, now()),
+  ('dmarc-settle-2126.test', 'mailto:Reports@dest.test!1M,mailto:next@dest.test', 3, now() - interval '2 hours'),
+  ('dmarc-other-2126.test',  'mailto:Reports@dest.test!2M,mailto:next@dest.test', 4, now() - interval '2 hours')
+) AS fixture(domain, uri, n, created);
+
+SELECT max(version) FILTER (WHERE n = 1) AS first_row,
+       max(version) FILTER (WHERE n = 2) AS second_row,
+       max(version) FILTER (WHERE n = 3) AS other_uri,
+       max(version) FILTER (WHERE n = 4) AS other_domain
+FROM (
+  SELECT r.total_count AS n, r.id::text || ':' || r.xmin::text || ':' || r.ctid::text AS version
+    FROM public.dmarc_reports r WHERE r.domain IN ('dmarc-settle-2126.test','dmarc-other-2126.test')
+) AS loaded \gset
+
+SELECT $call$SELECT public.dmarc_report_settle(
+  'dmarc-settle-2126.test','mailto:Reports@dest.test!2M,mailto:next@dest.test',%L::text[],
+  '<dmarc-settle-2126@mx.test>','dmarc-reports@mx.test',%L::text[],E'Subject: aggregate\r\n\r\nBody\r\n'
+) AS queue_id$call$ AS settlement,
+       ARRAY['Reports@dest.test'] AS recipients,
+       ARRAY[:'first_row', :'second_row'] AS initial \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format(:'settlement', :'initial', :'recipients'), '42501',
+                 'permission denied for function dmarc_report_settle', 'the app cannot settle a report');
+RESET ROLE;
+GRANT EXECUTE ON FUNCTION public.dmarc_report_settle(text,text,text[],text,text,text[],text) TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format(:'settlement', NULL, NULL), '42501', 'insufficient privilege for worker-only reducer',
+                 'a stale grant cannot reach input validation');
+SELECT throws_ok(format(:'settlement', :'initial', :'recipients'), '42501',
+                 'insufficient privilege for worker-only reducer', 'a stale grant cannot settle real versions');
+RESET ROLE;
+REVOKE EXECUTE ON FUNCTION public.dmarc_report_settle(text,text,text[],text,text,text[],text) FROM setjoin_app;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format(:'settlement', versions, :'recipients'), '22023', NULL, reason)
+FROM (VALUES
+  (NULL::text[], 'missing snapshot'),
+  ('{}'::text[], 'empty snapshot'),
+  (ARRAY[:'first_row', NULL], 'null version'),
+  (ARRAY[:'first_row', ''], 'empty version'),
+  (ARRAY[:'first_row', :'first_row'], 'duplicate version'),
+  (ARRAY[[:'first_row', :'second_row']], 'nested snapshot'),
+  (ARRAY[:'first_row', 'invalid'], 'malformed version')
+) AS invalid(versions, reason);
+
+SELECT throws_ok(format(:'settlement', ARRAY[:'first_row', version], :'recipients'), '40001', NULL, reason)
+FROM (VALUES
+  (:'other_uri', 'same mailbox with a different stored RUA'),
+  (:'other_domain', 'same RUA with a different domain'),
+  ('0:0:(0,0)', 'missing version')
+) AS mismatch(version, reason);
+
+SELECT throws_ok(format(:'settlement', :'initial', recipients), '22023', NULL, reason)
+FROM (VALUES
+  ('{}'::text[], 'no recipient'),
+  (ARRAY[NULL::text], 'null recipient'),
+  (ARRAY['Reports@dest.test','next@dest.test'], 'a second recipient outside the selected target')
+) AS invalid(recipients, reason);
+SELECT is((SELECT count(*) FROM public.outbound_queue WHERE message_id = '<dmarc-settle-2126@mx.test>'),
+          0::bigint, 'invalid inputs leave the queue empty');
+
+-- Within this transaction xmin is unchanged. A no-op update still changes ctid.
+UPDATE public.dmarc_reports AS r SET total_count = r.total_count
+ WHERE r.domain = 'dmarc-settle-2126.test' AND r.total_count = 2
+ RETURNING r.id::text || ':' || r.xmin::text || ':' || r.ctid::text AS revised \gset
+SELECT throws_ok(format(:'settlement', :'initial', :'recipients'), '40001', NULL,
+                 'a no-op rewrite of one version invalidates the entire snapshot');
+SELECT is((SELECT count(*) FROM public.dmarc_reports WHERE domain IN ('dmarc-settle-2126.test','dmarc-other-2126.test')),
+          4::bigint, 'no partial retirement on stale or wrong-scope versions');
+
+SELECT format(:'settlement', ARRAY[:'first_row', :'revised'], :'recipients') AS settle \gset
+INSERT INTO public.dmarc_reports AS r (domain, report_uri, begin_time, end_time, total_count)
+VALUES ('dmarc-settle-2126.test','mailto:Reports@dest.test!2M,mailto:next@dest.test',
+        now() - interval '5 days', now() - interval '4 days', 5)
+RETURNING r.id::text || ':' || r.xmin::text || ':' || r.ctid::text AS later \gset
+RESET ROLE;
+
+CREATE FUNCTION pg_temp.dmarc_refusal() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_ARGV[0] = 'quota' THEN
+    RAISE EXCEPTION 'Test queue quota exhausted' USING ERRCODE = 'BZ001';
+  END IF;
+  RETURN NULL;
+END $$;
+
+CREATE TRIGGER dmarc_skip_delete BEFORE DELETE ON public.dmarc_reports
+  FOR EACH ROW WHEN (OLD.domain = 'dmarc-settle-2126.test' AND OLD.total_count = 2)
+  EXECUTE FUNCTION pg_temp.dmarc_refusal();
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(:'settle', '40001', NULL, 'a skipped delete aborts the entire settlement');
+RESET ROLE;
+DROP TRIGGER dmarc_skip_delete ON public.dmarc_reports;
+
+CREATE TRIGGER dmarc_skip_insert BEFORE INSERT ON public.outbound_queue
+  FOR EACH ROW WHEN (NEW.message_id = '<dmarc-settle-2126@mx.test>') EXECUTE FUNCTION pg_temp.dmarc_refusal();
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(:'settle', 'P0002', NULL, 'a skipped queue insert cannot retire observations');
+RESET ROLE;
+DROP TRIGGER dmarc_skip_insert ON public.outbound_queue;
+
+CREATE TRIGGER dmarc_quota BEFORE INSERT ON public.outbound_queue
+  FOR EACH ROW WHEN (NEW.message_id = '<dmarc-settle-2126@mx.test>') EXECUTE FUNCTION pg_temp.dmarc_refusal('quota');
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(:'settle', 'BZ001', NULL, 'a queue refusal aborts settlement with its original error');
+RESET ROLE;
+DROP TRIGGER dmarc_quota ON public.outbound_queue;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT count(*) FROM public.outbound_queue WHERE message_id = '<dmarc-settle-2126@mx.test>'),
+          0::bigint, 'failed retirement and queue failures publish nothing');
+SELECT is((SELECT array_agg(r.id::text || ':' || r.xmin::text || ':' || r.ctid::text ORDER BY total_count)
+             FROM public.dmarc_reports r WHERE r.domain IN ('dmarc-settle-2126.test','dmarc-other-2126.test')),
+          ARRAY[:'first_row', :'revised', :'other_uri', :'other_domain', :'later'],
+          'all exact versions survive failed settlement');
+
+SAVEPOINT before_commit;
+:settle \gset
+ROLLBACK TO SAVEPOINT before_commit;
+SELECT is((SELECT count(*) FROM public.dmarc_reports WHERE domain IN ('dmarc-settle-2126.test','dmarc-other-2126.test')),
+          5::bigint, 'rollback after successful settlement restores observations');
+SELECT is((SELECT count(*) FROM public.outbound_queue WHERE message_id = '<dmarc-settle-2126@mx.test>'),
+          0::bigint, 'rollback also cancels the enqueue');
+
+:settle \gset
+SELECT ok(EXISTS (SELECT FROM public.outbound_queue q WHERE q.id = :queue_id
+                  AND q.message_id = '<dmarc-settle-2126@mx.test>' AND q.from_addr = 'dmarc-reports@mx.test'
+                  AND q.rcpt_addrs = ARRAY['Reports@dest.test'] AND q.status = 'pending'
+                  AND q.raw_ref = E'Subject: aggregate\r\n\r\nBody\r\n' AND q.mailbox_id IS NULL),
+          'retry returns the pending queue row with the original envelope and MIME bytes');
+SELECT is((SELECT array_agg(r.id::text || ':' || r.xmin::text || ':' || r.ctid::text ORDER BY total_count)
+             FROM public.dmarc_reports r WHERE r.domain IN ('dmarc-settle-2126.test','dmarc-other-2126.test')),
+          ARRAY[:'other_uri', :'other_domain', :'later'],
+          'settlement leaves other scopes and the later arrival intact');
+SELECT throws_ok(:'settle', '40001', NULL, 'the same rendered snapshot cannot be committed twice');
+SELECT is((SELECT count(*) FROM public.outbound_queue WHERE message_id = '<dmarc-settle-2126@mx.test>'),
+          1::bigint, 'replay leaves exactly one queued report');
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

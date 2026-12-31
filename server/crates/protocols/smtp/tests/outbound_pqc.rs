@@ -1695,3 +1695,420 @@ async fn policy_pqc_matrix_and_native_jsonb_arrays_control_outbound_pqc() {
         cleanup_pqc_policy_db(&owner).await;
     }
 }
+
+/// #2126 and #2139. Keep the original aggregation columns fixed while DNS
+/// changes between deliveries. A pooled connection must use this attempt's answer.
+#[tokio::test]
+async fn tls_rpt_policy_rotation_and_uri_backfill_on_reused_connections() {
+    use serde_json::{json, Value};
+    use setjoin_smtp::mail_auth::{Dns, DnsError, DnsType};
+
+    struct Answers {
+        calls: AtomicUsize,
+        leaf: TlsaRecord,
+    }
+    impl TlsaLookup for Answers {
+        fn lookup<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<TlsaAnswer, String>> {
+            assert_eq!(host, "mx1.dest.test.");
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let unsupported = |usage, byte| TlsaRecord {
+                usage,
+                selector: 1,
+                matching: 0,
+                association: vec![byte; 960],
+            };
+            let empty = TlsaRecord {
+                usage: 3,
+                selector: 1,
+                matching: 1,
+                association: vec![],
+            };
+            let records = match call {
+                0..=2 => vec![self.leaf.clone(), unsupported(9, 0xab), empty],
+                3 => vec![self.leaf.clone(), unsupported(9, 0xcd), empty],
+                4 => vec![unsupported(8, 0xef), empty],
+                _ => vec![self.leaf.clone()],
+            };
+            Box::pin(async move {
+                Ok(TlsaAnswer {
+                    authenticated: call < 5,
+                    rcode: 0,
+                    records,
+                })
+            })
+        }
+    }
+    struct Destinations(AtomicUsize);
+    impl Dns for Destinations {
+        fn lookup<'a>(
+            &'a self,
+            kind: DnsType,
+            name: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<String>, DnsError>> {
+            assert_eq!(kind, DnsType::Txt);
+            assert_eq!(name, "_smtp._tls.dest.test");
+            let answer = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![],
+                1 => vec!["v=TLSRPTv1; rua=mailto:a@dest.test".into()],
+                _ => vec!["v=TLSRPTv1; rua=mailto:b@dest.test".into()],
+            };
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    let _serial = support::SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-report-rotation") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    setup_db(&owner).await;
+    let remaining = 86_400 - jiff::Timestamp::now().as_second().rem_euclid(86_400);
+    if remaining < 30 {
+        tokio::time::sleep(Duration::from_secs(remaining as u64)).await;
+    }
+    owner
+        .batch_execute(
+            "INSERT INTO tls_rpt_sessions(policy_domain,mx_host,mx_ip,result,report_date,session_count)
+             VALUES ('dest.test','mx1.dest.test','','success',(now() AT TIME ZONE 'UTC')::date,7)",
+        )
+        .await
+        .unwrap();
+
+    let cert = TestCert::self_signed("mx1.dest.test", false);
+    let leaf = format!("3 0 1 {:x}", Sha256::digest(cert.der.as_ref()));
+    let answers = Arc::new(Answers {
+        calls: AtomicUsize::new(0),
+        leaf: cert.dane_ee_sha256_record(),
+    });
+    let destinations = Arc::new(Destinations(AtomicUsize::new(0)));
+    let mx = MockMx::start(MockMxBehavior {
+        on_pqc: MiddleboxOnPqc::Accept(cert.server_config(true)),
+        on_classical: ClassicalAction::Accept(cert.server_config(false)),
+        rcpt_reply: "250 ok",
+    })
+    .await;
+    let pool = WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
+    let make_worker = |security| {
+        OutboundWorker::new(
+            pool.clone(),
+            Arc::new(NoRaw),
+            Arc::new(StaticMxNet {
+                mx_host: "mx1.dest.test.".into(),
+                addr: mx.addr,
+            }),
+            "fixture.local".into(),
+        )
+        .with_tls_roots(vec![cert.der.clone()])
+        .with_transport_security(Arc::new(security))
+    };
+    let security = || {
+        TransportSecurity::new(answers.clone()).with_reporting(pool.clone(), destinations.clone())
+    };
+    let worker = make_worker(security().with_policy_fetch(
+        pool.clone(),
+        Arc::new(auth_dns::FixtureDns(json!({
+            "txt:_mta-sts.dest.test": ["v=STSv1; id=one"]
+        }))),
+        Arc::new(StaticPolicyFetch(
+            "version: STSv1\nmode: enforce\nmx: *.dest.test.\nmx: spare.dest.test\n".into(),
+        )),
+    ));
+    for id in 9350410..=9350415 {
+        enqueue_item(&owner, id, "a@DeSt.TEST").await;
+        worker.tick().await.unwrap();
+    }
+    worker.close().await;
+    let (accepts, _, _, commands, delivered) = mx.snapshot();
+    assert_eq!(delivered, 6);
+    assert_eq!(
+        accepts, 2,
+        "all-unsupported answer requires a fresh PKIX session"
+    );
+    assert_eq!(commands[0].iter().filter(|s| *s == "TLS:RSET").count(), 3);
+
+    // Load the persisted STS policy on restart and require the same evidence.
+    let restarted = make_worker(security().with_mta_sts(pool.clone()));
+    enqueue_item(&owner, 9350416, "b@dest.test").await;
+    restarted.tick().await.unwrap();
+    restarted.close().await;
+    // A persisted inactive policy must not become evidence on a fresh worker.
+    assert_eq!(
+        owner
+            .execute(
+                "UPDATE mta_sts_policies SET policy_json=jsonb_set(policy_json, '{Mode}', '\"none\"')
+                 WHERE domain='dest.test'",
+                &[],
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    let no_sts = make_worker(security().with_mta_sts(pool.clone()));
+    enqueue_item(&owner, 9350417, "c@dest.test").await;
+    no_sts.tick().await.unwrap();
+    no_sts.close().await;
+
+    // Force the legacy key to conflict with a different offered STS payload.
+    // The equality check must refuse the count and URI update without blocking SMTP.
+    owner
+        .batch_execute(
+            "CREATE FUNCTION public.test_tls_rpt_conflict() RETURNS trigger LANGUAGE plpgsql
+             AS $$BEGIN NEW.policy_evidence := '{}'::jsonb; RETURN NEW; END$$;
+             CREATE TRIGGER test_tls_rpt_conflict BEFORE INSERT ON tls_rpt_sessions
+             FOR EACH ROW WHEN (NEW.policy_domain='dest.test' AND NEW.policy_type='sts')
+             EXECUTE FUNCTION public.test_tls_rpt_conflict()",
+        )
+        .await
+        .unwrap();
+    enqueue_item(&owner, 9350418, "d@dest.test").await;
+    restarted.tick().await.unwrap();
+    restarted.close().await;
+    owner
+        .batch_execute(
+            "DROP TRIGGER test_tls_rpt_conflict ON tls_rpt_sessions;
+             DROP FUNCTION public.test_tls_rpt_conflict()",
+        )
+        .await
+        .unwrap();
+
+    let delivered = mx.snapshot().4;
+    mx.shutdown().await;
+    assert_eq!(delivered, 9);
+    assert_eq!(answers.calls.load(Ordering::SeqCst), 9);
+    assert_eq!(destinations.0.load(Ordering::SeqCst), 9);
+    assert_eq!(
+        fetch_attempt_tls(&owner).await,
+        vec![("accepted".into(), true); 9]
+    );
+
+    let rows = owner
+        .query(
+            "SELECT json_build_array(policy_type,policy_evidence,report_uri,session_count)::text,
+                    policy_domain='dest.test' AND mx_host='mx1.dest.test' AND mx_ip=''
+                    AND result='success' AND report_date=(now() AT TIME ZONE 'UTC')::date
+             FROM tls_rpt_sessions ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            assert!(row.get::<_, bool>(1));
+            serde_json::from_str::<Value>(row.get(0)).unwrap()
+        })
+        .collect();
+    let first = format!("9 1 0 {}", "ab".repeat(960));
+    let changed = format!("9 1 0 {}", "cd".repeat(960));
+    let last = format!("8 1 0 {}", "ef".repeat(960));
+    let a = "mailto:a@dest.test";
+    let b = "mailto:b@dest.test";
+    assert_eq!(
+        rows,
+        vec![
+            json!(["sts", {}, null, 7]),
+            json!(["tlsa", {"policy_string":[leaf, first, "3 1 1"],"mx_host":[]}, a, 3]),
+            json!(["tlsa", {"policy_string":[leaf, changed, "3 1 1"],"mx_host":[]}, b, 1]),
+            json!(["tlsa", {"policy_string":[last, "3 1 1"],"mx_host":[]}, b, 1]),
+            json!(["sts", {
+                "policy_string":[
+                    "version: STSv1", "mode: enforce", "mx: *.dest.test",
+                    "mx: spare.dest.test", "max_age: 86400"
+                ],
+                "mx_host":["*.dest.test","spare.dest.test"]
+            }, b, 2]),
+            json!(["no-policy-found", {"policy_string":[],"mx_host":[]}, b, 1]),
+        ]
+    );
+    cleanup_db(&owner).await;
+}
+
+/// #2126. A failed lookup ends only the current MX attempt. A testing
+/// policy still describes both attempts, even though neither host matches it.
+#[tokio::test]
+async fn tls_rpt_lookup_failure_keeps_testing_policy_and_attempts_next_mx() {
+    struct Peers(AtomicUsize);
+    impl TlsaLookup for Peers {
+        fn lookup<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<TlsaAnswer, String>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match host {
+                    "first.dest.test." => Err("resolver unavailable".into()),
+                    "second.dest.test." => Ok(TlsaAnswer::default()),
+                    _ => panic!("unexpected MX {host}"),
+                }
+            })
+        }
+    }
+    impl Network for Peers {
+        fn mx<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+            Box::pin(async { Ok(vec!["first.dest.test.".into(), "second.dest.test.".into()]) })
+        }
+        fn connect<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<TcpStream, String>> {
+            assert_eq!(host, "second.dest.test.");
+            Box::pin(async { Err("offline fixture".into()) })
+        }
+    }
+
+    let _serial = support::SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-report-fallback") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    setup_db(&owner).await;
+    let peers = Arc::new(Peers(AtomicUsize::new(0)));
+    let pool = WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
+    let dns = Arc::new(auth_dns::FixtureDns(serde_json::json!({
+        "txt:_mta-sts.dest.test":["v=STSv1; id=one"]
+    })));
+    let security = TransportSecurity::new(peers.clone())
+        .with_policy_fetch(
+            pool.clone(),
+            dns.clone(),
+            Arc::new(StaticPolicyFetch(
+                "version: STSv1\nmode: testing\nmx: other.test\nmax_age: 3600\n".into(),
+            )),
+        )
+        .with_reporting(pool.clone(), dns);
+    enqueue_item(&owner, 9350420, "mail@dest.test").await;
+    OutboundWorker::new(pool, Arc::new(NoRaw), peers.clone(), "fixture.local".into())
+        .with_transport_security(Arc::new(security))
+        .tick()
+        .await
+        .unwrap();
+    assert_eq!(peers.0.load(Ordering::SeqCst), 2);
+    let rows = owner
+        .query(
+            "SELECT mx_host,result,session_count,policy_type,policy_evidence::text
+             FROM tls_rpt_sessions WHERE policy_domain='dest.test' ORDER BY mx_host",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, host, result) in [
+        (&rows[0], "first.dest.test", "dane-required"),
+        (&rows[1], "second.dest.test", "validation-failure"),
+    ] {
+        assert_eq!(row.get::<_, &str>(0), host);
+        assert_eq!(row.get::<_, &str>(1), result);
+        assert_eq!(row.get::<_, i32>(2), 1);
+        assert_eq!(row.get::<_, &str>(3), "sts");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(row.get(4)).unwrap(),
+            serde_json::json!({
+                "policy_string":["version: STSv1","mode: testing","mx: other.test","max_age: 3600"],
+                "mx_host":["other.test"]
+            })
+        );
+    }
+    cleanup_db(&owner).await;
+}
+
+/// #2126. The report parser accepts 2048 bytes per line and 128 policy lines.
+/// TLSA adds six bytes before the hex. STS adds version, mode and max_age.
+#[tokio::test]
+async fn tls_rpt_skips_unrepresentable_evidence_without_losing_valid_sessions() {
+    use serde_json::{json, Value};
+
+    let _serial = support::SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-report-limits") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    setup_db(&owner).await;
+    let pool = WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
+    let dns = Arc::new(auth_dns::FixtureDns(json!({
+        "txt:_smtp._tls.dest.test": ["v=TLSRPTv1; rua=mailto:reports@dest.test"],
+        "txt:_mta-sts.dest.test": ["v=STSv1; id=one"]
+    })));
+    let cert = TestCert::self_signed("mx1.dest.test", false);
+    let mx = MockMx::start(MockMxBehavior {
+        on_pqc: MiddleboxOnPqc::Accept(cert.server_config(true)),
+        on_classical: ClassicalAction::Accept(cert.server_config(false)),
+        rcpt_reply: "250 ok",
+    })
+    .await;
+    let hosts: Vec<_> = (1..=125).map(|i| format!("mx{i}.dest.test")).collect();
+    let mut lines = vec!["version: STSv1".to_owned(), "mode: enforce".to_owned()];
+    lines.extend(hosts.iter().map(|host| format!("mx: {host}")));
+    lines.push("max_age: 86400".into());
+    let policy = lines.join("\n");
+    for (id, size, body) in [
+        (9350430, 1021, policy.clone()),
+        (9350431, 1024, policy.clone()),
+        (9350432, 0, format!("{policy}\nmx: mx126.dest.test")),
+        (9350433, 0, policy.replace("mx125.dest.test", "bad..test")),
+        (9350434, 0, policy),
+    ] {
+        let mut answer = TlsaAnswer::default();
+        let roots = if size == 0 {
+            vec![cert.der.clone()]
+        } else {
+            answer.authenticated = true;
+            answer.records = vec![
+                TlsaRecord {
+                    usage: 3,
+                    selector: 0,
+                    matching: 0,
+                    association: vec![0xab; size],
+                },
+                cert.dane_ee_sha256_record(),
+            ];
+            // A lost TLSA decision would fail PKIX for this self-signed leaf.
+            Vec::new()
+        };
+        let security = TransportSecurity::new(Arc::new(StaticTlsa(answer)))
+            .with_policy_fetch(pool.clone(), dns.clone(), Arc::new(StaticPolicyFetch(body)))
+            .with_reporting(pool.clone(), dns.clone());
+        let worker = OutboundWorker::new(
+            pool.clone(),
+            Arc::new(NoRaw),
+            Arc::new(StaticMxNet {
+                mx_host: "mx1.dest.test.".into(),
+                addr: mx.addr,
+            }),
+            "fixture.local".into(),
+        )
+        .with_tls_roots(roots)
+        .with_transport_security(Arc::new(security));
+        enqueue_item(&owner, id, "a@dest.test").await;
+        worker.tick().await.unwrap();
+        worker.close().await;
+    }
+    let delivered = mx.snapshot().4;
+    mx.shutdown().await;
+    assert_eq!(delivered, 5);
+    assert_eq!(
+        fetch_attempt_tls(&owner).await,
+        vec![("accepted".into(), true); 5]
+    );
+
+    let rows = owner
+        .query(
+            "SELECT policy_type,policy_evidence::text,session_count,report_uri,result
+             FROM tls_rpt_sessions WHERE policy_domain='dest.test' ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row.get::<_, i32>(2), 1);
+        assert_eq!(row.get::<_, &str>(3), "mailto:reports@dest.test");
+        assert_eq!(row.get::<_, &str>(4), "success");
+    }
+    let exact = format!("3 0 0 {}", "ab".repeat(1021));
+    let leaf = format!("3 0 1 {:x}", Sha256::digest(cert.der.as_ref()));
+    assert_eq!(rows[0].get::<_, &str>(0), "tlsa");
+    assert_eq!(
+        serde_json::from_str::<Value>(rows[0].get(1)).unwrap(),
+        json!({"policy_string":[exact,leaf],"mx_host":[]})
+    );
+    assert_eq!(rows[1].get::<_, &str>(0), "sts");
+    assert_eq!(
+        serde_json::from_str::<Value>(rows[1].get(1)).unwrap(),
+        json!({"policy_string":lines,"mx_host":hosts})
+    );
+    cleanup_db(&owner).await;
+}

@@ -227,30 +227,49 @@ impl DmarcReportStore for MockDmarcStore {
         Box::pin(async { Ok(pairs) })
     }
 
-    fn load_domain_report(
-        &self,
-        domain: &str,
-    ) -> BoxFuture<'_, Result<Option<DomainReportData>, String>> {
-        let data = self.report_data.get(domain).cloned();
-        Box::pin(async { Ok(data) })
-    }
-
-    fn enqueue_and_delete<'a>(
+    fn load_snapshot<'a>(
         &'a self,
         domain: &'a str,
-        message_id: &'a str,
-        from: &'a str,
-        rcpts: &'a [String],
-        raw: &'a str,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DmarcSnapshot>, String>> {
+        Box::pin(async move {
+            if !self.pairs.iter().any(|(u, d)| u == uri && d == domain) {
+                return Ok(None);
+            }
+            Ok(self
+                .report_data
+                .get(domain)
+                .cloned()
+                .map(|data| DmarcSnapshot {
+                    data,
+                    fence: vec![42],
+                }))
+        })
+    }
+
+    fn enqueue_snapshot<'a>(
+        &'a self,
+        domain: &'a str,
+        uri: &'a str,
+        snapshot: &'a DmarcSnapshot,
+        mail: ReportMail<'a>,
     ) -> BoxFuture<'a, Result<(), String>> {
-        self.enqueued.lock().unwrap().push(MailReport {
-            message_id: message_id.to_owned(),
-            sender: from.to_owned(),
-            recipients: rcpts.to_vec(),
-            raw: raw.to_owned(),
-        });
-        self.deleted.lock().unwrap().push(domain.to_owned());
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if snapshot.fence != [42]
+                || !self.pairs.iter().any(|(u, d)| u == uri && d == domain)
+                || self.report_data.get(domain) != Some(&snapshot.data)
+            {
+                return Err("DMARC report snapshot changed".into());
+            }
+            self.enqueued.lock().unwrap().push(MailReport {
+                message_id: mail.message_id.to_owned(),
+                sender: mail.from.to_owned(),
+                recipients: mail.rcpts.to_vec(),
+                raw: mail.raw.to_owned(),
+            });
+            self.deleted.lock().unwrap().push(domain.to_owned());
+            Ok(())
+        })
     }
 }
 
@@ -346,9 +365,10 @@ async fn dmarc_report_rejects_changed_observations_and_destinations() {
     changed.rows[0].total += 1;
     changed.rows[0].count_fail += 1;
     for (target, data, fence) in [
-        (uri.as_str(), changed, None),
-        ("mailto:stale@example.com", expected.clone(), None),
-        (uri.as_str(), expected.clone(), Some(vec![1])),
+        (uri.as_str(), changed, vec![42]),
+        ("mailto:stale@example.com", expected.clone(), vec![42]),
+        (uri.as_str(), expected.clone(), vec![]),
+        (uri.as_str(), expected.clone(), vec![1]),
     ] {
         let snapshot = DmarcSnapshot { data, fence };
         let mail = ReportMail {
@@ -510,6 +530,7 @@ async fn dmarc_report_worker_keeps_rows_for_invalid_policy_or_unusable_size_limi
 
 fn evaluated(outcome: &str) -> TlsRptEvaluation {
     TlsRptEvaluation {
+        legacy: true,
         outcome: outcome.into(),
         policy: TlsRptPolicy {
             policy_type: "no-policy-found".into(),
@@ -540,12 +561,12 @@ impl TlsRptStore for MockTlsRptStore {
         let domains = self.domains.clone();
         Box::pin(async { Ok(domains) })
     }
-    fn load_snapshot<'a>(
+    fn load_snapshots<'a>(
         &'a self,
         domain: &'a str,
         date: &'a str,
         uri: &'a str,
-    ) -> BoxFuture<'a, Result<TlsRptSnapshot, String>> {
+    ) -> BoxFuture<'a, Result<Vec<TlsRptSnapshot>, String>> {
         self.session_reads.lock().unwrap().push(domain.to_owned());
         let snapshot = TlsRptSnapshot {
             domain: domain.into(),
@@ -554,7 +575,7 @@ impl TlsRptStore for MockTlsRptStore {
             fence: self.fence.clone(),
             sessions: self.rows.get(domain).cloned().unwrap_or_default(),
         };
-        Box::pin(async { Ok(snapshot) })
+        Box::pin(async { Ok(vec![snapshot]) })
     }
     fn retire_snapshot<'a>(
         &'a self,
@@ -775,6 +796,25 @@ async fn tls_rpt_worker_skips_only_invalid_details_and_keeps_session_totals() {
 }
 
 #[tokio::test]
+async fn tls_rpt_worker_rejects_a_shared_fence_for_mixed_evidence() {
+    setjoin_tls::install_default_provider();
+    for legacy_first in [true, false] {
+        let mut store = tls_rpt_store("partner.example");
+        let rows = store.rows.get_mut("partner.example").unwrap();
+        rows[0].result.legacy = legacy_first;
+        let mut other = rows[0].clone();
+        other.result.legacy = !legacy_first;
+        rows.push(other);
+        let runner =
+            TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
+        runner.tick().await;
+        assert!(runner.store().attempts.lock().unwrap().is_empty());
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn tls_rpt_worker_partitions_totals_by_evaluated_policy() {
     use serde_json::{json, Value};
     use std::io::Read;
@@ -782,6 +822,7 @@ async fn tls_rpt_worker_partitions_totals_by_evaluated_policy() {
     setjoin_tls::install_default_provider();
     let mut store = tls_rpt_store("partner.example");
     let rows = store.rows.get_mut("partner.example").unwrap();
+    rows[0].result.legacy = false;
     let mut sts = rows[0].clone();
     sts.result.policy = TlsRptPolicy {
         policy_type: "sts".into(),

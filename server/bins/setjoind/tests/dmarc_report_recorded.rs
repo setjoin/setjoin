@@ -29,7 +29,7 @@ const D2: (&str, &str) = ("2026-10-02T00:00:00Z", "2026-10-03T00:00:00Z");
 fn seeds(case: &str) -> Vec<Row> {
     let rua = "mailto:rua@reports.test";
     match case {
-        "mailto-basic" => vec![
+        "mailto-basic" | "settlement-faults" => vec![
             Row(
                 "one",
                 rua,
@@ -118,7 +118,7 @@ fn seeds(case: &str) -> Vec<Row> {
             Row("fresh", rua, D1.0, D1.1, 3, [0, 3, 0, 0, 0], None, NEW),
             Row("zero", rua, D1.0, D1.1, 0, [0, 0, 0, 0, 0], None, OLD),
         ],
-        "two-uris" => vec![
+        "two-uris" | "same-mailbox" => vec![
             Row(
                 "twice",
                 "mailto:first@x.test",
@@ -126,17 +126,54 @@ fn seeds(case: &str) -> Vec<Row> {
                 D1.1,
                 2,
                 [0, 2, 0, 0, 0],
-                None,
+                Some("first-policy.test"),
                 OLD,
             ),
             Row(
                 "twice",
-                "mailto:second@x.test",
+                if case == "same-mailbox" {
+                    "mailto:first@x.test!10m"
+                } else {
+                    "mailto:second@x.test"
+                },
                 D2.0,
                 D2.1,
-                2,
-                [0, 2, 0, 0, 0],
-                None,
+                7,
+                [0, 0, 6, 1, 0],
+                Some("second-policy.test"),
+                OLD,
+            ),
+        ],
+        "other-uris" => vec![
+            Row("other", rua, D1.0, D1.1, 2, [0, 2, 0, 0, 0], None, OLD),
+            Row(
+                "other",
+                "mailto:recent@x.test",
+                D2.0,
+                D2.1,
+                3,
+                [0, 0, 3, 0, 0],
+                Some("recent.test"),
+                NEW,
+            ),
+            Row(
+                "other",
+                "mailto:broken",
+                "2026-10-03T00:00:00Z",
+                "2026-10-04T00:00:00Z",
+                4,
+                [0, 0, 4, 0, 0],
+                Some("invalid.test"),
+                OLD,
+            ),
+            Row(
+                "other",
+                "mailto:rua@reports.test!1",
+                "2026-10-04T00:00:00Z",
+                "2026-10-05T00:00:00Z",
+                5,
+                [0, 0, 5, 0, 0],
+                Some("tiny.test"),
                 OLD,
             ),
         ],
@@ -241,7 +278,7 @@ fn check_report(
     recipient: &str,
     source: &[&Row],
     since: i64,
-) -> Result<(), BoxError> {
+) -> Result<(i64, String), BoxError> {
     use mailparse::MailHeaderMap;
     use std::io::Read;
     let from = format!("dmarc-reports@{HOST}");
@@ -267,7 +304,6 @@ fn check_report(
     assert_eq!(mail.ctype.mimetype, "multipart/mixed");
     let seconds = mailparse::dateparse(&header("Date"))?;
     assert!((since..=jiff::Timestamp::now().as_second()).contains(&seconds));
-    assert_eq!(id, format!("<dmarc-report-{domain}-{seconds}@{HOST}>"));
     let boundary = &mail.ctype.params["boundary"];
     let nanos = boundary
         .strip_prefix("dmarc-")
@@ -309,12 +345,6 @@ fn check_report(
     let meta = feedback.report_metadata;
     assert_eq!(meta.org_name, org);
     assert_eq!(meta.email, from);
-    let report_epoch = meta
-        .report_id
-        .strip_prefix(&format!("{domain}."))
-        .ok_or("wrong report domain")?
-        .parse::<i64>()?;
-    assert!((since..=seconds).contains(&report_epoch));
     let epoch = |v: &str| v.parse::<jiff::Timestamp>().unwrap().as_second();
     assert_eq!(
         meta.date_range.begin,
@@ -361,7 +391,7 @@ fn check_report(
         }
     }
     assert!(records.next().is_none(), "unexpected outcome");
-    Ok(())
+    Ok((seconds, meta.report_id))
 }
 
 async fn observed_rows(owner: &tokio_postgres::Client) -> Result<Vec<String>, BoxError> {
@@ -395,49 +425,102 @@ async fn case(name: &str) -> Result<(), BoxError> {
         )
         .await?;
     let result = async {
-        let source=seeds(name);
+        let source = seeds(name);
         for Row(domain, uri, begin, end, total, c, policy, age) in &source {
             let domain = format!("{domain}.{SUFFIX}");
             owner
                 .execute(
-                    &format!("INSERT INTO dmarc_reports (domain, report_uri, begin_time, end_time, total_count, count_none, count_pass, count_fail, count_temperror, count_permperror, policy_domain, created_at) \
-                     VALUES ($1,$2,$3::text::timestamptz,$4::text::timestamptz,$5,$6,$7,$8,$9,$10,$11,now() - interval '{age}')"),
-                    &[&domain, &uri, &begin, &end, &total, &c[0], &c[1], &c[2], &c[3], &c[4], &policy],
+                    "INSERT INTO dmarc_reports (domain, report_uri, begin_time, end_time, total_count, count_none, count_pass, count_fail, count_temperror, count_permperror, policy_domain, created_at) \
+                     VALUES ($1,$2,$3::text::timestamptz,$4::text::timestamptz,$5,$6,$7,$8,$9,$10,$11,now() - $12::text::interval)",
+                    &[&domain, &uri, &begin, &end, &total, &c[0], &c[1], &c[2], &c[3], &c[4], &policy, &age],
                 )
                 .await?;
         }
-        // Publishing consumes all rows for its domain, including recent
-        // rows. Two eligible report URIs select the first by URI order.
-        let targets:&[(&str,&str)]=match name {
-            "mailto-basic"=>&[("one","rua@reports.test")],
-            "failures-fail"=>&[("two","rua@reports.test")],
-            "rua-forms"=>&[("space","d@x.test"),("list","b@x.test"),("size","a@x.test")],
-            "two-uris"=>&[("twice","first@x.test")],
-            "null-policy"=>&[("plain","rua@reports.test")],
-            "mixed-age"=>&[("mixed","rua@reports.test")],
-            "empty"|"recent-and-zero"|"invalid-policy-domain"=>&[],
-            _=>unreachable!(),
+        // #2126. The fixture names the exact input rows each recipient may see.
+        // A recent row joins only an eligible pair with the same stored RUA.
+        let targets: &[(&[usize], &str)] = match name {
+            "mailto-basic" | "settlement-faults" => &[(&[0, 1], "rua@reports.test")],
+            "failures-fail" => &[(&[0], "rua@reports.test")],
+            "rua-forms" => &[(&[3], "d@x.test"), (&[1], "b@x.test"), (&[0], "a@x.test")],
+            "two-uris" => &[(&[0], "first@x.test"), (&[1], "second@x.test")],
+            "same-mailbox" => &[(&[0], "first@x.test"), (&[1], "first@x.test")],
+            "other-uris" | "null-policy" => &[(&[0], "rua@reports.test")],
+            "mixed-age" => &[(&[0, 1], "rua@reports.test")],
+            "empty" | "recent-and-zero" | "invalid-policy-domain" => &[],
+            _ => unreachable!(),
         };
-        let before=observed_rows(&owner).await?;
-        assert_eq!(before.len(),source.len());
-        let retained=before.into_iter().zip(&source).filter_map(|(before,row)|{
-            (!targets.iter().any(|(domain,_)|*domain==row.0)).then_some(before)
+        let before = observed_rows(&owner).await?;
+        assert_eq!(before.len(), source.len());
+        let worker = || WorkerPool::from_dsn(db.worker_dsn(), 2).map(|pool| DmarcReport::new(pool, HOST.into()));
+        let sender = format!("dmarc-reports@{HOST}");
+        if name == "settlement-faults" {
+            // Suppress the second retirement, then the entire queue insert. Both
+            // failures must restore every source row and leave no pending mail.
+            for (install, remove) in [
+                (
+                    "CREATE TRIGGER dmarc_reject_delete BEFORE DELETE ON public.dmarc_reports
+                     FOR EACH ROW WHEN (OLD.domain = 'one.dmarc5-oracle.test' AND OLD.total_count = 5)
+                     EXECUTE FUNCTION public.dmarc_fixture_suppress()",
+                    "DROP TRIGGER dmarc_reject_delete ON public.dmarc_reports",
+                ),
+                (
+                    "CREATE TRIGGER dmarc_reject_insert BEFORE INSERT ON public.outbound_queue
+                     FOR EACH ROW WHEN (NEW.from_addr = 'dmarc-reports@mx.dmarc5-oracle.test')
+                     EXECUTE FUNCTION public.dmarc_fixture_suppress()",
+                    "DROP TRIGGER dmarc_reject_insert ON public.outbound_queue",
+                ),
+            ] {
+                owner.batch_execute(
+                    "CREATE FUNCTION public.dmarc_fixture_suppress() RETURNS trigger
+                     LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$"
+                ).await?;
+                owner.batch_execute(install).await?;
+                worker()?.tick().await;
+                owner.batch_execute(remove).await?;
+                owner.batch_execute("DROP FUNCTION public.dmarc_fixture_suppress()").await?;
+                assert_eq!(observed_rows(&owner).await?, before);
+                assert!(owner.query(
+                    "SELECT id FROM outbound_queue WHERE from_addr = $1",
+                    &[&sender],
+                ).await?.is_empty());
+            }
+        }
+        let retained = before.into_iter().enumerate().filter_map(|(i, row)| {
+            (!targets.iter().any(|(inputs, _)| inputs.contains(&i))).then_some(row)
         }).collect::<Vec<_>>();
-        let since=jiff::Timestamp::now().as_second();
-        let worker=DmarcReport::new(WorkerPool::from_dsn(db.worker_dsn(), 2)?, HOST.into());
+        let since = jiff::Timestamp::now().as_second();
         for _ in 0..2 {
-            worker.tick().await;
-            let rows=owner.query(
+            worker()?.tick().await;
+            let rows = owner.query(
                 "SELECT message_id,from_addr,rcpt_addrs,status,raw_ref,attempt_count::int
                  FROM outbound_queue WHERE from_addr=$1 ORDER BY id",
-                &[&format!("dmarc-reports@{HOST}")],
+                &[&sender],
             ).await?;
-            assert_eq!(rows.len(),targets.len(),"report count for {name}");
-            for (queued,(domain,recipient)) in rows.iter().zip(targets) {
-                let inputs=source.iter().filter(|r|r.0==*domain).collect::<Vec<_>>();
-                check_report(queued,&format!("{domain}.{SUFFIX}"),recipient,&inputs,since)?;
+            assert_eq!(rows.len(), targets.len(), "report count for {name}");
+            let mut identities = Vec::new();
+            for (queued, (indices, recipient)) in rows.iter().zip(targets) {
+                let inputs = indices.iter().map(|&i| &source[i]).collect::<Vec<_>>();
+                let domain = format!("{}.{SUFFIX}", inputs[0].0);
+                let (seconds, report_id) = check_report(queued, &domain, recipient, &inputs, since)?;
+                identities.push((domain, seconds, queued.get::<_, &str>(0), report_id));
             }
-            assert_eq!(observed_rows(&owner).await?,retained,"{name}: untouched rows");
+            if name == "same-mailbox" {
+                // #2126. A collector can deduplicate by either identifier.
+                let [(_, date_a, mail_a, report_a), (_, date_b, mail_b, report_b)] = &identities[..] else {
+                    panic!("expected two reports for the same mailbox");
+                };
+                assert_eq!(date_a, date_b);
+                assert_ne!(mail_a, mail_b);
+                assert_ne!(report_a, report_b);
+            }
+            for (domain, seconds, message_id, report_id) in identities {
+                let token = report_id.strip_prefix(&format!("{domain}.{seconds}."))
+                    .ok_or("wrong report domain or timestamp")?;
+                assert_eq!(token.len(), 32);
+                assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+                assert_eq!(message_id, format!("<dmarc-report-{domain}-{seconds}-{token}@{HOST}>"));
+            }
+            assert_eq!(observed_rows(&owner).await?, retained, "{name}: untouched rows");
         }
         Ok(())
     }
@@ -468,6 +551,9 @@ cases! {
     rua_forms_tick = "rua-forms";
     recent_and_zero_tick = "recent-and-zero";
     two_uris_tick = "two-uris";
+    same_second_quota_variants_have_distinct_report_ids = "same-mailbox";
+    recent_invalid_and_over_limit_uris_are_retained = "other-uris";
+    partial_retirement_and_queue_refusal_roll_back_before_retry = "settlement-faults";
     null_policy_tick = "null-policy";
     mixed_age_tick = "mixed-age";
     empty_tick = "empty";
