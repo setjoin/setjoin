@@ -26,11 +26,20 @@ persistence after repair. The V035 evidence restrictions still apply.
 
 The [V036 operation contracts](reducers/CONTRACTS.md#v036-concurrency-and-signed-decisions)
 cover retention, Office saves, source rebinds, agent confirmations, approval
-links, [conditional access promotion counts](REFERENCE.md#rust-conditional-access-transactions-313)
+links, [conditional access grants and promotion counts](REFERENCE.md#rust-conditional-access-transactions-313)
 and the UTC partition rotator. [Exchange receipts](../server/crates/domains/mailboxes/RUNNER_EXCHANGE.md#exchange-replacement-294)
 keep untagged Ed25519 and SM2 rows. The signed publish and deletion paths
 accept ML-DSA-65 with matching v2 claims and a 3309-byte signature. Install
 the readers before writing that format.
+
+V036 checks worker authority and verifies both V028 [journal keys](#journal-failure-evidence-1567).
+It drops only the original digest constraint with `RESTRICT`. It verifies
+forced RLS and the previous TLS-RPT index before rebuilding that index
+to distinguish evaluated policies. Budget for exclusive locks
+on `journaling_envelopes` and `tls_rpt_sessions`. The report workers retire
+only the row versions they read. Check [DMARC settlement](tests/dmarc_report_settle.pg)
+and [competing workers](../server/bins/mailctl/tests/report_settlement_race.py)
+after upgrade.
 
 For [SMTP submission](reducers/smtp_submission_reserve.sql), keep the original
 envelope order for publication. Fold external domains while preserving their
@@ -62,8 +71,9 @@ Run each standalone role pass with `psql -X -v ON_ERROR_STOP=1 --single-transact
 Before replacing functions or granting broad access, inspect existing grants.
 An unknown grantee, PUBLIC execution or grant option on a protected function
 blocks the transaction. The initial administrative load of an empty V035
-catalog removes first-load PUBLIC defaults. Only two historical Meet invokers
-can have that default when V036 itself runs. Every worker-owned definer
+catalog removes first-load PUBLIC defaults. On a pristine installation, V036
+accepts those defaults only for `drive_file_lock`, `meeting_join` and
+`meeting_admit`. Every worker-owned definer
 requires a direct `setjoin_owner` grant. The app cannot call `blob_live_catalog`,
 `chat_channel_set_classification`, `identity_source_batch_begin` or `trg_drive_worm_policy_fn`.
 Preserve its existing grant on the worker-owned
@@ -254,11 +264,19 @@ participant loops. Never trust a sender header for the wrapper marker.
 
 Stop primary delivery on `fail_closed`, missing evidence, SQL errors or an
 uncertain commit. For `defer`, acknowledge only after the immutable report,
-first failure and redacted alert commit together. Correlate uncertain outcomes
-by transport UUID and destination, then verify the pinned digest. Never send
-a failure to the sender. For each incident use only the highest generation.
-Claim a due retry and settle it in one worker transaction. Verify the exact
-tenant, mailbox and SHA-256 receipt before recording delivery. Backoff doubles
+first failure and redacted alert commit together. Never send a failure to
+the sender.
+
+V028 enforced uniqueness by both digest and transport UUID within each
+tenant and journal mailbox. Since V036, distinct transports can carry
+identical reports. Each has its own incident, alert request and retry history.
+Reusing a transport UUID there raises `23505` even if the bytes change.
+Resolve an uncertain commit by tenant, journal mailbox and transport UUID,
+then verify the pinned SHA-256 digest.
+
+Claim and settle only the latest due generation in one worker transaction.
+Match the receipt to the tenant, journal mailbox, transport UUID and digest.
+Pass the corresponding incident ID to `journaling_retry`. Backoff doubles
 from one minute to an hour. Ten attempts including the first failure, terminal
 failure or seven days end retries in quarantine. The deadline never deletes
 evidence. The report and attempt history retain their mailbox references.

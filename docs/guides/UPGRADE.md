@@ -128,6 +128,22 @@ The owner pass can restore ordinary application and worker execution grants.
 Keep the original evidence until both provisioning passes and the target
 inspection succeed.
 
+Pause the DMARC and TLS-RPT workers and journal writers before switching
+to V036. Allow for exclusive locks on `journaling_envelopes` and
+`tls_rpt_sessions` and a rebuild of the TLS-RPT unique index. V036 checks
+the V028 journal keys and drops only the original digest constraint.
+A renamed digest key or a dependent foreign key stops the upgrade. Inspect
+the schema difference with the database administrator before retrying.
+Keep the transport key and existing incidents intact.
+
+Use the matching auth, gateway and worker binaries. Verify that the request
+role can read `ca_runtime_policies` without direct access to policy or
+sign-in tables. Confirm the worker connection can append sign-in events
+and that the [break-glass operator](../standards/CONDITIONAL_ACCESS_BREAK_GLASS.md)
+can still sign in. Before resuming [TLS reports](../../server/crates/domains/mail-security/DOX.md#slice-tls),
+check the reporting contact uses a public domain. Preserve historical rows
+with empty evidence.
+
 ## Install a verified package
 
 Authenticate APT metadata and package hashes, DNF repository and package

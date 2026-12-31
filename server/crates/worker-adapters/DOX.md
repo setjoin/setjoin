@@ -6,6 +6,17 @@ Use only the verified worker pool for cross-tenant work. The schedule runner ren
 
 Complete a legacy trigger only after a committed read confirms the job is absent or terminal. A failed commit or an unreadable status leaves the trigger retryable.
 
+The [DMARC](src/dmarc_report.rs) and [TLS-RPT](src/tls_rpt.rs) adapters
+read the source rows and their versions (`id`, `xmin`, `ctid`) in one
+repeatable-read snapshot. Match the domain and exact stored `report_uri`.
+TLS-RPT also matches the UTC report date. The worker-only
+[`dmarc_report_settle`](../../../sql/reducers/dmarc_report_settle.sql)
+returns the queue ID. TLS-RPT checks the deletion and enqueue counts.
+Both adapters enqueue one message and delete only the recorded versions
+in one transaction. An incomplete match or failed enqueue rolls back both
+writes. Later arrivals remain. For HTTPS, TLS-RPT deletes the reported
+versions only after a 2xx response. A rollback cannot undo the POST.
+
 ## Meet reconciliation
 
 The [gateway store](src/meet_worker.rs) passes the observed room name,
@@ -68,10 +79,14 @@ timestamp, ordered To/Cc/Bcc deliveries, list membership and exact P2 bytes.
 Rebuilding the report on replay must reproduce the pinned SHA-256.
 
 Read the latest record by tenant and selected copy independently of the
-candidate digest. Check the receipt by tenant, journal mailbox and report
-digest. Commit journal delivery and its receipt together. Follow the
-[compliance replay policy](../domains/compliance/DOX.md#journal-delivery-failures)
-for due attempts and quarantine. Never discard a quarantined report.
+candidate digest. Look up the receipt by tenant, journal mailbox,
+transport ID and report digest. Commit journal delivery and its receipt
+together. `DeliveryReceipt::for_transport` checks the transport ID before
+the [compliance replay policy](../domains/compliance/DOX.md#journal-delivery-failures)
+checks the other fields. Identical reports on different transports need
+separate receipts. Keep the transport ID out of reports and operator alerts.
+Follow the policy for due attempts and quarantine. Never discard a
+quarantined report.
 
 `Settings::new` defaults to `DeadLetterWithAlert`. Before acknowledging
 primary delivery on failure, atomically pin the report, append the record

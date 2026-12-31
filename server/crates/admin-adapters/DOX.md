@@ -523,8 +523,13 @@ Verify refused foreign, allowed local and allowed global actions in
 
 The [console routes](../domains/conditional-access/DOX.md#console-reports-and-risk-314-760)
 use organization-wide policy grants for named locations and authentication
-strengths. Check `suite_admin::ca_remaining` for list, write and export fields,
-including the retained strength after a custom DELETE.
+strengths. `POST /api/admin/conditional-access/simulate` requires
+`access.policy_read` at dispatch and organization-wide policy access
+with or without `from_signin`. Pass the verified administrator proof to
+`console::simulation_signin` for the event lookup. The `simulate_` cases in
+`suite_admin::ca_remaining` cover scope, revoked grants and user overrides.
+The same suite checks list, write and export fields, including the retained
+strength after a custom DELETE.
 
 ## Group mapping replacement (#760)
 

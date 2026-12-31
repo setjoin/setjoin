@@ -43,6 +43,17 @@ The local settings `app.smtp_vacation_creates=[]` on the responder and
 `app.smtp_moderation_replay=true` on held-group replay unwind on return
 or failure.
 
+The DMARC worker takes a repeatable-read snapshot for each exact stored
+`(domain, report_uri)` pair with a row older than one hour. It includes
+newer rows of that pair and checks the selected recipient and size limit.
+The worker-only invoker [dmarc_report_settle](dmarc_report_settle.sql)
+rejects unprivileged callers with `42501`. Pass a nonempty array of distinct
+`id:xmin:ctid` versions. A malformed array or envelope raises `22023`.
+A missing, rewritten or mismatched version raises `40001`.
+The reducer deletes only those versions and returns the ID of one pending
+queue entry. A failed enqueue rolls back the deletion. Later arrivals stay
+pending for the next report.
+
 Startup and periodic workers call [smtp_outbound_recover](smtp_outbound_recover.sql)
 with four NULLs. Each sweep locks up to 32 candidates and skips live
 leases after rechecking them. A matching expired claim with no accepted
@@ -147,7 +158,7 @@ the effects and receipt. The old three-argument overload refuses protected
 execution when conditional access or device trust enforcement is active.
 
 [Conditional access impact and promotion](../REFERENCE.md#rust-conditional-access-transactions-313)
-run as the caller. The seven-day promotion preview and first successful
+run as worker-only invokers. The seven-day promotion preview and first successful
 receipt count each blocked person once, including people outside the sample.
 The summary and audit snapshot count blocked sign-ins. Incomplete identities
 prevent a partial list or a successful promotion. For lists the worker
@@ -373,7 +384,7 @@ Only the worker executes `notes_prune_import_batches`.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `ca_reachability_fence` / `ca_lockout_guard` / `ca_revalidate_active_lockout_policies` | ca_lockout_guard.sql | V222 transaction invariant for on+global block/step-up policy safety. The guard acquires the shared V172 authority advisory fence before every fast path and accepts an escape only through an enabled principal with a permanent non-JIT assignment. BEFORE triggers put role assignments, break-glass configuration, user-group memberships, and user enabled/delete mutations in the same lock domain; deferred constraint triggers revalidate the final transaction graph so safe replacements pass and all-admin lockout commits raise BZ080. The grant-discriminator predicate remains pure/immutable. | policy state/scope/actions/exclusions; live authority tables | none; failed commits roll back the authority mutation |
+| `ca_reachability_fence` / `ca_lockout_guard` / `ca_revalidate_active_lockout_policies` | [ca_lockout_guard.sql](ca_lockout_guard.sql) | Take the V172 authority lock before validation. Check each global `on` policy with a `block` or `step_up` action separately. The worker checks candidates as invoker. The grant discriminator check remains immutable. Deferred triggers use the [worker-owned revalidator](../REFERENCE.md#conditional-access-reachability-serialization-v222). | Policy state, scope, actions, exclusions and live authority tables | `BZ080` rolls back a change that leaves a policy without an excluded, enabled administrator with a permanent non-JIT assignment |
 
 ### Device trust channel (med-shard2-006)
 
@@ -781,7 +792,7 @@ test time by `cron.ValidateRegistrations` (prepare-only resolution check).
 | `prune_vacation_replies` | prune_vacation_replies.sql | Cron: delete vacation auto-reply dedup ledger rows older than the window. Key `vacation_replies_retain_days`, default 30 | _none_ | N/A (batch cron) |
 | `purge_expired_tokens` | purge_expired_tokens.sql | Cron: purge fully-lapsed oauth_tokens / oidc_tokens / scim_tokens rows; NULL expiry (never-expiring) rows are never touched; used_password_reset_tokens deliberately out of scope (separate owner). Key `expired_tokens_retain_days`, default 30 | _none_ | N/A (batch cron) |
 | `purge_saml_assertions` | purge_saml_assertions.sql | Cron: purge used_saml_assertions replay-cache entries far past any assertion lifetime. Key `saml_assertions_retain_days`, default 30 | _none_ | N/A (batch cron) |
-| `ca_signin_log_prune` | ca_signin_log_prune.sql | CA-0b: authorized retention prune for append-only ca_signin_log via the txn-local GUC (`ca.signin_log_prune='on'`) — the ONLY authorized DELETE path; the append-only trigger stays armed. Now refuses zero/negative/NULL day counts (BZ040) BEFORE arming the GUC | p_retain_days | N/A (batch cron) |
+| `ca_signin_log_prune` | [ca_signin_log_prune.sql](ca_signin_log_prune.sql) | Worker only. Reject a null or nonpositive day count with `BZ040` before setting `ca.signin_log_prune='on'` for the transaction. The append-only trigger remains active. | p_retain_days | Returns the number of expired rows deleted |
 | `login_events_prune` | login_events_prune.sql | Drops whole login_events partitions older than the window (in-window partitions never touched). Now refuses zero/negative/NULL day counts (BZ040) before any catalog scan | p_retain_days | N/A (batch cron) |
 | `security_event_outbox_prune` | security_event_outbox_prune.sql | Retention sweep for security_event_outbox (V261, W-P1.5 owner-approved reap): deletes only DELIVERED (status='done') rows past the window — pending rows (delivery promise) and failed rows (durable alert signal) are never pruned. Invoked by the secevents worker tick (not the cron registry); SECURITY DEFINER owned by `setjoin_worker` with worker-only EXECUTE (app/PUBLIC revoked, provision-roles carve-out), with the FORCE-RLS deny-all retained as defense in depth. Key `security_event_outbox_retain_days`, default 90 | _none_ | N/A (batch sweep) |
 | `prune_rust_operation_receipts` | prune_rust_operation_receipts.sql | Bounded oldest-first retention sweep for `public.rust_operation_receipts` (V284, #473): deletes up to `p_batch_size` (1..=50000, default 5000; BZ040 outside bounds) rows older than `cron_retention_days('rust_operation_receipts_retain_days', 30)` using PK `operation_id` + `ORDER BY committed_at, operation_id LIMIT p_batch_size`. SECURITY INVOKER; worker-only EXECUTE and table DELETE (`setjoin_app` denied EXECUTE and retains only SELECT/INSERT; restated by `provision-roles.sql`). Driven hourly in bounded batches by the Rust cron task `prune-rust-operation-receipts` | p_batch_size (default 5000) | N/A (batch cron) |

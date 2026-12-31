@@ -409,13 +409,16 @@ exercise mapped CIDRs plus strict per-member database-list parsing.
 `policy` is the existing F03 model, simulator, store and runtime Engine promoted
 verbatim into the foundation so password protocols and auth runtime can share it
 without a family dependency. F03 re-exports its original public namespace.
-No new SQL or policy decisions accompany this move. Existing F03 evaluation,
-evaluation_vectors and policy_store targets remain the verification lane.
+`policy::store` reads `public.ca_runtime_policies` on the request pool in
+ascending priority order. This read-only security barrier view exposes
+only evaluator fields for undeleted `on` and `report_only` policies.
+`setjoin_app` has no direct access to `conditional_access_policies`,
+`ca_signin_log` or their sequences. Verify with `evaluation`,
+`evaluation_vectors` and `policy_store`.
 
-Auth runtime uses `Engine::invalidate_auth` for its Go-specific reload failure
-contract (clear stale break-glass exclusions). Gateway `invalidate` retains its
-existing last-successful exclusion behavior; the shared metadata/scope caches
-and evaluator semantics are otherwise unchanged.
+On a break-glass read error, the standalone auth listener's
+`Engine::invalidate_auth` clears stale exclusions. The gateway's
+`Engine::invalidate` retains the last successful set.
 
 
 ## Mailbox mail-read grants (#419)
@@ -587,7 +590,7 @@ live evidence for an active level aborts the confirmation.
 
 ## Shared policy runtime (#678)
 
-`policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The session denylist reconciles against the worker database every 30 seconds for the lifetime of the policy runtime. A connected listener also applies revocations as they arrive. Durable revocations continue to take effect if the listener stops. The request pool performs actor-scoped policy reads. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.
+`policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The session denylist reconciles against the worker database every 30 seconds for the lifetime of the policy runtime. A connected listener also applies revocations as they arrive. Durable revocations continue to take effect if the listener stops. The request pool reads shared policy metadata and resolves membership for the user. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.
 
 `PolicyGate::admit` verifies device HMACs over the full external path and query and projects conditional-access grants onto `GateAdmission::limited_web()`. The gate checks the authenticated user's current terms acceptance. Attachment GET and HEAD requests additionally accept a narrow proof signed with the current or retiring attachment key and enforce DPoP and sign-in frequency. Ordinary first-party tokens use the configured session verifier. Agent credentials and scoped Drive-native tokens retain their existing surfaces. DAV Negotiate uses the transport's protocol name, and the caller applies any returned tarpit delay.
 

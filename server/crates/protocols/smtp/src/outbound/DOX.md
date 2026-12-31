@@ -147,12 +147,29 @@ change applies before reusing an idle connection.
   within the stored range. An omitted value defaults to one day. A successful
   none policy clears the cache. A failed persistence write leaves a valid
   in-process policy available.
-- TLS-RPT requires the exact TLSRPTv1 tag and uses the first nonempty rua.
-  Aggregate results by policy domain, MX, IP, result and UTC date, preserving
-  the first reason and URI. Record every attempted MX, including plaintext
-  success and fallback attempts. A skipped MX creates no session. An SMTP
-  refusal after successful TLS counts as transport success. A report write
-  failure is best effort. The active schema owns tls_rpt_sessions. The host
+- TLS-RPT uses the ASCII-lowercase domain for TXT discovery and recording.
+  Require the exact TLSRPTv1 tag and use the first nonempty rua. Record eligible
+  MX attempts, including plaintext success and fallback attempts. A skipped MX
+  creates no session. An SMTP refusal after successful TLS counts as transport
+  success.
+- Record one policy per attempt in `tls_rpt_sessions`. An authenticated nonempty
+  TLSA answer takes precedence for reporting. Keep every record in answer
+  order, including unsupported records and empty associations. Otherwise use
+  the effective testing or enforced MTA-STS policy, including the version,
+  mode, ordered MX patterns and effective max_age. A lookup error supplies
+  no TLSA evidence and retains its delivery failure. With neither policy,
+  store `no-policy-found`.
+- Before recording a session, [check the policy fields](../tls_rpt_parse_guard.rs).
+  The report allows up to 128 lines of 2048 bytes each and 128 MX patterns.
+  If the policy fails validation, log a fixed warning and skip only this
+  session. Keep the delivery decision and other sessions unchanged.
+- V036 groups sessions by domain, attempted MX, IP, result, UTC date,
+  policy type and exact JSON evidence. `policy_string` contains the policy
+  lines. `mx_host` contains only MTA-STS patterns. Strip terminal DNS dots
+  from the recorded MX and patterns. Explicit absence has two empty arrays.
+  The empty object identifies historical rows. Keep the first reason and
+  first nonempty URI per group. A fingerprint match with unequal evidence
+  leaves the aggregate unchanged. Report writes are best effort. The host
   report worker owns submission and scheduling.
 - Hybrid STARTTLS uses X25519MLKEM768 with a ten-second handshake bound clamped
   to the command deadline. Only eligible pre-certificate transport failures,

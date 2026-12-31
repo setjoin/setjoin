@@ -10,7 +10,8 @@ is logged independently of HTTPS. `smtp.env` is empty unless `SMTP_FRONT_ENABLED
 - [Inbound delivery](src/inbound/DOX.md) owns scoring, quarantine, recipient
   trust, link protection and calendar processing.
 - [Outbound transport](src/outbound/DOX.md) owns queue processing, delivery,
-  DANE, MTA-STS, TLS reporting and [settlement receipts](src/outbound/DOX.md#commit-and-retry).
+  DANE, MTA-STS, [TLS report evidence](src/outbound/DOX.md#transport-policy)
+  and [settlement receipts](src/outbound/DOX.md#commit-and-retry).
 - [Security decisions](SECURITY.md) lists the tested protocol boundaries.
 - [Shared MIME parsing](../../mime/DOX.md) defines field and body decoding.
 

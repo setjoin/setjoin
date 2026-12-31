@@ -741,7 +741,11 @@ across all seven sign-in families (`POST /auth/login`, `POST /auth/totp/verify`,
   (loaded with the same policy store/refresh semantics plus `DirectListener` on `conditional_access`
   in `serve_until`) when `gate` is absent. Calls `invalidate_user_scope` after SSO settlement before
   evaluation.
-- **Decisions & telemetry:** evaluates once and appends one `ca_signin_log_append` row best-effort.
+- When conditional access is enabled, `evaluate_ca` evaluates once.
+  `record_ca_signin` attempts one `ca_signin_log_append` through the explicit
+  or shared worker pool. Without that pool it skips the append. A failed
+  append leaves the decision unchanged. Auth never uses the request pool
+  or pre-auth fallback for telemetry.
   Hard blocks (`remediation.is_empty()`) return `403` + `X-CA-Correlation-Id`, including during step-up
   completion; remediable blocks (`require_terms` / `require_risk_remediation`) allow issuance for
   runtime remediation. Fresh step-up returns `202` `{mfa_required, mfa_token, step_up_reason,
@@ -751,7 +755,7 @@ across all seven sign-in families (`POST /auth/login`, `POST /auth/totp/verify`,
 - **Device trust & session controls:** gated on `feature.device_trust_enforcement`, queries
   `managed_devices WHERE device_hash=$1 AND user_id=$2` via `read_user_scoped` across all 7
   families (missing/unknown/lookup fault omits `device` claim while flag-read errors fail closed);
-  reads `policy_session_view($1)` (`sif` in seconds + original `auth_time` on both access and
+  reads `policy_session_view($1)` through `pre_auth_pool` (`sif` in seconds + original `auth_time` on both access and
   refresh JWTs on password login and MFA/WebAuthn completions, retained across `/auth/refresh`;
   fail-closed `sif=3600` + `persist="never"` on matched-policy read errors; cookie writer honors
   `persistent_session` + `stay_signed_in` on password login — setting `Max-Age` for `"always"` or

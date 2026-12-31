@@ -896,7 +896,7 @@ Apply V011 through the direct schema runner on the standard V010 ledger (`[1..10
 - **`purge_deleted_messages()`** handles [scheduled deleted-items retention](#deleted-items-retention-v007) under the worker role.
 - **`append_email_change(p_mailbox_id, p_state_seq, p_message_id, p_op)`** (`reducers/append_change.sql`) — appends one row to `jmap_changes_journal` in the same txn as the state bump. `NULL` message_id → stores `message_id=0, op='resync'` sentinel (forces `cannotCalculateChanges`/BZ011 on the next read path). Deps: `jmap_changes_journal` (V042). Thin 5-arg shim over the generic `append_change(p_mailbox_id, p_datatype, p_state_seq, p_entity_id, p_op, p_collection_id DEFAULT NULL, p_resource_uid DEFAULT NULL)` (V095 generalized to all datatypes; V098 added the two trailing collection columns). The 5-arg signature was DROP'd so the 5-arg callers resolve to the 7-param-all-defaulted function; only the CalendarEvent/ContactCard journal triggers pass `p_collection_id`/`p_resource_uid` (V098).
 - **`caldav_changes(p_mailbox_id, p_datatype, p_collection_id, p_since_token)`** (`reducers/caldav_changes.sql`, A4 wave 3) — the RFC 6578 per-collection sync-collection delta for the CalDAV/CardDAV bridges. Same future/pruned/resync-sentinel guards as `jmap_entity_changes` (returns `resync=true` instead of raising BZ011 — the handler renders `DAV:valid-sync-token` 403), but filtered to one `collection_id` and shaped for WebDAV: `{newToken, resync, changed:[{uid,etag}], removed:[uid]}`. created/updated → the LIVE row's uid+etag (`calendar_events`/`contacts` joined to `calendars`/`addressbooks` scoped by `p_mailbox_id`, R1); destroyed → uid from `jmap_changes_journal.resource_uid` (the live row is gone). Token = `entity_state(mailbox, datatype)` — mailbox-wide, so it may advance with no change to a given collection (RFC 6578-legal). Run under `CallScoped` (GUC == `$1`). Datatypes: `CalendarEvent` (collection = calendar_id) / `ContactCard` (collection = addressbook_id, resource_uid = vcard_uid). Deps: `jmap_changes_journal` (V098 collection_id/resource_uid), `entity_state`.
-- **`prune_changes_journal(p_max_window_days, p_high_water)`** (`reducers/prune_changes_journal.sql`) — daily cron: deletes `jmap_changes_journal` rows older than `GREATEST(p_max_window_days, 30)` days (F7 retention invariant + RFC 8620 §5.3 30-day floor), then caps per-mailbox row count at `p_high_water` (covers All-window/`offline_window_days IS NULL` accounts). SECURITY DEFINER (cross-tenant DELETE; mirrors `ca_signin_log_prune` pattern). **F7 contract:** journal retention is clamped to `>= MAX(configured offline window)` and the RFC 8620 30-day floor. If an operator ever sets a client offline window LARGER than journal retention, that client's `Email/changes` beyond retention returns `cannotCalculateChanges` (BZ011) → the client falls back to a full windowed resync — slower but never lossy. Never shrink retention below the largest window in use.
+- **`prune_changes_journal(p_max_window_days, p_high_water)`** (`reducers/prune_changes_journal.sql`) — daily cron: deletes `jmap_changes_journal` rows older than `GREATEST(p_max_window_days, 30)` days (F7 retention invariant + RFC 8620 §5.3 30-day floor), then caps per-mailbox row count at `p_high_water` (covers All-window/`offline_window_days IS NULL` accounts). SECURITY DEFINER for cross-tenant DELETE. **F7 contract:** journal retention is clamped to `>= MAX(configured offline window)` and the RFC 8620 30-day floor. If an operator ever sets a client offline window LARGER than journal retention, that client's `Email/changes` beyond retention returns `cannotCalculateChanges` (BZ011) → the client falls back to a full windowed resync — slower but never lossy. Never shrink retention below the largest window in use.
 - **Full-text search — plain GIN + tsquery (2026-07-04 queue-B #2).** The former pre-cut search ParadeDB/BM25 migration never ran against the live baseline (no `pg_search` extension anywhere); `jmap_email.sql`'s `text`/`body` filters and `jmap_thread.sql`'s `jmap_search_snippet_get()` were nonetheless rewritten to the ParadeDB-only `@@@`/`paradedb.score`/`paradedb.snippet` syntax with no fallback, so every full-text search threw `schema "paradedb" does not exist` on any real deployment. Reverted to the still-live `messages_{body,subject,from}_tsv_idx` GIN indexes (`V001__baseline.sql:9186/9242/9473`) + plain tsquery: `@@ websearch_to_tsquery('simple', …)`, ranked by summed `ts_rank(...)` (a plain-Postgres relevance signal, not BM25 — a documented product-quality tradeoff, not a defect); `jmap_search_snippet_get()` highlights via `ts_headline('simple', …)`. Test: `tests/fulltext_search.pg` (replaces the vacuous always-skip `pg_search_bm25.pg`). Same revert applied to `internal/kql/sql.go` (`plainto_tsquery`) and the admin `admin_ediscovery.go`/`admin_content_search.go` legacy keyword search (`websearch_to_tsquery`) — eDiscovery/content-search recall is lexeme/tokenized match (Exchange KQL parity), not BM25 relevance or CJK substring match (the `'simple'` config tokenizes a CJK run as one token, like an email address at '@' — an exact-token match works, a substring/partial match does not; `tests/fulltext_search.pg`'s CJK assertions pin this honestly).
 All functions in `reducers/jmap_email.sql`.
 
@@ -1772,7 +1772,7 @@ All auth cases run through `sql/tests/*.pg` with the shared fixtures. They cover
 - **eDiscovery search tracking** — `schema/015_compliance.sql`: `ediscovery_searches` table tracks cross-mailbox admin search runs.
 - **Litigation hold** — `mailboxes.litigation_hold` flag; `trg_messages_hold_check` trigger blocks DELETE on held messages.
 - **MRM templates** (`migrations/V011__mrm_templates.sql`) — Messaging Records Management: admin-defined retention templates applied to mailboxes.
-- **Journal reports** (`migrations/V030__journal_reports.sql`) — DMARC/TLS-RPT aggregate report tables.
+- **Aggregate reports** (historical `migrations/V030__journal_reports.sql`). See [DMARC settlement](reducers/CONTRACTS.md#mail-integrity-v036) and [TLS-RPT sessions](../server/crates/worker-adapters/src/tls_rpt.rs).
 - **Admin audit log** (`migrations/V050__admin_audit_log.sql`) — append-only log for all admin actions.
 
 ### Identity batch retries in V036
@@ -2298,8 +2298,8 @@ V312 adds `switch_sidecar_observations`, a four-row worker-only projection with 
 
 ### Conditional Access reachability serialization (V222)
 
-V222 makes admin reachability a transaction invariant instead of a policy-write
-snapshot. `ca_reachability_fence()` deliberately reuses V172's fixed
+V222 checks administrator reachability separately for each policy.
+`ca_reachability_fence()` reuses V172's fixed
 `admin_authority_fence` key, so CA policy validation, role assignments,
 break-glass configuration, user-group exclusions, and user enabled/delete
 mutations share one lock domain. BEFORE-statement triggers acquire the fence;
@@ -2313,6 +2313,20 @@ recording V222, the migration runs the same complete revalidator; an unsafe
 preexisting active policy fails upgrade atomically with BZ080. Remediation is to
 turn that policy off or establish an enabled permanent non-JIT escape admin, then
 retry the idempotent migration.
+
+In V036, only the worker can call `ca_lockout_guard` directly at runtime.
+The guard runs as invoker. Each global `on` policy containing `block` or
+`step_up` needs a qualifying administrator in `exclude_users`, an excluded
+user group or `ca_break_glass_user_ids`. The guard matches `exclude_groups`
+against `user_group_members.group_id`.
+Different policies can have different qualifying administrators.
+
+The schema owner can execute the private, worker-owned `SECURITY DEFINER`
+function `ca_revalidate_active_lockout_policies()`. It takes no arguments.
+This lets [deferred triggers](tests/ca_reachability_serialization.pg) check
+all users and memberships under forced RLS even after an application write.
+Both functions pin `search_path` to `pg_catalog, public, pg_temp` and deny
+direct execution to `PUBLIC` and `setjoin_app`.
 
 ### Office managed delivery, toggle projection, and pre-release admission (V223–V227)
 
@@ -2651,7 +2665,22 @@ application and worker roles. See [R1–R4](../docs/standards/DATABASE_SECURITY.
 - `reducers/ca_policy_upsert.sql` — `ca_policy_upsert(p_actor, p_ip, p_id, p_policy)→JSONB` — CA-0a write: INSERT-or-UPDATE with in-txn `admin_audit_log` write + `PERFORM ca_lockout_guard` + `PERFORM ca_notify_policy_change`. BZ080 (lockout guard), BZ081 (not found).
 - `reducers/ca_policy_delete.sql` — `ca_policy_delete(p_actor, p_ip, p_id)→VOID` — CA-0a delete with audit row. BZ081 (not found).
 - `reducers/ca_policy_reorder.sql` — `ca_policy_reorder(p_actor, p_ip, p_ids[])→VOID` — reassigns `priority` from the submitted order + audit.
-- `reducers/ca_lockout_guard.sql` — `ca_policy_effective_action(p_actions JSONB)→TEXT`, pure `ca_grant_discriminators_valid(p_actions JSONB)→BOOLEAN`, `ca_reachability_fence()`, `ca_revalidate_active_lockout_policies()`, and `ca_lockout_guard(...)→VOID`. The shared extractor projects top-level remediation, then the first canonical/schema-v1 nested grant, then legacy top-level action; session-control and coverage/read projections consume it. Canonical lowercase `grants[].type` and schema-v1 lowercase `grants[].action` are exact-value aliases; matching dual fields pass, while divergent/empty/unknown/malformed fields and either nested spelling of top-level-only remediation verbs reject before state/scope fast paths. The guard acquires the V172 authority fence before every fast path, scans all grants, and raises BZ080 if an on+global+block/step_up policy has no excluded/break-glass principal who is enabled with a permanent non-JIT assignment. V222 BEFORE/deferred triggers serialize and final-state-revalidate role assignments, break-glass configuration, user-group membership, and user enabled/delete mutations, including direct Go SQL. Every guard-bearing policy writer uses one universal advisory-fence→policy-row order. `ca_policy_import`, `set_session_control`, `ca_policy_promote`, and `ca_policy_restore` acquire `ca_reachability_fence()` before `FOR UPDATE`, capture the complete current tuple, and re-enter the fence through the guard before mutation; `ca_policy_restore_from_audit` fences before reading its immutable snapshot or probing/inserting the live set; `ca_policy_upsert` enters through the guard before its update. No persisted CA row rewrite occurs.
+- [ca_lockout_guard.sql](reducers/ca_lockout_guard.sql) defines
+  `ca_policy_effective_action` for session control and coverage. It selects
+  top-level remediation first, then the first nested grant, then the legacy
+  top-level action.
+  The immutable `ca_grant_discriminators_valid` accepts canonical `grants[].type`
+  and schema-v1 `grants[].action` as exact lowercase aliases. When both appear,
+  they must match. Empty, conflicting, unknown or malformed values and nested
+  remediation verbs fail before state or scope checks.
+  The [guard](#conditional-access-reachability-serialization-v222) checks all
+  grants for `block` or `step_up`. Writers take the authority lock before policy row locks.
+  `ca_policy_import`, `set_session_control`, `ca_policy_promote` and
+  `ca_policy_restore` call `ca_reachability_fence()` before `FOR UPDATE`,
+  read the complete current row and call the guard before writing.
+  `ca_policy_restore_from_audit` takes the lock before reading the immutable
+  snapshot or accessing live policies. `ca_policy_upsert` takes the lock
+  through the guard before its update. V036 preserves stored policy rows.
 - `reducers/ca_notify_policy_change.sql` — `ca_notify_policy_change(p_reason)→VOID` — single choke point for every CA change notify (calls `app_notify('conditional_access',…)`). BZ079 on empty reason.
 - `reducers/ca_break_glass_set.sql` — `ca_break_glass_set(p_actor, p_ip, p_ids[])→VOID` — CA-0a Task 9: writes `system_config.ca_break_glass_user_ids`, appends `admin_audit_log` row (`action='ca_break_glass_set'`), calls `PERFORM ca_notify_policy_change('break_glass_set')` so both servers refresh their break-glass snapshot. Requires at least one ID (22000 on empty array).
 - `reducers/ca_template_instantiate.sql` — `ca_template_instantiate(p_slug TEXT, p_admin_id BIGINT)→BIGINT` — CA-1 C2: looks up a `ca_templates` row by slug (BZ084 if absent), INSERTs a new `conditional_access_policies` row born in `report_only` state, sets `created_from_template=p_slug`, merges `exclude_users = distinct(p_admin_id ∪ system ca_break_glass_user_ids)`, resolves `role`-scoped template `scope_target` from role-group NAME→numeric id, writes in-txn `admin_audit_log` row (`action='ca_template_instantiate'`), calls `PERFORM ca_notify_policy_change('ca_template_instantiate')` (F2 choke point). Returns the new policy id.
@@ -2681,7 +2710,7 @@ application and worker roles. See [R1–R4](../docs/standards/DATABASE_SECURITY.
 - **V041 — `wipe_ack`** (offline #2b). Adds `user_devices.wipe_acked_at TIMESTAMPTZ` (NULL = wipe not yet confirmed by the client). Set by `offline_device_wipe_ack()` (BZ101) when the native client posts its wipe-ack. Pure audit column — the durable offline-deny is `offline_approval='revoked'` (V039). Idempotent (`ADD COLUMN IF NOT EXISTS`).
 - **V042 — `changes_journal`** (offline #3 Part B). Creates `public.jmap_changes_journal(mailbox_id BIGINT NOT NULL, state_seq BIGINT NOT NULL, message_id BIGINT NOT NULL, op TEXT NOT NULL CHECK (op IN ('created','updated','destroyed','resync')), created_at TIMESTAMPTZ DEFAULT now())`, PK `(mailbox_id, state_seq, message_id)`. Enables and FORCE's RLS with `jmap_changes_journal_tenant_isolation` policy (USING: `mailbox_id = current_setting('app.current_mailbox_id', true)::bigint`). Creates `(mailbox_id, created_at)` and `(mailbox_id, state_seq)` indexes. Idempotent (`IF NOT EXISTS` / named constraint guards). Loads `append_change.sql`, `prune_changes_journal.sql`, and the revised `notify_state_change.sql` seam for the existing-DB path. (Note: `mailboxes.journal_sentinel_count` / `journal_precise_count` hit-rate counter columns were planned but NOT implemented in V042 or `append_email_change` — deferred observability follow-up; see TODOS.md.)
 - **V043 — `ca_3b_tou_mtls_risk`** (CA-3b; structural only — behaviour gated default-OFF behind `feature.conditional_access` + `feature.user_risk`). Creates `terms_of_use` (admin-authored org-wide ToU docs: `name/version/body_md/lang/require_scroll/enabled`, UNIQUE(name,version,lang); **no per-user RLS** — admin-table pattern like `conditional_access_policies`, gated at the app layer on `access.policy_*`) and `terms_of_use_acceptance` (per-user `user_id/tou_id/version/accepted_at/source_ip`, PK(user_id,tou_id); RLS ENABLE+FORCE, `toua_self` self-scope on the `app.current_user_id` GUC). Creates `user_risk` (`user_id PK / score smallint 0-100 / level none|low|medium|high / signals jsonb`; RLS ENABLE+FORCE `user_risk_self` self-read — the worker writes via BYPASSRLS). Seeds the `feature.user_risk` toggle row (DEFAULT FALSE). Reducers operating on these tables ship via the reducers glob (not this migration): `record_tou_acceptance(p_user_id, p_tou_id, p_version, p_source_ip)` — self-scoped acceptance upsert (R2/R3), BZ102 on missing/disabled doc or stale version; `compute_user_risk(p_user_id)` — deterministic local scorer over a 24h `auth_attempts` window (failed-auth velocity ≥6 + country-pair impossible-travel under a 120-min floor), revokes the user's live sessions on a transition INTO `level='high'` (`app_notify('session_revoke', …)`), BZ103.
-- **V044 — `auth_attempts_rls`** (CA-3b R4 backstop). `compute_user_risk` is the first cross-user reader of `auth_attempts`, which had no RLS fence at all. ENABLE+FORCE RLS + `auth_attempts_self` (SELECT where `target_username` = the GUC user's email) + `auth_attempts_admin_read` (SELECT USING true — covers the default deploy where the workerPool aliases `setjoin_app`; the auth backstop is the app-layer `access.policy_read`). Mirrors the V027 `ca_signin_log` pattern; ENABLE/FORCE propagates to all partitions.
+- **V044 `auth_attempts_rls`** (CA-3b R4 backstop). `compute_user_risk` is the first cross-user reader of `auth_attempts`, which had no RLS fence at all. ENABLE+FORCE RLS + `auth_attempts_self` (SELECT where `target_username` = the GUC user's email) + `auth_attempts_admin_read` (`SELECT USING true`). ENABLE and FORCE propagate to all partitions. [V036](#rust-conditional-access-transactions-313) drops the separate V027 `ca_signin_log` policies.
 - **V045 — `ca_3b_remediation_allowlist`** (CA-3b Task 4 LOCKSTEP). Adds `require_terms` + `require_risk_remediation` to the `ca_validate_policy_document` SQL action allow-list — the mandatory SQL mirror of the Go `shared/threat/policyschema.go` `allowedActions` addition (CA-F rule: action-verb additions ship in BOTH simultaneously).
 - **V046 — `sessions_auth_method_certificate`** (CA-3b Task 7 LOCKSTEP). Extends the `sessions.auth_method` CHECK to accept `'certificate'` (DROP + re-ADD) so the priority-5 `certAuthMethod` mTLS path can write session/login rows. UNLOGGED table — the ALTER generates no WAL.
 - **V112 — `task_lists`** (shared/team task lists, Phase 1; plan `retired-docs:superpowers/plans/archive/2026-07-08-shared-team-task-lists.md`). Creates `task_lists` (USER-keyed `owner_user_id`, `name`, `color`, `state_seq` — the per-list sync token bumped in-txn by `notify_task_list_state`) + `task_list_members` (`list_id`, `user_id`, `role` `owner`|`member`, `added_by_user_id`). Adds `tasks.list_id BIGINT REFERENCES task_lists(id) ON DELETE SET NULL` — a shared task stays a `tasks` row (recurrence/checklist/activity/reminders/sort_order all work for free), re-personalizing into its creator's own list on list delete. Both new tables get a **latent** ENABLE+FORCE RLS backstop (V090 shape, `app.current_user_id` GUC only — inert until the `setjoin_app` DSN flip): deliberately NARROWER than the app layer — `task_lists`' policy is a pure `owner_user_id` column check (no reference to `task_list_members` at all) and `task_list_members`' policy is "own row, or the owner sees every row (checked against `task_lists`)" — a genuine bidirectional member↔owner cross-table (or same-table self-join) policy recurses infinitely in Postgres ("infinite recursion detected in policy for relation"), tried and reverted; see the migration's own header comment. `tasks` itself stays RLS-less (its recorded V102/ARCH-006 posture) — shared-task isolation is the in-reducer `task_list_role` membership predicate on `workerPool`, never a `tasks` RLS policy. Seeds `feature.shared_task_lists` toggle (DEFAULT OFF). New reducer families: `notify_task_list_state.sql` (the shared-list seam — OWNS the `state_seq` bump, unlike the task secondary seam, fans a `tasklist_changed` push out on every member's EXISTING `task:{mailbox_id}` channel, zero new subscription plumbing), `task_lists.sql` (role probe + create/update/delete + add/remove member + get-with-roster; BZ130 not-owner/not-member no-oracle 404, BZ131 invalid arguments), `task_list_tasks.sql` (member-scoped list task read + the member-scoped `task_list_task_set` create/update/destroy, one call doing its own per-key JSONB loop like `jmap_task_set_*`; BZ132/BZ133 mirror BZ130/BZ131 for this file + `tasks_assigned.sql`), `tasks_assigned.sql` (`tasks_assigned_to_me` — the cross-mailbox "assigned to me" read; `task_assignee_set_status` — the assignee's one legal status-only mutation). `jmap_task.sql`'s `jmap_task_get`/`jmap_task_query` gain the personal/shared split (`AND list_id IS NULL` on the unfiltered path; an explicit-id `Task/get` still resolves a list task on the caller's own mailbox — deep links keep working). `jmap_task_comment.sql`'s `task_comment_create`/`task_activity_list` gain a membership OR-arm (`task_list_role` translates mailbox→user once) so a shared task's activity feed opens for every list member; `task_activity_list`'s read is scoped by `task_id` alone now (not also `mailbox_id`) — a shared task's feed rows carry whichever member authored each one. Tests: `tests/task_lists.pg` (33), `tests/task_list_tasks.pg` (24), `tests/tasks_assigned.pg` (14), `tests/rls_task_lists.pg` (19, the latent-RLS proof, `rls_mailbox_delegates.pg` shape). Next free migration: **V113**.
@@ -3190,6 +3219,24 @@ The existing `content_purge_messages` is reused unchanged.
 
 ### Rust conditional access transactions (#313)
 
+In V036, `setjoin_app` reads `public.ca_runtime_policies` in ascending
+priority order. This read-only security barrier view exposes only evaluator
+fields for nondeleted `on` and `report_only` policies. The app has no direct
+access to `conditional_access_policies`, `ca_signin_log` or their sequences.
+The append-only log retains forced RLS with no policies.
+
+`ca_policy_impact`, `ca_policy_promote`, `ca_coverage_report`,
+`ca_signin_log_append` and `ca_signin_log_prune` are worker-only invokers.
+Each pins `search_path` to `pg_catalog, public, pg_temp` and checks
+`rls_caller_is_privileged()` before any work. An unprivileged caller gets
+`42501` even with a stale grant. See the separate [lockout checks](#conditional-access-reachability-serialization-v222).
+
+The auth service attempts one [sign-in append](reducers/ca_signin_log_append.sql)
+on the worker connection. A failed append leaves the decision unchanged.
+For `from_signin`, the simulator checks the actor's organization-wide
+`access.policy_read` or `access.policy_write` grant in the same `AdminRead`
+statement that reads the log.
+
 `rust_ca_policy_save` (`rust_ca_policy.sql`) calls `ca_policy_upsert`
 and optionally `set_session_control` in one transaction. BZ098 rolls the
 upsert back. Each reducer owns its audit and `ca_notify_policy_change`.
@@ -3213,9 +3260,10 @@ to every blocked person in that window, including prior targets. GET accepts
 policy read or write grants. Promotion preview requires write grants.
 Deny the entire list when any person is out of reach.
 
-[Promotion](reducers/ca_policy_promote.sql) checks reachability and locks
-the policy before evaluating its seven-day window. A successful transition
-returns the distinct blocked population in `would_block_users`. The audit
+[Promotion](reducers/ca_policy_promote.sql) takes the authority lock before
+locking the policy row. It checks the locked policy for administrator
+lockout before counting events and people over seven days in one query.
+A successful transition returns the distinct blocked population in `would_block_users`. The audit
 snapshot keeps the historical number of blocked sign-ins. An already-on
 retry returns zero with no new audit or notification. Missing or off policies
 raise `BZ081`. The HTTP adapter still requires an explicit confirmation.
@@ -3786,6 +3834,24 @@ audit rows persist instead of failing check-constraint validation. Proof:
 ## TLS-RPT session aggregation (`V306__tls_rpt_sessions.sql`, #244)
 
 `V306__tls_rpt_sessions.sql` promotes `public.tls_rpt_sessions` (and its three indexes `tls_rpt_sessions_date_idx`, `tls_rpt_sessions_domain_idx`, `tls_rpt_sessions_uniq_idx`) from archived `035_tls_rpt.sql` into the active schema with worker-only `system_only` `ENABLE` + `FORCE ROW LEVEL SECURITY` (zero policies, `OWNER TO setjoin_owner`, `REVOKE ALL FROM PUBLIC, setjoin_app`, `SELECT/INSERT/UPDATE/DELETE` + sequence `USAGE/SELECT` granted to `setjoin_worker`, restated in `scripts/provision-roles.sql`). Proof: `tests/V306__tls_rpt_sessions.pg`, `setjoind::tls_rpt_recorded`, and `setjoin-smtp::transport`.
+
+V036 adds `policy_evidence jsonb NOT NULL DEFAULT '{}'`. Existing rows
+keep their policy type and the empty object. New observations store exactly
+two arrays of strings, `policy_string` and `mx_host`. SMTP prefers an
+authenticated, nonempty TLSA set over MTA-STS in testing or enforce mode.
+If neither applies, it records `no-policy-found` with empty arrays. SMTP
+skips unrepresentable evidence without changing delivery.
+
+SMTP lowercases ASCII domain letters for discovery and recording. The
+unique index keeps `policy_domain`, `mx_host`, `mx_ip`, `result` and
+`report_date` and adds `policy_type` and `sha256(jsonb_send(policy_evidence))`.
+On conflict the writer requires equal evidence and one returned row. It
+increments the count and fills only a null or empty `report_uri`.
+
+For each domain, date and stored URI, the worker reports legacy and current
+rows separately. It validates current reports before submission. Each
+snapshot keeps its own `id:xmin:ctid` versions. The worker retires them
+after HTTPS success or in the transaction that queues the report email.
 
 ## Agent Access Door foundation (`V307`, #719)
 

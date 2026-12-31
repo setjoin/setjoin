@@ -17,6 +17,7 @@ and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
 | [deliver_internal_v3](smtp_inbound_deliver.sql) | Worker | Validated delivery parameters, recipient, optional held group and reverse path | Propagates an eligible envelope sender into attributed delivery |
 | [mail_deliver_attributed_v3](mail_deliver_attributed.sql) | Worker | Delivery arguments and checked reverse path | Preserves per-leaf evidence through group expansion and automatic replies |
 | [mail_vacation_reply](mail_vacation_reply.sql) | Worker | Recipient mailbox, reverse path and original Message-ID | Claims the reply window, sends inline MIME and returns its digest and created locators |
+| [dmarc_report_settle](dmarc_report_settle.sql) | Worker only | Domain, exact stored report URI, row versions, Message-ID, sender, one recipient and raw message | [Retires those versions](CONTRACTS.md#mail-integrity-v036) and queues one report atomically. Returns the queue ID |
 | [smtp_outbound_claim](smtp_outbound_claim.sql) | Worker | Queue ID, mailbox, attempt and selected row version | Claims one due row with an independent token and five-minute lease |
 | [smtp_outbound_progress](smtp_outbound_progress.sql) | Worker | Attempt token, recipient position and outcome | Renews or durably records transfer progress before and after sending the body |
 | [smtp_outbound_settle](smtp_outbound_settle.sql) | Worker | Attempt token, acceptance vector, first MX and error | Narrows the remaining envelope, commits acceptance evidence and holds uncertain transfers |
@@ -56,6 +57,7 @@ apply on a clean installation and on the embedded upgrade.
 | Agent | [Policy projection](agent_pending_action_execution_policy.sql), [claim](agent_pending_action_claim_and_execute.sql) and [scope cases](../tests/agent_pending_action_execution_policy.pg) |
 | Signed email | [Decision](approval_decide.sql), [Drive share](drive_share_approval_decide.sql), [export](drive_export_approval_decide.sql), [external mail](mail_external_approval_decide.sql) and [group mail](group_moderation_approval_decide.sql) |
 | Exchange | [Publication](exchange_assessment_publish_signed.sql), [deletion](exchange_assessment_delete_finalize.sql) and [historical signatures](../tests/exchange_assessment_import.pg) |
+| Conditional access | [Runtime access and promotion](../REFERENCE.md#rust-conditional-access-transactions-313), [sign-in history](../tests/ca_signin_log.pg) and [deferred checks](../tests/ca_reachability_serialization.pg) |
 | Monthly partitions | [Rotation](create_monthly_partitions.sql) and [non-UTC calls](../tests/create_monthly_partitions.pg) |
 
 ## Drive object retention and restore
@@ -252,7 +254,7 @@ take a zero create token or the last observed revision. A stale update raises
 | Worker function | Inputs | Result and effects |
 |---|---|---|
 | `accepted_domain_route` | Tenant, exact domain, directory hit | Return local, reject or relay decision with connector and revision |
-| `journaling_failure` | Tenant, rule and revision, transport UUID, verified mailbox pair and addresses, Message-Id, participants, report bytes, wrapper marker, transient or terminal outcome | Reject primary or pin report and return the first alerted failure |
+| `journaling_failure` | Tenant, rule and revision, transport UUID, verified mailbox pair and addresses, Message-Id, participants, report bytes, wrapper marker, transient or terminal outcome | Reject primary or pin the report per [transport](../DOX.md#journal-failure-evidence-1567) and return the first alerted failure |
 | `journaling_retry` | Tenant, incident, generation, outcome, journal mailbox, report digest | Use `claim` to lock the due version before I/O, then `delivered`, `transient` or `terminal` to append settlement. Use `expired` after deadline without delivery |
 
 Private helpers `ex13_policy_admin` and `ex13_policy_audit` enforce current

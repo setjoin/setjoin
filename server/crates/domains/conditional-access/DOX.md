@@ -144,6 +144,20 @@ The host handles other processes, transport closure and already dispatched work.
   own audit row and change notification. A failed session update rolls the
   transaction back. Soft deletion, restore, restore from audit, reordering
   and promotion also use reducers.
+- Only the worker pool runs `ca_policy_impact`, `ca_policy_promote` and
+  `ca_coverage_report` at runtime. Each rejects unprivileged callers with
+  `42501` before accessing data.
+- `ca_lockout_guard` runs with the caller's privileges. It checks each global
+  policy in state `on` with a `block` or `step_up` action, including nested
+  grants. BZ080 rejects a policy unless it exempts an enabled administrator
+  with a permanent, non-JIT assignment. Direct user exclusions, excluded
+  user groups and the break-glass set count. Different policies can exempt
+  different administrators.
+- Deferred triggers call the worker-owned `ca_revalidate_active_lockout_policies()`
+  after changes to role assignments, break-glass settings, user group
+  membership or account status. This private `SECURITY DEFINER` function sees
+  administrators across domains even for a scoped caller. A transaction
+  can replace an exemption before commit.
 - Promotion requires policy write reach. A preview reads the seven-day
   summary and blocked list in one statement. Return a zero-impact 200 or
   a 409 `policy_impact` problem. `would_block_users` and `total` count distinct
@@ -201,9 +215,16 @@ break-glass accounts, revocations, templates and imports use reducer commands.
 Import and comparison require a list of policy objects. Empty lists are
 valid. Do not include database diagnostics in rejection responses.
 
-The simulator loads a fresh request-scoped snapshot, optionally with a
-sign-in event. It returns the ordered evaluation trace without writing an
-audit entry. Sign-in reports preserve null source IPs. Unknown accounts in
+For `from_signin`, the simulator reads history through `AdminRead` on the
+worker pool. The query checks the verified actor's current organization-wide
+`access.policy_read` or `access.policy_write` grant in the same statement.
+Loss of scope returns 403 even for a missing event. An authorized lookup
+of a missing or invalid event returns 400. An explicit `user_id` overrides
+the recorded user.
+
+The simulator loads a fresh policy snapshot on the request pool and returns
+the ordered trace without writing an audit entry or sign-in event.
+Sign-in reports preserve null source IPs. Unknown accounts in
 `why-lookup` return a 404 problem. Comparison orders removed policies by
 name. See `suite_admin::ca_remaining` for HTTP, evaluation, database, audit
 and notification checks.
@@ -231,14 +252,19 @@ In `setjoind` target `suite_misc`, [policy_store](../../../bins/setjoind/tests/p
 checks request-credential reads, invalidation and cold failures.
 
 `policy::eval::Engine` owns raw policy/location/strength metadata (30 s), independent
-membership snapshots (60 s), startup `ca_fail_mode` and last successful break-glass IDs.
+membership snapshots (60 s), startup `ca_fail_mode` and break-glass IDs.
+On a break-glass read error, `invalidate` retains the previous IDs and
+`invalidate_auth` clears them.
 The `conditional_access` listener invalidates metadata and reloads break-glass; decisions
 are evaluated per request. Preserve the failure classification, including its omissions
 for step-up-only actions and invalidated snapshots. `CONDITIONAL_ACCESS_FAIL_CLOSED` is
 superseded by the startup `ca_fail_mode` default closed. `risk_score` combines geo/feed/VPN
 signals; runtime supplies empty feed and VPN inputs.
 
-Policy, scope and geo reads use the request credential, never pooled `SET ROLE`.
+The runtime and simulator read `public.ca_runtime_policies` in ascending
+priority order. The request pool can read only the evaluation fields of
+undeleted `on` and `report_only` policies through this view. Scope and geo
+reads also use the request credential. Never use pooled `SET ROLE`.
 Device-tier lookups use verified user scope and an explicit user predicate; terms and
 cross-user revocations use the worker credential in the host. Verify runtime and simulator behavior in `suite_admin`.
 
@@ -257,10 +283,12 @@ A caller without an org-wide `access.policy_*` grant
 policies are org-wide. `policies::gate` picks 404 (stored policy out of reach, as missing)
 or 403 (the scope being written) before a write, and each statement repeats the predicate
 (R3). `impact` follows the same read rule; export, diff, import and template instantiate
-need the org-wide grant (403). Named location, auth strength and break-glass writes need the org-wide write grant, and
-simulate, why-lookup, coverage and the break-glass read the org-wide read grant (403); the
-sign-in log by user needs reach (by correlation id: org-wide); the sessions log is filtered by
-reach on the worker credential. See `bins/setjoind/tests/secfix4.rs` and
+need the org-wide grant (403). Named location, auth strength and break-glass
+writes require organization-wide write access. Simulation, why-lookup,
+coverage and break-glass reads require `access.policy_read` at dispatch
+and organization-wide policy read or write access (403). The sign-in log requires
+reach for a user ID and organization-wide access for a correlation ID.
+The worker filters the sessions log by reach. See `bins/setjoind/tests/secfix4.rs` and
 `bins/setjoind/tests/ca_policies.rs` for retargeted policies.
 
 Priority floor (owner decision 2026-11-06, #467): a caller without an org-wide `access.policy_write`

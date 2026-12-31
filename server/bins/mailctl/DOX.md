@@ -493,6 +493,31 @@ without repairing it first. Exercise extra direct grants and grant options
 on invokers and definers. Compare the ledger, data, definitions, grants and
 queue state after rejected upgrades, standalone grants and operator retries.
 Exercise SMTP recipient case and delegated blind copies on the worker.
+
+Check that V035 DMARC rows, TLS counts and a null MX IP survive the
+upgrade. Historical TLS sessions acquire `{}` as `policy_evidence`.
+New sessions with different policies must remain separate on the same day.
+
+The [DMARC race](tests/report_settlement_race.py) waits for one worker
+to block on another. If the first publisher commits, the second cannot
+queue a duplicate. If the first rolls back, the second queues one report.
+A concurrent rewrite invalidates the snapshot and leaves the queue
+unchanged. Each case preserves a later arrival. The rehearsal also checks
+application denial and rollback on queue refusal.
+
+Verify that the journal transport key, report bytes, initial attempt
+and redacted alert survive. A renamed digest constraint or a foreign key
+that depends on it must block the upgrade. Identical reports on different
+transports create separate incidents. Reusing a transport at the same
+tenant and journal mailbox fails even if the bytes change.
+
+For conditional access, check the read-only `ca_runtime_policies` view
+and denial of direct application access to the policy and sign-in
+history tables. Verify worker promotion, sign-in logging and pruning.
+Check each policy's lockout guard on promotion and after deferred
+membership changes. Repeat the role and data checks after grant repair
+and canonical reducer reload.
+
 The [identity fixture](tests/identity_transition_race.py) exercises a
 V035 source rebind and a same-value SCIM write on a second backend. Its
 commit invalidates the review and preserves the proof. Rollback permits
