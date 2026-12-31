@@ -1,84 +1,95 @@
-# Office lock and save findings
+# Office lock and save regression schedules
 
-Source inspection at `9c6074047` predicts two violations under the ticket's
-strict file-wide lock and commit-time write rules. Neither trace is a TLC
-result or a database reproduction. Both start with two live, authorized
-launches in distinct cohorts on the same file, with no locks or receipts.
-`sql/reducers/office_launch_begin.sql:75-102` permits these sessions.
+[ARCH-046](../../../../docs/adr/ARCH-046-drive-office-branches-and-post-ga-git-spaces.md)
+requires shared transaction locking and isolation of opaque WOPI values.
+At `adb571b4f`, two authorized launches in different cohorts on one file
+could follow either schedule below. The source permits separate sessions
+in `sql/reducers/office_launch_begin.sql:75-102`. Each schedule starts
+without locks or receipts. These are expected traces for the [scratch
+mutations](../SKILL.md#review-and-maintenance).
 
-## Two successful lock grants
+## Two successful grants
 
-Shortest trace for `SingleWinnerPerLockEpoch`, two lock transactions.
+The old `office_wopi_lock_apply` checked only the caller's session.
+The table key is per session and the file index allows multiple rows
+in `sql/dbschema/V001__baseline.sql:44141,48775`. Alice could acquire
+a lock and Bob could acquire another before Alice's expired. The two
+grants violated `SingleWinnerPerLockEpoch` even without concurrent calls.
 
-1. Alice requests a lock with the first value. `office_wopi_lock_apply`
-   locks her session, finds no row and inserts a lock at epoch 1. It returns
-   success (`sql/reducers/office_wopi_lock_apply.sql:34-35,46-64,88`).
-2. Before expiry Bob requests a different lock. The same lookup searches
-   only Bob's session. It also inserts at epoch 1 and returns success.
-   `sql/dbschema/V001__baseline.sql:44141,48775` keys the table by session
-   and supplies a non-unique file index. Both grants can coexist.
+Both reducers now require `READ COMMITTED` and take `drive_tree_lock`
+for the authenticated space before locking rows. The transaction lock
+covers the absence of a peer row. After the wait, the lock operation
+checks the file and session again and uses the decision time for expiry.
+A live peer blocks acquisition, refresh and replacement even for equal
+keys. A peer conflict returns an empty `currentLock`. A shared-session
+conflict can return its own key.
 
-One grant alone cannot create two holders. This case needs no concurrency.
-The numeric epochs are local to each session. The violation is the overlap
-of live grants on one file. A later fresh save by either holder sees the
-other's live row and fails with `BZ325`
-(`sql/reducers/office_save_accept.sql:85-106`). Two grants therefore do
-not imply two successful writes.
+In the model, let Alice request and acquire a lock. Bob's `RequestLock`
+in a separate session should lead to `PeerConflict`. After `Retry` and
+`UnlockA`, Bob can request again and take the lock. Rotate Alice's lock
+before Bob's first request to exercise equal keys. Removing the peer
+guard in `CanGrant` should instead permit `LockB` with Alice's lock live.
 
-A regression should acquire both locks in order, assert a refusal on the
-second grant without disclosing a foreign lock value, then verify acquisition
-after release. `server/bins/setjoind/tests/office_recorded.rs:1496-1588`
-instead exercises Bob's unlocked save against an existing Alice lock.
+The strict model starts clean. An upgraded database can already have
+duplicate grants. A matching local unlock can remove a duplicate.
+`sql/tests/office_version_handoff.pg` covers that recovery, same-key
+refusal, expiry and acquisition after release. The recorded test
+`put_file_cross_cohort_lock_blocked` checks the HTTP responses.
 
-## A peer lock can arrive after the save check
+## A lock between the save check and publication
 
-Shortest trace for `CrossCohortWriteBlocked`, three observations across
-two transactions. This schedule assumes independent requests, ordinary
-read-committed visibility and no additional caller serialization.
+The old save already held the Drive tree. The lock operation skipped it.
+Bob could pass the local and peer checks without a header, Alice could
+commit a lock, and Bob could then publish a version and receipt.
+`CrossCohortWriteBlocked` forbids this order even if the save branches.
 
-1. Bob submits a fresh save without a lock header. `office_save_accept`
-   takes the Drive tree and Bob's launch and session locks. It finds no
-   receipt, local lock or active peer lock. Pause after the peer scan,
-   before the call to Drive (`sql/reducers/office_save_accept.sql:34-42,69-106,118`).
-   Bob's transaction remains open.
-2. Alice acquires and commits her lock. `office_wopi_lock_apply` takes
-   Alice's session lock and inserts her row without taking the Drive tree
-   lock (`sql/reducers/office_wopi_lock_apply.sql:27-64`). The foreign key
-   references the file (`sql/dbschema/V001__baseline.sql:55129`). Bob has
-   yet to take the main file row for update.
-3. Bob resumes. `drive_file_put_version` locks main and checks Drive
-   checkouts (`sql/reducers/drive_file_put_version.sql:98-111`). With a
-   matching base and no checkout it advances main
-   (`sql/reducers/drive_file_put_version.sql:258-268,325-330`).
-   `office_save_accept` commits the version, receipt and session advance
-   without another WOPI peer check (`sql/reducers/office_save_accept.sql:116-141`).
+In the model, Bob's `CheckPut` can still precede Alice's `RequestLock`.
+Bob owns the tree while his phase is `checked`. Alice's request waits.
+Allowing `CanGrant` in that phase should restore the sequence
+`CheckPut`, `RequestLock`, `LockA`, `CommitPut` and set `crossed`.
+A grant after publication leaves `crossed` false.
 
-A grant before the scan would block Bob. A grant after commit would leave
-his write valid. This ordering matters specifically for exclusion at commit.
-A policy that orders overlapping requests by the earlier scan would have
-different semantics. Verify with two database connections and a barrier
-after the scan. Require either refusal of the save or serialization of the
-grant behind the save, and inspect both main and receipts.
+The following cases in `server/bins/setjoind/tests/office_recorded.rs`
+exercise the database boundaries.
 
-## Aligned paths and caller obligations
+- `lock_waits_for_drive_save_commit_or_rollback` pauses a save at the
+  Drive file row. A peer lock must wait through the save transaction.
+  After commit, the original writer can replay its receipt under the new
+  lock. After rollback, the head and receipts stay unchanged and a retry
+  faces a fresh lock check.
+- `peer_lock_or_save_sees_lock_commit_or_rollback` holds the lock
+  transaction first. A committed lock blocks a peer grant and a fresh
+  peer save. A rolled-back lock allows either operation.
+- `launch_expires_while_waiting_for_tree` and
+  `unsupported_isolation_refuses_both_writes` check assumptions outside
+  the state machine.
 
-- `sql/reducers/office_wopi_lock_apply.sql:46-86` discards expired rows on
-  lock operations and advances both epochs only on atomic replacement.
-  `sql/reducers/office_save_accept.sql:85-97` checks expiry, lock hash and
-  fence generation. It receives no independent lock epoch. A client must
-  avoid reusing a lock value if old callbacks need to remain distinguishable.
-- Use a stable provider operation key across attempts. The fallback in
+## Caller obligations
+
+- Use a distinct lock value for a new generation if old callbacks must
+  remain distinguishable. The save receives the lock hash and checks the
+  session fence. It receives no independent lock epoch.
+- Keep the operation key stable across retries. The fallback in
   `server/crates/http-adapters/src/office.rs:402-412` includes the projected
-  version, which can change on success. With a stable key, authority is
-  rechecked and a matching digest returns the stored version and branch
-  before fresh lock checks. Changed bytes fail with `BZ326`
-  (`sql/reducers/office_save_accept.sql:43-84`). The receipt key is scoped
-  to provider and session (`sql/dbschema/V001__baseline.sql:44127`).
-- For distinct fresh content, a stale projected base forks in
-  `sql/reducers/drive_file_put_version.sql:258-268,298-329`. The receipt
-  persists while the cohort remains on main
-  (`sql/reducers/office_save_accept.sql:123-136`).
-  `sql/tests/office_version_handoff.pg:179-215` checks this and replays
-  the conflict. Chunk staging has its own transaction, so a refused save
-  need not imply zero upload claims
-  (`server/bins/setjoind/tests/office_recorded.rs:1219`).
+  version, which can change on success. After checking live authority,
+  `office_save_accept` returns the stored version and branch for matching
+  bytes before checking fresh locks. Changed bytes fail with `BZ326`.
+  Revoked membership fails with `BZ323` before receipt lookup.
+- `drive_file_put_version` forks a distinct stale edit. The receipt keeps
+  the branch while the session stays on main. Chunk staging runs in a
+  separate transaction, so a refused save can leave upload claims.
+
+## Verified run
+
+TLC reached 530 distinct states in 0.85 seconds with exit 0.
+All configured invariants and deadlock checking passed.
+All 8 scratch mutations produced their named counterexample with exit 12.
+
+All three reachability probes found the intended ordering. The full model
+exceeds the 500-state drawing limit. For charts only, copy the module to
+scratch twice. In `Init` alone replace `shared \in BOOLEAN` with `shared = TRUE`
+or `shared = FALSE`. The shared cohort reaches 172 states and the independent
+cohorts reach 358. Keep the original configuration for verification.
+The stale-base mutation first violated `TypeOK`. Selecting
+`StaleBaseNeverOverwritesHead` alone yielded a clean original with 530
+states and the intended counterexample after the mutation.

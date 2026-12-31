@@ -1,88 +1,88 @@
 # Approval decision findings
 
-Source inspection at `9c6074047` predicts two violations of the ticket's
-strict decision-time rules. The traces below are derived by hand. TLC and
-database tests have not run here.
+These traces describe the expected behavior of one pending Drive share
+at revision 1. The requester and the assigned substitute are distinct.
+The substitute and primary mailbox remain enabled. All other grant
+conditions hold.
 
-Both start with an unexpired, pending Drive share at revision 1. The
-requester differs from the assigned delegate. The delegate and primary
-mailbox remain enabled, the grant is valid and no other consumer check
-fails. The requester reached this state through `drive_member_grant`
-(`sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql:4271-4289`).
-The notifier has issued the delegate's approval link.
+## Policy diagnostic for an existing assignment
 
-## A clear leaves the assigned delegate able to approve
+`NoRevokedDelegateApproval` asks for immediate revocation. Keep this strict
+diagnostic enabled. The documented policy preserves the assigned reviewer
+when the delegator clears future routing
+(`sql/REFERENCE.md:2785-2788`, `sql/tests/set_approval_delegation.pg:23-32,49-52`).
 
-`NoRevokedDelegateApproval` fails in two transitions.
+1. **ClearDelegation.** The delegator clears the rule.
+   `sql/reducers/set_approval_delegation.sql:18-21,37-56` locks the user,
+   deletes the rule and increments the delegation revision. The pending
+   request still names the substitute chosen at creation
+   (`sql/reducers/approval_resolve_approver.sql:69-77`,
+   `sql/reducers/approval_request_create.sql:23-29`).
+2. **DecideOnline.** The substitute approves while the request is live.
+   The stored reviewer satisfies `sql/reducers/approval_decide.sql:17-38,46-63`.
+   The Drive wrapper applies the share
+   (`sql/reducers/drive_share_approval_decide.sql:40-41,52-87`).
 
-1. **ClearDelegation.** The delegator commits `set_approval_delegation` with
-   a null delegate. It locks the user, deletes the delegation and advances
-   the user's delegation revision (`sql/reducers/set_approval_delegation.sql:18-21,37-56`).
-   The pending request still names the substitute.
-2. **DecideOnline.** The same substitute approves online through
-   `decide_consumer` (`server/crates/domains/approvals/src/lib.rs:239-264`).
-   The pending row lock, requester exclusion, deadline, enabled user and
-   stored reviewer checks all pass (`sql/reducers/approval_decide.sql:17-38,46-69`).
-   The wrapper grants membership and commits the applied share
-   (`sql/reducers/drive_share_approval_decide.sql:39-40,63-86`).
+This is the expected two-step counterexample. Clearing after a grant
+preserves its decision-time history. A timely link can also grant after
+a clear. Check signed expiry independently in both delegation states.
 
-The resolver substitutes a user before insertion
-(`sql/reducers/approval_resolve_approver.sql:69-77`,
-`sql/reducers/approval_request_create.sql:23-29`). The decision sees only
-that assignment. A clear changes future routing. This behavior is explicit
-in `sql/REFERENCE.md:2775-2778` and `sql/tests/set_approval_delegation.pg:23-32,49-52`.
-The ticket requires the stronger ability to withdraw existing authority.
-The shortest trace needs one clear and one grant. The reverse order is valid.
+## Signed expiry at the decision write
 
-For a regression, keep the request pending across a committed clear and
-require both direct and signed approvals by the old delegate to fail with
-no membership change or decision event. Enforcing that rule requires a
-way to distinguish a delegated assignment from a direct one and serialize
-the decision with changes to its original grant.
-
-## The signed deadline can pass after the locked recheck
-
-`NoExpiredOrReplayedTokenApproval` fails in four transitions. Take the
-request deadline as second 100 plus 750 milliseconds. The notifier signs
-100 as the exclusive expiry (`server/crates/domains/approvals/src/sql.rs:393-405`,
+A link can expire after its second eligibility check while the request
+remains live. For example, a request due at second 100.750 yields an
+exclusive signed cutoff of 100
+(`server/crates/domains/approvals/src/sql.rs:421-432`,
 `server/crates/domains/approvals/src/notify.rs:55-75`).
 
-1. **LockForEmail.** Before second 100, the signed POST passes verification
-   and `EMAIL_LOCK` locks the matching pending row
-   (`server/crates/admin-adapters/src/approvals.rs:68-109`,
-   `server/crates/domains/approvals/src/email.rs:63-78,116-124`).
-2. **RecheckEmail.** At 99.990 seconds, `EMAIL_REQUEST` repeats eligibility
-   under the lock. The signed expiry exceeds the current whole second
-   (`server/crates/domains/approvals/src/sql.rs:339-357,362-377`).
-3. **AdvanceTime.** The clock crosses 100 before the decision update.
-   The transaction can wait for the Drive space lock here
-   (`sql/reducers/drive_share_approval_decide.sql:30-40`,
-   `sql/reducers/drive_tree_lock.sql:4-9`). The request lock cannot stop time.
-4. **ApproveByEmail.** At 100.010 seconds the request is still live.
-   The consumer receives request, actor, decision and comment
-   (`server/crates/domains/approvals/src/email.rs:125-128`,
-   `server/crates/domains/approvals/src/sql.rs:136-145`).
-   `approval_decide` checks the full request timestamp alone
-   (`sql/reducers/approval_decide.sql:32-34,46-53`). The grant and request
-   audit can commit after the signed cutoff.
+1. **LockForEmail.** Before second 100, the verified POST locks the pending
+   request for the bound reviewer, consumer and revision.
+2. **RecheckEmail.** At 99.990, the second statement confirms eligibility.
+   `Capability::decision_bindings` carries the verified epoch second into
+   `EMAIL_DECIDE_DRIVE_SHARE` (`server/crates/domains/approvals/src/email.rs:97-134`,
+   `server/crates/domains/approvals/src/sql.rs:339-377,400-405`).
+3. **AdvanceTime.** The transaction waits for the Drive tree lock until
+   second 100.010. The signed cutoff has arrived. The request lock still
+   excludes competing decisions. The wrapper forwards the signed cutoff
+   after the wait (`sql/reducers/drive_share_approval_decide.sql:40-41`).
+4. **RefuseEmail.** The decision update requires the signed cutoff to exceed
+   the current wall time (`sql/reducers/approval_decide.sql:46-75`). Equality
+   also fails. The transaction returns `BZ108` and releases the lock with
+   the request pending at revision 1. No grant or decision event commits.
 
-Both eligibility statements must precede the cutoff and the decision must
-follow it. Expiry before the second statement causes refusal. At or beyond
-100.750 the request check also refuses. The gap concerns a first use that
-was timely at admission and late at the write. A replay after success finds
-a closed request at revision 2.
+The [scratch mutation](../SKILL.md#restore-the-deadline-bug-in-scratch)
+removes only `now < LinkEnd` from `ApproveByEmail`. The same first three
+steps then allow **ApproveByEmail** at rank 1. The history records
+`email = TRUE` and `at = LinkEnd`, which must violate
+`NoExpiredOrReplayedTokenApproval` even when delegation remains active.
 
-For a regression, hold the space lock until the signed deadline passes
-after the recheck, release it before the request deadline and require
-rollback with revision 1 and no grant or decision audit. A decision-time
-check needs the verified signed deadline at the guarded write.
+## Regression checks
 
-## Other checks and caller obligations
+- In `server/bins/setjoind/tests/approvals/races.rs`, use
+  `signed_share_expires_while_waiting_for_drive_tree` to observe a signed
+  POST blocked before the cutoff. Release the lock after the cutoff with
+  the request still live. Compare the request, membership, change sequence,
+  journal, audit records and notification intents with their initial values.
+  A fresh link should grant once at revision 2. Its replay must leave the
+  entire result unchanged.
+- Use `sql/tests/approval_decide.pg:19-49` for invalid and current deadlines,
+  independent request expiry, signed denial, replay and the unsigned member
+  path. The model projects one signed approval link. Other signed consumers
+  share the reducer check through the contracts in
+  `server/crates/domains/approvals/src/sql.rs:393-418`.
+- Check rollback and duplicate decisions in `sql/tests/approval_lifecycle.pg:61-79,84-95`.
+  The model counts only the core request event. Drive access and delegation
+  changes have their own audits.
 
-The pending predicates, revision trigger and transactional request audit
-support a single winner. Compare `sql/tests/approval_lifecycle.pg:61-79,84-95`
-for rollback and duplicate-decision assertions on the common lifecycle.
-The model assumes the trusted caller preserves actor and request bindings,
-rejects a failed projection and commits the consumer effect and audit in
-one transaction. It counts the core request event alone. A separate Drive
-access audit and the delegation clear's own audit target different objects.
+## Verified run
+
+All 5 scratch mutations produced their named counterexample with exit 12.
+
+The unchanged strict delegate diagnostic stops the full run at 15
+distinct states in 0.81 seconds. `ClearDelegation` followed by `DecideOnline`
+still produces `NoRevokedDelegateApproval` with exit 12 as required by
+the assignment policy. Each of the other four checks reached 136 distinct
+states with exit 0 when selected independently. The signed expiry check
+took 0.80 seconds. One reachability probe reaches expiry before locking. Another shows a
+timely decision surviving later expiry. The late-write mutation and the
+HTTP race in `approvals/races.rs` cover expiry after the locked recheck.

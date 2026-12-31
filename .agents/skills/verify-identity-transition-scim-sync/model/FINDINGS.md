@@ -1,12 +1,10 @@
-# A reviewed field can change before authority commits
+# A SCIM edit invalidates the reviewed transition
 
-**Source finding at `9c6074047`** — Execute accepts a stored preview digest
-after SCIM advances a field generation included in that preview. This violates
-`StaleGenerationRejected` under the ticket's strict freshness requirement.
-The trace below comes from reading the reducers. TLC and the graph renderer
-have not run in this staging task.
+At `9c6074047`, a SCIM update could advance a field generation while a
+review stayed usable. The original model reproduced this sequence. The
+updated execution check rejects the stale review.
 
-## Shortest projected counterexample
+## Original counterexample at the earlier revision
 
 Use an existing SCIM member with a source-owned `enabled` field, an active
 provisioning link and an unrevoked passkey. The operator is a different,
@@ -29,7 +27,7 @@ intervening field write and one execution to witness this mismatch.
 Swapping steps 2 and 3 also works. An enable upsert can advance the field
 even when the value stays true.
 
-## Why the guards allow it
+## Why the original checks missed it
 
 - The SCIM wrapper runs one transaction at
   `sql/reducers/identity_source_scim_apply.sql:20`. For an existing subject,
@@ -43,32 +41,39 @@ even when the value stays true.
   `sql/reducers/identity_transition_elevation_consume.sql:14`. Challenge
   issuance and completion for each proof are caller prerequisites outside
   the four projected operations.
-- `sql/reducers/identity_transition_execute.sql:245` collects current field
-  **names** for rollback. Execution never compares their generations with
-  the reviewed list. The digest still authenticates the original snapshot.
-  Its HTTP precondition at
-  `server/crates/admin-adapters/src/admin_identity_v2/transitions.rs:298`
-  cannot detect later database changes.
+- The original execution query collected names only for rollback.
+  Checking the supplied digest identified a stored preview but could not
+  detect an intervening change to a field.
 
-## Regression and review
+## Resolution and limits
 
-A reducer regression should interleave each SCIM write between authorization
-and execution. Require stale-preview rejection before consuming the execution
-proof or changing ownership, grants or commit events. Compare the reviewed
-field set, generations and override states under the existing fences. Check
-that a fresh preview can still commit once. This staging change leaves
-production behavior untouched.
+Execution locks the current fields in field order under the person, source
+and link locks. It compares the ordered field names, generations and override
+states with the selected preview. Any difference raises BZ235 before step-up
+consumption. The rollback list comes from those same rows. A rebind previews
+only the attributes of the source being replaced.
 
-For the other checks, inspect both winners and a replay, a source pause and
-a late SCIM request against a tombstone. The old-link grant update is at
-`sql/reducers/identity_transition_execute.sql:305`. Event insertion and inbox
-linkage are at `sql/reducers/identity_source_entry_apply.sql:431` and line 448.
-The append-only trigger at `sql/dbschema/V001__baseline.sql:51031` protects
-existing rows. Correct references on insert still depend on each writer.
+The [transition protocol tests](../../../../sql/tests/identity_transition_protocol.pg)
+exercise same-value upserts, disables, added and removed fields, override
+changes, rejection before proof consumption and fresh review followed by
+exact replay. The [rebind tests](../../../../sql/tests/identity_source_rebind.pg)
+check transfer and rollback with independent local and target-owned fields.
 
-Existing comparison points are `sql/tests/identity_transition_protocol.pg:182`
-for stale cancellation, `sql/tests/scim_reducers.pg:101` for stale source
-generation and
-`server/crates/domains/admin-identity/tests/user_lifecycle_revocation_e2e.rs:305`
-for disable and re-enable. The combined schedule above is the new model
-regression. Keep the strict invariant selected when checking a future fix.
+The model projects one field. It keeps both the older A and a fresh B
+eligible to attempt execution. Only the ticket whose review matches the
+current field can commit. Removing that check restores the counterexample.
+The database cases cover the full set and override states.
+
+## Verified run
+
+TLC reached 138 distinct states in 0.81 seconds with exit 0.
+All configured invariants and deadlock checking passed.
+All 8 scratch mutations produced their named counterexample with exit 12.
+
+The reachability cases cover a delete followed by an upsert without
+reopening the revoked session, refusal of a stale field generation and a
+fresh second review winning. TLC may label either directory operation
+`Apply`. The view reads the committed operation or reports a blocked
+directory write if the event was refused. The PG17 upgrade test
+`server/bins/mailctl/tests/identity_transition_race.py` covers the V035
+empty rebind snapshot and both outcomes of a competing SCIM transaction.

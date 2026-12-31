@@ -5,6 +5,7 @@ export const colors = {
   "Human review": "purple",
   "Ready for a claim": "yellow",
   "Access withdrawn": "orange",
+  "Still pending": "tan",
   "Stopped": "tan",
   "Posted once": "teal",
   "Policy violation": "pink",
@@ -26,7 +27,11 @@ const review = {
   challenge: "stronger sign-in needed",
   denied: "request refused",
   admitted: "request admitted",
-  checked: "grant checked earlier",
+  checked: "awaiting the policy lock",
+  locked: "execution policy passed",
+  refused: "current policy refused approval",
+  drifted: "time rule changed before publication",
+  rolledBack: "claim rolled back",
 }
 
 const rules = {
@@ -60,9 +65,11 @@ export function group(v) {
     return "Posted once"
   }
   if (v.phase === "code" || v.phase === "issued") return "Agent proposal"
+  if (v.gate === "refused" || v.gate === "rolledBack") return "Still pending"
   if (v.phase !== "pending" || v.gate === "denied") return "Stopped"
-  if (v.fence !== "clear" || (v.gate === "checked" && blocked(v))) return "Access withdrawn"
-  return v.gate === "checked" ? "Ready for a claim" : "Human review"
+  if (v.fence !== "clear" || v.gate === "drifted" ||
+      (v.gate === "checked" && blocked(v))) return "Access withdrawn"
+  return v.gate === "locked" ? "Ready for a claim" : "Human review"
 }
 
 export function state(v) {
@@ -87,6 +94,7 @@ export function step(action, from, to) {
     case "PromotePolicy": return to.policy === "block"
       ? "Enforce the access ban" : "Require a stronger sign-in"
     case "EnableLockdown": return "Restrict access to approved devices"
+    case "RevokeDevice": return "Revoke the device after its check"
     case "CheckDevice": return to.gate === "denied"
       ? "Turn away the unapproved device" : "Continue to the sign-in check"
     case "CheckPolicy":
@@ -96,6 +104,12 @@ export function step(action, from, to) {
     case "Approve": return "Owner agrees to this post"
     case "Reject": return "Owner declines this post"
     case "CheckGrant": return "Check the grant and chat permission"
+    case "CheckExecutionPolicy": return to.gate === "refused"
+      ? "Refuse this approval and keep the proposal pending"
+      : "Lock current facts and verify this request"
+    case "RetryApproval": return "Start a new approval with stronger proof"
+    case "TimeRuleStarts": return "A time-based ban takes effect under lock"
+    case "RollbackDrift": return "Roll back the claim and receipt"
     case "RevokeGrant": return from.effects > 0
       ? "Withdraw access after posting" : "Withdraw access and cancel the post"
     case "RemoveScope": return "Remove chat permission and cancel the post"

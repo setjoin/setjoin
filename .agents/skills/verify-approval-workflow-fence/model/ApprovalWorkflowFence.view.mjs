@@ -21,7 +21,7 @@ const windowName = ["both deadlines ahead", "only the request is in time", "both
 const progress = {
   idle: "No link submission in progress",
   locked: "Link holds the request lock",
-  checked: "Link passed the second check and holds the lock",
+  checked: "Request locked after recheck, awaiting the Drive decision write",
   refused: "Link refused and lock free",
 };
 
@@ -30,7 +30,7 @@ function describeDecision(d) {
     result[d.result],
     person[d.who] + (d.email ? " through the link" : " without a link"),
     "on version " + d.version,
-    d.live ? "before withdrawal of authority" : "after withdrawal of authority",
+    d.live ? "before delegation clear" : "after delegation clear",
     "with " + windowName[d.at],
   ].join(", ");
 }
@@ -41,7 +41,7 @@ export function state(v) {
   const entries = Object.values(v.audit).map(a => event[a.event] + " by " + person[a.who]);
   return [
     result[v.status] + " at version " + v.revision,
-    v.delegated ? "Delegation active" : "Delegation cleared",
+    v.delegated ? "Delegation active" : "Delegation cleared, assigned reviewer retained",
     windowName[v.now] ?? "Clock outside the model",
     progress[v.post],
     decisions.join(" then ") || "No decision",
@@ -71,15 +71,17 @@ export function group(v) {
 export function step(action, from, to) {
   switch (action) {
     case "AdvanceTime": return to.now === 1 ? "Link deadline arrives" : "Request deadline arrives";
-    case "ClearDelegation": return "Original reviewer clears delegation";
+    case "ClearDelegation": return "Original reviewer clears future delegation";
     case "LockForEmail": return "Link submission locks the request";
     case "RecheckEmail": return "Second eligibility check succeeds";
     case "RefuseEmail":
       if (from.commits[1]?.email) return "Repeat submission has no effect";
-      return from.status === "pending" ? "Deadline blocks the link" : "Closed request blocks the link";
+      if (from.status !== "pending") return "Closed request blocks the link";
+      if (from.post === "checked") return "Decision write refuses the expired link and releases the lock";
+      return "Link deadline blocks submission";
     case "RollbackEmail": return "Failed transaction releases the lock";
     case "DecideOnline": return to.status === "applied" ? "Reviewer grants access online" : "Reviewer denies access online";
-    case "ApproveByEmail": return "Reviewer grants access through the link";
+    case "ApproveByEmail": return "Reviewer grants access through the link at the decision write";
     case "CancelRequest": return "Sender withdraws the request";
     case "ExpireRequest": return "Worker closes the overdue request";
     case "Done": return "Review complete";

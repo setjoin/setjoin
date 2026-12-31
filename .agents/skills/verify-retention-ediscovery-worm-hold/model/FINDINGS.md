@@ -1,61 +1,60 @@
-# Retention worker can miss a newly committed hold policy
+# A hold committed after selection blocks retention deletion
 
-Source review at `9c6074047` predicts violations of `RetentionTagBlocksPurge`
-and `PurgeOnlyWhenUnheld`. This is a source-derived trace. Neither the model
-nor a concurrent database reproduction has been run here.
+## Original failure
 
-## Shortest counterexample
+At `adb571b4f`, `enforce_retention` selected an expired delete tag while
+holding the mailbox lock. It later deleted the tag by message ID and receipt
+time before deleting the message (`sql/reducers/retention.sql:61-111`).
+A policy writer could commit `hold` between those statements
+(`sql/reducers/rust_compliance_retention_update.sql:7-22`).
+With both hold bits clear, `recoverable_item_capture` could no longer find
+the protective tag (`sql/reducers/ex13_20_21_recoverable_quotas_pst.sql:147-158`).
+The worker could delete a protected message and its attachments.
 
-Start with one active message, one attachment and an expired tag whose policy
-action is `delete`. Both the mailbox and item hold bits are false. Assume two
-authorized transactions at read committed isolation and no unrelated blockers.
+## W158 lock boundary
 
-1. **The worker selects the message.** `enforce_retention` locks the mailbox
-   and reads the expired delete action into the batch. Neither the tag nor the
-   policy row is locked by this selection (`sql/reducers/retention.sql:61-103`).
-   Pause before the tag delete, with the transaction still open.
-2. **An administrator commits a hold.** The policy update request permits
-   an action patch (`server/crates/http-adapters/src/retention_audit.rs:551-585`).
-   `rust_compliance_retention_update` locks the policy, sets its action to
-   `hold` and audits the update (`sql/reducers/rust_compliance_retention_update.sql:7-22`).
-   The tag still references this policy. Its old deadline no longer authorizes deletion.
-3. **The worker removes the tag and the message.** It deletes the tag using
-   only message ID and receipt time, then deletes the message in the same
-   transaction (`sql/reducers/retention.sql:103-111`). `recoverable_item_capture`
-   would honor a hold action even after expiry, but its join now finds no tag
-   (`sql/reducers/ex13_20_21_recoverable_quotas_pst.sql:147-158`). Both hold
-   bits are clear, so no `BZ015` interrupts deletion. The attachment cascades
-   (`sql/dbschema/V001__baseline.sql:54782-54786`). The worker counts a deletion
-   and can commit (`sql/reducers/retention.sql:137-166`).
+At read committed isolation, the shortest policy race has three steps.
 
-The migration copies have the same ordering and predicate
-(`sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql:13848-13878`
-and `sql/dbschema/V035__longtail_r1_consolidation_and_smtp_fence.sql:6896-6907`).
+1. `SelectExpired` takes a candidate with an expired delete tag and both hold
+   bits clear. The worker locks the mailbox. The tag and policy remain
+   writable (`sql/reducers/retention.sql:57-80`).
+2. `ChangePolicyToHold` commits the policy change before the worker locks
+   the policy. The tag still points to that policy.
+3. `FinishRetention` locks the exact message for update, then the tag and
+   its policy for share in separate statements. These locks conflict with
+   changes to the deadline or action. The delete requires both holds clear,
+   the same policy, action `delete` and a non-null deadline at or before the
+   batch cutoff (`sql/reducers/retention.sql:82-114`). The policy hold now
+   produces `workerTagSkip`. The worker leaves the message and tag intact.
 
-The model trace is `SelectExpired` → `ChangePolicyToHold` → `FinishRetention`.
-All three transitions are necessary. An already held policy cannot enter
-selection, and direct discovery and mailbox deletion inspect the intact tag.
-A late item hold instead reaches `workerSkip` because the item bit remains
-visible and the exception rolls back the tag deletion.
+A late item hold produces `workerSkip`, including when a policy hold also
+applies. `ChangeExpiry` can instead extend the deadline or set it to NULL.
+Either change alone produces `workerTagSkip`. If the candidate remains
+eligible, `workerGone` represents the message deletion. The tag stays
+visible to the trigger until the foreign key cascade
+(`sql/dbschema/V001__baseline.sql:54796-54807`).
 
-## Regression target
+The [scratch mutation](../SKILL.md#reproduce-the-late-hold) restores the
+original outcome only for a late policy hold. It must violate both
+`RetentionTagBlocksPurge` and `PurgeOnlyWhenUnheld`. The model assumes
+the lock boundary. Database tests must exercise the waits and rollback.
 
-The missing protection is coordination between policy edits and deletion.
-Before consuming the tag, lock the exact message, tag and policy and recheck
-eligibility under those locks. The separate `purge_deleted_messages` path
-illustrates locking and a fresh predicate at `sql/reducers/jmap_email.sql:1503-1533`.
-Keep the model aligned with the actual lock boundary when the worker changes.
+## Database checks
 
-A two-session regression should order the policy commit before the worker's
-final eligibility check. Require zero deletions, an intact tag, message and
-attachment, and no destroyed journal entry. If selection locks the policy,
-also check that the writer waits and the two transactions serialize.
-Keep an uncontested expired deletion as a positive control.
-
-Existing comparison cases include `sql/tests/retention.pg:114-126,159-173`
-(expiry and rollback), `sql/tests/content_purge.pg:46-64,114-117` (held
-counts and error propagation) and `sql/tests/ex13_20_21_recoverable_quotas_pst.pg:86-109,185-186`
-(preimages, attachment roots and a hold past expiry).
+- In `server/bins/mailctl/tests/v036_upgrade.py`, `exercise_retention`
+  checks V036 before reducer reload. The late hold case locks the tag,
+  waits for the worker to block and commits a policy hold. Require zero
+  deletions, an intact tag and message, unchanged quota and state, and
+  no destroyed journal entry, expiry trace or blob hint. Rollback permits
+  deletion. The reverse order makes the policy writer wait for the worker.
+- Check the same commit and rollback outcomes for deadline extension,
+  NULL expiry and policy replacement. The policy deletion case must
+  reject the referenced policy with `23503` without a deadlock.
+  Release protection and require one deletion, then zero on retry.
+- `sql/tests/retention.pg` covers the batch limit, late archive action,
+  replacement, cutoff equality, hold release and rollback on queue failure.
+  `sql/tests/ex13_20_21_recoverable_quotas_pst.pg` covers preimages,
+  attachment roots and a hold past expiry.
 
 ## Other paths and caller obligations
 
@@ -76,3 +75,15 @@ counts and error propagation) and `sql/tests/ex13_20_21_recoverable_quotas_pst.p
   `apply_legal_hold` after the item change commits and handles storage errors
   separately (`server/crates/http-adapters/src/compliance.rs:423-436,904-947`).
   The relational result alone cannot establish storage-level preservation.
+
+## Verified run
+
+TLC reached 442 distinct states in 0.82 seconds with exit 0.
+All configured invariants and deadlock checking passed.
+All 9 scratch mutations produced their named counterexample with exit 12.
+
+The five reachability cases include an ordinary removal, a late message
+hold, a policy hold, a future expiry and indefinite retention. PG17 also
+exercised the V029 trigger veto on an otherwise eligible message and
+continued with the next candidate. TLC may report the underlying `Edit`
+action for any of its three aliases. The view uses the new edit to label it.

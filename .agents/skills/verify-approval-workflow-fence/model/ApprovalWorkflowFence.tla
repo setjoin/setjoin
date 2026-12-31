@@ -57,8 +57,7 @@ RecheckEmail ==
     /\ UNCHANGED <<now, delegated, row>>
 
 RefuseEmail ==
-    /\ \/ post \in {"idle", "locked"} /\ ~Eligible
-       \/ post = "checked" /\ now >= RequestEnd
+    /\ post \in {"idle", "locked", "checked"} /\ ~Eligible
     /\ post' = "refused"
     /\ UNCHANGED <<now, delegated, row>>
 
@@ -80,14 +79,16 @@ Publish(result, actor, byEmail) ==
     /\ post' = IF byEmail THEN "idle" ELSE post
     /\ UNCHANGED <<now, delegated>>
 
-\* approval_decide uses the assigned user and the request deadline.
-\* Neither the original delegation nor the signed deadline is an argument.
+\* The four-argument member path has no signed deadline.
 DecideOnline ==
     /\ Unlocked /\ status = "pending" /\ now < RequestEnd
     /\ \E result \in {"applied", "denied"} : Publish(result, "delegate", FALSE)
 
+\* The Drive tree wait can span either deadline after RecheckEmail.
+\* approval_decide checks the verified expiry again at the decision UPDATE.
 ApproveByEmail ==
     /\ post = "checked" /\ status = "pending" /\ now < RequestEnd
+    /\ now < LinkEnd
     /\ Publish("applied", "delegate", TRUE)
 
 CancelRequest ==

@@ -116,7 +116,7 @@ ScimUpsert == Apply("upsert")
 ScimDelete == Apply("delete")
 
 \* A matching digest identifies the stored snapshot. Execute rechecks
-\* source, link and lifecycle under lock but omits the field comparison.
+\* source, link, lifecycle and the selected review's field under lock.
 \* Record pre-update evidence separately from the projected event rows.
 Candidates == {t \in Tickets : rev[t] = 3}
 CanTry == Open /\ rev[2] # 2 /\ Candidates # {}
@@ -126,6 +126,7 @@ Commit ==
     /\ source = Base
     /\ ownership = Base
     /\ \E t \in Candidates :
+        /\ field = preview[t]
         /\ rev' = [rev EXCEPT ![t] = 6]
         /\ commits' = Append(commits,
              [ticket |-> t, tag |-> rev[t], src |-> source,
@@ -139,7 +140,7 @@ Commit ==
 
 RejectExecute ==
     /\ CanTry
-    /\ (source # Base \/ ownership # Base)
+    /\ (source # Base \/ ownership # Base \/ (\E t \in Candidates : field # preview[t]))
     /\ Finish("stale")
 
 Replay ==

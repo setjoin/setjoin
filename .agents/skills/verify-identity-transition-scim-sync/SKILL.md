@@ -5,22 +5,22 @@ description: Review Identity v2 directory-to-local transfers racing SCIM updates
 
 # Identity transfers during SCIM synchronization
 
-Last confirmed sync commit: `9c6074047`
+Last confirmed sync commit: `f5b9bc78e7b2a093e6d00826b904cfec42ec0235`
 
 Use the pstack `/statechart` skill with [the model](model/IdentityTransitionScimSync.tla),
 [configuration](model/IdentityTransitionScimSync.cfg) and [view](model/IdentityTransitionScimSync.view.mjs).
-Read [the finding](model/FINDINGS.md) before interpreting the result. A stale
-field generation is expected to fail the strict check on this revision.
+See the [original counterexample](model/FINDINGS.md). The current model must
+reject a stale review even when the source and lifecycle generations match.
 
 ## Source map
 
 | Boundary | Source and behavior |
 |---|---|
 | HTTP preconditions | `server/crates/admin-adapters/src/admin_identity_v2/transitions.rs:582` `preview` returns the digest ETag. At `:182` `digest_fence` and `:298` `authorized` enforce it for request and execute. At `:221` `command` routes cancel to `generation`, which compares the numeric tag at `:410`. |
-| Dispatch | `server/crates/domains/admin-identity/src/idv2_transitions.rs:127` `Op::contract` selects the reducer. `server/crates/domains/admin-identity/src/sql.rs:2409` `IDV2_TRANSITION_EXECUTE` checks reach and calls execute. |
+| Dispatch | `server/crates/domains/admin-identity/src/idv2_transitions.rs:127` `Op::contract` selects the reducer. `server/crates/domains/admin-identity/src/sql.rs:2427-2431` `IDV2_TRANSITION_EXECUTE` checks reach and calls execute. |
 | Snapshot | `sql/reducers/identity_transition_preview.sql:41` `identity_transition_preview` locks the person and authority. Lines 75–87 lock the source and provisioning link, 119–168 hash generations including the attribute list, and 182–235 persist the preview and event. |
 | Authorization | `sql/reducers/identity_transition_request.sql:200` `identity_transition_request` authorizes an ordinary member. `sql/reducers/identity_transition_set_state.sql:29` `identity_transition_set_state` advances the revision. `sql/reducers/identity_transition_cancel.sql:39` `identity_transition_cancel` checks the caller's revision under lock. |
-| Execution | `sql/reducers/identity_transition_execute.sql:42` `identity_transition_execute` locks the transition, checks the digest and handles replay at lines 77–83. Lines 125–181 lock and recheck authority. Lines 262–329 transfer control, detach, revoke grants and close sessions. Lines 339–360 and 407–428 record the committed generations, pending effects and linked event. |
+| Execution | `sql/reducers/identity_transition_execute.sql:44` `identity_transition_execute` locks the transition, checks the digest and handles replay before revalidation. Lines 125–203 lock and compare the current authority, field set, generations and override states before consuming the proof at line 238. Lines 278–345 move authority and close sessions. Line 427 records the committed transfer. |
 | SCIM caller | `server/crates/admin-adapters/src/scim.rs:392` `replace_user` and `:518` `delete_user` use `apply`. Hard deletion returns 409 for a managed user. `server/crates/domains/directory-sync/src/scim/mod.rs:459` `build_apply_user_payload` maps inactive replacements to disable. `server/crates/admin-adapters/src/scim.rs:974` `scim_apply_user` passes the token's source fence. |
 | Source fence | `sql/reducers/scim_token_lookup.sql:20` `scim_token_lookup` reads the active source generation. `sql/reducers/identity_source_lifecycle.sql:89` `identity_source_lifecycle` increments it on pause. `sql/reducers/identity_source_batch_begin.sql:51` `identity_source_batch_begin` locks and compares it. |
 | SCIM transaction | `sql/reducers/identity_source_scim_apply.sql:20` `identity_source_scim_apply` wraps begin, apply and successful finish. `sql/reducers/identity_source_entry_apply.sql:130` `identity_source_entry_apply` checks the subject and tombstone, lines 305–352 check ownership and revoke on disable, and 397–412 apply updates. `sql/reducers/identity_source_attributes_apply.sql:89` `identity_source_attributes_apply` increments each matching field generation. |
@@ -82,12 +82,14 @@ stop exploration early. Inspect the full graph separately with continued
 exploration or the remaining checks in a scratch configuration. Keep the
 shipped configuration strict.
 
-The hand count predicts 188 distinct states. The five SCIM histories are
-empty, either write alone and both orders. For B, choosing a preview point
-in each history gives 1 + 4 + 6 = 11 possibilities. This gives 76 open
-states (1 initial, 10 with A alone, 22 with B, 16 paused, 27 committed)
-and 112 terminal observations (10 cancellations or old tags, 16 digest
-refusals, 21 blocked writes, 38 refused executions and 27 replays).
+The five SCIM histories are empty, either write alone and both orders.
+A can win only without a write. B can win in every history if its preview
+follows the last write. There are seven committed states, including both
+possible winners in the empty two-ticket history. The 56 open states also
+include one initial state, ten with A alone, 22 with B and 16 paused.
+The 82 terminal observations include ten cancellations or old tags, 16
+digest refusals, 13 blocked writes, 36 stale executions and seven replays.
+Expect 138 distinct states.
 
 Check both write orders, disable followed by re-enable with the session
 still closed, A and B winning separately, a fresher B preview, a losing
@@ -97,14 +99,15 @@ and revision, both grant states and both event kinds. Only terminal outcomes
 may take `Done`. Investigate any missing witness or count above 500.
 
 Use a fresh scratch copy per row and select the named check in isolation
-so the existing field drift cannot mask a mutation. Restore the original
+to attribute each failure to the changed action. Restore the original
 before the next change. Each row must yield a counterexample.
 
 | Check | Exact action-guard mutation | Witness |
 |---|---|---|
 | TypeOK | In `PauseSource` replace `source = Base` with `source <= Base + 1`. | Pause twice after authorization. Source revision 3 exceeds the domain. |
+| StaleGenerationRejected | Remove `field = preview[t]` from `Commit`. | Apply a SCIM write between preview and commit. |
 | StaleGenerationRejected | In `Cancel` replace `IF tag = rev[1]` with `IF tag <= rev[1]`. | Cancel authorized A with preview revision 2. |
-| SingleCommittedTransition | In `Commit` replace `ownership = Base` with `ownership <= Base + 1`. | Authorize A and B, commit A, then commit B against the detached link. |
+| SingleCommittedTransition | In `Commit` replace `ownership = Base` with `ownership <= Base + 1` and remove `field = preview[t]`. | Authorize A and B, commit A, then commit B against the detached link. |
 | NoOrphanEntitlementAfterDetach | In `Commit` replace `IF grantLink = OldLink` with `IF grantLink # OldLink`. | Commit A with the grant still on link 7. |
 | RevokedSessionsStayClosed | In `Apply` replace `live /\ op # "delete"` with `live /\ op = "delete"`. | Soft-delete after preview and observe a live session. |
 | AuditEventPerCommit | In the `Entry` constructor used by `Apply` replace `IF op = "upsert"` with `IF op = "delete"`. | Apply an upsert and observe its inbox pointer lead to the other batch. |

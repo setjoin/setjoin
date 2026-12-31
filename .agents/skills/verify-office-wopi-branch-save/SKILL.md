@@ -5,113 +5,117 @@ description: Check Office WOPI lock epochs, competing cohorts, stale Drive saves
 
 # Verify Office WOPI locks and saves
 
-Last confirmed sync commit: `9c6074047`
+Last confirmed sync commit: `f5b9bc78e7b2a093e6d00826b904cfec42ec0235`
 
 Use the pstack `/statechart` skill with `model/OfficeWopiBranchSave.tla`,
 `model/OfficeWopiBranchSave.cfg` and `model/OfficeWopiBranchSave.view.mjs`.
-Read [the two predicted failures](model/FINDINGS.md) first. A stop at the
-first violation leaves later paths unverified.
+Read [the two regression schedules](model/FINDINGS.md) before changing
+either transaction. Compare the WOPI serialization changes against
+the source baseline at `adb571b4f`.
 
 ## Source map
 
-- `sql/reducers/office_launch_begin.sql:75-102` (`office_launch_begin`)
-  joins launches by file, provider and cohort. `sql/reducers/office_wopi_file_query.sql:14-17`
-  (`office_wopi_file_query`) projects the session base. `sql/reducers/office_wopi_callback_allowed.sql:6-24`
-  (`office_wopi_callback_allowed`) checks live authority.
-- `server/crates/http-adapters/src/office.rs:67-118` dispatches the projection,
-  `put_file` and lock requests. `server/crates/http-adapters/src/office.rs:394-443`
-  (`put_file`) stages bytes, selects the operation key and hashes the lock.
-  `server/crates/domains/office/src/lib.rs:264-289,294-307,364-399`
-  (`lock`, `commit_chunk`, `save`) separates transactions and passes the projected
-  base through `server/crates/domains/office/src/sql.rs:37-41,189-192`
-  (`WOPI_LOCK_APPLY`, `WOPI_SAVE_ACCEPT`).
+- `sql/reducers/office_launch_begin.sql:75-102` joins launches by file,
+  provider and cohort. `sql/reducers/office_wopi_file_query.sql:14-17`
+  projects the session base. `sql/reducers/office_wopi_callback_allowed.sql:6-24`
+  checks live authority.
+- `server/crates/http-adapters/src/office.rs:67-118,394-443` dispatches
+  lock and save requests. `put_file` stages bytes, selects the operation
+  key and hashes the lock. `server/crates/domains/office/src/lib.rs:264-307,364-399`
+  separates the transactions for `lock`, `commit_chunk` and `save`.
+  `server/crates/domains/office/src/sql.rs:37-41,189-192` defines
+  `WOPI_LOCK_APPLY` and `WOPI_SAVE_ACCEPT`.
 - `sql/dbschema/V001__baseline.sql:15132-15133,44127,44141,48775` defines
-  `office_editor_sessions.lock_epoch`, receipt uniqueness, the per-session
-  lock key and the file lookup index. `sql/reducers/office_wopi_lock_apply.sql:27-88`
-  (`office_wopi_lock_apply`) serializes lock operations on the session.
-- `sql/reducers/office_save_accept.sql:34-105,116-141` (`office_save_accept`)
-  checks authority, then receipts, then local and peer locks before saving.
-  `sql/reducers/drive_tree_lock.sql:4-10` (`drive_tree_lock`) serializes Drive writes.
+  the session epoch, receipt uniqueness, per-session lock key and file index.
+  `sql/reducers/drive_tree_lock.sql:4-10` serializes transactions per space.
+  `sql/reducers/office_wopi_lock_apply.sql:18-20,32-134` takes the tree
+  before row locks and rejects live peers on the same file.
+- `sql/reducers/office_save_accept.sql:23-25,32-154` checks authority under
+  the tree, resolves retries, checks fresh saves and publishes receipts.
   `sql/reducers/drive_file_put_version.sql:98-111,132-155,258-268,298-330`
-  (`drive_file_put_version`) locks main, checks prior versions and forks or advances.
-- `server/bins/setjoind/tests/office_recorded.rs:62,78,792-812` covers
-  `lock_relock_refresh_unlock`, `two_chunk_save_replays_one_version` and the
-  `lock` snapshot. The same file at lines 1195, 1273, 1370 and 1496 defines
-  `put_file_replay_mismatch_rejected`, `put_file_stale_base_branches`,
-  `put_file_lock_mismatch_expired_and_post_unlock` and `put_file_cross_cohort_lock_blocked`.
-  `sql/tests/office_version_handoff.pg:179-215,291-334` checks branch replay,
-  cross-cohort exclusion and expiry after transaction start.
+  locks main, checks prior versions and forks or advances.
+- `sql/tests/office_version_handoff.pg` covers peer conflicts, legacy
+  duplicates, expiry, file scope and branch replay.
+  `server/bins/setjoind/tests/office_recorded.rs` covers lock operations,
+  retries, stale bases, lock conflicts and both transaction orders. See
+  [the regression schedules](model/FINDINGS.md) for the concurrency cases.
 
 ## What must hold
 
 | Invariant | Property | User harm if broken |
 | --- | --- | --- |
-| `TypeOK` | Every lock, editor, request outcome and version stays in the modeled range. | An unrecognized state could hide a lost edit. |
-| `SingleWinnerPerLockEpoch` | During a live lock interval only one cohort can hold the file. The active key must match its generation and a fresh save must present the current local key or omit it when unlocked. | Two editors may both be told they have exclusive access, or an obsolete key may authorize a save. |
-| `StaleBaseNeverOverwritesHead` | The first edit advances main. The other edit from the same opening version gets its own branch and leaves main and both session bases intact. | A late save could replace someone else's work or silently move collaborators onto a conflict copy. |
+| `TypeOK` | Lock state, requests, replies and versions stay in range. | An unrecognized state could hide a lost edit. |
+| `SingleWinnerPerLockEpoch` | Only one cohort holds a live file lock. The key matches its generation. A fresh save presents the current key or omits it when unlocked. Only a shared-session conflict returns that session's key. | Editors could both receive exclusive access, use an obsolete key or learn a peer's key. |
+| `StaleBaseNeverOverwritesHead` | The first edit advances main. The other opening-base edit branches without moving main or either session base. | A late save could overwrite another edit or move collaborators onto a conflict copy. |
 | `ReplayReturnsSameVersion` | Retrying the same key and bytes returns the original version and branch. Changed bytes get no result version. | A retry could appear to save different work or lose the recovery link. |
-| `CrossCohortWriteBlocked` | No fresh version, including a branch, may commit while another cohort holds a live lock. | A write could appear after another editor received exclusive access. |
+| `CrossCohortWriteBlocked` | No fresh version, including a branch, commits under a live peer lock. | A write could appear after another editor received exclusive access. |
 
 ## Bounds and assumptions
 
-- `MaxEpoch = 2` is the only configuration constant. One file, one provider,
-  two authorized launches (Alice 1, Bob 2), either one shared session or
-  two independent sessions. Both project `Opening = 1` before either save.
-  Each has one distinct operation key and distinct fresh content. A retry
-  keeps its key even if the projection has advanced.
-- Headers are absent (0), first key (1) or second key (2). Alice's lock row
-  can also be expired (3). A matching refresh stutters. Unlock deletes the
-  row. Acquisition after unlock or expiry uses the same session epoch.
-  Atomic replacement with the correct old key changes key 1 to 2 and
-  increments the epoch. The key numbers model equality only. Bob can use
-  the shared key, contest it with a different key, or hold key 2 in his
-  independent session. Only Alice rotates and expires a lock.
-- Version 2 wins main. Version 3 represents the stale edit and its unique
-  branch. Zero means no receipt, branch, reply or current actor. The six
-  request phases distinguish idle, checked, denied, contested, replayed
-  and mismatched requests. Refusals and retries end that observation.
-- `CheckPut` pauses one transaction after its peer scan. Only an independent
-  Alice lock can interleave during Bob's pause. `CommitPut` publishes the
-  version, branch decision, base and receipt together. A receipt hit skips
-  the lock scan. Assume valid leases, permissions, stable fences, staged
-  chunks and successful Drive admission apart from the modeled decisions.
-- **Not covered** are arbitrary key reuse across generations, fallback key
-  stability, repeated fresh edits per launch, Drive deduplication, checkout
-  policy, branch resolution, clock skew, revocation, storage rollback,
-  other interleavings and eventual progress.
+- `MaxEpoch = 2` is the only configuration constant. Alice (1) and Bob (2)
+  edit one file with one provider in a shared session or independent
+  sessions. Both project `Opening = 1` before either save. Each has a
+  distinct operation key and one distinct edit. A retry keeps its key.
+- Header values are absent (0), first key (1) or second key (2).
+  Alice's row can expire (3). Refresh stutters. Unlock removes the row.
+  Acquisition after expiry or unlock keeps the session epoch. Replacement
+  changes key 1 to 2 and advances the epoch. Only Alice rotates and expires
+  a lock. Bob can use the shared key, contest it, or request key 2 in his
+  own session. A peer may therefore request the same key after rotation.
+- `pending` identifies one lock requester. Zero means no request.
+  `RequestLock` can run during an independent save. A checked save owns
+  the tree until `CommitPut` or `RollbackPut`. The waiting lock then checks
+  committed peers. A lock that gets the tree first commits or rolls back
+  before a save checks it. The model omits scheduling inside that lock
+  transaction. `currentLock = 0` represents an empty conflict reply.
+- Version 2 wins main. Version 3 represents the stale edit and its branch.
+  Zero means no receipt, branch, reply or current actor. `Publish` records
+  a live peer at commit. A later grant cannot invalidate the earlier save.
+  `Retry` permits another request after a refusal. A receipt hit skips fresh
+  lock checks. Replay and digest mismatch end the observation.
+- Assume valid leases, permissions, stable fences, staged chunks and
+  successful Drive admission apart from the modeled decisions. Database
+  tests cover pre-existing duplicate locks, expiry during waits, isolation
+  and scope. The model excludes arbitrary key reuse, fallback key stability,
+  repeated fresh edits, deduplication, Drive checkout policy, branch
+  resolution, clock skew, revocation, storage failures and eventual progress.
 
 ## Review and maintenance
 
-1. Check all five properties with deadlock detection. Keep the strict
-   configuration. For diagnosis use scratch copies to check each property
-   independently and explore the complete graph with `TypeOK` alone.
-   Record failures, distinct states, elapsed time and the shortest traces.
-   The structural upper bound is 436 states. Sixteen ordinary lock contexts
-   each have at most five receipt layouts, four pending checks, four refusals,
-   six retries and six mismatches. Add ten shared contests, ten double grants
-   and at most sixteen pending or committed states after an intervening lock.
-2. Inspect both launch arrangements and both first writers. Trace a refresh,
-   replacement, old-key refusal, expiry with a matching key, release with a
-   stale header, reacquisition, shared contention, peer denial and success
-   after release. Reach all six phases, both counterexamples, both receipt
-   classes and a changed-content refusal. Replay a branch after a lock change.
-   Check that chart labels separate every distinct safety outcome.
-3. On fresh scratch copies apply one guard mutation at a time. Check the
-   named property alone and require the indicated new witness. Isolate the
-   lock mutation with `shared = TRUE` in `Init`. For the peer mutation alone
-   restrict `LockA` to `Ready` in its first guard to exclude the in-flight
-   race. Check each restricted baseline before mutating it. A pre-existing
-   failure gives no mutation evidence.
+1. Run TLC with all five invariants and deadlock detection enabled.
+   Record the source revision, state counts, elapsed time and any traces.
+   A run that stops at a violation leaves later paths unverified.
+2. Inspect both launch arrangements and both first writers. Trace refresh,
+   rotation, old-key refusal, expiry, unlock, reacquisition and a shared
+   conflict. Check that peer refusal conceals the key even when keys match.
+   Trace a denied save, release and successful retry. Check a waiting lock
+   after both commit and rollback. Replay a branch under a later peer lock.
+   Check changed bytes and both receipt classes.
+3. To check reachability, add `NoWitness == ~(condition)` above the closing
+   module line in a scratch copy. Append `INVARIANT NoWitness` to the
+   scratch configuration. Substitute each condition below in a separate run.
+   Require a trace to each state.
+   - `phase = "denied" /\ Peer(actor) /\ header = 0` shows a lock before a save.
+   - `phase = "checked" /\ pending # 0` shows a peer waiting during a save.
+   - `phase = "replay" /\ Peer(actor) /\ branchAnswer = 3` shows a committed
+     branch replay under a later peer lock.
+4. Use a fresh scratch copy of the module and configuration for each
+   mutation below. Change only the named expression in the named operator.
+   Require a counterexample to the indicated invariant. If a second invariant
+   fails first, select only the target in the scratch configuration and check
+   the original module with that configuration before mutation. A syntax error,
+   deadlock or different failure gives no evidence for that mutation.
 
-| Invariant | Exact scratch guard mutation | Required witness |
+| Invariant | Scratch mutation | Expected witness |
 | --- | --- | --- |
+| `SingleWinnerPerLockEpoch` | In `CanGrant` replace `~Peer(pending)` with `TRUE`. | Alice and Bob acquire consecutive live grants for the same file in independent sessions. |
+| `CrossCohortWriteBlocked` | In `CanGrant` replace `phase = "ready"` with `phase \in {"ready", "checked"}`. | A lock arrives after the other editor's successful check and commits before the save publishes. |
+| `CrossCohortWriteBlocked` | In `CheckPut` replace `~Peer(i)` with `TRUE`. | One editor locks first. The other saves under the existing lock. |
+| `SingleWinnerPerLockEpoch` | In `PeerConflict` replace `currentLock' = 0` with `currentLock' = Own(3 - pending)`. | The refused editor receives the peer's key. |
 | `TypeOK` | In `UnlockAndRelock` replace `epoch < MaxEpoch` with `epoch <= MaxEpoch`. | Acquire once and rotate twice to reach generation 3. |
-| `SingleWinnerPerLockEpoch` | In `CheckPut` replace `h = Own(i)` with `(h = Own(i) \/ (aLock = 2 /\ h = 1))`. | In a shared session acquire, rotate and admit a save carrying key 1 against key 2. |
-| `StaleBaseNeverOverwritesHead` | In `Publish` replace `IF head = Opening` with `IF head = Opening \/ actor = 2`. | Alice advances main, then Bob's opening-base save replaces it with version 3. |
-| `ReplayReturnsSameVersion` | In `Replay` replace `id = receipt[i]` with `id = head`. | Save both edits and retry the loser. It receives main version 2 instead of branch version 3. |
-| `CrossCohortWriteBlocked` | In `CheckPut` replace `~Peer(i)` with `(~Peer(i) \/ i = 2)`. | Alice locks first in separate sessions. Bob passes the scan without a header and commits while Alice still holds the lock. |
+| `SingleWinnerPerLockEpoch` | In `CheckPut` replace `h = Own(i)` with `(h = Own(i) \/ (aLock = 2 /\ h = 1))`. | Alice rotates and a save presents key 1 against key 2. |
+| `StaleBaseNeverOverwritesHead` | In `Publish` replace `IF head = Opening` with `IF head = Opening \/ actor = 2`. | Alice advances main, then Bob's stale save replaces it with version 3. |
+| `ReplayReturnsSameVersion` | In `Replay` replace `id = receipt[i]` with `id = head`. | A retry receives main version 2 instead of branch version 3. |
 
-For each revision compare the traces with the cited transaction boundaries
-and the recorded tests. Update actions, bounds, labels, findings and the sync
-commit together. Keep unresolved discrepancies visible until source evidence
-rules out the schedule or the implementation changes.
+Compare traces with the transaction boundaries and recorded tests.
+Update the actions, bounds, chart labels and findings together. Advance the sync commit after checking the revised model against the reducers.

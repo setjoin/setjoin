@@ -10,11 +10,12 @@ Expired == 3
 
 \* Two launches have already projected the opening base. One stable key
 \* and one distinct edit per launch. Zero means absent throughout.
-VARIABLES shared, epoch, aLock, bHeld,
+VARIABLES shared, epoch, aLock, bHeld, pending, currentLock,
           head, base, receipt, fork,
           phase, actor, header, answer, branchAnswer, crossed
 
-locks == <<shared, epoch, aLock, bHeld>>
+grants == <<shared, epoch, aLock, bHeld>>
+locks == <<grants, pending, currentLock>>
 file == <<head, base, receipt, fork>>
 request == <<phase, actor, header, answer, branchAnswer, crossed>>
 vars == <<locks, file, request>>
@@ -24,6 +25,8 @@ TypeOK ==
     /\ epoch \in 1..MaxEpoch
     /\ aLock \in Headers \cup {Expired}
     /\ bHeld \in BOOLEAN
+    /\ pending \in 0..2
+    /\ currentLock \in Headers
     /\ head \in 1..2
     /\ base \in [Editors -> 1..2]
     /\ receipt \in [Editors -> ({0} \cup Versions)]
@@ -40,6 +43,8 @@ Init ==
     /\ epoch = 1
     /\ aLock = 0
     /\ bHeld = FALSE
+    /\ pending = 0
+    /\ currentLock = 0
     /\ head = Opening
     /\ base = [i \in Editors |-> Opening]
     /\ receipt = [i \in Editors |-> 0]
@@ -55,26 +60,56 @@ LiveA == aLock \in {1, 2}
 Dual == LiveA /\ bHeld
 Own(i) == IF shared \/ i = 1 THEN aLock ELSE IF bHeld THEN 2 ELSE 0
 Peer(i) == ~shared /\ (IF i = 1 THEN bHeld ELSE LiveA)
-Ready == phase = "ready" /\ ~crossed /\ ~Dual
+Ready == phase = "ready" /\ pending = 0 /\ ~crossed /\ ~Dual
 
-\* office_wopi_lock_apply locks the session, not the Drive tree. A can
-\* acquire after B's peer scan but before B locks the main file row.
+\* The other cohort may request a lock after the save's peer scan.
+\* The request carries no decision across the tree wait.
+RequestLock ==
+    /\ pending = 0
+    /\ \E i \in Editors :
+        /\ Ready \/ (phase = "checked" /\ ~shared /\ i # actor)
+        /\ IF i = 1 THEN aLock \in {0, Expired} ELSE ~shared /\ ~bHeld
+        /\ pending' = i
+    /\ UNCHANGED <<grants, currentLock, file, request>>
+
+\* Both reducers hold drive_tree_lock through commit or rollback.
+\* Once the tree is free, check live peers even for identical keys.
+CanGrant ==
+    /\ pending # 0
+    /\ phase = "ready"
+    /\ ~Peer(pending)
+
 LockA ==
-    /\ Ready \/ (phase = "checked" /\ ~shared /\ actor = 2)
-    /\ aLock \in {0, Expired}
+    /\ CanGrant /\ pending = 1
     /\ aLock' = epoch
-    /\ UNCHANGED <<shared, epoch, bHeld, file, request>>
+    /\ pending' = 0
+    /\ UNCHANGED <<shared, epoch, bHeld, currentLock, file, request>>
 
 LockB ==
-    /\ Ready /\ ~shared /\ ~bHeld
+    /\ CanGrant /\ pending = 2
     /\ bHeld' = TRUE
-    /\ UNCHANGED <<shared, epoch, aLock, file, request>>
+    /\ pending' = 0
+    /\ UNCHANGED <<shared, epoch, aLock, currentLock, file, request>>
+
+RollbackLock ==
+    /\ CanGrant
+    /\ pending' = 0
+    /\ UNCHANGED <<grants, currentLock, file, request>>
+
+PeerConflict ==
+    /\ phase = "ready" /\ pending # 0 /\ Peer(pending)
+    /\ phase' = "contested"
+    /\ actor' = pending
+    /\ pending' = 0
+    /\ currentLock' = 0
+    /\ UNCHANGED <<grants, file, header, answer, branchAnswer, crossed>>
 
 CompetingLock ==
     /\ Ready /\ shared /\ LiveA
     /\ phase' = "contested"
     /\ actor' = 2
-    /\ UNCHANGED <<locks, file, header, answer, branchAnswer, crossed>>
+    /\ currentLock' = aLock
+    /\ UNCHANGED <<grants, pending, file, header, answer, branchAnswer, crossed>>
 
 Refresh ==
     /\ Ready /\ LiveA
@@ -83,27 +118,27 @@ Refresh ==
 Expire ==
     /\ Ready /\ LiveA
     /\ aLock' = Expired
-    /\ UNCHANGED <<shared, epoch, bHeld, file, request>>
+    /\ UNCHANGED <<shared, epoch, bHeld, pending, currentLock, file, request>>
 
 UnlockA ==
     /\ Ready /\ LiveA
     /\ aLock' = 0
-    /\ UNCHANGED <<shared, epoch, bHeld, file, request>>
+    /\ UNCHANGED <<shared, epoch, bHeld, pending, currentLock, file, request>>
 
 UnlockB ==
     /\ Ready /\ bHeld
     /\ bHeld' = FALSE
-    /\ UNCHANGED <<shared, epoch, aLock, file, request>>
+    /\ UNCHANGED <<shared, epoch, aLock, pending, currentLock, file, request>>
 
 \* Matching old value. The two SQL updates commit together.
 UnlockAndRelock ==
     /\ Ready /\ LiveA /\ epoch < MaxEpoch
     /\ epoch' = epoch + 1
     /\ aLock' = 3 - aLock
-    /\ UNCHANGED <<shared, bHeld, file, request>>
+    /\ UNCHANGED <<shared, bHeld, pending, currentLock, file, request>>
 
 \* office_save_accept, after authorization and a receipt miss. The scan
-\* publishes nothing. Only the independent lock acquisition may interleave.
+\* publishes nothing. A peer request can queue while the save owns the tree.
 CheckPut ==
     /\ Ready
     /\ \E i \in Editors, h \in Headers :
@@ -153,6 +188,22 @@ CommitPut ==
     /\ phase = "checked"
     /\ Publish
 
+\* A waiting lock survives a save rollback. No file or receipt changed.
+RollbackPut ==
+    /\ phase = "checked"
+    /\ phase' = "ready"
+    /\ actor' = 0
+    /\ header' = 0
+    /\ UNCHANGED <<locks, file, answer, branchAnswer, crossed>>
+
+Retry ==
+    /\ phase \in {"denied", "contested"}
+    /\ phase' = "ready"
+    /\ actor' = 0
+    /\ header' = 0
+    /\ currentLock' = 0
+    /\ UNCHANGED <<grants, pending, file, answer, branchAnswer, crossed>>
+
 \* Same key and digest bypass fresh lock checks. A changed digest fails.
 Replay ==
     /\ Ready
@@ -172,18 +223,21 @@ Mismatch ==
     /\ UNCHANGED <<locks, file, header, answer, branchAnswer, crossed>>
 
 Done ==
-    /\ ~Ready /\ phase # "checked"
+    /\ phase \in {"replay", "mismatch"} \/ Dual \/ crossed
     /\ UNCHANGED vars
 
 Next ==
-    \/ LockA \/ LockB \/ CompetingLock \/ Refresh
+    \/ RequestLock \/ LockA \/ LockB \/ RollbackLock
+    \/ PeerConflict \/ CompetingLock \/ Refresh
     \/ Expire \/ UnlockA \/ UnlockB \/ UnlockAndRelock
-    \/ CheckPut \/ DenyPut \/ CommitPut \/ Replay \/ Mismatch
+    \/ CheckPut \/ DenyPut \/ CommitPut \/ RollbackPut
+    \/ Retry \/ Replay \/ Mismatch
     \/ Done
 
 SingleWinnerPerLockEpoch ==
     /\ ~Dual
     /\ LiveA => aLock = epoch
+    /\ phase = "contested" => currentLock = (IF shared THEN Own(actor) ELSE 0)
     /\ phase = "checked" => (Own(actor) # Expired /\ header = Own(actor))
 
 StaleBaseNeverOverwritesHead ==

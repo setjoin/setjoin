@@ -24,7 +24,7 @@ const results = {
   oldTag: "Old cancellation tag refused",
   wrongDigest: "Mismatched review tag refused",
   blocked: "Directory write blocked",
-  stale: "Execution refused",
+  stale: "Review no longer matches the account",
   replayed: "Original result returned",
 }
 
@@ -107,6 +107,13 @@ export function step(action, from, to) {
     case "PauseSource": return "Pause provisioning and advance the SCIM revision"
     case "Cancel": return to.rev[1] === 4 ? "Accept cancellation at the current revision" : "Refuse the older tag"
     case "RejectDigest": return "Refuse a mismatched review tag"
+    case "Apply": {
+      if (to.outcome === "blocked") return "Block the pending directory write"
+      const op = rows(to.writes).at(-1)?.op
+      if (op === "upsert") return "Enable the directory account"
+      if (op === "delete") return "Disable the account and revoke sessions"
+      throw new Error("Missing directory operation")
+    }
     case "ScimUpsert":
       return to.outcome === "blocked" ? "Block the pending update" : "Enable the directory account"
     case "ScimDelete":
@@ -114,7 +121,9 @@ export function step(action, from, to) {
     case "Commit":
       return `Transfer control through ${to.rev[1] !== from.rev[1] ? "A" : "B"} and revoke access`
     case "RejectExecute":
-      return from.source === 1 ? "Refuse the competing transfer" : "Refuse the old SCIM revision"
+      if (from.source !== 1) return "Refuse the old SCIM revision"
+      if (from.ownership !== 1) return "Refuse the competing transfer"
+      return "Refuse a review with outdated field versions"
     case "Replay": return "Return the prior result without writing again"
     case "Done": return null
     default: throw new Error("Missing transition description")

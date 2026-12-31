@@ -5,9 +5,11 @@ description: Check human approval, Conditional Access step-up, device lockdown a
 
 # Verify Conditional Access and agent confirmation
 
-Last confirmed sync commit: `9c6074047`
+Last confirmed sync commit: `f5b9bc78e7b2a093e6d00826b904cfec42ec0235`
 
-Use the pstack `/statechart` skill with `model/ConditionalAccessAgentOauth.tla`, `model/ConditionalAccessAgentOauth.cfg` and `model/ConditionalAccessAgentOauth.view.mjs`. Keep deadlock checking and all five invariants enabled. Read [the source finding](model/FINDINGS.md) before interpreting a failure. The execution-time access check is expected to fail on this revision.
+The model includes W158 A7 changes over `adb571b4f4d48d8e5ac7cfe90c4104df33ffd1bf`. The final execution check covers the original request and a fresh policy decision.
+
+Use the pstack `/statechart` skill with `model/ConditionalAccessAgentOauth.tla`, `model/ConditionalAccessAgentOauth.cfg` and `model/ConditionalAccessAgentOauth.view.mjs`. Keep deadlock checking and all five invariants enabled. Read [the original failure and expected outcomes](model/FINDINGS.md). Require a complete run with no violations.
 
 ## Source map
 
@@ -16,19 +18,21 @@ Use the pstack `/statechart` skill with `model/ConditionalAccessAgentOauth.tla`,
 | `server/crates/domains/agent/src/oauth.rs:721-773` and `sql/reducers/agent_oauth_code_exchange.sql:40-84,103-137,152-171` | `exchange_code` calls `agent_oauth_code_exchange`. It locks and burns the code, issues a scoped grant on success and revokes it on reuse. `resolve_agent_oauth_code_user` also resolves consumed codes at `server/crates/authz/src/principals.rs:2796-2815`. |
 | `server/crates/domains/agent/src/chat.rs:710-740,902-914` and `server/crates/domains/agent/src/actions.rs:76-118` | `chat_post_message` requires `chat:act`. `stage_pending_action` binds the canonical payload to the principal's grant. |
 | `sql/reducers/agent_pending_action_stage.sql:56-82,102-144` | `agent_pending_action_stage` locks the grant, checks lifetime and scope, caps outstanding actions and inserts the expiring proposal. |
-| `server/crates/authz/src/policy_gate.rs:1296,1373-1384,1442-1452,2940-2953,2980-2999,3023-3046` | `PolicyGate::admit` separates agent and human credentials. `check_device_trust_and_lockdown` checks enrollment before `check_conditional_access` evaluates the verified assurance claim. |
+| `server/crates/authz/src/policy_gate.rs` | `PolicyGate::admit` checks device trust, lockdown and Conditional Access. `check_conditional_access` retains the verified HTTP evidence for a human confirmation. |
 | `server/crates/authz/src/policy/eval.rs:273-314` and `server/crates/authz/src/policy/grants.rs:40-53,92-109` | `evaluate` selects the first enforcing match. `grant` uses `acr_satisfies` for `require_acr`. An unconditional `step_up` has different semantics. |
 | `server/crates/domains/conditional-access/src/policies.rs:446-467` and `sql/reducers/ca_policy_promote.sql:29-36,54-86` | `promote` calls `ca_policy_promote` to enforce a reporting rule and notify listeners. `feature_toggle_set` at `sql/reducers/feature_toggle_set.sql:39-47` can independently turn on device lockdown. |
-| `server/crates/admin-adapters/src/agent.rs:311-354` and `server/crates/domains/agent/src/actions.rs:426-519,532-553,616-638` | The confirmation POST requires a non-guest human HTTP bearer. `confirm_decide` reads the owned action, handles rejection and revalidates the grant before a separate user write. `agent_pending_action_reject` checks pending status and expiry at `sql/reducers/agent_pending_action_reject.sql:45-53`. |
-| `server/crates/authz/src/policy_gate.rs:2518-2542,2577-2644` and `server/crates/domains/agent/src/sql.rs:679-683,707-716` | `revalidate_agent_grant` checks eligibility, scope and application entitlement. `PENDING_ACTION_DECISION_INPUT` projects expiry. `PENDING_ACTION_CLAIM_AND_EXECUTE` passes the owner, action and client address. |
+| `server/crates/admin-adapters/src/agent.rs` and `server/crates/domains/agent/src/actions.rs` | The confirmation POST requires a non-guest human HTTP bearer. `confirm_decide` reads the owned proposal, handles rejection and calls `revalidate_agent_grant` before the write. |
+| `server/crates/domains/agent/src/{actions,sql}.rs` | `verified_approval_snapshot` checks the locked facts before the caller submits them in the same user, mailbox or mail worker transaction. |
+| `sql/reducers/agent_pending_action_execution_policy.sql` | The projection binds current facts to the actor, action, grant, context and transaction. Locks order changes to policy, grant and device data. |
+| `server/crates/authz/src/policy_gate/agent_approval.rs` | `GateAdmission::agent_execution_allowed` checks identity and evaluates the locked facts with verified assurance and device evidence. Refusal leaves the proposal pending. |
 | `sql/reducers/agent_grant_revoke.sql:23-49` and `sql/reducers/agent_admin_policy_set.sql:128-148` | `agent_grant_revoke` cancels pending rows. `agent_admin_policy_set` removing a scope fires `trg_agent_org_policy_tighten_cancel` at `sql/dbschema/V001__baseline.sql:3535-3558,50911`. |
-| `sql/reducers/agent_pending_action_claim_and_execute.sql:67-155,984-1004,1066-1101` | `agent_pending_action_claim_and_execute` claims once, locks the grant for share, checks deadlines and scopes, calls `chat_message_send` and records the outcome and success receipt in the same transaction. |
+| `sql/reducers/agent_pending_action_claim_and_execute.sql` | The five-argument reducer compares the snapshot before claim and before publication. It checks deadlines and scopes, calls `chat_message_send` and records the receipt in one transaction. |
 
 ## What must hold
 
 | Invariant | Property | User harm if broken |
 | --- | --- | --- |
-| `TypeOK` | Each decision, restriction and counter stays within its declared bounds. | An unknown outcome can hide a refusal or misstate how many posts succeeded. |
+| `TypeOK` | States and counters stay within bounds. A policy refusal or rollback leaves the proposal pending without effects. | A refusal can consume a proposal or leave a post behind. |
 | `NoUnconfirmedAgentExecution` | A post requires the owner's explicit approval of this proposal. | A draft can reach a channel without consent. |
 | `NoRevokedOrExpiredGrantExecution` | Revocation, lost scope or either deadline stops any further post. Earlier commits still count. | An agent can keep acting after its authority ends. |
 | `NoExecutionWhenCaBlocks` | At execution the owner must still meet the assurance and device requirements and face no access ban. | An earlier admission can carry a post past a newly enforced restriction. |
@@ -36,26 +40,28 @@ Use the pstack `/statechart` skill with `model/ConditionalAccessAgentOauth.tla`,
 
 ## Bounds and assumptions
 
-- `StrongAal = 2` and `MaxAttempts = 2` are the only constants. One owner starts at assurance level 1 with either an approved bound device or an unapproved device. One challenge can produce a fresh level 2 request. Conditional Access is on, the break-glass list is populated and the owner is outside it.
-- One valid authorization code, one successful exchange, one OAuth grant, one immutable chat proposal and one human decision. The code and action claim are single-use. The grant can authorize other proposals. The agent surface has already admitted the proposer. Feature availability, account eligibility, app entitlement and chat permissions otherwise hold.
-- At most one effective access change occurs before the device check or after HTTP admission. It requires level 2, blocks the owner or activates lockdown. A promotion represents an enforcing match visible to a fresh evaluation. Policy, device and assurance stay fixed after the post.
-- After a successful grant preflight, at most one event ends authority. Owner revocation and scope removal cancel pending work. Code reuse leaves the row pending. The first deadline stands for proposal expiry or grant absolute or idle expiry at the write transaction's `now()`, including equality. Earlier read denials that prevent the write are omitted.
-- A successful claim and its receipt commit together. The second claimant represents a competing request already past preflight. Only committed lock orderings are modeled. The count saved when authority ends distinguishes a late revocation from a post made after revocation. Approval and counts are observation history, with no extra durable approval record.
+- One agent exchanges a valid code and stages one immutable chat proposal. One owner reviews it. Conditional Access is on. The owner is outside the populated break-glass list. Other eligibility and app permissions hold.
+- The owner starts at level 1 with either device status. A challenge or late assurance refusal permits a new request at `StrongAal = 2`. The retry clears the old decision. The owner must approve again.
+- One effective rule can replace open access before the device check, between HTTP checks, after admission, after approval or after grant preflight. A rule can require level 2, block access or enable lockdown. A checked device can also lose approval under lockdown. Policy changes represent the effective result of a fresh evaluation.
+- `CheckExecutionPolicy` orders policy writers against the approval transaction. Once locked, a writer waits until the transaction ends. `TimeRuleStarts` represents an existing time rule taking effect while locked. The model combines both SQL snapshot comparisons into one decision about publication.
+- At most one event ends authority after preflight. Revocation or loss of scope cancels pending work. Code reuse leaves it pending. The modeled deadline covers action expiry or absolute or idle grant expiry at the initial claim check, including equality. SQL also rechecks these deadlines after the domain write. The model represents late policy drift separately.
+- `MaxAttempts = 2` counts calls to the claim reducer. A refusal before that call costs no attempt. A competing caller already past preflight can lose the second claim. A committed effect includes its success receipt. The model freezes the policy, device and assurance at commit and records the effect count at withdrawal.
 
-**Not covered** are token validation internals, multiple users or actions, break-glass changes, policy cache delays, changes between the two HTTP checks, deadlines crossed inside a transaction, lock waits and aborts, failed domain writes, separate organization approvals, worker delivery, session renewal and progress guarantees.
+The model omits token internals, multiple owners and proposals, exemptions, lock implementation, failed domain writes, separate organization approvals, delivery and progress guarantees. The model abstracts live risk, country lookup, issuer factors and the offline device registry into the current decision. It does not represent every time boundary. Use the database tests for actual waits, transaction identity and rollback.
 
 ## Review and maintenance
 
-1. Record revision, bounds, invariant results, deadlocks, distinct states, elapsed time and shortest failing traces. A first failure leaves coverage incomplete. Continue exploration for coverage or inspect the full transition graph separately. Keep the staged configuration strict.
-2. Check both device choices, a denied device, a permitted bound device, a direct ban, a challenge followed by fresh admission, rejection, and a committed post followed by a losing claim. Compare revocation before and after the post. Check code reuse, loss of scope and both deadlines separately. Require all declared enum values and every action, including `Done`.
-3. The hand count predicts 188 states. Per device there are two setup states, five waiting states, seven across device success, challenge and denial, fifteen across admission, approval and rejection, and five policy/assurance combinations with thirteen states each from grant preflight onward. Reconcile any difference and keep the full graph at or below 500 states.
-4. In independent scratch copies, first restrict `CanTighten` to `gate = "waiting"` to isolate the known late-change failure. Check that control before applying one change below at a time. Require the named failure and the indicated trace. Discard the copies.
-5. On a source change, compare transaction boundaries and the shortest trace against the cited branches. Update guards, bounds, view, findings and citations together. Recheck every witness before advancing the sync marker.
+1. Record the revision, bounds, invariants, deadlocks, distinct states, elapsed time and shortest failing traces. A first failure leaves coverage incomplete.
+2. Inspect every action, including `Done`, and every enum value. Compare both device choices and both writer orderings. Check early challenge, late refusal, fresh approval, rejection, time drift, code reuse, scope loss, both deadlines, duplicate claims and revocation before and after posting.
+3. Compare the distinct states with the [hand count](model/FINDINGS.md#expected-state-count). Reconcile any difference and keep the full graph at or below 500 states.
+4. Apply each mutation below to a separate scratch copy of the model. Keep the original configuration and allow every policy ordering. Require the named violation with its witness. Discard the scratch copies.
+5. When the source changes, compare the transaction boundaries with the model. Update the guards, bounds, view and findings together. Recheck every witness before advancing the sync marker.
 
-| Invariant | Scratch action-guard mutation | Required witness |
+| Invariant | Scratch mutation | Required witness |
 | --- | --- | --- |
-| `TypeOK` | In `LoseDuplicate` replace `attempts < MaxAttempts` with `attempts <= MaxAttempts`. | A successful claim followed by two losing claims reaches three attempts. |
-| `NoUnconfirmedAgentExecution` | Delete the `confirmed` conjunct of `CheckGrant`. | An admitted request skips `Approve` and commits a post. |
-| `NoRevokedOrExpiredGrantExecution` | In `ClaimAndExecute` replace `fence = "clear"` with `fence \in {"clear", "replay", "grantExpired", "actionExpired"}`. | After preflight, reuse the code or reach either deadline and commit with zero earlier posts. |
-| `NoExecutionWhenCaBlocks` | In `CheckPolicy` replace the `policy = "block"` case guard with `FALSE`. | Enforce the ban before the device check, admit the request and commit. |
-| `SingleExecutionPerAction` | In `ClaimAndExecute` replace `phase = "pending"` with `phase \in {"pending", "executed"}`. | The second claimant commits another post using the same approval. |
+| `TypeOK` | In `LoseDuplicate` replace `attempts < MaxAttempts` with `attempts <= MaxAttempts`. | Two losing claims after a successful claim reach three attempts. |
+| `NoUnconfirmedAgentExecution` | Remove the `confirmed` conjunct of `CheckGrant`. | A caller skips approval and posts. |
+| `NoRevokedOrExpiredGrantExecution` | In `ClaimAndExecute` replace `fence = "clear"` with `fence \in {"clear", "replay", "grantExpired", "actionExpired"}`. | Code reuse or a deadline precedes the post. |
+| `NoExecutionWhenCaBlocks` | In `CheckExecutionPolicy` replace `CASE policy = "block"` with `CASE FALSE`. | A ban takes effect after admission and the stale request posts. |
+| `NoExecutionWhenCaBlocks` | In `ClaimAndExecute` replace `gate = "locked"` with `gate \in {"locked", "drifted"}`. | A time rule takes effect under lock and the claim still commits. |
+| `SingleExecutionPerAction` | In `ClaimAndExecute` replace `phase = "pending"` with `phase \in {"pending", "executed"}`. | The second caller posts again. |

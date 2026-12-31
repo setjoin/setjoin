@@ -14,7 +14,7 @@ TypeOK ==
     /\ phase \in {"code", "issued", "pending", "rejected", "cancelled",
                   "expired", "executed"}
     /\ gate \in {"waiting", "devicePassed", "challenge", "denied",
-                 "admitted", "checked"}
+                 "admitted", "checked", "locked", "refused", "drifted", "rolledBack"}
     /\ confirmed \in BOOLEAN
     /\ aal \in 1..StrongAal
     /\ approvedDevice \in BOOLEAN
@@ -24,6 +24,7 @@ TypeOK ==
     /\ attempts \in 0..MaxAttempts
     /\ effects \in 0..attempts
     /\ beforeFence \in 0..effects
+    /\ (gate \in {"refused", "rolledBack"} => phase = "pending" /\ effects = 0)
 
 Init ==
     /\ phase = "code" /\ gate = "waiting" /\ confirmed = FALSE
@@ -42,11 +43,11 @@ Propose ==
     /\ phase' = "pending"
     /\ UNCHANGED <<admission, history>>
 
-\* One effective change, before the request or after HTTP admission.
+\* A writer can win up to the point where execution locks its inputs.
 \* ca_policy_promote.sql:54-86 and feature_toggle_set.sql:39-47.
 CanTighten ==
-    /\ phase = "pending" /\ policy = "open" /\ fence = "clear"
-    /\ gate \in {"waiting", "admitted", "checked"}
+    /\ phase = "pending" /\ policy = "open"
+    /\ gate \in {"waiting", "devicePassed", "admitted", "checked"}
 
 PromotePolicy ==
     /\ CanTighten
@@ -58,7 +59,14 @@ EnableLockdown ==
     /\ policy' = "lockdown"
     /\ UNCHANGED <<phase, gate, confirmed, aal, approvedDevice, history>>
 
-\* policy_gate.rs:1442-1452,2940-2953. Non-exempt human, CA enabled.
+\* A valid request proof may refer to a device that has since lost approval.
+RevokeDevice ==
+    /\ phase = "pending" /\ policy = "lockdown" /\ approvedDevice
+    /\ gate \in {"devicePassed", "admitted", "checked"}
+    /\ approvedDevice' = FALSE
+    /\ UNCHANGED <<phase, gate, confirmed, aal, policy, history>>
+
+\* PolicyGate::check_device_trust_and_lockdown. Non-exempt human, CA enabled.
 CheckDevice ==
     /\ phase = "pending" /\ gate = "waiting"
     /\ gate' = IF policy = "lockdown" /\ ~approvedDevice
@@ -79,7 +87,7 @@ StepUp ==
     /\ aal' = StrongAal /\ gate' = "waiting"
     /\ UNCHANGED <<phase, confirmed, approvedDevice, policy, history>>
 
-\* actions.rs:426-453,485-510. The decision is request evidence only.
+\* confirm_decide. The decision is request evidence only.
 Approve ==
     /\ gate = "admitted" /\ phase = "pending" /\ ~confirmed
     /\ confirmed' = TRUE
@@ -90,7 +98,7 @@ Reject ==
     /\ phase' = "rejected"
     /\ UNCHANGED <<admission, history>>
 
-\* actions.rs:512-553. Successful read before the separate write.
+\* revalidate_agent_grant. Successful read before the separate write.
 CheckGrant ==
     /\ phase = "pending" /\ gate = "admitted"
     /\ confirmed
@@ -99,7 +107,9 @@ CheckGrant ==
 
 \* Remember how many effects had already committed when authority ended.
 CloseAuthority(reason, result) ==
-    /\ gate = "checked" /\ fence = "clear"
+    /\ (gate = "checked"
+        \/ (gate = "locked" /\ (phase = "executed" \/ reason \in {"grantExpired", "actionExpired"})))
+    /\ fence = "clear"
     /\ fence' = reason /\ beforeFence' = effects /\ phase' = result
     /\ UNCHANGED <<admission, attempts, effects>>
 
@@ -119,17 +129,45 @@ ReplayCode ==
     /\ phase = "pending"
     /\ CloseAuthority("replay", phase)
 
-\* First deadline reached before the write transaction's now().
+\* First deadline reached before the reducer checks the clock.
 ReachDeadline ==
     /\ phase = "pending"
     /\ \E reason \in {"grantExpired", "actionExpired"} :
            CloseAuthority(reason, phase)
 
-\* agent_pending_action_claim_and_execute.sql:67-155,984-1004,1082-1101.
-\* Commit the winning claim, domain effect and receipt together. The SQL
-\* checks grant and action eligibility but never reads the human CA policy.
+\* verified_approval_snapshot evaluates the locked facts against the verified
+\* HTTP evidence. A refusal aborts this request before any claim.
+CheckExecutionPolicy ==
+    /\ phase = "pending" /\ gate = "checked"
+    /\ gate' = CASE policy = "block" -> "refused"
+                 [] policy = "step" /\ aal < StrongAal -> "refused"
+                 [] policy = "lockdown" /\ ~approvedDevice -> "refused"
+                 [] OTHER -> "locked"
+    /\ UNCHANGED <<phase, confirmed, aal, approvedDevice, policy, history>>
+
+\* Retry the same pending proposal with a new request and a new decision.
+RetryApproval ==
+    /\ gate = "refused" /\ policy = "step" /\ fence = "clear"
+    /\ aal' = StrongAal /\ gate' = "waiting" /\ confirmed' = FALSE
+    /\ UNCHANGED <<phase, approvedDevice, policy, history>>
+
+\* Locks exclude writers, but an existing time-of-day rule can take effect.
+TimeRuleStarts ==
+    /\ gate = "locked" /\ phase = "pending" /\ fence = "clear"
+    /\ policy = "open" /\ policy' = "block" /\ gate' = "drifted"
+    /\ UNCHANGED <<phase, confirmed, aal, approvedDevice, history>>
+
+\* The reducer compares the projection before claim and before publication.
+\* Neither an aborted claim nor a provisional receipt becomes visible.
+RollbackDrift ==
+    /\ gate = "drifted"
+    /\ gate' = "rolledBack" /\ attempts' = attempts + 1
+    /\ UNCHANGED <<phase, confirmed, aal, approvedDevice, policy,
+                   fence, beforeFence, effects>>
+
+\* Commit the winning claim, domain effect and receipt together.
 ClaimAndExecute ==
-    /\ gate = "checked" /\ attempts < MaxAttempts
+    /\ gate = "locked" /\ attempts < MaxAttempts
     /\ phase = "pending"
     /\ fence = "clear"
     /\ phase' = "executed"
@@ -137,27 +175,29 @@ ClaimAndExecute ==
     /\ UNCHANGED <<admission, fence, beforeFence>>
 
 RefuseClaim ==
-    /\ gate = "checked" /\ phase = "pending"
+    /\ gate = "locked" /\ phase = "pending"
     /\ fence \in {"replay", "grantExpired", "actionExpired"}
     /\ phase' = IF fence = "actionExpired" THEN "expired" ELSE "cancelled"
     /\ attempts' = attempts + 1
     /\ UNCHANGED <<admission, fence, beforeFence, effects>>
 
-\* Second already-prepared caller loses the status comparison (lines 78-95).
+\* Second already-prepared caller loses the status comparison.
 LoseDuplicate ==
     /\ phase = "executed" /\ attempts < MaxAttempts
     /\ attempts' = attempts + 1
     /\ UNCHANGED <<phase, admission, fence, beforeFence, effects>>
 
 Done ==
-    /\ (gate = "denied" \/ phase \in {"rejected", "cancelled", "expired"}
+    /\ (gate \in {"denied", "refused", "rolledBack"}
+        \/ phase \in {"rejected", "cancelled", "expired"}
         \/ (phase = "executed" /\ attempts = MaxAttempts))
     /\ UNCHANGED vars
 
 Next ==
-    \/ ExchangeCode \/ Propose \/ PromotePolicy \/ EnableLockdown
+    \/ ExchangeCode \/ Propose \/ PromotePolicy \/ EnableLockdown \/ RevokeDevice
     \/ CheckDevice \/ CheckPolicy \/ StepUp \/ Approve \/ Reject \/ CheckGrant
     \/ RevokeGrant \/ RemoveScope \/ ReplayCode \/ ReachDeadline
+    \/ CheckExecutionPolicy \/ RetryApproval \/ TimeRuleStarts \/ RollbackDrift
     \/ ClaimAndExecute \/ RefuseClaim \/ LoseDuplicate \/ Done
 
 NoUnconfirmedAgentExecution == effects = 0 \/ confirmed

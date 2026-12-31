@@ -8,7 +8,7 @@ vars == <<itemHold, boxHold, tag, edits, owed, history, phase>>
 \* One delivered message with one attachment. "hold" can be past expiry.
 Tags == {"absent", "future", "forever", "expired", "hold"}
 Changes == {"subject", "soft", "detach"}
-Available == {"open", "contentSkip", "boxAbort", "workerSkip"}
+Available == {"open", "contentSkip", "boxAbort", "workerSkip", "workerTagSkip"}
 Removed == {"contentGone", "boxGone", "workerGone"}
 
 TypeOK ==
@@ -99,8 +99,8 @@ DeleteMailbox ==
                 THEN "boxAbort" ELSE "boxGone"
     /\ UNCHANGED <<itemHold, boxHold, tag, edits, owed, history>>
 
-\* retention.sql:61-103. This is a cursor position inside the transaction,
-\* not a committed claim. No other modeled mailbox operation can enter.
+\* retention.sql:57-80. The worker holds the mailbox lock. The batch
+\* identifies a candidate whose tag and policy can still change.
 SelectExpired ==
     /\ Ready
     /\ tag = "expired"
@@ -115,11 +115,19 @@ ChangePolicyToHold ==
     /\ tag' = "hold"
     /\ UNCHANGED <<itemHold, boxHold, edits, owed, history, phase>>
 
-\* retention.sql:105-111,137-147 removes the tag by key before DELETE.
-\* The trigger sees the hold bits but no tag. BZ015 restores the tag.
+ChangeExpiry ==
+    /\ phase = "selected"
+    /\ tag = "expired"
+    /\ tag' \in {"future", "forever"}
+    /\ UNCHANGED <<itemHold, boxHold, edits, owed, history, phase>>
+
+\* retention.sql:82-114. Lock the message, tag and policy. Recheck the
+\* live values in DELETE while the tag is still visible to the trigger.
 FinishRetention ==
     /\ phase = "selected"
-    /\ phase' = IF itemHold \/ boxHold THEN "workerSkip" ELSE "workerGone"
+    /\ phase' = IF itemHold \/ boxHold THEN "workerSkip"
+                ELSE IF tag = "expired" THEN "workerGone"
+                ELSE "workerTagSkip"
     /\ UNCHANGED <<itemHold, boxHold, tag, edits, owed, history>>
 
 Done ==
@@ -138,6 +146,7 @@ Next ==
     \/ DeleteMailbox
     \/ SelectExpired
     \/ ChangePolicyToHold
+    \/ ChangeExpiry
     \/ FinishRetention
     \/ Done
 
@@ -152,6 +161,7 @@ VersionCapturedBeforeHeldEdit ==
 HoldSkipRequiresProtection ==
     /\ (phase = "contentSkip" => Protected)
     /\ (phase = "workerSkip" => itemHold \/ boxHold)
+    /\ (phase = "workerTagSkip" => Tagged /\ ~itemHold /\ ~boxHold)
 
 PurgeOnlyWhenUnheld ==
     phase \in Removed =>

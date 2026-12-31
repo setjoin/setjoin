@@ -14,7 +14,8 @@ const positions = {
   selected: "Expiry worker selected the message",
   contentSkip: "Discovery counted one held message",
   boxAbort: "Mailbox deletion rolled back",
-  workerSkip: "Expiry worker restored the tag and skipped the message",
+  workerSkip: "A hold on the message or mailbox blocked expiry",
+  workerTagSkip: "The current retention tag blocked expiry",
   contentGone: "Discovery removed the message",
   boxGone: "Mailbox and message removed",
   workerGone: "Expiry worker removed the message",
@@ -42,8 +43,9 @@ const copies = {
 
 const yes = (value) => value === true || value === "TRUE" || value === "true";
 const gone = (v) => ["contentGone", "boxGone", "workerGone"].includes(v.phase);
-const protectedMail = (v) =>
-  yes(v.itemHold) || yes(v.boxHold) || ["future", "forever", "hold"].includes(v.tag);
+const held = (v) => yes(v.itemHold) || yes(v.boxHold);
+const tagged = (v) => ["future", "forever", "hold"].includes(v.tag);
+const protectedMail = (v) => held(v) || tagged(v);
 
 export function state(v) {
   const holds = [
@@ -65,7 +67,8 @@ export function group(v) {
   const expected = v.edits.includes("soft") ? "deletion" : "version";
   if ((yes(v.owed) && v.history !== expected) ||
       (v.phase === "contentSkip" && !protectedMail(v)) ||
-      (v.phase === "workerSkip" && !yes(v.itemHold) && !yes(v.boxHold)) ||
+      (v.phase === "workerSkip" && !held(v)) ||
+      (v.phase === "workerTagSkip" && (held(v) || !tagged(v))) ||
       (gone(v) && protectedMail(v)) ||
       (v.phase === "workerGone" && v.tag !== "expired") ||
       (v.phase === "boxGone" && v.history !== "empty")) return "Protection error";
@@ -81,6 +84,13 @@ export function step(action, from, to) {
     case "ReleaseItemHold": return "Release only the message hold";
     case "ReleaseMailboxHold": return "Release only the mailbox hold";
     case "ExpireDeleteTag": return "Reach the deletion deadline";
+    case "Edit": {
+      const added = to.edits.find((value) => !from.edits.includes(value));
+      if (added === "subject") return "Change the subject";
+      if (added === "soft") return "Mark the message deleted";
+      if (added === "detach") return "Remove the attachment from the message";
+      throw new Error("Missing edit kind");
+    }
     case "EditSubject": return "Change the subject";
     case "SoftDelete": return "Mark the message deleted";
     case "DeleteAttachment": return "Remove the attachment from the message";
@@ -91,8 +101,12 @@ export function step(action, from, to) {
       : "Preserved copies prevent mailbox deletion";
     case "SelectExpired": return "Lock the mailbox and select expired mail";
     case "ChangePolicyToHold": return "Administrator switches the policy to preservation";
+    case "ChangeExpiry": return to.tag === "forever"
+      ? "Remove the deletion deadline" : "Extend the deletion deadline";
     case "FinishRetention": return gone(to)
-      ? "Remove the tag and purge the message" : "A new hold cancels both deletions";
+      ? "Delete the message and cascade to its tag"
+      : to.phase === "workerTagSkip" ? "Keep the message under the current tag"
+      : "Keep the message and tag because a hold applies";
     case "Done": return "No further changes";
     default: throw new Error("Unknown mail transition");
   }
