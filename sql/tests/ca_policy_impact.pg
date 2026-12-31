@@ -2,7 +2,7 @@
 -- would_block_admins, blocked_users list with admin_users uncapped.
 -- Read-only reducer: no audit/notify.
 BEGIN;
-SELECT plan(52);
+SELECT plan(68);
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL app.capture_notify = 'on';
 
@@ -197,6 +197,8 @@ FROM bad_blocks, generate_series(84001, 84000 + valid_count) AS id
 UNION ALL
 SELECT bad_id, policy_id, 'allow', 'block', TRUE FROM bad_blocks;
 
+GRANT SELECT ON bad_blocks TO setjoin_worker;
+SET LOCAL ROLE setjoin_worker;
 SELECT is(ca_policy_impact(900003, '7d', NULL)->'would_block', '2'::jsonb,
           'event analytics still count a block without a user ID');
 SELECT throws_ok(
@@ -227,6 +229,7 @@ SELECT is((SELECT after_state->'would_block_snapshot' FROM admin_audit_log
           'audit records all 204 blocked sign-ins, including repeats');
 SELECT is(notify_count('conditional_access'), 1, 'only the successful promotion notifies');
 
+RESET ROLE;
 INSERT INTO domains (id, name, is_local) VALUES (97101, 'other-ci.test', TRUE);
 INSERT INTO users (id, username, domain_id, email, display_name, enabled) VALUES
   (84203, 'ci_external', 97101, 'external@other-ci.test', 'External', TRUE);
@@ -241,6 +244,7 @@ VALUES
   (84203, 900002, 'allow', 'block', TRUE, now() - interval '30 days'),
   (84203, 900001, 'allow', 'step_up', TRUE, now());
 UPDATE conditional_access_policies SET scope_type='user', scope_target='84003' WHERE id IN (900001, 900002);
+SET LOCAL ROLE setjoin_worker;
 SELECT is(rust_ca_policy_impact_reach(84001, 900001, NULL, '{access.policy_write}'), true,
           'a scoped writer can read totals after the policy moves to a reachable user');
 SELECT is(rust_ca_policy_impact_reach(84001, 900001, '24h', '{access.policy_write}'), true,
@@ -261,6 +265,38 @@ SELECT is(rust_ca_policy_impact_reach(84001, 900001, '24h', '{access.policy_writ
 SELECT is(rust_ca_policy_impact_reach(84001, 999999999, NULL, '{access.policy_write}'), false,
           'missing policy IDs stay hidden from scoped callers');
 
+RESET ROLE;
+INSERT INTO admin_role_assignments (user_id, role_group_id, expires_at, eligible, activated_until)
+VALUES (84004, 92001, NULL, true, NULL);
+UPDATE system_config SET value='[]' WHERE key='ca_break_glass_user_ids';
+INSERT INTO conditional_access_policies (id, priority, name, state, scope_type, scope_target)
+VALUES (900010, 110, 'ci-empty-candidate', 'report_only', 'user', '84004');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is(ca_policy_impact(900002, '24h', NULL)->'would_block_admins', '1'::jsonb,
+          'impact warns about an unexpired eligible admin with no active window');
+SELECT is(ca_policy_impact(900002, '24h', 'blocked_users'),
+          '{"total":1,"shown":1,"users":[{"id":84004,"address":"u4@ci.test","is_admin":true}],
+            "admin_users":[{"id":84004,"address":"u4@ci.test"}]}'::jsonb,
+          'the sample and full admin list both flag the dormant eligible admin');
+SELECT throws_ok(
+  $$ SELECT ca_lockout_guard('on','global','{"action":"block"}','[84004]','[]') $$,
+  'BZ080', NULL, 'a dormant eligible admin cannot provide the only permanent escape');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '84004';
+SELECT throws_ok($$ SELECT ca_policy_impact(900002, '24h', NULL) $$,
+  '42501', NULL, 'app cannot read totals even when it owns the only blocked sign-in');
+SELECT throws_ok($$ SELECT ca_policy_impact(900001, '7d', 'blocked_users') $$,
+  '42501', NULL, 'app cannot read a mixed historical list');
+SELECT throws_ok($$ SELECT rust_ca_policy_impact_reach(84002, 900001, '7d', '{access.policy_read}') $$,
+  '42501', NULL, 'app cannot choose the actor for a historical reach check');
+RESET ROLE;
+
+GRANT EXECUTE ON FUNCTION public.ca_policy_impact(bigint,text,text),
+  public.ca_policy_promote(bigint,bigint), public.rust_ca_policy_promote(bigint,bigint)
+  TO setjoin_app;
 GRANT EXECUTE ON FUNCTION public.rust_ca_policy_impact_reach(bigint,bigint,text,text[]) TO setjoin_app;
 SET LOCAL ROLE setjoin_app;
 SELECT ok(has_function_privilege('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', 'EXECUTE'),
@@ -269,7 +305,28 @@ SELECT throws_ok(
   $$ SELECT public.rust_ca_policy_impact_reach(84002, 900001, '7d', '{access.policy_read}') $$,
   '42501', 'insufficient privilege for worker-only reducer',
   'even a stale grant cannot let the app choose a policy reader');
+SELECT throws_ok($$ SELECT ca_policy_impact(900002, '24h', NULL) $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'stale grant denies totals');
+SELECT throws_ok($$ SELECT ca_policy_impact(900002, '24h', 'blocked_users') $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'stale grant denies an own-only list');
+SELECT throws_ok($$ SELECT ca_policy_impact(900010, '7d', 'blocked_users') $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'stale grant denies an empty list');
+SELECT throws_ok($$ SELECT ca_policy_impact(900001, 'bad-window', NULL) $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'stale grant denies before parsing the window');
+SELECT throws_ok($$ SELECT ca_policy_promote(900010, 84004) $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'stale grant denies a valid promotion');
+SELECT throws_ok($$ SELECT ca_policy_promote(900001, 84004) $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'stale grant denies an already-on retry');
+SELECT throws_ok($$ SELECT rust_ca_policy_promote(84004, 900010) $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'stale wrapper grant cannot publish a policy');
 RESET ROLE;
+
+SELECT is((SELECT state FROM conditional_access_policies WHERE id=900010), 'report_only',
+          'denied calls leave the eligible policy unpublished');
+SELECT is((SELECT count(*) FROM admin_audit_log
+           WHERE target_type='conditional_access_policy' AND target_id BETWEEN 900001 AND 900010),
+          1::bigint, 'denied calls add no audit to the single worker promotion');
+SELECT is(notify_count('conditional_access'), 1, 'denied calls add no notification');
 
 SELECT finish();
 ROLLBACK;

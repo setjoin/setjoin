@@ -471,10 +471,14 @@ def check(files):
     names = re.findall(r"^    \('public\.(\w+)\(", values, re.M)
     require(Counter(names) == Counter({n: len(fns) for n, fns in installed.items()}),
             "reducer and ACL counts differ")
-    ordered(files[rehearsal], "installed_snapshot = snapshot(dsn)",
+    ordered(files[rehearsal], "OR ({CA_AUTHORITY}) IS NOT TRUE",
+            'run(failure="V036 fixture ledger fault (SQLSTATE P0001)")', "installed_snapshot = snapshot(dsn)",
             "exercise_ca_promotion(app, worker)", 'run("provision-roles")',
-            "exercise_ca_promotion(app, worker)", '"ca_policy_impact.sql",',
-            '"ca_policy_promote.sql",', "exercise_ca_promotion(app, worker)")
+            "exercise_ca_promotion(app, worker)", '"ca_lockout_guard.sql",',
+            '"ca_signin_log_append.sql",', '"ca_signin_log_prune.sql",',
+            '"ca_coverage_report.sql",', '"ca_policy_impact.sql",',
+            '"ca_policy_promote.sql",', "exercise_ca_promotion(app, worker)",
+            'run("provision-roles")', "exercise_ca_promotion(app, worker)")
     require(files[rehearsal].count("    exercise_partition_rotation(owner, app, worker)") == 2,
             "check partition rotation before and after repair")
     ordered(files[rehearsal], "def exercise_partition_rotation(owner, app, worker):",
@@ -490,10 +494,7 @@ def check(files):
             "date_trunc('month', now() AT TIME ZONE 'UTC')",
             "CREATE TABLE public.%I PARTITION OF public.%I FOR VALUES FROM (%L) TO (%L)",
             "to_char(v_start,", "00:00:00+00", "to_char(v_end,", "00:00:00+00")
-    require("('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', false, true, false, false, false, NULL)"
-            in values, "policy impact reach must remain a worker-only invoker")
     for signature in ("create_monthly_partitions(integer)",
-                      "ca_policy_impact(bigint,text,text)", "ca_policy_promote(bigint,bigint)",
                       "jmap_mailbox_parent_valid(bigint,bigint,bigint)",
                       "jmap_email_set_update(bigint,jsonb)",
                       "jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)",
@@ -515,6 +516,133 @@ def check(files):
     projections = (f"public.migration_apply_mail_object_v2({mail_args},timestamptz)",
                    f"public.migration_apply_mail_object({mail_args})")
     exclusions = between(local, "ON ALL FUNCTIONS IN SCHEMA public", ") AS exact_worker(signature)")
+    settle = "public.dmarc_report_settle(text,text,text[],text,text,text[],text)"
+    require(f"('{settle}', false, true, false, false, false, NULL)" in values
+            and f"('{settle}')" in exclusions and f"('{settle}', false, true)" in files[roles_test],
+            "DMARC report settlement must remain worker-only")
+    ordered(installed["dmarc_report_settle"][0], "SECURITY INVOKER",
+            "SET search_path = pg_catalog, public, pg_temp", "public.rls_caller_is_privileged()",
+            "DELETE FROM public.dmarc_reports", "r.report_uri", "r.xmin", "r.ctid",
+            "v_deleted <> pg_catalog.cardinality(p_versions)", "INSERT INTO public.outbound_queue", "RETURNING q.id")
+    ordered(ddl, "LOCK TABLE public.journaling_envelopes", "INTO STRICT v_digest_key",
+            "IF v_digest_key <> 'journaling_envelopes_tenant_id_journal_mailbox_id_report_sh_key'",
+            "DROP CONSTRAINT journaling_envelopes_tenant_id_journal_mailbox_id_report_sh_key RESTRICT", "LOCK TABLE public.tls_rpt_sessions",
+            "ADD COLUMN policy_evidence jsonb NOT NULL DEFAULT '{}'::jsonb",
+            "DROP INDEX public.tls_rpt_sessions_uniq_idx RESTRICT",
+            "CREATE UNIQUE INDEX tls_rpt_sessions_uniq_idx", "report_date, policy_type,",
+            "pg_catalog.sha256(pg_catalog.jsonb_send(policy_evidence))")
+    ordered(between(files[rehearsal], "def rehearse(", "def main("),
+            "exercise_report_constraints(dsn, owner, run)", "exercise_reports(app, worker)",
+            "exercise_report_race(worker, worker_race)", '"dmarc_report_settle.sql",',
+            "exercise_reports(app, worker)")
+    ca_view = (
+        "CREATE OR REPLACE VIEW public.ca_runtime_policies WITH (security_barrier = true) AS "
+        "SELECT id, name, priority, state, scope_type, scope_target, exclude_users, exclude_groups, "
+        "conditions, actions FROM public.conditional_access_policies "
+        "WHERE deleted_at IS NULL AND state IN ('on', 'report_only') OFFSET 0;"
+    )
+    ordered(" ".join(files["sql/reducers/ca_coverage_report.sql"].split()), ca_view,
+            "REVOKE ALL ON TABLE public.ca_runtime_policies FROM PUBLIC, setjoin_app, setjoin_worker;",
+            "GRANT SELECT ON TABLE public.ca_runtime_policies TO setjoin_app;")
+    ordered(" ".join(ddl.split()), "-- V036 conditional access inputs.", ca_view,
+            "-- V036 conditional access grants.", "-- V036 conditional access target.",
+            "INSERT INTO public.schema_migrations (version) VALUES (36);")
+    ordered(local, "-- V036 conditional access inputs.", "ON ALL TABLES IN SCHEMA public",
+            "ON ALL SEQUENCES IN SCHEMA public", "-- V036 conditional access grants.",
+            "-- V036 conditional access target.")
+    ca_checks = {}
+    for stage in ("inputs", "grants", "target"):
+        label = f"V036 conditional access {stage}."
+        start, end = f"-- {label}", f"-- End {label}"
+        ca_checks[stage] = " ".join(between(ddl, start, end).split())
+        require(ca_checks[stage] == " ".join(between(local, start, end).split()),
+                f"conditional access {stage} differ on repair")
+    ordered(ca_checks["inputs"], "pg_catalog.aclexplode(c.relacl)", "pg_catalog.aclexplode(a.attacl)",
+            "g.grantor <> c.relowner OR g.is_grantable",
+            "g.grantee NOT IN (c.relowner, 'setjoin_app'::regrole, 'setjoin_worker'::regrole)",
+            "RAISE EXCEPTION 'V036 unexpected conditional access relation privileges'")
+    tables = "public.conditional_access_policies, public.ca_signin_log"
+    sequences = "public.conditional_access_policies_id_seq, public.ca_signin_log_id_seq"
+    ordered(ca_checks["grants"],
+            f"REVOKE ALL ON TABLE {tables}, public.ca_runtime_policies FROM PUBLIC, setjoin_app, setjoin_worker;",
+            f"REVOKE ALL ON SEQUENCE {sequences} FROM PUBLIC, setjoin_app, setjoin_worker;",
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {tables} TO setjoin_worker;",
+            f"GRANT SELECT, USAGE ON SEQUENCE {sequences} TO setjoin_worker;",
+            "GRANT SELECT ON TABLE public.ca_runtime_policies TO setjoin_app;")
+    ca_proof = between(ca_checks["target"], "IF NOT (", ") THEN").strip()
+    ordered(ca_proof, "'public.ca_runtime_policies', 'v', 'setjoin_app'::regrole, ARRAY['SELECT']",
+            "g.grantor = c.relowner AND g.grantee = expected.grantee AND NOT g.is_grantable",
+            "pg_catalog.aclexplode(a.attacl)", "pg_catalog.has_sequence_privilege('setjoin_app'",
+            "pg_catalog.has_any_column_privilege('setjoin_app'", "c.relrowsecurity AND c.relforcerowsecurity",
+            "NOT EXISTS (SELECT FROM pg_catalog.pg_policy WHERE polrelid = c.oid)",
+            "t.tgname = 'ca_signin_log_append_only_trg'", "v.reloptions = ARRAY['security_barrier=true']",
+            "pg_catalog.pg_relation_is_updatable(v.oid, true) = 0", "pg_catalog.pg_get_viewdef(v.oid, false)")
+    require(ca_proof in " ".join(files[ownership].split()), "operator conditional access proof differs")
+    ca_guard = "ca_lockout_guard(text,text,jsonb,jsonb,jsonb)"
+    ca_revalidate = "ca_revalidate_active_lockout_policies()"
+    ca_reach = "rust_ca_policy_impact_reach(bigint,bigint,text,text[])"
+    for signature in ("ca_policy_impact(bigint,text,text)", "ca_policy_promote(bigint,bigint)",
+                      "ca_signin_log_append(jsonb)", "ca_signin_log_prune(integer)",
+                      "ca_coverage_report()", ca_reach, ca_guard, ca_revalidate):
+        name = signature.split("(")[0]
+        definer = signature == ca_revalidate
+        flags = "true, true" if definer else "false, false"
+        require(f"('public.{signature}', false, true, {flags}, false, NULL)" in values
+                and f"('public.{signature}')" in exclusions, f"incorrect worker-only ACL for {signature}")
+        if not definer:
+            require(f"('public.{signature}', false, true)" in files[roles_test],
+                    f"missing worker-only invoker test for {signature}")
+        require(len(installed.get(name, [])) == 1, f"missing or ambiguous CA reducer: {signature}")
+        statement = installed[name][0]
+        reducer = {ca_reach: "ca_policy_impact", ca_revalidate: "ca_lockout_guard"}.get(signature, name)
+        callers = "setjoin_worker, setjoin_owner" if definer else "setjoin_worker"
+        ordered(files[f"sql/reducers/{reducer}.sql"], statement,
+                f"REVOKE ALL ON FUNCTION public.{signature} FROM PUBLIC, setjoin_app;",
+                f"GRANT EXECUTE ON FUNCTION public.{signature} TO {callers};")
+        header, body, tail = statement.split("$$", 2)
+        security = "DEFINER" if definer else "INVOKER"
+        require(f"SECURITY {security}" in header + tail
+                and re.search(r"SET search_path = pg_catalog, public, pg_temp(?:\s+AS\s*|;)$",
+                              header if "SET search_path" in header else tail),
+                f"unpinned or incorrect execution context for {signature}")
+        # Deferred validation can originate in an app session. The private definer
+        # supplies visibility there. Direct history and publication calls must reject
+        # stale app grants before looking at inputs, reading data or taking locks.
+        if signature in (ca_guard, ca_revalidate):
+            require("rls_caller_is_privileged" not in body, f"app-triggered checks blocked by {signature}")
+        else:
+            first = re.sub(r"--[^\n]*", "", body).partition("BEGIN")[2]
+            require(" ".join(first.split()).startswith(
+                "IF NOT public.rls_caller_is_privileged() THEN RAISE EXCEPTION "
+                "'insufficient privilege for worker-only reducer' USING ERRCODE = '42501'; END IF;"),
+                f"{signature} must reject stale app grants first")
+    ordered(installed["ca_revalidate_active_lockout_policies"][0],
+            "public.conditional_access_policies%ROWTYPE", "PERFORM public.ca_reachability_fence();",
+            "FROM public.conditional_access_policies", "state = 'on'", "scope_type = 'global'",
+            "deleted_at IS NULL", "ORDER BY id", "PERFORM public.ca_lockout_guard(")
+    ordered(installed["ca_lockout_guard"][0], "PERFORM public.ca_reachability_fence();",
+            "public.ca_grant_discriminators_valid(p_actions)", "p_state <> 'on'", "p_scope_type <> 'global'",
+            "jsonb_array_elements(p_actions->'grants')", "IN ('block', 'step_up')",
+            "FROM public.system_config", "FROM public.admin_role_assignments ara",
+            "JOIN public.users u ON u.id = ara.user_id AND u.enabled", "ara.expires_at IS NULL",
+            "ara.eligible = FALSE", "public.admin_assignment_active(ara.eligible, ara.activated_until)",
+            "jsonb_array_elements_text(p_exclude_users)", "jsonb_array_elements_text(v_break_glass)",
+            "FROM public.user_group_members", "jsonb_array_elements_text(p_exclude_groups)",
+            "IF v_reachable_count = 0 THEN", "ERRCODE = 'BZ080'")
+    unexpired = "AND (ara.expires_at IS NULL OR ara.expires_at > now())"
+    ordered(" ".join(installed["ca_policy_impact"][0].split()),
+            f"WHERE ara.user_id = l.user_id {unexpired} )", "AS would_block_admins",
+            "SELECT DISTINCT l.user_id", f"WHERE ara.user_id = u.id {unexpired} ) AS is_admin",
+            "HAVING COUNT(*) = COUNT(id)", "ERRCODE = '22000'")
+    ordered(installed["rust_ca_policy_impact_reach"][0], "public.admin_org_wide_grant(",
+            "public.rust_ca_policy_row_reach(", "IF p_list_window IS NULL THEN", "RETURN NOT EXISTS",
+            "SELECT DISTINCT l.user_id", "FROM public.ca_signin_log", "l.would_decision = 'block'",
+            "public.admin_can_reach_perm(p_actor, blocked.user_id, p_perms) IS NOT TRUE")
+    ordered(installed["ca_policy_promote"][0], "PERFORM public.ca_reachability_fence();", "FOR UPDATE;",
+            "IF v_state = 'on' THEN", "'would_block_users', 0", "PERFORM public.ca_lockout_guard(",
+            "COUNT(*), COUNT(DISTINCT l.user_id)", "HAVING COUNT(*) = COUNT(u.id)", "ERRCODE = '22000'",
+            "UPDATE public.conditional_access_policies", "'would_block_snapshot', v_block_events",
+            "public.audit_write(", "public.ca_notify_policy_change(", "'would_block_users', v_block_users")
     for signature in projections:
         require(f"('{signature}', false, true, true, true, false, NULL)" in values
                 and f"('{signature}')" in exclusions, f"missing worker-only projection: {signature}")
@@ -529,7 +657,7 @@ def check(files):
             "office_save_accept", "office_wopi_lock_apply",
             "chat_ediscovery_message_json", "guest_active_preview", "guest_transfer",
             "revoke_user_sessions", "rust_compliance_chat_command",
-            "blob_live_catalog", "chat_channel_set_classification",
+            "blob_live_catalog", "ca_revalidate_active_lockout_policies", "chat_channel_set_classification",
             "eas_partnership_apply", "eas_partnership_apply_bound", "drive_bound_chunk_size_matches",
             "drive_member_grant", "drive_share_approval_decide", "drive_space_members_list", "drive_worm_pending",
             "erp_bank_statement_import", "erp_intercompany_elimination_post",
@@ -540,7 +668,8 @@ def check(files):
             "migration_apply_mail_object_v2", "migration_apply_mail_object",
             "trg_drive_vc_refcount_inc_fn", "trg_drive_worm_policy_fn"}, "unexpected worker definer inventory")
     require({sig for sig,app in definers if app=="false"} ==
-            {*projections, "public.blob_live_catalog()", "public.chat_channel_set_classification(bigint,bigint,text)",
+            {*projections, "public.blob_live_catalog()", f"public.{ca_revalidate}",
+             "public.chat_channel_set_classification(bigint,bigint,text)",
              "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)",
              "public.chat_ediscovery_message_json(bigint)", "public.meeting_local_capture_lease_expire(integer)",
              "public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)",
@@ -548,8 +677,7 @@ def check(files):
     private = "public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text)"
     require(f"('{private}', false, true, true, false, false, NULL)" in values,
             "session revocation body must stay worker-only")
-    for signature in (private, "public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])",
-                      "public.chat_ediscovery_message_json(bigint)",
+    for signature in (private, "public.chat_ediscovery_message_json(bigint)",
                       "public.meeting_local_capture_lease_expire(integer)"):
         require(f"('{signature}')" in exclusions, f"missing worker-only exclusion for {signature}")
     for path, signature in (
@@ -1081,7 +1209,39 @@ def check(files):
 
 count, digest_count = check(inputs)
 if sys.argv[1:]:
+    # Change all copies together to exercise the contract independently of parity checks.
+    matrix = (migration, provision, ownership)
+    append = "sql/reducers/ca_signin_log_append.sql"
+    append_sql = between(inputs[append], "CREATE OR REPLACE FUNCTION ", "REVOKE ALL ON FUNCTION").strip()
     for path, before, after in [
+        (matrix, "('public.ca_policy_promote(bigint,bigint)', false,",
+         "('public.ca_policy_promote(bigint,bigint)', true,"),
+        (matrix, "('public.ca_revalidate_active_lockout_policies()', false, true, true, true,",
+         "('public.ca_revalidate_active_lockout_policies()', false, true, false, true,"),
+        ((migration, "sql/reducers/ca_lockout_guard.sql"), "IF v_reachable_count = 0 THEN", "IF false THEN"),
+        ((migration, "sql/reducers/ca_coverage_report.sql"), "WITH (security_barrier = true) AS",
+         "WITH (security_barrier = false) AS"),
+        ((migration, append), append_sql, append_sql.replace("BEGIN", "BEGIN RETURN;", 1)),
+        ((migration, append), append_sql, append_sql.replace("public, pg_temp", "public", 1)),
+        ("sql/reducers/ca_lockout_guard.sql",
+         "public.ca_revalidate_active_lockout_policies() TO setjoin_worker, setjoin_owner;",
+         "public.ca_revalidate_active_lockout_policies() TO setjoin_worker;"),
+        (roles_test, "('public.ca_signin_log_prune(integer)', false, true)", ""),
+        (rehearsal, "OR ({CA_AUTHORITY}) IS NOT TRUE", ""),
+        (provision, "-- V036 conditional access target.", ""),
+        ((migration, provision), "GRANT SELECT, USAGE ON SEQUENCE public.conditional_access_policies_id_seq,",
+         "GRANT SELECT, USAGE, UPDATE ON SEQUENCE public.conditional_access_policies_id_seq,"),
+        (ownership, "t.tgname = 'ca_signin_log_append_only_trg'", "true"),
+        (rehearsal, '"ca_lockout_guard.sql",', ""),
+        (provision, "('public.ca_coverage_report()')", ""),
+        (migration, "DROP CONSTRAINT journaling_envelopes_tenant_id_journal_mailbox_id_report_sh_key RESTRICT", "DROP CONSTRAINT journaling_envelopes_tenant_id_journal_mailbox_id_report_sh_key CASCADE"),
+        (migration, "IF v_digest_key <> 'journaling_envelopes_tenant_id_journal_mailbox_id_report_sh_key'", "IF false"),
+        (migration, "pg_catalog.sha256(pg_catalog.jsonb_send(policy_evidence))", "policy_type"),
+        (provision, "('public.dmarc_report_settle(text,text,text[],text,text,text[],text)'),", ""),
+        (rehearsal, '"dmarc_report_settle.sql",', ""),
+        (rehearsal, "    exercise_report_constraints(dsn, owner, run)", ""),
+        (rehearsal, "    exercise_reports(app, worker)", ""),
+        (rehearsal, "    exercise_report_race(worker, worker_race)", ""),
         (migration, "('public.ca_policy_impact(bigint,text,text)',", "('public.ca_policy_impact(integer,text,text)',"),
         (migration, "('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', false,",
          "('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', true,"),
@@ -1263,9 +1423,12 @@ if sys.argv[1:]:
         (worker, "ar.payload->>'p_raw_ref' = $1", "ar.payload->>'p_raw_ref' <> $1"),
         (transfer, "return copy_in_tx(", "copy_in_tx("),
     ]:
-        require(before in inputs[path], f"stale mutation fixture: {before}")
+        broken = inputs.copy()
+        for target in (path,) if isinstance(path, str) else path:
+            require(before in inputs[target], f"stale mutation fixture in {target}: {before}")
+            broken[target] = inputs[target].replace(before, after, 1)
         try:
-            check({**inputs, path: inputs[path].replace(before, after, 1)})
+            check(broken)
         except ValueError:
             continue
         sys.exit(f"V036 accepted broken {path}: {before}")

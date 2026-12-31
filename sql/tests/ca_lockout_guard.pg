@@ -2,7 +2,7 @@
 -- Two-namespace join: admin reachability = admin_role_assignments.role_group_id;
 -- exclusion = user_group_members.group_id / exclude_users / break-glass.
 BEGIN;
-SELECT plan(26);
+SELECT plan(31);
 
 SELECT has_function(
   'public', 'ca_grant_discriminators_valid', ARRAY['jsonb'],
@@ -16,6 +16,27 @@ INSERT INTO admin_role_groups (id, name, sod_class) VALUES (91101, 'lg-rg', NULL
 INSERT INTO admin_role_assignments (user_id, role_group_id, expires_at)
   VALUES (81001, 91101, NULL);
 INSERT INTO user_group_members (user_id, group_id) VALUES (81001, 51101);
+
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(
+  $$ SELECT ca_lockout_guard('on','global','{"action":"block"}','[81001]','[]') $$,
+  '42501', NULL, 'app cannot probe a candidate with a foreign admin exclusion');
+SELECT throws_ok($$ SELECT ca_revalidate_active_lockout_policies() $$,
+  '42501', NULL, 'app cannot invoke the private worker revalidator');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(
+  $$ SELECT ca_lockout_guard('on','global','{"action":"block"}','[]','[91101]') $$,
+  'BZ080', NULL, 'an admin role group is not an excluded user group');
+SELECT throws_ok(
+  $$ SELECT ca_lockout_guard('on','global',
+       '{"operator":"all","grants":[{"type":"notify"},{"type":"step_up"}]}','[]','[]') $$,
+  'BZ080', NULL, 'a later step-up grant still needs a permanent escape');
+SELECT lives_ok(
+  $$ SELECT ca_lockout_guard('on','global',
+       '{"operator":"all","grants":[{"type":"notify"},{"type":"step_up"}]}','[]','[51101]') $$,
+  'the worker sees the permanent admin through an excluded user group');
 
 -- (a) on+global+block, no exclude → BZ080
 SELECT throws_ok(
@@ -179,5 +200,6 @@ SELECT throws_ok(
   '22023', NULL,
   'malformed canonical discriminator cannot fall back to a legacy action');
 
+RESET ROLE;
 SELECT finish();
 ROLLBACK;

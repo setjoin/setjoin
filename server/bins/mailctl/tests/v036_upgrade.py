@@ -24,6 +24,7 @@ from identity_transition_race import (
     exercise_identity_transition,
     seed_identity_transition,
 )
+from report_settlement_race import exercise_report_race
 from schema_preimage import (
     LOCAL_PASS,
     ROOT,
@@ -63,6 +64,7 @@ OCCURRENCE = (
     "bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)"
 )
 DRAIN = "public.drain_outbound_hot()"
+DMARC_SETTLE = "public.dmarc_report_settle(text,text,text[],text,text,text[],text)"
 EMAIL_GET = "public.jmap_email_get(bigint,bigint[],text[])"
 SUBMIT_SET = "public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)"
 SUBMIT_GET = "public.jmap_email_submission_get(bigint,bigint[])"
@@ -81,6 +83,12 @@ CHAT = "public.chat_channel_set_classification(bigint,bigint,text)"
 CA_IMPACT = "public.ca_policy_impact(bigint,text,text)"
 CA_REACH = "public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])"
 CA_PROMOTE = "public.ca_policy_promote(bigint,bigint)"
+CA_APPEND = "public.ca_signin_log_append(jsonb)"
+CA_PRUNE = "public.ca_signin_log_prune(integer)"
+CA_COVERAGE = "public.ca_coverage_report()"
+CA_GUARD = "public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb)"
+CA_REVALIDATE = "public.ca_revalidate_active_lockout_policies()"
+CA_RAW = f"{CA_IMPACT}, {CA_PROMOTE}, {CA_APPEND}, {CA_PRUNE}, {CA_COVERAGE}"
 EAS_ARGS = "(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)"
 EAS_BOUND = "public.eas_partnership_apply_bound" + EAS_ARGS
 EAS_TRANSITION = "public.eas_partnership_transition" + EAS_ARGS
@@ -102,6 +110,7 @@ DEFINER_PREFLIGHT = (
     "schema owner preflight failed: non-extension SECURITY DEFINER function(s) have "
     "PUBLIC EXECUTE or unpinned search_path: "
 )
+CA_IMPACT_PREFLIGHT_FAILURE = DEFINER_PREFLIGHT + CA_IMPACT.removeprefix("public.")
 BATCH_PREFLIGHT_FAILURE = DEFINER_PREFLIGHT + BATCH.removeprefix("public.")
 OCCURRENCE_PREFLIGHT_FAILURE = DEFINER_PREFLIGHT + OCCURRENCE.removeprefix(
     "public."
@@ -165,7 +174,7 @@ def check_parameter_bootstrap(dsn, owner):
             owner,
             f"""
         SELECT current_user=session_user AND current_user='setjoin_owner'
-          AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)
+          AND NOT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user)
           AND (SELECT count(DISTINCT parname)=4 FROM ({PARAMETER_ACL}) a
                 WHERE grantee=current_user::regrole AND privilege_type='SET')
           AND NOT EXISTS (SELECT FROM ({PARAMETER_ACL}) a
@@ -199,6 +208,13 @@ INSERT INTO public.ca_signin_log(user_id,matched_policy_id,decision,would_decisi
 SELECT actor,75601,'allow',outcome,true FROM (VALUES
     (73602,'block'),(73602,'block'),(73603,'block'),(73603,'block'),(73601,'step_up')
 ) AS events(actor,outcome);
+INSERT INTO public.conditional_access_policies(id,priority,name,state,deleted_at) VALUES
+    (75607,75600,'V035 own history','on',NULL),
+    (75608,75608,'V035 disabled','off',NULL),
+    (75609,75609,'V035 tombstone','on',now()),
+    (75610,75610,'V035 empty history','report_only',NULL);
+INSERT INTO public.ca_signin_log(user_id,matched_policy_id,decision,would_decision,report_only)
+VALUES (73602,75607,'allow','block',true);
 
 -- Identity IDs have an independent namespace. An alias can share the
 -- owner's numeric suffix, or even repeat their primary address.
@@ -517,6 +533,19 @@ SELECT 73611,t.id,8,'<append-8@setjoin.local>','','append-73611-'||t.id||'-8',
 INSERT INTO public.message_tags (message_id,received_at,tag_id,is_primary,imap_uid)
 SELECT id,received_at,folder_id,true,imap_uid FROM public.messages
  WHERE mailbox_id=73611 AND message_id='<append-8@setjoin.local>';
+
+-- #2126 and #2128. Keep both a missing IP and a non-null V035 conflict key.
+INSERT INTO public.tls_rpt_sessions
+    (id,policy_domain,policy_type,mx_host,mx_ip,result,session_count,report_uri,report_date)
+VALUES (78101,'reports.invalid','sts','mx.reports.invalid','192.0.2.1','success',7,
+        'mailto:tls@reports.invalid','2026-05-01'),
+       (78102,'reports.invalid','tlsa','mx.reports.invalid',NULL,'validation-failure',4,
+        'mailto:tls@reports.invalid','2026-05-01');
+INSERT INTO public.dmarc_reports
+    (id,domain,report_uri,begin_time,end_time,total_count,count_pass,created_at)
+SELECT 78200+n,'reports.invalid','mailto:'||target||'@reports.invalid',
+       now()-(5-n)*interval '1 day',now()-(4-n)*interval '1 day',n,n,now()-interval '2 hours'
+  FROM (VALUES (1,'rua'),(2,'rua'),(3,'other')) AS period(n,target);
 
 INSERT INTO public.migration_jobs (user_id,target_mailbox_id,source_type,status)
 VALUES (73602,73612,'ews','completed');
@@ -1891,6 +1920,62 @@ def deliver_legacy_wipes(worker):
     )
 
 
+CA_STATE = """
+    SELECT jsonb_build_array(
+        (SELECT jsonb_agg(p ORDER BY id) FROM public.conditional_access_policies p),
+        (SELECT jsonb_agg(l ORDER BY id) FROM public.ca_signin_log l),
+        (SELECT jsonb_agg(a ORDER BY id) FROM public.admin_audit_log a WHERE action='ca_policy_promote'),
+        (SELECT jsonb_agg(n ORDER BY id) FROM public.notify_intents n WHERE channel='conditional_access'))
+"""
+
+
+def seed_journal(dsn, worker):
+    # The audit trigger requires the actor's live grant. Never commit the grant.
+    sql(
+        dsn,
+        """
+        BEGIN;
+        INSERT INTO public.admin_role_groups(id,name,permissions)
+        VALUES (78301,'V035 journal fixture',ARRAY['compliance.write']);
+        INSERT INTO public.admin_role_assignments(user_id,role_group_id) VALUES (73601,78301);
+        SET LOCAL ROLE setjoin_app;
+        SET LOCAL app.current_user_id='73601';
+        SET LOCAL app.current_tenant_id='73600';
+        SELECT public.journaling_rule_apply(78301,0,'Global',NULL,73613,73612,'defer',true);
+        RESET ROLE;
+        DELETE FROM public.admin_role_assignments WHERE user_id=73601 AND role_group_id=78301;
+        DELETE FROM public.admin_role_groups WHERE id=78301;
+        COMMIT;
+        """,
+    )
+    sql(
+        worker,
+        """
+        SELECT public.journaling_failure(73600,78301,1,'00000000-0000-4000-8000-000000078301',
+            73613,73612,'journal@v036.invalid','holder@v036.invalid','<archive@v036.invalid>',
+            ARRAY['sender@v036.invalid','reader@outside.invalid'],decode('0041ff0d0a','hex'),true,'transient');
+        """,
+    )
+
+
+REPORT_STATE = """
+    SELECT jsonb_build_object(
+        'tls',(SELECT jsonb_agg(t ORDER BY t.id) FROM public.tls_rpt_sessions t
+                WHERE t.policy_domain='reports.invalid'),
+        'dmarc',(SELECT jsonb_agg(d ORDER BY d.id) FROM public.dmarc_reports d
+                  WHERE d.domain='reports.invalid'),
+        'journal',(SELECT jsonb_agg(jsonb_build_array(e,d,n) ORDER BY e.incident_id,d.generation,n.id)
+                     FROM public.journaling_envelopes e JOIN public.journaling_dead_letter d
+                       USING (tenant_id,incident_id)
+                     JOIN public.notify_intents n ON n.channel='admin:alert'
+                      AND n.payload LIKE '%'||e.incident_id::text||'%'
+                    WHERE e.tenant_id=73600 AND e.journal_mailbox_id=73613),
+        'transport_key',(SELECT k.oid FROM pg_constraint k
+                          WHERE k.conrelid='public.journaling_envelopes'::regclass AND k.contype='u'
+                            AND pg_get_constraintdef(k.oid)='UNIQUE (tenant_id, journal_mailbox_id, transport_id)'))
+"""
+
+
 def snapshot(dsn):
     """Compare entire rows, including queue IDs, deduplication and partition keys."""
     return sql(
@@ -1956,13 +2041,38 @@ def snapshot(dsn):
                 AND (i.indexrelid=to_regclass('public.erp_statement_invoice_idx') OR k.oid IS NOT NULL)),
             (SELECT jsonb_agg(r ORDER BY r.signature_algorithm)
                FROM public.exchange_assessment_receipts r
-              WHERE created_by=73601 AND signing_key_id='historical'))
-    """,
+              WHERE created_by=73601 AND signing_key_id='historical'),
+            ("""
+        + CA_STATE
+        + "),("
+        + REPORT_STATE
+        + "))",
     )
 
 
 def check_preserved(before, after):
     expected, actual = json.loads(before), json.loads(after)
+    reports = expected[-1]
+    require(
+        [t["session_count"] for t in reports["tls"]] == [7, 4]
+        and reports["tls"][1]["mx_ip"] is None
+        and [d["total_count"] for d in reports["dmarc"]] == [1, 2, 3]
+        and reports["transport_key"]
+        and len(reports["journal"]) == 1,
+        "missing V035 reporting or journal fixture",
+    )
+    envelope, attempt, alert = reports["journal"][0]
+    require(
+        envelope["report"] == "\\x0041ff0d0a"
+        and attempt["status"] == "deferred"
+        and attempt["attempt_count"] == 1
+        and "@" not in alert["payload"],
+        "missing historical journal bytes, initial attempt or redacted alert",
+    )
+    for row in reports["tls"]:
+        require("policy_evidence" not in row, "TLS evidence predates V036")
+        row["policy_evidence"] = {}
+    require(actual[-1] == reports, "V036 rewrote reporting or journal history")
     held = {"v036-sending", "v036-reset", "v036-failed", "v036-detail"}
     require(
         {row["message_id"] for row in expected[1]} >= held,
@@ -2035,9 +2145,10 @@ def check_preserved(before, after):
     )
     require(
         [r["signature_algorithm"] for r in expected[25]] == ["ed25519", "sm2"]
-        and actual[25:] == expected[25:],
+        and actual[25] == expected[25],
         "V036 failed to preserve both historical Exchange receipts",
     )
+    require(actual[26] == expected[26], "V036 changed CA policies, history or effects")
     legacy = expected[10]
     require(
         [(e["policy_status"], e["policy_key"], e["wipe_state"]) for e in legacy]
@@ -2114,6 +2225,10 @@ def check_state(dsn, worker, *, upgraded):
                 dsn,
                 f"""
             SELECT to_regprocedure('{COPY}') IS NULL AND to_regprocedure('{RESERVE}') IS NULL
+               AND to_regprocedure('{DMARC_SETTLE}') IS NULL
+               AND NOT EXISTS (SELECT FROM pg_attribute
+                    WHERE attrelid='public.tls_rpt_sessions'::regclass AND NOT attisdropped
+                      AND attname='policy_evidence')
                AND to_regprocedure('{PROJECTION_V2}') IS NULL
                AND to_regprocedure('{IMPORT_MESSAGE}') IS NULL
                AND has_function_privilege('setjoin_app','public.drain_outbound_hot()','EXECUTE')
@@ -2139,6 +2254,7 @@ def check_state(dsn, worker, *, upgraded):
             "V036 objects survived a refused migration",
         )
         return
+    require(sql(dsn, REPORT_ACCESS) == "t", "unexpected report or journal authority")
     require(sql(dsn, SUBMISSION_INSTALLED) == "t", "invalid submission catalog")
     require(sql(dsn, TRANSFER_COLUMNS) == "t", "invalid BINARYMIME column layout")
     require(sql(dsn, ROUTINES) == "t", "unexpected V036 function settings or grants")
@@ -2147,7 +2263,7 @@ def check_state(dsn, worker, *, upgraded):
     )
     require(sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants")
     require(
-        sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail, Drive or CA invoker grants"
+        sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail or Drive invoker grants"
     )
     require(
         sql(
@@ -2177,6 +2293,7 @@ DEFINERS = """
         ('public.revoke_user_sessions(bigint,text,text,bigint,text,text)', true),
         ('public.rust_compliance_chat_command(bigint,boolean,text,jsonb,text)', true),
         ('public.blob_live_catalog()', false),
+        ('public.ca_revalidate_active_lockout_policies()', false),
         ('public.chat_channel_set_classification(bigint,bigint,text)', false),
         ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
         ('public.drive_member_grant(bigint,bigint,bigint,text)', true),
@@ -2342,7 +2459,7 @@ WHERE c.oid IN ('public.outbound_queue_hot'::regclass,'public.outbound_queue'::r
 
 
 MAILBOX_INVOKERS = f"""
-    SELECT count(*)=8
+    SELECT count(*)=6
       AND (SELECT count(*) FROM pg_proc
             WHERE pronamespace='public'::regnamespace AND proname='import_message')=1
       AND bool_and((
@@ -2360,8 +2477,93 @@ MAILBOX_INVOKERS = f"""
     ) IS TRUE)
     FROM pg_proc p WHERE p.oid IN ('{MAILBOX_QUERY}'::regprocedure,'{MAILBOX_DELTA}'::regprocedure,
                                    '{DRIVE_LOCK}'::regprocedure,'{IMPORT_MESSAGE}'::regprocedure,
-                                   '{EMAIL_UPDATE}'::regprocedure,'{EVENT_GET}'::regprocedure,
-                                   '{CA_IMPACT}'::regprocedure,'{CA_PROMOTE}'::regprocedure)
+                                   '{EMAIL_UPDATE}'::regprocedure,'{EVENT_GET}'::regprocedure)
+"""
+
+
+CA_AUTHORITY = f"""
+    WITH relations(id, runtime, rights) AS (VALUES
+        ('public.conditional_access_policies'::regclass,'setjoin_worker',ARRAY['DELETE','INSERT','SELECT','UPDATE']),
+        ('public.ca_signin_log'::regclass,'setjoin_worker',ARRAY['DELETE','INSERT','SELECT','UPDATE']),
+        ('public.conditional_access_policies_id_seq'::regclass,'setjoin_worker',ARRAY['SELECT','USAGE']),
+        ('public.ca_signin_log_id_seq'::regclass,'setjoin_worker',ARRAY['SELECT','USAGE']),
+        ('public.ca_runtime_policies'::regclass,'setjoin_app',ARRAY['SELECT'])
+    )
+    SELECT (SELECT count(*)=5 AND bool_and((
+        c.relowner='setjoin_owner'::regrole
+        AND (SELECT array_agg(g.privilege_type ORDER BY g.privilege_type COLLATE "C")=r.rights
+                    AND bool_and(g.grantee=r.runtime::regrole AND g.grantor=c.relowner AND NOT g.is_grantable)
+               FROM aclexplode(c.relacl) g WHERE g.grantee<>c.relowner)
+        AND NOT EXISTS (SELECT FROM pg_attribute a, LATERAL aclexplode(a.attacl) g
+                         WHERE a.attrelid=c.oid AND g.grantee<>c.relowner)
+        AND CASE WHEN c.relkind='S'
+            THEN NOT has_sequence_privilege('setjoin_app',c.oid,'SELECT,USAGE,UPDATE')
+            WHEN r.runtime='setjoin_worker'
+            THEN NOT has_table_privilege('setjoin_app',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+             AND NOT has_any_column_privilege('setjoin_app',c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
+            ELSE c.relkind='v' AND c.reloptions @> ARRAY['security_barrier=true']
+             AND pg_relation_is_updatable(c.oid,true)=0
+             AND (SELECT array_agg(a.attname::text ORDER BY a.attnum)
+                    FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)
+                 = ARRAY['id','name','priority','state','scope_type','scope_target',
+                         'exclude_users','exclude_groups','conditions','actions']
+            END
+    ) IS TRUE) FROM relations r JOIN pg_class c ON c.oid=r.id)
+    AND (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity)
+           FROM pg_class WHERE oid IN ('public.ca_signin_log'::regclass,'public.users'::regclass,
+                                        'public.user_group_members'::regclass))
+    AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid='public.ca_signin_log'::regclass)
+    AND (SELECT count(*)=8 AND bool_and((
+        p.proowner='setjoin_owner'::regrole AND NOT p.prosecdef
+        AND p.proconfig=ARRAY[CASE WHEN p.proname='rust_ca_policy_promote'
+            THEN 'search_path=pg_catalog, public' ELSE 'search_path=pg_catalog, public, pg_temp' END]
+        AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+        AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+        AND (SELECT array_agg(g.grantee::regrole::text ORDER BY g.grantee::regrole::text)
+                    = ARRAY['setjoin_owner','setjoin_worker']
+               AND bool_and(g.grantor=p.proowner AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+               FROM aclexplode(p.proacl) g)
+    ) IS TRUE) FROM pg_proc p WHERE p.oid IN (
+        '{CA_IMPACT}'::regprocedure,'{CA_PROMOTE}'::regprocedure,'{CA_APPEND}'::regprocedure,
+        '{CA_PRUNE}'::regprocedure,'{CA_COVERAGE}'::regprocedure,'{CA_GUARD}'::regprocedure,
+        '{CA_REACH}'::regprocedure,'public.rust_ca_policy_promote(bigint,bigint)'::regprocedure))
+    AND (SELECT proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+                AND provolatile='v' AND pronargs=0
+           FROM pg_proc WHERE oid='{CA_REVALIDATE}'::regprocedure)
+"""
+
+
+REPORT_ACCESS = f"""
+    SELECT NOT p.prosecdef AND NOT p.proisstrict AND p.provolatile='v'
+       AND p.proowner='setjoin_owner'::regrole AND p.prorettype='bigint'::regtype
+       AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+       AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+       AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+       AND (SELECT array_agg(g.grantee::regrole::text ORDER BY g.grantee::regrole::text)
+                    = ARRAY['setjoin_owner','setjoin_worker']
+               AND bool_and(g.grantor=p.proowner AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+              FROM aclexplode(p.proacl) g)
+       AND (SELECT count(*)=2 AND bool_and(
+                   NOT has_function_privilege('public',j.oid,'EXECUTE')
+               AND NOT has_function_privilege('setjoin_app',j.oid,'EXECUTE')
+               AND has_function_privilege('setjoin_worker',j.oid,'EXECUTE'))
+              FROM pg_proc j WHERE j.pronamespace='public'::regnamespace
+                AND j.proname IN ('journaling_failure','journaling_retry'))
+       AND EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.tls_rpt_sessions'::regclass
+                    AND attname='policy_evidence' AND atttypid='jsonb'::regtype AND attnotnull AND atthasdef)
+       AND (SELECT count(*)=3 AND bool_and((c.relrowsecurity AND c.relforcerowsecurity
+               AND NOT has_table_privilege('setjoin_app',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+               AND NOT has_any_column_privilege('setjoin_app',c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
+               AND NOT EXISTS (SELECT FROM pg_attribute a, LATERAL aclexplode(a.attacl) g
+                                WHERE a.attrelid=c.oid AND g.grantee<>c.relowner)
+               AND (SELECT array_agg(g.privilege_type ORDER BY g.privilege_type COLLATE "C")
+                           = CASE WHEN c.relname='tls_rpt_sessions' THEN ARRAY['DELETE','INSERT','SELECT','UPDATE']
+                                  ELSE ARRAY['INSERT','SELECT'] END
+                       AND bool_and(g.grantee='setjoin_worker'::regrole AND g.grantor=c.relowner AND NOT g.is_grantable)
+                      FROM aclexplode(c.relacl) g WHERE g.grantee<>c.relowner)) IS TRUE)
+              FROM pg_class c WHERE c.relnamespace='public'::regnamespace
+                AND c.relname IN ('tls_rpt_sessions','journaling_envelopes','journaling_dead_letter'))
+      FROM pg_proc p WHERE p.oid='{DMARC_SETTLE}'::regprocedure
 """
 
 
@@ -2501,7 +2703,7 @@ def refusal_state(dsn, upgraded):
             (SELECT md5(string_agg(md5(to_jsonb(p)::text),'' ORDER BY p.oid))
                FROM pg_proc p WHERE p.pronamespace='public'::regnamespace),
             (SELECT md5(jsonb_agg(jsonb_build_array(c.oid,c.relname,c.relowner,c.relacl,
-                      c.relpersistence,c.relrowsecurity,c.relforcerowsecurity) ORDER BY c.oid)::text)
+                      c.relpersistence,c.relrowsecurity,c.relforcerowsecurity,c.reloptions) ORDER BY c.oid)::text)
                FROM pg_class c WHERE c.relnamespace='public'::regnamespace),
             (SELECT md5(jsonb_agg(jsonb_build_array(a.attrelid,a.attnum,a.attacl,d.adbin)
                       ORDER BY a.attrelid,a.attnum)::text)
@@ -2512,12 +2714,12 @@ def refusal_state(dsn, upgraded):
             (SELECT jsonb_agg(t ORDER BY t.oid) FROM pg_trigger t
               WHERE t.tgrelid IN ('public.outbound_queue'::regclass,
                                   'public.drive_version_chunks'::regclass,'public.drive_spaces'::regclass,
-                                  'public.eas_device_partnerships'::regclass)),
+                                  'public.eas_device_partnerships'::regclass,'public.ca_signin_log'::regclass)),
             (SELECT jsonb_agg(k ORDER BY k.oid) FROM pg_constraint k
               WHERE k.conrelid IN ('public.eas_device_partnerships'::regclass,
                                    'public.exchange_assessment_receipts'::regclass)),
             (SELECT jsonb_agg(p ORDER BY p.oid) FROM pg_policy p
-              WHERE p.polrelid='public.eas_device_partnerships'::regclass),
+              WHERE p.polrelid IN ('public.eas_device_partnerships'::regclass,'public.ca_signin_log'::regclass)),
             (SELECT jsonb_agg(a ORDER BY a.attnum) FROM pg_attribute a
               WHERE a.attrelid='public.eas_device_partnerships'::regclass AND a.attnum>0),
             (SELECT jsonb_agg(a ORDER BY a.attrelid)
@@ -3246,6 +3448,7 @@ def exercise_definer_preflight(dsn, owner, run, signature, diagnostic):
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
     """Preexisting ACLs survive CREATE OR REPLACE. Never conceal a delegated right."""
     cases = [
+        (CA_PROMOTE, "setjoin_worker", True),
         (DRIVE_LOCK, "PUBLIC", False),
         (BANK_IMPORT, "pg_monitor", False),
         ("public.erp_migration_mapping_guard()", "pg_monitor", False),
@@ -3278,6 +3481,9 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
         (EAS_APPLY, "pg_monitor", False),
     ]
     if not upgraded:
+        exercise_definer_preflight(
+            dsn, owner, run, CA_IMPACT, CA_IMPACT_PREFLIGHT_FAILURE
+        )
         exercise_definer_preflight(dsn, owner, run, BATCH, BATCH_PREFLIGHT_FAILURE)
         exercise_definer_preflight(
             dsn, owner, run, OCCURRENCE, OCCURRENCE_PREFLIGHT_FAILURE
@@ -3285,6 +3491,10 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
     else:
         cases.extend(
             [
+                (CA_IMPACT, "PUBLIC", False),
+                (CA_REVALIDATE, "PUBLIC", False),
+                (CA_GUARD, "pg_monitor", False),
+                (DMARC_SETTLE, "setjoin_worker", True),
                 (IMPORT_MESSAGE, "setjoin_app", True),
                 (PROJECTION_V2, "PUBLIC", False),
                 (PROJECTION, "setjoin_owner", True),
@@ -3938,6 +4148,192 @@ def exercise_recovery_journal(app):
     )
 
 
+def exercise_report_constraints(dsn, owner, run):
+    key = "journaling_envelopes_tenant_id_journal_mailbox_id_report_sh_key"
+    rename = "ALTER TABLE public.journaling_envelopes RENAME CONSTRAINT"
+    reject_drift(
+        dsn,
+        owner,
+        run,
+        f"{rename} {key} TO v036_digest_drift",
+        f"{rename} v036_digest_drift TO {key}",
+        "V036 unexpected journal digest constraint",
+        upgraded=False,
+        local=False,
+    )
+    reject_drift(
+        dsn,
+        owner,
+        run,
+        """CREATE TABLE public.v036_digest_reader (
+               tenant_id bigint,journal_mailbox_id bigint,report_sha256 bytea,
+               FOREIGN KEY (tenant_id,journal_mailbox_id,report_sha256)
+                 REFERENCES public.journaling_envelopes(tenant_id,journal_mailbox_id,report_sha256))""",
+        "DROP TABLE public.v036_digest_reader",
+        "cannot drop constraint " + key,
+        upgraded=False,
+        local=False,
+    )
+
+
+def exercise_reports(app, worker):
+    sql(
+        app,
+        """
+        BEGIN;
+        DO $denied$
+        BEGIN
+            PERFORM public.dmarc_report_settle('reports.invalid','mailto:rua@reports.invalid',
+                ARRAY['78201:1:(0,1)'],'<denied@v036.invalid>','sender@v036.invalid',
+                ARRAY['rua@reports.invalid'],'denied');
+            RAISE EXCEPTION 'application settled a DMARC snapshot';
+        EXCEPTION WHEN insufficient_privilege THEN NULL;
+        END $denied$;
+        ROLLBACK;
+        """,
+    )
+    sql(
+        worker,
+        """
+        BEGIN;
+        SAVEPOINT reports;
+        DO $tls$
+        DECLARE
+            testing jsonb := '{"policy_string":["mode: testing"],"mx_host":["mx.reports.invalid"]}';
+            enforcing jsonb := '{"policy_string":["mode: enforce"],"mx_host":["mx.reports.invalid"]}';
+            evidence jsonb;
+        BEGIN
+            FOREACH evidence IN ARRAY ARRAY[testing,testing,enforcing] LOOP
+                INSERT INTO public.tls_rpt_sessions AS t
+                    (policy_domain,mx_host,mx_ip,result,report_date,policy_type,policy_evidence)
+                VALUES ('reports.invalid','mx.reports.invalid','192.0.2.1','success','2026-05-01','sts',evidence)
+                ON CONFLICT (policy_domain,mx_host,mx_ip,result,report_date,policy_type,
+                             sha256(jsonb_send(policy_evidence)))
+                DO UPDATE SET session_count=t.session_count+1
+                  WHERE t.policy_evidence=excluded.policy_evidence;
+            END LOOP;
+            IF (SELECT count(*)=3
+                   AND count(*) FILTER (WHERE policy_evidence='{}' AND session_count=7)=1
+                   AND count(*) FILTER (WHERE policy_evidence=testing AND session_count=2)=1
+                   AND count(*) FILTER (WHERE policy_evidence=enforcing AND session_count=1)=1
+                  FROM public.tls_rpt_sessions WHERE policy_domain='reports.invalid' AND mx_ip='192.0.2.1')
+               IS NOT TRUE THEN RAISE EXCEPTION 'TLS policy evidence merged or split sessions'; END IF;
+        END $tls$;
+        DO $journal$
+        DECLARE
+            prior public.journaling_envelopes%ROWTYPE;
+            wire bytea;
+            next_transport uuid := '00000000-0000-4000-8000-000000078302';
+        BEGIN
+            SELECT * INTO STRICT prior FROM public.journaling_envelopes
+             WHERE tenant_id=73600 AND journal_mailbox_id=73613
+               AND transport_id='00000000-0000-4000-8000-000000078301';
+            FOREACH wire IN ARRAY ARRAY[prior.report,prior.report||decode('00','hex')] LOOP
+                BEGIN
+                    PERFORM public.journaling_failure(73600,78301,1,prior.transport_id,73613,73612,
+                        prior.journal_address,prior.alternate_address,prior.message_id,prior.participants,
+                        wire,true,'transient');
+                    RAISE EXCEPTION 'same journal transport restarted its attempts';
+                EXCEPTION WHEN unique_violation THEN NULL;
+                END;
+            END LOOP;
+            PERFORM public.journaling_failure(73600,78301,1,next_transport,73613,73612,
+                prior.journal_address,prior.alternate_address,prior.message_id,prior.participants,
+                prior.report,true,'transient');
+            IF (SELECT count(*)=2 AND count(DISTINCT e.incident_id)=2
+                   AND bool_and(e.report=prior.report AND e.report_sha256 IS NOT DISTINCT FROM sha256(prior.report)
+                                AND d.status='deferred' AND d.attempt_count=1 AND d.generation=1)
+                  FROM public.journaling_envelopes e JOIN public.journaling_dead_letter d USING (tenant_id,incident_id)
+                 WHERE e.tenant_id=73600 AND e.journal_mailbox_id=73613
+                   AND e.transport_id IN (prior.transport_id,next_transport))
+               IS NOT TRUE THEN RAISE EXCEPTION 'identical journal bytes lost a transport'; END IF;
+        END $journal$;
+        DO $dmarc$
+        DECLARE
+            versions text[];
+            refreshed text;
+            queued bigint;
+            mid text := '<settle@v036.invalid>';
+            target text := 'mailto:rua@reports.invalid';
+            recipients text[] := ARRAY['rua@reports.invalid'];
+        BEGIN
+            SELECT array_agg(id::text||':'||xmin::text||':'||ctid::text ORDER BY id) INTO versions
+              FROM public.dmarc_reports WHERE domain='reports.invalid' AND report_uri=target;
+            IF cardinality(versions) IS DISTINCT FROM 2 THEN RAISE EXCEPTION 'missing DMARC pair'; END IF;
+            UPDATE public.dmarc_reports SET total_count=total_count
+             WHERE domain='reports.invalid' AND report_uri=target AND id=78202
+             RETURNING id::text||':'||xmin::text||':'||ctid::text INTO STRICT refreshed;
+            BEGIN
+                PERFORM public.dmarc_report_settle('reports.invalid',target,versions,mid,
+                    'sender@v036.invalid',recipients,'report');
+                RAISE EXCEPTION 'worker accepted a partially stale DMARC snapshot';
+            EXCEPTION WHEN serialization_failure THEN NULL;
+            END;
+            IF (SELECT array_agg(id ORDER BY id) FROM public.dmarc_reports WHERE domain='reports.invalid')
+                 IS DISTINCT FROM ARRAY[78201,78202,78203]::bigint[]
+               OR EXISTS (SELECT FROM public.outbound_queue WHERE message_id=mid)
+            THEN RAISE EXCEPTION 'stale DMARC snapshot had partial effects'; END IF;
+
+            versions[2] := refreshed;
+            INSERT INTO public.dmarc_reports(id,domain,report_uri,begin_time,end_time,total_count)
+            VALUES (78204,'reports.invalid',target,now()-interval '1 day',now(),1);
+            queued := public.dmarc_report_settle('reports.invalid',target,versions,mid,
+                'sender@v036.invalid',recipients,'report');
+            BEGIN
+                PERFORM public.dmarc_report_settle('reports.invalid',target,versions,mid,
+                    'sender@v036.invalid',recipients,'report');
+                RAISE EXCEPTION 'worker replayed a retired DMARC snapshot';
+            EXCEPTION WHEN serialization_failure THEN NULL;
+            END;
+            IF (SELECT array_agg(id ORDER BY id) FROM public.dmarc_reports WHERE domain='reports.invalid')
+                 IS DISTINCT FROM ARRAY[78203,78204]::bigint[]
+               OR (SELECT count(*)=1 AND bool_and(id=queued AND from_addr='sender@v036.invalid'
+                          AND mailbox_id IS NULL AND rcpt_addrs=recipients AND raw_ref='report' AND status='pending')
+                     FROM public.outbound_queue WHERE message_id=mid) IS NOT TRUE
+            THEN RAISE EXCEPTION 'DMARC receipt, destination or retirement drifted'; END IF;
+        END $dmarc$;
+        ROLLBACK TO reports;
+        ROLLBACK;
+        """,
+    )
+
+
+def exercise_report_queue_failure(dsn):
+    sql(
+        dsn,
+        """
+        BEGIN;
+        SAVEPOINT refusal;
+        ALTER TABLE public.outbound_queue ADD CONSTRAINT v036_refuse_report
+            CHECK (message_id <> '<refused@v036.invalid>') NOT VALID;
+        SET LOCAL ROLE setjoin_worker;
+        DO $refusal$
+        DECLARE
+            versions text[];
+            rejected text;
+        BEGIN
+            SELECT array_agg(id::text||':'||xmin::text||':'||ctid::text ORDER BY id) INTO versions
+              FROM public.dmarc_reports WHERE domain='reports.invalid' AND report_uri='mailto:rua@reports.invalid';
+            BEGIN
+                PERFORM public.dmarc_report_settle('reports.invalid','mailto:rua@reports.invalid',versions,
+                    '<refused@v036.invalid>','sender@v036.invalid',ARRAY['rua@reports.invalid'],'report');
+                RAISE EXCEPTION 'queue accepted the rejected DMARC report';
+            EXCEPTION WHEN check_violation THEN
+                GET STACKED DIAGNOSTICS rejected = CONSTRAINT_NAME;
+                IF rejected IS DISTINCT FROM 'v036_refuse_report' THEN RAISE; END IF;
+            END;
+            IF (SELECT array_agg(id::text||':'||xmin::text||':'||ctid::text ORDER BY id)
+                  FROM public.dmarc_reports WHERE domain='reports.invalid' AND report_uri='mailto:rua@reports.invalid')
+                 IS DISTINCT FROM versions
+               OR EXISTS (SELECT FROM public.outbound_queue WHERE message_id='<refused@v036.invalid>')
+            THEN RAISE EXCEPTION 'rejected enqueue changed the DMARC snapshot or queue'; END IF;
+        END $refusal$;
+        ROLLBACK TO refusal;
+        ROLLBACK;
+        """,
+    )
+
+
 def exercise_smtp_recipients(worker):
     # RFC 5321 section 2.4 preserves remote local-part case. Neither
     # transaction reaches an external server or commits queue rows.
@@ -4012,13 +4408,382 @@ def exercise_smtp_recipients(worker):
     )
 
 
+def exercise_ca_denials(app, worker, *, stale):
+    before = sql(worker, CA_STATE)
+    sql(
+        app,
+        """
+        BEGIN;
+        SET LOCAL app.current_user_id='73602';
+        DO $denial$
+        DECLARE command text;
+        BEGIN
+            FOREACH command IN ARRAY ARRAY[
+                $q$SELECT public.ca_policy_impact(75601,'7d',NULL)$q$,
+                $q$SELECT public.ca_policy_impact(75601,'7d','blocked_users')$q$,
+                $q$SELECT public.ca_policy_impact(75607,'7d','blocked_users')$q$,
+                $q$SELECT public.ca_policy_impact(75610,'7d','blocked_users')$q$,
+                $q$SELECT public.ca_policy_impact(75601,'bad',NULL)$q$,
+                $q$SELECT public.ca_policy_promote(75601,73602)$q$,
+                $q$SELECT public.ca_policy_promote(75607,73602)$q$,
+                $q$SELECT public.ca_signin_log_append('{"user_id":73602,"decision":"allow"}')$q$,
+                $q$SELECT public.ca_signin_log_append('{"user_id":"invalid"}')$q$,
+                $q$SELECT public.ca_signin_log_prune(0)$q$,
+                $q$SELECT public.ca_signin_log_prune(1)$q$,
+                $q$SELECT public.ca_coverage_report()$q$,
+                $q$SELECT public.rust_ca_policy_impact_reach(73602,75601,'7d','{access.policy_write}')$q$
+            ] LOOP
+                BEGIN
+                    EXECUTE command;
+                    RAISE EXCEPTION 'app executed %',command;
+                EXCEPTION WHEN insufficient_privilege THEN
+                    -- With EXECUTE, a later table denial must not mask a missing caller check.
+                    IF """
+        + ("true" if stale else "false")
+        + """ AND SQLERRM <> 'insufficient privilege for worker-only reducer' THEN
+                        RAISE;
+                    END IF;
+                END;
+            END LOOP;
+        END $denial$;
+        COMMIT;
+        """,
+    )
+    require(
+        sql(worker, CA_STATE) == before, "denied app calls changed CA data or effects"
+    )
+
+
+def exercise_ca_grants(dsn, owner, app, worker, run):
+    for grant, revoke in (
+        (
+            "SELECT ON public.ca_signin_log TO PUBLIC",
+            "SELECT ON public.ca_signin_log FROM PUBLIC",
+        ),
+        (
+            "SELECT (name) ON public.conditional_access_policies TO pg_monitor",
+            "SELECT (name) ON public.conditional_access_policies FROM pg_monitor",
+        ),
+        (
+            "SELECT ON public.ca_runtime_policies TO setjoin_app WITH GRANT OPTION",
+            "GRANT OPTION FOR SELECT ON public.ca_runtime_policies FROM setjoin_app",
+        ),
+        (
+            "USAGE ON SEQUENCE public.conditional_access_policies_id_seq TO pg_monitor",
+            "USAGE ON SEQUENCE public.conditional_access_policies_id_seq FROM pg_monitor",
+        ),
+    ):
+        reject_drift(
+            dsn,
+            owner,
+            run,
+            "GRANT " + grant,
+            "REVOKE " + revoke,
+            "V036 unexpected conditional access relation privileges",
+            upgraded=True,
+        )
+    for damage, repair in (
+        (
+            "ALTER VIEW public.ca_runtime_policies SET (security_barrier=false)",
+            "ALTER VIEW public.ca_runtime_policies SET (security_barrier=true)",
+        ),
+        (
+            "CREATE POLICY v036_history ON public.ca_signin_log FOR SELECT USING (true)",
+            "DROP POLICY v036_history ON public.ca_signin_log",
+        ),
+        (
+            "ALTER TABLE public.ca_signin_log DISABLE TRIGGER ca_signin_log_append_only_trg",
+            "ALTER TABLE public.ca_signin_log ENABLE TRIGGER ca_signin_log_append_only_trg",
+        ),
+    ):
+        reject_drift(
+            dsn,
+            owner,
+            run,
+            damage,
+            repair,
+            "V036 requires private conditional access history and a read-only policy projection",
+            upgraded=True,
+        )
+    sql(owner, f"GRANT EXECUTE ON FUNCTION {CA_RAW}, {CA_REACH} TO setjoin_app")
+    inspect_target(owner, False)
+    exercise_ca_denials(app, worker, stale=True)
+    run("provision-roles")
+    inspect_target(owner, True)
+    require(sql(owner, CA_AUTHORITY) == "t", "stale CA execution survived repair")
+    sql(
+        owner,
+        """
+        GRANT SELECT (id) ON public.ca_signin_log TO setjoin_app;
+        GRANT UPDATE (name) ON public.conditional_access_policies TO setjoin_app;
+        GRANT USAGE ON SEQUENCE public.ca_signin_log_id_seq TO setjoin_app;
+        GRANT SELECT ON SEQUENCE public.conditional_access_policies_id_seq TO setjoin_app;
+        REVOKE INSERT ON public.ca_signin_log FROM setjoin_worker;
+        REVOKE SELECT ON public.ca_runtime_policies FROM setjoin_app;
+        GRANT UPDATE ON public.ca_runtime_policies TO setjoin_app;
+        """,
+    )
+    inspect_target(owner, False)
+    standalone(owner)
+    inspect_target(owner, True)
+    require(sql(owner, CA_AUTHORITY) == "t", "standalone repair left CA relation drift")
+
+
+def exercise_ca_deferred_app(app, worker):
+    # The scoped backend must see a committed policy whose only escape it cannot see.
+    sql(
+        worker,
+        """
+        BEGIN;
+        INSERT INTO public.admin_role_groups(id,name,permissions)
+        VALUES (75611,'V036 emergency admin',ARRAY['access.policy_write']);
+        INSERT INTO public.admin_role_assignments(user_id,role_group_id) VALUES (73601,75611);
+        INSERT INTO public.conditional_access_policies(id,priority,name,state,exclude_users,actions)
+        VALUES (75611,75611,'V036 foreign escape','on','[73601]','{"action":"block"}');
+        COMMIT;
+        """,
+    )
+    try:
+        sql(
+            app,
+            """
+            BEGIN;
+            SET LOCAL app.current_user_id='73602';
+            DO $authority$
+            BEGIN
+                IF NOT EXISTS (SELECT FROM public.ca_runtime_policies WHERE id=75611 AND state='on')
+                   OR EXISTS (SELECT FROM public.users WHERE id=73601)
+                   OR EXISTS (SELECT FROM public.user_group_members WHERE user_id=73601) THEN
+                    RAISE EXCEPTION 'expected a global policy with only an invisible escape';
+                END IF;
+                BEGIN
+                    PERFORM public.ca_lockout_guard('on','global','{"action":"block"}','[73601]','[]');
+                    RAISE EXCEPTION 'app evaluated a foreign-only candidate';
+                EXCEPTION WHEN insufficient_privilege THEN NULL;
+                END;
+                UPDATE public.user_group_members SET created_at=now()
+                 WHERE user_id=73602 AND group_id=75600;
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing scoped membership'; END IF;
+            END $authority$;
+            SET CONSTRAINTS ALL IMMEDIATE;
+            ROLLBACK;
+            """,
+        )
+    finally:
+        sql(
+            worker,
+            """
+            BEGIN;
+            DELETE FROM public.conditional_access_policies WHERE id=75611;
+            DELETE FROM public.admin_role_assignments WHERE user_id=73601 AND role_group_id=75611;
+            DELETE FROM public.admin_role_groups WHERE id=75611;
+            COMMIT;
+            """,
+        )
+
+
+def exercise_ca_global(worker):
+    setup = """
+        BEGIN;
+        UPDATE public.system_config SET value='[]' WHERE key='ca_break_glass_user_ids';
+        INSERT INTO public.admin_role_groups(id,name,permissions)
+        VALUES (75611,'V036 global writer',ARRAY['access.policy_write']);
+        INSERT INTO public.admin_role_assignments(user_id,role_group_id)
+        VALUES (73602,75611),(73603,75611);
+        INSERT INTO public.user_group_members(user_id,group_id) VALUES (73603,75612);
+        INSERT INTO public.conditional_access_policies(id,priority,name,state,scope_type,actions,exclude_users)
+        VALUES (75613,75613,'V036 global block','report_only','global','{"action":"block"}','[73603]');
+        INSERT INTO public.ca_signin_log(user_id,matched_policy_id,decision,would_decision,report_only)
+        SELECT user_id,75613,decision,would_decision,report_only FROM public.ca_signin_log
+         WHERE matched_policy_id=75601;
+        SET CONSTRAINTS ALL IMMEDIATE;
+        SET CONSTRAINTS ALL DEFERRED;
+    """
+    denied = """
+        DO $denied$
+        DECLARE prior jsonb;
+        BEGIN
+            SELECT to_jsonb(p) INTO STRICT prior FROM public.conditional_access_policies p WHERE id=75613;
+            BEGIN
+                PERFORM public.rust_ca_policy_promote(73602,75613);
+                RAISE EXCEPTION 'unsafe global promotion for %',prior;
+            EXCEPTION WHEN SQLSTATE 'BZ080' THEN NULL;
+            END;
+            IF (SELECT to_jsonb(p) FROM public.conditional_access_policies p WHERE id=75613)
+                     IS DISTINCT FROM prior
+               OR EXISTS (SELECT FROM public.admin_audit_log WHERE action='ca_policy_promote')
+               OR EXISTS (SELECT FROM public.notify_intents WHERE channel='conditional_access'
+                          AND payload::jsonb->>'reason'='ca_policy_promote') THEN
+                RAISE EXCEPTION 'failed promotion changed policy, audit or notification';
+            END IF;
+        END $denied$;
+        SET CONSTRAINTS ALL IMMEDIATE;
+        ROLLBACK;
+    """
+    accepted = """
+        DO $accepted$
+        DECLARE receipt jsonb; people integer;
+        BEGIN
+            FOREACH people IN ARRAY ARRAY[2,0] LOOP
+                receipt := public.rust_ca_policy_promote(73602,75613);
+                IF receipt IS DISTINCT FROM jsonb_build_object('id',75613,'state','on',
+                        'promoted_from','report_only','would_block_users',people)
+                   OR (SELECT state FROM public.conditional_access_policies WHERE id=75613)
+                        IS DISTINCT FROM 'on'
+                   OR (SELECT jsonb_agg(after_state->'would_block_snapshot') FROM public.admin_audit_log
+                        WHERE user_id=73602 AND action='ca_policy_promote'
+                          AND target_type='conditional_access_policy' AND target_id=75613)
+                        IS DISTINCT FROM '[4]'::jsonb
+                   OR (SELECT count(*) FROM public.notify_intents WHERE channel='conditional_access'
+                        AND payload::jsonb->>'reason'='ca_policy_promote') <> 1 THEN
+                    RAISE EXCEPTION 'unexpected global promotion effects for % people: %',people,receipt;
+                END IF;
+            END LOOP;
+        END $accepted$;
+        SET CONSTRAINTS ALL IMMEDIATE;
+        SET CONSTRAINTS ALL DEFERRED;
+    """
+    no_escape = "UPDATE public.conditional_access_policies SET exclude_users='[]' WHERE id=75613;"
+    step_up = """
+        UPDATE public.conditional_access_policies
+           SET actions='{"operator":"all","grants":[{"type":"allow"},{"type":"step_up"}]}'
+         WHERE id=75613;
+    """
+    for damage in (
+        no_escape,
+        no_escape + step_up,
+        "UPDATE public.users SET enabled=false WHERE id=73603 AND domain_id=73600;",
+        """UPDATE public.admin_role_assignments SET expires_at=now()+interval '1 day'
+             WHERE user_id=73603 AND role_group_id=75611;""",
+        """UPDATE public.admin_role_assignments SET eligible=true,activated_until=now()+interval '1 hour'
+             WHERE user_id=73603 AND role_group_id=75611;""",
+        # 75611 is an admin role, never a USER group.
+        no_escape
+        + "UPDATE public.conditional_access_policies SET exclude_groups='[75611]' WHERE id=75613;",
+    ):
+        sql(worker, setup + damage + denied)
+    sql(worker, setup + accepted + "ROLLBACK;")
+    sql(
+        worker,
+        setup
+        + no_escape
+        + step_up
+        + "UPDATE public.system_config SET value='[73603]' WHERE key='ca_break_glass_user_ids';"
+        + accepted
+        + "ROLLBACK;",
+    )
+    sql(
+        worker,
+        setup
+        + no_escape
+        + "UPDATE public.conditional_access_policies SET exclude_groups='[75612]' WHERE id=75613;"
+        + accepted
+        + """
+        DELETE FROM public.user_group_members WHERE user_id=73603 AND group_id=75612;
+        INSERT INTO public.user_group_members(user_id,group_id) VALUES (73602,75612);
+        SET CONSTRAINTS ALL IMMEDIATE;
+        SET CONSTRAINTS ALL DEFERRED;
+        DO $deferred$
+        BEGIN
+            BEGIN
+                DELETE FROM public.user_group_members WHERE user_id=73602 AND group_id=75612;
+                IF NOT FOUND THEN RAISE EXCEPTION 'missing replacement membership'; END IF;
+                SET CONSTRAINTS ALL IMMEDIATE;
+                RAISE EXCEPTION 'removed the last escape';
+            EXCEPTION WHEN SQLSTATE 'BZ080' THEN NULL;
+            END;
+            IF NOT EXISTS (SELECT FROM public.user_group_members WHERE user_id=73602 AND group_id=75612)
+               OR EXISTS (SELECT FROM public.user_group_members WHERE user_id=73603 AND group_id=75612) THEN
+                RAISE EXCEPTION 'failed deferred check changed the final memberships';
+            END IF;
+        END $deferred$;
+        SET CONSTRAINTS ALL IMMEDIATE;
+        ROLLBACK;
+        """,
+    )
+
+
+def exercise_ca_history(worker):
+    sql(
+        worker,
+        """
+        BEGIN;
+        DO $history$
+        DECLARE original bigint;
+        BEGIN
+            SELECT count(*) INTO original FROM public.ca_signin_log;
+            PERFORM public.ca_signin_log_append(
+                '{"user_id":73602,"decision":"allow","protocol":"web","correlation_id":"v036-fresh"}');
+            INSERT INTO public.ca_signin_log(user_id,decision,correlation_id,occurred_at)
+            VALUES (73602,'allow','v036-old',now()-interval '31 days');
+            IF (SELECT count(*) FROM public.ca_signin_log) <> original+2
+               OR (public.ca_coverage_report() ?& ARRAY['gaps','shadowed']) IS NOT TRUE THEN
+                RAISE EXCEPTION 'worker append or coverage failed';
+            END IF;
+            BEGIN
+                PERFORM public.ca_signin_log_prune(0);
+                RAISE EXCEPTION 'worker accepted an invalid retention period';
+            EXCEPTION WHEN SQLSTATE 'BZ040' THEN NULL;
+            END;
+            BEGIN
+                DELETE FROM public.ca_signin_log WHERE user_id=73602 AND correlation_id='v036-old';
+                RAISE EXCEPTION 'worker deleted history directly';
+            EXCEPTION WHEN SQLSTATE 'BZ083' THEN NULL;
+            END;
+            IF public.ca_signin_log_prune(30) IS DISTINCT FROM 1 THEN
+                RAISE EXCEPTION 'worker failed to prune exactly one expired event';
+            END IF;
+            IF (SELECT count(*) FROM public.ca_signin_log) <> original+1
+               OR EXISTS (SELECT FROM public.ca_signin_log WHERE correlation_id='v036-old')
+               OR (SELECT count(*) FROM public.ca_signin_log WHERE correlation_id='v036-fresh'
+                    AND user_id=73602 AND protocol='web' AND decision='allow') <> 1 THEN
+                RAISE EXCEPTION 'prune removed fresh history or retained old events';
+            END IF;
+        END $history$;
+        ROLLBACK;
+        BEGIN;
+        INSERT INTO public.ca_signin_log(user_id,matched_policy_id,decision,would_decision,report_only)
+        VALUES (NULL,75601,'allow','block',true);
+        DO $invalid$
+        BEGIN
+            BEGIN
+                PERFORM public.ca_policy_impact(75601,'7d','blocked_users');
+                RAISE EXCEPTION 'missing blocked identity escaped impact validation';
+            EXCEPTION WHEN SQLSTATE '22000' THEN
+                IF SQLSTATE <> '22000' THEN RAISE; END IF;
+            END;
+            BEGIN
+                PERFORM public.ca_policy_promote(75601,73602);
+                RAISE EXCEPTION 'missing blocked identity escaped promotion validation';
+            EXCEPTION WHEN SQLSTATE '22000' THEN
+                IF SQLSTATE <> '22000' THEN RAISE; END IF;
+            END;
+            IF (SELECT state FROM public.conditional_access_policies WHERE id=75601)
+                    IS DISTINCT FROM 'report_only'
+               OR EXISTS (SELECT FROM public.admin_audit_log WHERE action='ca_policy_promote')
+               OR EXISTS (SELECT FROM public.notify_intents WHERE channel='conditional_access'
+                          AND payload::jsonb->>'reason'='ca_policy_promote') THEN
+                RAISE EXCEPTION 'invalid blocked identity changed promotion effects';
+            END IF;
+        END $invalid$;
+        ROLLBACK;
+        """,
+    )
+
+
 def exercise_ca_promotion(app, worker):
+    require(sql(worker, CA_AUTHORITY) == "t", "unexpected installed CA authority")
+    exercise_ca_denials(app, worker, stale=False)
+    exercise_ca_deferred_app(app, worker)
+    exercise_ca_global(worker)
+    exercise_ca_history(worker)
     sql(
         app,
         """
         BEGIN;
         SET LOCAL app.current_user_id='73602';
         DO $scope$
+        DECLARE command text;
         BEGIN
             IF NOT EXISTS (SELECT FROM pg_class WHERE oid='public.users'::regclass
                             AND relrowsecurity AND relforcerowsecurity)
@@ -4026,11 +4791,40 @@ def exercise_ca_promotion(app, worker):
                     IS DISTINCT FROM ARRAY[73602::bigint] THEN
                 RAISE EXCEPTION 'app did not see exactly its own user';
             END IF;
+            IF (SELECT array_agg(user_id) FROM public.user_group_members WHERE group_id=75600)
+                    IS DISTINCT FROM ARRAY[73602::bigint] THEN
+                RAISE EXCEPTION 'app did not see exactly its own membership';
+            END IF;
+            IF (SELECT array_agg(id ORDER BY priority) FROM public.ca_runtime_policies
+                 WHERE id IN (75601,75607,75608,75609,75610))
+                    IS DISTINCT FROM ARRAY[75607,75601,75610]::bigint[]
+               OR NOT EXISTS (SELECT FROM public.ca_runtime_policies
+                    WHERE id=75601 AND name='V036 scoped block' AND priority=75601
+                      AND state='report_only' AND scope_type='group' AND scope_target='75600'
+                      AND exclude_users='[]' AND exclude_groups='[]' AND conditions='{}'
+                      AND actions='{"action":"block"}') THEN
+                RAISE EXCEPTION 'app projection changed live policy data or exposed hidden rows';
+            END IF;
+            FOREACH command IN ARRAY ARRAY[
+                $q$SELECT id FROM public.ca_signin_log$q$,
+                $q$INSERT INTO public.ca_signin_log(user_id,decision) VALUES (73602,'allow')$q$,
+                $q$DELETE FROM public.ca_signin_log WHERE user_id=73602$q$,
+                $q$SELECT id FROM public.conditional_access_policies$q$,
+                $q$UPDATE public.conditional_access_policies SET state='on' WHERE id=75601$q$,
+                $q$SELECT nextval('public.conditional_access_policies_id_seq')$q$,
+                $q$SELECT nextval('public.ca_signin_log_id_seq')$q$,
+                $q$SELECT public.ca_revalidate_active_lockout_policies()$q$
+            ] LOOP
+                BEGIN
+                    EXECUTE command;
+                    RAISE EXCEPTION 'app obtained direct access via %',command;
+                EXCEPTION WHEN insufficient_privilege THEN NULL;
+                END;
+            END LOOP;
             BEGIN
-                PERFORM public.ca_policy_impact(75601,'7d','blocked_users');
-                RAISE EXCEPTION 'app received a partial or foreign blocked list';
-            EXCEPTION WHEN SQLSTATE '22000' THEN
-                IF SQLSTATE <> '22000' THEN RAISE; END IF;
+                UPDATE public.ca_runtime_policies SET state='on' WHERE id=75601;
+                RAISE EXCEPTION 'app updated the runtime projection';
+            EXCEPTION WHEN insufficient_privilege OR object_not_in_prerequisite_state THEN NULL;
             END;
             IF has_function_privilege('public','public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])','EXECUTE')
                OR has_function_privilege('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])','EXECUTE') THEN
@@ -4331,7 +5125,11 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
                 proc.returncode == 1 and failure in proc.stderr,
                 f"expected {action} refusal {failure} ({proc.returncode}) {proc.stderr}",
             )
-            if failure in (BATCH_PREFLIGHT_FAILURE, OCCURRENCE_PREFLIGHT_FAILURE):
+            if failure in (
+                CA_IMPACT_PREFLIGHT_FAILURE,
+                BATCH_PREFLIGHT_FAILURE,
+                OCCURRENCE_PREFLIGHT_FAILURE,
+            ):
                 require(
                     proc.stderr.strip() == f"Error: {failure}",
                     f"unexpected definer preflight diagnostic: {proc.stderr}",
@@ -4354,6 +5152,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     check_parameter_bootstrap(dsn, owner)
     load_owned_catalog(dsn, CATALOG[:35], local_grants=predecessor_grants)
     sql(dsn, SEED)
+    seed_journal(dsn, worker)
     archived = seed_archive_history(app, worker)
     old_token = cached_root_query(app)
     history = seed_ad_history(worker)
@@ -4377,6 +5176,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     require(snapshot(dsn) == before, "operator lock refusal changed the ledger or rows")
     check_state(dsn, worker, upgraded=False)
 
+    exercise_report_constraints(dsn, owner, run)
     exercise_append_drift(dsn, owner, run, upgraded=False)
     exercise_eas_drift(dsn, owner, run, upgraded=False)
     exercise_drive_drift(dsn, owner, run, upgraded=False)
@@ -4445,8 +5245,10 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
         CREATE FUNCTION public.v036_abort() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             IF ({ROUTINES}) IS NOT TRUE OR ({OUTBOUND}) IS NOT TRUE
+               OR ({REPORT_ACCESS}) IS NOT TRUE
                OR ({SUBMISSION_INSTALLED}) IS NOT TRUE
                OR ({TRANSFER_COLUMNS}) IS NOT TRUE
+               OR ({CA_AUTHORITY}) IS NOT TRUE
                OR ({MAILBOX_INVOKERS}) IS NOT TRUE
                OR ({DEFINERS}) IS NOT TRUE OR NOT EXISTS (
                 SELECT FROM pg_class WHERE oid='public.outbound_queue_hot'::regclass
@@ -4484,6 +5286,11 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     require(drive_state(dsn) == before_drive, "failed upgrade changed a Drive receipt")
     output, late = apply_while_acknowledging(dsn, worker, run)
     # Test the embedded migration before any separate provisioning or replay.
+    report_definition = f"SELECT pg_get_functiondef('{DMARC_SETTLE}'::regprocedure)"
+    embedded_report = sql(owner, report_definition)
+    exercise_reports(app, worker)
+    exercise_report_race(worker, worker_race)
+    exercise_report_queue_failure(dsn)
     exercise_root_query(app, old_token)
     exercise_ad_retry(worker, history)
     exercise_open_page(worker, pending)
@@ -4549,6 +5356,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     require(checkpoint, "missing in-flight delivery checkpoint")
     with_claim = snapshot(dsn)
     exercise_grant_drift(dsn, owner, run, upgraded=True)
+    exercise_ca_grants(dsn, owner, app, worker, run)
     require(
         live_claim(worker) == checkpoint, "grant refusal changed a delivery checkpoint"
     )
@@ -4559,6 +5367,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
         POLICY,
         REFCOUNT,
         CHAT,
+        CA_REVALIDATE,
         EAS_APPLY,
         EAS_BOUND,
         BATCH,
@@ -4585,11 +5394,13 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     sql(
         owner,
         f"""
+        REVOKE EXECUTE ON FUNCTION {DMARC_SETTLE} FROM setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {CONTACT}, {RECOVER}, {VANISHED} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {DRIVE_LOCK}, {IMPORT_MESSAGE} FROM setjoin_app, setjoin_worker;
         GRANT EXECUTE ON FUNCTION {PROJECTION_V2}, {PROJECTION} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {MAILBOX_QUERY}, {MAILBOX_DELTA} FROM setjoin_app, setjoin_worker;
-        REVOKE EXECUTE ON FUNCTION {CA_IMPACT}, {CA_PROMOTE} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {CA_RAW}, {CA_GUARD} FROM setjoin_worker;
+        GRANT EXECUTE ON FUNCTION {CA_GUARD}, {CA_REVALIDATE} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {CA_REACH} FROM setjoin_worker;
         GRANT EXECUTE ON FUNCTION {CA_REACH} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {EMAIL_UPDATE} FROM setjoin_app, setjoin_worker;
@@ -4620,6 +5431,8 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
         check_state(dsn, worker, upgraded=True)
         inspect_target(owner, True)
         exercise_ca_promotion(app, worker)
+        exercise_actor_boundaries(app, worker)
+        exercise_reports(app, worker)
         exercise_root_query(app, old_token)
         exercise_ad_retry(worker, history)
         exercise_open_page(worker, pending)
@@ -4670,6 +5483,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
             "jmap_mailbox.sql",
             "jmap_email.sql",
             "jmap_email_submission.sql",
+            "dmarc_report_settle.sql",
             "drain_outbound_hot.sql",
             "mail_deliver_attributed.sql",
             "mail_external_approval_decide.sql",
@@ -4680,6 +5494,10 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
             "smtp_submit_resolved.sql",
             "jmap_calendar.sql",
             "calendar_recurrence.sql",
+            "ca_lockout_guard.sql",
+            "ca_signin_log_append.sql",
+            "ca_signin_log_prune.sql",
+            "ca_coverage_report.sql",
             "ca_policy_impact.sql",
             "ca_policy_promote.sql",
         ):
@@ -4687,6 +5505,13 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
                 owner, source=(ROOT / "sql/reducers" / reducer).read_text("utf-8")
             )
         require(sql(owner, DEFINERS) == "t", "reload changed worker definer grants")
+        exercise_ca_promotion(app, worker)
+        exercise_actor_boundaries(app, worker)
+        require(sql(owner, REPORT_ACCESS) == "t", "reload changed report authority")
+        require(
+            sql(owner, report_definition) == embedded_report,
+            "canonical DMARC settlement differs from the embedded migration",
+        )
         require(
             sql(owner, SUBMISSION_RELOADED) == "t",
             "reload changed submission bodies, defaults or authority",
@@ -4695,6 +5520,8 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
         inspect_target(owner, True)
         check_state(dsn, worker, upgraded=True)
         exercise_ca_promotion(app, worker)
+        exercise_actor_boundaries(app, worker)
+        exercise_reports(app, worker)
         exercise_root_query(app, old_token)
         exercise_ad_retry(worker, history)
         exercise_open_page(worker, pending)
