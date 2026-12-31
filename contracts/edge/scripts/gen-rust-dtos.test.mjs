@@ -32,6 +32,54 @@ test('each scalar union serializes only finite floating-point values', (t) => {
   for (const variant of floatingVariants) assert.match(variant, /serialize_with = "crate::wire::finite_float"/);
 });
 
+test('single precision scalar unions reject nonfinite values', (t) => {
+  const doc = structuredClone(baseline);
+  doc.components.schemas['Rules.SingleValue'] = {
+    anyOf: [{ type: 'string' }, { type: 'number', format: 'float' }],
+  };
+  const { status, stderr, output } = generate(t, doc);
+  assert.equal(status, 0, stderr);
+  const generated = fs.readFileSync(output, 'utf8');
+  const variant = generated.split('\n').find(line => line.trim().startsWith('Float32('));
+  assert.match(variant, /serialize_with = "crate::wire::finite_float".* f32\)/);
+});
+
+test('ordinary numeric fields and containers use JSON values', (t) => {
+  const doc = structuredClone(baseline);
+  const number = { type: 'number', format: 'double' };
+  doc.components.schemas['Rules.Measurements'] = {
+    type: 'object',
+    required: ['reading', 'samples', 'weights'],
+    properties: {
+      reading: number,
+      samples: { type: 'array', items: { type: 'number', format: 'float' } },
+      weights: { type: 'object', additionalProperties: number },
+    },
+  };
+  const { status, stderr, output } = generate(t, doc);
+  assert.equal(status, 0, stderr);
+  const generated = fs.readFileSync(output, 'utf8');
+  const fields = generated.match(/pub struct Measurements \{([^}]*)\}/)?.[1];
+  assert.match(fields, /pub reading: serde_json::Value,/);
+  assert.match(fields, /pub samples: Vec<serde_json::Value>,/);
+  assert.match(fields, /pub weights: BTreeMap<String, serde_json::Value>,/);
+});
+
+test('reserved preference keys follow renamed and added wire properties', (t) => {
+  const doc = structuredClone(baseline);
+  const { properties } = doc.components.schemas['Offline.ViewPreferences'];
+  properties.initialView = properties.defaultView;
+  delete properties.defaultView;
+  properties['compact-mode'] = { type: 'boolean' };
+  const { status, stderr, output } = generate(t, doc);
+  assert.equal(status, 0, stderr);
+  const generated = fs.readFileSync(output, 'utf8');
+  const reserved = generated.match(/const TYPED_PREFERENCE_FIELDS: [^=]+= &\[([^\]]*)\];/);
+  assert.ok(reserved, 'missing generated preference keys');
+  const names = reserved[1].match(/"[^"]*"/g).map(key => JSON.parse(key));
+  assert.deepEqual(names.sort(), Object.keys(properties).sort());
+});
+
 test('the Edge schema regenerates the checked-in Rust DTOs', (t) => {
   const { status, stderr, output } = generate(t, baseline);
   assert.equal(status, 0, stderr);
