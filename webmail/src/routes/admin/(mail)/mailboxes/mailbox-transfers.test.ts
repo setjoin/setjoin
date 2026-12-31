@@ -40,15 +40,6 @@ function baseRoutes(calls: string[]): Routes {
 	];
 }
 
-function grant(perms = permissions) {
-	jmapSession.update((current) => {
-		if (!current) throw new Error('Expected a mounted member session');
-		return { ...current, capabilities: { ...current.capabilities,
-			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: perms } }
-		} };
-	});
-}
-
 function replaceJmapSession() {
 	jmapSession.update((current) => {
 		if (!current) throw new Error('Expected a mounted member session');
@@ -58,8 +49,12 @@ function replaceJmapSession() {
 
 async function mount(perms = permissions) {
 	sessionResolved.set(true);
-	await renderAsUser(Page, {}, { isAdmin: true, userId: 71 });
-	grant(perms);
+	await renderAsUser(Page, {}, { isAdmin: true, userId: 71 }, {
+		capabilities: {
+			'urn:ietf:params:jmap:core': {},
+			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: perms } }
+		}
+	});
 	await waitFor(() => expect(screen.queryByText('Loading…')).not.toBeInTheDocument());
 	await screen.findByPlaceholderText('Search mailboxes…');
 	await waitFor(() => expect(screen.getByRole('button', { name: 'Import' })).toBeEnabled());
@@ -378,6 +373,8 @@ it('keeps the original import receipt separate from a replacement with the same 
 	await mount();
 	const dialog = await openDialog('Import');
 	const { pick } = await chooseImportFile(dialog, 'claimed.eml');
+	expect(reads).toBe(1);
+	expect(dialog).toHaveTextContent('second@example.test · #8');
 	await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
 	expect(await within(dialog).findByText('Imported: 1')).toBeVisible();
 	await waitFor(() => expect(pick).toBeEnabled());
