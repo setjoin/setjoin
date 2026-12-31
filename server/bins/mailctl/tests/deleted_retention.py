@@ -14,10 +14,28 @@ DAYS = "public.effective_deleted_purge_days(integer,jsonb,boolean)"
 DUE = "public.deleted_message_purge_due(timestamptz,timestamptz,integer)"
 # Body in ee3958ca2 before the scheduled-retention change.
 OLD_BODY = "d704ada8a9cebe36fa206c92293ce19ac9b2a96b0415a5ac863db1f009e5ead4"
+# Body installed by V007 before the V036 purge_deleted_messages() update.
+V007_BODY = "2922ab011a2f1c7b47d099a2b87698b8c0b5f91edc000769a24326f3d0dbdcee"
+V007_PATH = Path(__file__).resolve().parents[4] / "sql" / "dbschema" / V007
 
 
-def source_digest(signature):
+def replay_pre_v036():
+    """Restore V007's purge_deleted_messages() on pre-V036 fixtures after reducer replay."""
+    text = V007_PATH.read_text(encoding="utf-8")
+    marker = "CREATE OR REPLACE FUNCTION public.purge_deleted_messages()"
+    assert text.count(marker) == 1, "V007 missing purge_deleted_messages definition"
+    start = text.index(marker)
+    end = text.index("$$;", start) + 3
+    stmt = text[start:end]
+    body = stmt.split("AS $$", 1)[1].partition("$$;")[0]
+    assert hashlib.sha256(body.encode()).hexdigest() == V007_BODY, "V007 body mismatch"
+    return stmt
+
+
+def source_digest(signature, *, version=36):
     """Compare against the fresh-install reducers independently of migration SQL."""
+    if signature == SWEEP and version < 36:
+        return V007_BODY
     name = signature.split("(", 1)[0]
     stem = "jmap_email" if signature == SWEEP else name.split(".")[1]
     text = (REDUCERS / (stem + ".sql")).read_text(encoding="utf-8")
@@ -55,7 +73,7 @@ def seed(dsn):
     )
 
 
-def snapshot(dsn, *, legacy):
+def snapshot(dsn, *, legacy, version=36):
     """Preserve exact identity and grants across rollback, retries and reprovisioning."""
     state = json.loads(
         sql(
@@ -103,7 +121,9 @@ def snapshot(dsn, *, legacy):
         assert row["exact"] and row["kind"] == "f" and row["invoker"]
         assert row["owner"] == "setjoin_owner"
         assert (row["language"], row["volatile"], row["result"]) == contracts[signature]
-        assert row["digest"] == (OLD_BODY if legacy else source_digest(signature))
+        assert row["digest"] == (
+            OLD_BODY if legacy else source_digest(signature, version=version)
+        )
         app = legacy or signature == DAYS
         assert row["worker"] is True and row["app"] is app
         roles = ["setjoin_owner", "setjoin_worker"]
@@ -121,7 +141,7 @@ def before_ledger(oid):
     assert type(oid) is int and 0 < oid < 2**32
     return f"""IF to_regprocedure('{SWEEP}')::oid IS DISTINCT FROM {oid}::oid
        OR (SELECT encode(sha256(convert_to(prosrc, 'UTF8')), 'hex') FROM pg_proc
-           WHERE oid={oid}::oid) IS DISTINCT FROM '{source_digest(SWEEP)}'
+           WHERE oid={oid}::oid) IS DISTINCT FROM '{V007_BODY}'
        OR to_regprocedure('{DAYS}') IS NULL OR to_regprocedure('{DUE}') IS NULL
        OR has_function_privilege('setjoin_app','{SWEEP}','EXECUTE')
        OR has_function_privilege('setjoin_app','{DUE}','EXECUTE')
@@ -133,9 +153,9 @@ def before_ledger(oid):
     END IF;"""
 
 
-def verify_step(dsn, before, *, legacy, applied):
-    after = snapshot(dsn, legacy=legacy and not applied)
+def verify_step(dsn, before, *, legacy, applied, start=6, latest=36):
+    after = snapshot(dsn, legacy=legacy and not applied, version=latest if applied else start)
     assert after["data"] == before["data"], "V007 changed retention settings or mail"
     assert after["functions"][SWEEP]["oid"] == before["functions"][SWEEP]["oid"]
-    if not applied or not legacy:
+    if not applied or (not legacy and latest < 36):
         assert after == before, "V007 rollback or replay changed the predecessor"

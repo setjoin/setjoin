@@ -307,6 +307,8 @@ def load_owned_catalog(
         for definition in scheduling.replay_pre_v019():
             load(stdin=definition)
     if catalog[-1][0] < 36 <= CATALOG[-1][0]:
+        if not v006_retention:
+            load(stdin=retention.replay_pre_v036())
         load(stdin=all_mail.replay_pre_v036())
     if calendar_predecessor:
         load("--single-transaction", "--file", str(scheduling.PREDECESSOR))
@@ -628,7 +630,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     identity.seed(dsn, legacy=old_identity)
                     if check_retention:
                         retention.seed(dsn)
-                        mail = retention.snapshot(dsn, legacy=old_retention)
+                        mail = retention.snapshot(
+                            dsn, legacy=old_retention, version=start
+                        )
                     people = identity.snapshot(
                         dsn, legacy=old_identity, applied=start > 5
                     )
@@ -710,7 +714,12 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         identity.verify_step(dsn, people, versions if applied else [])
                     if check_retention:
                         retention.verify_step(
-                            dsn, mail, legacy=old_retention, applied=applied
+                            dsn,
+                            mail,
+                            legacy=old_retention,
+                            applied=applied,
+                            start=start,
+                            latest=CATALOG[-1][0],
                         )
                     if check_scheduling:
                         scheduling.verify_step(
