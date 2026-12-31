@@ -589,6 +589,35 @@ impl setjoin_identity::rp::Http for FakeOidcHttp {
 
 #[tokio::test]
 async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() -> Result<(), Err> {
+    // Only the parent acquires the suite's database lock. Run the missing-worker
+    // case with an isolated environment so parallel tests keep their DB_WORKER_DSN.
+    let ip = "127.0.51.10";
+    if let Ok(email) = std::env::var("CA351_NO_WORKER_LOGIN") {
+        let app = std::env::var("DB_APP_DSN")?;
+        let worker = std::env::var("CA351_GATE_WORKER")?;
+        // Make the existing pre-auth fallback capable of appending. A mistaken
+        // use of it for telemetry will leave a row visible to the parent.
+        let cfg = load_config(master_secret(), &worker, ip);
+        check!(cfg.worker_dsn.is_none());
+        let srv = AuthServer::load(setjoin_pg::AppPool::from_dsn(&app, 4)?, cfg)
+            .await?
+            .with_threat_gate_dsns(&app, &worker)
+            .await?;
+        let request = build_request(
+            "POST",
+            "/auth/login",
+            ip,
+            UA,
+            json!({"email": email, "password": PASSWORD})
+                .to_string()
+                .into_bytes(),
+            &[],
+        )?;
+        let (status, _, raw) = read_body(srv.handle(request).await).await?;
+        check_eq!(status, 200);
+        check!(serde_json::from_str::<Value>(&raw)?["access_token"].is_string());
+        return Ok(());
+    }
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("CA351-password") else {
         return Ok(());
@@ -611,17 +640,27 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         &[&bcrypt::hash(PASSWORD, 4)?, &a.user],
     )
     .await?;
-    let ip = "127.0.51.10";
     let mut device_hashes = Vec::new();
     let mut policy_ids = Vec::new();
     let secret = master_secret();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn, ip);
+    let app = db.app_dsn();
+    let worker = db.worker.as_deref().ok_or("DB_WORKER_DSN required")?;
+    check!(
+        app != worker,
+        "separate request and worker credentials required"
+    );
+    let mk_cfg = || {
+        let mut cfg = load_config(secret.clone(), app, ip);
+        cfg.worker_dsn = Some(worker.to_owned());
+        cfg.direct_dsn = db.direct.clone();
+        cfg
+    };
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, true).await?;
         let dh = insert_managed_device(&c, a.user, UA, ip, "compliant").await?;
         device_hashes.push(dh.clone());
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(app, 4)
             .map_err(|e| e.0)?;
 
         // 1. Report-only block alone: does NOT block, logs report_only=true + would_decision='block'.
@@ -640,7 +679,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         .await?;
         let srv_ro = AuthServer::load(exec.clone(), mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         let body_no_stay = json!({"email": email, "password": PASSWORD, "stay_signed_in": false}).to_string();
         let (st_ro, _, raw_ro) = read_body(
@@ -660,6 +699,36 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
             .map(|r| (r.get(0), r.get(1)))?;
         check_eq!(ro_row, (true, Some("block".into())));
 
+        let probe = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "ca_351::ca_351_password_decisions_session_controls_refresh_and_threat_gate"])
+            .env_remove("DB_WORKER_DSN")
+            .env("CA351_GATE_WORKER", worker)
+            .env("CA351_NO_WORKER_LOGIN", &email)
+            .output()?;
+        check!(probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("1 passed"),
+            "missing-worker login must pass exactly once");
+        check_eq!(ca_log_count(&c, a.user).await?, 1, "no pre-auth fallback");
+
+        // Refuse only the worker append, then confirm the same shared pool
+        // records exactly once when writes resume.
+        let sep = if worker.contains('?') { "&" } else { "?" };
+        let bounded = format!("{worker}{sep}options=-c%20lock_timeout%3D100ms");
+        let shared = setjoin_pg::AdminWorkerPool::from_dsn(&bounded, 4)?;
+        let srv = AuthServer::load_shared(exec.clone(), Some(shared.clone()), mk_cfg(), false)
+            .await?
+            .with_threat_gate_dsns(app, worker)
+            .await?;
+        let mut blocker = db.connect().await?;
+        let lock = blocker.transaction().await?;
+        lock.batch_execute("LOCK TABLE public.ca_signin_log IN SHARE MODE").await?;
+        let (status, _, raw) = read_body(
+            srv.handle(build_request("POST", "/auth/login", ip, UA, body_no_stay.clone().into_bytes(), &[])?).await,
+        ).await?;
+        lock.rollback().await?;
+        check_eq!(status, 200, "telemetry failure must not block login");
+        check!(serde_json::from_str::<Value>(&raw)?["access_token"].is_string());
+        check_eq!(ca_log_count(&c, a.user).await?, 1, "failed append must not persist");
+
         // 2. Active allow with user_choice + 4h sif.
         insert_policy(
             &c,
@@ -674,9 +743,9 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
             json!({"sign_in_frequency":{"value":4,"unit":"hours"},"persistent_session":"user_choice"}),
         )
         .await?;
-        let server = AuthServer::load(exec.clone(), mk_cfg())
+        let server = AuthServer::load_shared(exec.clone(), Some(shared), mk_cfg(), false)
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
 
         // 2a. stay_signed_in: false + user_choice => NO Max-Age; BOTH tokens have sif=14400, auth_time, compliant device.
@@ -755,7 +824,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         .await?;
         let server_never = AuthServer::load(exec.clone(), mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         let (st, hdrs, _) = read_body(
             server_never
@@ -783,7 +852,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         .await?;
         let server_rem = AuthServer::load(exec.clone(), mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         let (st, _, raw_rem) = read_body(
             server_rem
@@ -811,7 +880,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         .await?;
         let server_blk = AuthServer::load(exec.clone(), mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         let before_logs = ca_log_count(&c, a.user).await?;
         let (st, hdrs, raw_blk) = read_body(
@@ -845,7 +914,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         .await?;
         let server_su = AuthServer::load(exec, mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         for attempt in 0..6 {
             let before = ca_log_count(&c, a.user).await?;

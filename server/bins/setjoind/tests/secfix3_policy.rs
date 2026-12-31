@@ -1,4 +1,4 @@
-//! Shadow a table with a test view to exercise the policy engine on a failed read.
+//! Exercise the policy engine on failed policy, membership and geo reads.
 use setjoin_conditional_access::policy::eval::{Context, Engine};
 use setjoin_conformance::{
     fixture,
@@ -63,14 +63,18 @@ async fn invalidated_policy_cache_fails_closed_when_the_reload_fails() -> Result
     );
     let result = async {
         policy(&owner, 946201, a.user, r#"{"grants":[{"type":"block"}]}"#).await?;
-        let engine = faulted(&db, &owner).await?;
+        let engine = Engine::new(crate::policy_store::policy_fault_pool(&db)?);
         if engine.evaluate(ctx(b.user, "")).await.decision != "allow" {
             return Err("control evaluation must allow".into());
         }
         engine.invalidate().await;
-        break_table(&owner, "conditional_access_policies").await?;
+        let mut blocker = db.connect().await?;
+        let lock = blocker.transaction().await?;
+        lock.batch_execute("LOCK TABLE public.ca_runtime_policies IN ACCESS EXCLUSIVE MODE")
+            .await?;
         let r = engine.evaluate(ctx(b.user, "")).await;
-        if r.decision != "block" {
+        lock.rollback().await?;
+        if r.decision != "block" || r.reason != "eval error (fail closed — cache never loaded)" {
             return Err(
                 format!("reload failure after invalidation must fail closed: {r:?}").into(),
             );
@@ -78,7 +82,12 @@ async fn invalidated_policy_cache_fails_closed_when_the_reload_fails() -> Result
         Ok::<_, BoxError>(())
     }
     .await;
-    cleanup(&owner, 946201).await?;
+    owner
+        .execute(
+            "DELETE FROM conditional_access_policies WHERE id=946201",
+            &[],
+        )
+        .await?;
     fixture::remove(&owner, &a).await?;
     fixture::remove(&owner, &b).await?;
     result
