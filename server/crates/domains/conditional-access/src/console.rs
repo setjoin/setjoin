@@ -382,16 +382,19 @@ pub async fn impact(
     policy: i64,
     window: &str,
     list: Option<&str>,
-) -> Result<String, StatementFailure> {
-    let user = admin.actor().get();
-    let open_flag = false;
-    read_text(
-        factory,
-        admin,
-        &sql::POLICY_IMPACT,
-        &[&policy, &window, &list, &user, &open_flag],
-    )
-    .await
+) -> Result<Option<String>, StatementFailure> {
+    let actor = admin.actor().get();
+    let rows = factory
+        .run_admin_read_contract(
+            admin,
+            &sql::POLICY_IMPACT,
+            &[&policy, &window, &list, &actor],
+        )
+        .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    one_text(&rows).map(Some)
 }
 
 /// `POST .../import?mode=`: `rust_ca_policy_import(actor, doc, mode)` summary, jsonb text verbatim.

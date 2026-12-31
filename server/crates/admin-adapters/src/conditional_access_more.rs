@@ -581,14 +581,9 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 .filter(|w| !w.is_empty())
                 .unwrap_or("7d".into());
             let list = query(r.uri(), "list").filter(|l| !l.is_empty());
-            // Owner-approved security fix 2026-11-05 (#467): only a policy in the caller's reach.
-            match ca::policies::gate(factory, admin, Some(policy), None, None, true).await {
-                Ok(ca::policies::Gate::Allowed) => {}
-                Ok(_) => return x.failed(ca::policies::not_found()),
-                Err(_) => return x.database(),
-            }
             match ca::console::impact(factory, admin, policy, &window, list.as_deref()).await {
-                Ok(body) => x.json(body, 200),
+                Ok(Some(body)) => x.json(body, 200),
+                Ok(None) => x.failed(ca::policies::not_found()),
                 Err(e) => {
                     // 22023 (bad window or list) is a 400 whose detail is the generic text.
                     if e.sqlstate.as_deref() == Some("22023") {

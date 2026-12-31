@@ -261,7 +261,6 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 failed(db::project_rejection(e))
             };
             let path = r.uri().path().to_owned();
-            let user = actor.user_id();
             let policy_id = || segment(&path, 5).parse::<i64>().ok();
             match what {
                 Action::More(more) => {
@@ -508,37 +507,16 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     else {
                         return c.problem(400, "invalid JSON", &id);
                     };
-                    match db::gate(&factory, &admin, Some(target), None, None, false).await {
-                        Ok(db::Gate::Allowed) => {}
-                        Ok(_) => return failed(db::not_found()),
-                        Err(_) => return c.problem(500, "database error", &id),
-                    }
-                    // Step 1: the 7d impact summary, read before any decision.
-                    let summary = match db::impact(&factory, &admin, target, None).await {
-                        Ok(text) => text,
-                        Err(e) => return failed(db::project(&e)),
-                    };
-                    let Some((would_block, admins, window)) = db::parse_summary(&summary) else {
-                        return c.problem(500, "impact read failed", &id);
-                    };
-                    if !body.confirm {
-                        // Preview only: a read, never a mutation.
-                        if would_block > 0 {
-                            let list =
-                                match db::impact(&factory, &admin, target, Some("blocked_users"))
-                                    .await
-                                {
-                                    Ok(text) => text,
-                                    Err(e) => return failed(db::project(&e)),
-                                };
-                            let Some(mut preview) = db::parse_list(&list) else {
-                                return c.problem(500, "impact read failed", &id);
-                            };
-                            preview.would_block_users = would_block;
-                            preview.would_block_admins = admins;
-                            preview.window = window;
-                            preview.self_locked_out = preview.blocked.iter().any(|u| u.0 == user)
-                                || preview.admins.iter().any(|u| u.0 == user);
+                    match db::impact(&factory, &admin, target, body.confirm).await {
+                        Err(error) => return failed(error),
+                        Ok(db::PromotionCheck::Confirmed) => {}
+                        Ok(db::PromotionCheck::Preview(preview)) => {
+                            if preview.total == 0 {
+                                return reply(
+                                    setjoin_conditional_access::done(preview.fields().to_string()),
+                                    200,
+                                );
+                            }
                             let problem =
                                 crate::problem::Problem::new(409, "policy would block users")
                                     .code("policy_impact");
@@ -558,12 +536,6 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                                 &id,
                             );
                         }
-                        return reply(
-                            setjoin_conditional_access::done(
-                                db::Preview::zeroed(window).fields().to_string(),
-                            ),
-                            200,
-                        );
                     }
                     match db::promote(&factory, &admin, target, operation).await {
                         CommandOutcome::Committed(out) => reply(out, 200),

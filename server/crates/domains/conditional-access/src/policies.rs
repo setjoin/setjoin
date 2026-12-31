@@ -5,6 +5,7 @@ use super::cmd::{one_i64, one_text, one_void, run_checked_audited, PolicyLock};
 use super::{done, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
+use std::collections::{BTreeMap, HashSet};
 
 /// Stable public error fields for a conditional access operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,23 +424,35 @@ pub async fn reorder(
     .await
 }
 
-/// `ca_policy_impact(id, '7d', list)` as jsonb text; the reducer is STABLE and read-only.
+pub enum PromotionCheck {
+    Preview(Preview),
+    Confirmed,
+}
+
+/// Both STABLE calls share one snapshot. Confirmation only needs the summary.
 pub async fn impact(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     policy: i64,
-    list: Option<&str>,
-) -> Result<String, StatementFailure> {
-    let user = admin.actor().get();
-    let open_flag = false;
+    confirm: bool,
+) -> Result<PromotionCheck, Projected> {
+    let actor = admin.actor().get();
     let rows = factory
-        .run_admin_read_contract(
-            admin,
-            &sql::POLICY_IMPACT_7D,
-            &[&policy, &list, &user, &open_flag],
-        )
-        .await?;
-    one_text(&rows)
+        .run_admin_read_contract(admin, &sql::POLICY_IMPACT_7D, &[&policy, &actor, &confirm])
+        .await
+        .map_err(|e| project(&e))?;
+    let failed = || Projected {
+        status: 500,
+        detail: "impact read failed".into(),
+    };
+    let row = match rows.as_slice() {
+        [] => return Err(not_found()),
+        [row] => row,
+        _ => return Err(failed()),
+    };
+    let summary = row.try_get(0).map_err(|_| failed())?;
+    let list = row.try_get(1).map_err(|_| failed())?;
+    parse_impact(summary, list, actor, confirm).ok_or_else(failed)
 }
 
 /// `ca_policy_promote`: the promoted policy's jsonb text, verbatim.
@@ -468,29 +481,13 @@ pub async fn promote(
 
 /// The promotion dialog shows affected users and the reporting window.
 pub struct Preview {
-    pub would_block_users: i64,
-    pub would_block_admins: i64,
-    pub self_locked_out: bool,
-    pub blocked: Vec<(i64, String, bool)>,
-    pub admins: Vec<(i64, String)>,
-    pub shown: i64,
     pub total: i64,
-    pub window: String,
+    self_locked_out: bool,
+    blocked: Vec<(i64, String, bool)>,
+    admins: BTreeMap<i64, String>,
 }
 
 impl Preview {
-    pub fn zeroed(window: String) -> Self {
-        Self {
-            would_block_users: 0,
-            would_block_admins: 0,
-            self_locked_out: false,
-            blocked: Vec::new(),
-            admins: Vec::new(),
-            shown: 0,
-            total: 0,
-            window,
-        }
-    }
     pub fn fields(&self) -> serde_json::Value {
         use serde_json::json;
         let blocked: Vec<_> = self
@@ -503,9 +500,11 @@ impl Preview {
             .iter()
             .map(|(id, address)| json!({"id":id,"address":address}))
             .collect();
-        json!({"would_block_users":self.would_block_users,"would_block_admins":self.would_block_admins,
-         "self_locked_out":self.self_locked_out,"blocked_users":blocked,"admin_users":admins,
-         "shown":self.shown,"total":self.total,"window":self.window})
+        json!({
+            "would_block_users": self.total, "would_block_admins": admins.len(),
+            "self_locked_out": self.self_locked_out, "blocked_users": blocked, "admin_users": admins,
+            "shown": blocked.len(), "total": self.total, "window": "7d"
+        })
     }
 }
 
@@ -513,44 +512,91 @@ fn count(value: &serde_json::Value, name: &str) -> Option<i64> {
     value.get(name)?.as_i64().filter(|n| *n >= 0)
 }
 
-/// A malformed summary must not be interpreted as a zero-impact decision.
-pub fn parse_summary(text: &str) -> Option<(i64, i64, String)> {
+fn parse_summary(text: &str) -> Option<(i64, i64)> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let window = value.get("window")?.as_str().filter(|s| !s.is_empty())?;
-    Some((
-        count(&value, "would_block")?,
-        count(&value, "would_block_admins")?,
-        window.to_string(),
-    ))
+    let events = count(&value, "would_block")?;
+    let admins = count(&value, "would_block_admins")?;
+    (value.get("window")?.as_str()? == "7d" && admins <= events).then_some((events, admins))
 }
 
-/// Both lists and their typed identities are required, including for empty results.
-pub fn parse_list(text: &str) -> Option<Preview> {
+fn parse_impact(
+    summary: &str,
+    list: Option<&str>,
+    actor: i64,
+    confirm: bool,
+) -> Option<PromotionCheck> {
+    let (events, admin_count) = parse_summary(summary)?;
+    if confirm {
+        return list.is_none().then_some(PromotionCheck::Confirmed);
+    }
+    let preview = parse_list(list?, actor)?;
+    if events < preview.total
+        || (events == 0) != (preview.total == 0)
+        || usize::try_from(admin_count).ok()? != preview.admins.len()
+    {
+        return None;
+    }
+    Some(PromotionCheck::Preview(preview))
+}
+
+const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+fn person(value: &serde_json::Value) -> Option<(i64, String)> {
+    let id = value.get("id")?.as_i64()?;
+    let address = value.get("address")?.as_str()?;
+    if !(1..=JS_MAX_SAFE_INTEGER).contains(&id) || address.trim().is_empty() {
+        return None;
+    }
+    Some((id, address.to_owned()))
+}
+
+fn parse_list(text: &str, actor: i64) -> Option<Preview> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let person = |v: &serde_json::Value| -> Option<(i64, String)> {
-        Some((
-            v.get("id")?.as_i64().filter(|id| *id > 0)?,
-            v.get("address")?
-                .as_str()
-                .filter(|s| !s.is_empty())?
-                .to_owned(),
-        ))
-    };
-    let mut preview = Preview::zeroed(String::new());
-    for user in value.get("users")?.as_array()? {
-        let (id, email) = person(user)?;
-        preview
-            .blocked
-            .push((id, email, user.get("is_admin")?.as_bool()?));
+    let users = value.get("users")?.as_array()?;
+    let shown = count(&value, "shown")?;
+    let total = count(&value, "total")?;
+    if total > JS_MAX_SAFE_INTEGER
+        || shown != total.min(200)
+        || usize::try_from(shown).ok()? != users.len()
+    {
+        return None;
     }
-    for user in value.get("admin_users")?.as_array()? {
-        preview.admins.push(person(user)?);
+
+    let mut admins = BTreeMap::new();
+    for row in value.get("admin_users")?.as_array()? {
+        let (id, address) = person(row)?;
+        if row
+            .get("is_admin")
+            .is_some_and(|flag| flag.as_bool() != Some(true))
+            || admins.insert(id, address).is_some()
+        {
+            return None;
+        }
     }
-    preview.shown = count(&value, "shown")?;
-    preview.total = count(&value, "total")?;
-    (preview.shown <= preview.total
-        && usize::try_from(preview.shown).ok()? == preview.blocked.len())
-    .then_some(preview)
+
+    let mut seen = HashSet::new();
+    let mut blocked = Vec::with_capacity(users.len());
+    let mut represented = admins.len();
+    for row in users {
+        let (id, address) = person(row)?;
+        let is_admin = row.get("is_admin")?.as_bool()?;
+        if !seen.insert(id) || admins.get(&id) != is_admin.then_some(&address) {
+            return None;
+        }
+        if !is_admin {
+            represented += 1;
+        }
+        blocked.push((id, address, is_admin));
+    }
+    if represented > usize::try_from(total).ok()? {
+        return None;
+    }
+    Some(Preview {
+        total,
+        self_locked_out: seen.contains(&actor) || admins.contains_key(&actor),
+        blocked,
+        admins,
+    })
 }
 
 #[cfg(test)]
@@ -640,30 +686,150 @@ mod tests {
     fn summary_and_list_require_typed_counts_and_people() {
         assert_eq!(
             parse_summary(r#"{"window":"7d","would_block":3,"would_block_admins":1}"#),
-            Some((3, 1, "7d".into()))
+            Some((3, 1))
         );
-        assert_eq!(parse_summary(r#"{"would_block":"x"}"#), None);
         for body in [
             r#"{}"#,
+            r#"{"would_block":"x"}"#,
             r#"{"would_block":1,"would_block_admins":null,"window":"7d"}"#,
             r#"{"would_block":-1,"would_block_admins":0,"window":"7d"}"#,
+            r#"{"would_block":1,"would_block_admins":2,"window":"7d"}"#,
+            r#"{"would_block":1,"would_block_admins":0,"window":"24h"}"#,
         ] {
-            assert!(parse_summary(body).is_none());
+            assert!(parse_impact(body, None, 4, true).is_none());
         }
         for body in [
             r#"{}"#,
             r#"{"users":[null],"shown":1,"total":1,"admin_users":[]}"#,
             r#"{"users":[],"admin_users":null,"shown":0,"total":0}"#,
             r#"{"users":[],"admin_users":[],"shown":1,"total":1}"#,
+            r#"{"users":[],"admin_users":[],"shown":0,"total":1}"#,
         ] {
-            assert!(parse_list(body).is_none());
+            assert!(parse_list(body, 4).is_none());
         }
         let list = parse_list(
             r#"{"users":[{"id":4,"address":"a@x","is_admin":true}],"shown":1,"total":1,"admin_users":[{"id":4,"address":"a@x"}]}"#,
+            4,
         )
         .unwrap();
         assert_eq!(list.blocked, vec![(4, "a@x".to_string(), true)]);
-        assert_eq!(list.admins, vec![(4, "a@x".to_string())]);
-        assert_eq!((list.shown, list.total), (1, 1));
+        assert_eq!(list.admins, BTreeMap::from([(4, "a@x".to_string())]));
+        assert_eq!((list.fields()["shown"].as_i64(), list.total), (Some(1), 1));
+    }
+
+    fn preview_fields(summary: &str, list: &str, actor: i64) -> serde_json::Value {
+        match parse_impact(summary, Some(list), actor, false) {
+            Some(PromotionCheck::Preview(preview)) => preview.fields(),
+            _ => panic!("valid preview rejected"),
+        }
+    }
+
+    #[test]
+    fn promotion_counts_distinct_blocked_users_and_checks_both_lists() {
+        use serde_json::json;
+        // Webmail's PromoteDialog requires total to match the number of people.
+        let summary =
+            r#"{"window":"7d","would_block":5,"would_block_admins":1,"distinct_users":3}"#;
+        let users = json!([
+            {"id":4,"address":"a@x","is_admin":true},
+            {"id":5,"address":"b@x","is_admin":false}
+        ]);
+        let admins = json!([{"id":4,"address":"a@x"}]);
+        let list = json!({"users":users,"shown":2,"total":2,"admin_users":admins}).to_string();
+        for (actor, risk) in [(4, true), (5, true), (6, false)] {
+            assert_eq!(
+                preview_fields(summary, &list, actor),
+                json!({
+                    "would_block_users":2, "would_block_admins":1, "window":"7d",
+                    "self_locked_out":risk, "blocked_users":users, "admin_users":admins,
+                    "shown":2, "total":2
+                })
+            );
+        }
+        assert!(matches!(
+            parse_impact(summary, None, 4, true),
+            Some(PromotionCheck::Confirmed)
+        ));
+        assert!(parse_impact(summary, Some(&list), 4, true).is_none());
+        assert!(parse_impact(summary, None, 4, false).is_none());
+        for invalid in [
+            r#"{"window":"7d","would_block":1,"would_block_admins":1}"#,
+            r#"{"window":"7d","would_block":5,"would_block_admins":0}"#,
+        ] {
+            assert!(parse_impact(invalid, Some(&list), 4, false).is_none());
+        }
+        let empty = r#"{"users":[],"shown":0,"total":0,"admin_users":[]}"#;
+        let events = r#"{"window":"7d","would_block":1,"would_block_admins":0}"#;
+        assert!(parse_impact(events, Some(empty), 4, false).is_none());
+        let clean = r#"{"window":"7d","would_block":0,"would_block_admins":0}"#;
+        assert_eq!(
+            preview_fields(clean, empty, 4),
+            json!({
+                "would_block_users":0, "would_block_admins":0, "window":"7d",
+                "self_locked_out":false, "blocked_users":[], "admin_users":[], "shown":0, "total":0
+            })
+        );
+    }
+
+    #[test]
+    fn promotion_rejects_incomplete_or_contradictory_identities() {
+        use serde_json::json;
+        let user = json!({"id":4,"address":"a@x","is_admin":true});
+        let admin = json!({"id":4,"address":"a@x"});
+        for (users, admins) in [
+            (json!([user, user]), json!([admin])),
+            (json!([user]), json!([admin, admin])),
+            (json!([user]), json!([])),
+            (json!([user]), json!([{"id":4,"address":"b@x"}])),
+            (
+                json!([user]),
+                json!([{"id":4,"address":"a@x","is_admin":false}]),
+            ),
+            (
+                json!([{"id":4,"address":"a@x","is_admin":false}]),
+                json!([admin]),
+            ),
+            (json!([{"id":4,"address":"a@x"}]), json!([])),
+            (
+                json!([{"id":4,"address":"   ","is_admin":false}]),
+                json!([]),
+            ),
+            (
+                json!([{"id":0,"address":"a@x","is_admin":false}]),
+                json!([]),
+            ),
+            (
+                json!([{"id":9_007_199_254_740_992_i64,"address":"a@x","is_admin":false}]),
+                json!([]),
+            ),
+        ] {
+            let total = users.as_array().unwrap().len();
+            let list = json!({"users":users,"shown":total,"total":total,"admin_users":admins});
+            assert!(parse_list(&list.to_string(), 4).is_none(), "{list}");
+        }
+    }
+
+    #[test]
+    fn promotion_warns_about_an_admin_after_the_sample_cap() {
+        use serde_json::json;
+        let users: Vec<_> = (1..=200)
+            .map(|id| json!({"id":id,"address":format!("{id}@x"),"is_admin":false}))
+            .collect();
+        let mut list = json!({
+            "users":users,"shown":200,"total":201,
+            "admin_users":[{"id":201,"address":"admin@x"}]
+        });
+        let summary = r#"{"window":"7d","would_block":202,"would_block_admins":1}"#;
+        let fields = preview_fields(summary, &list.to_string(), 201);
+        assert_eq!(fields["would_block_users"], 201);
+        assert_eq!(fields["would_block_admins"], 1);
+        assert_eq!(fields["shown"], 200);
+        assert_eq!(fields["self_locked_out"], true);
+        list["total"] = json!(200);
+        assert!(parse_impact(summary, Some(&list.to_string()), 201, false).is_none());
+        list["total"] = json!(201);
+        list["shown"] = json!(199);
+        list["users"].as_array_mut().unwrap().truncate(199);
+        assert!(parse_impact(summary, Some(&list.to_string()), 201, false).is_none());
     }
 }
