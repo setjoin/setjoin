@@ -100,6 +100,7 @@
 			</div>
 		{/if}
 	</header>
+	<!-- Keyboard users need a focus target to scroll the drawer body even when it has no controls. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<div class="sj-drawer__body" role="region" aria-label={labelOverride ?? title} tabindex="0">
 		{@render children()}

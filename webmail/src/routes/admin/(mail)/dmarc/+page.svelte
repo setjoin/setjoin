@@ -331,6 +331,7 @@
 
 			<Card title="Domains">
 				{#snippet children()}
+					<!-- Keep the domains table keyboard-scrollable on narrow screens. -->
 					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 					<div class="table-scroll" role="region" tabindex="0" aria-label={t('admin.dmarc.section.live')}>
 						<table class="sj-table">
@@ -441,6 +442,7 @@
 							</p>
 						{/if}
 					{:else}
+						<!-- Keep the failures table keyboard-scrollable on narrow screens. -->
 						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 						<div class="table-scroll" role="region" tabindex="0" aria-label={t('admin.dmarc.section.failures')}>
 							<table class="sj-table">

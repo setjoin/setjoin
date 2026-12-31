@@ -169,6 +169,7 @@
 			{:else if anchors.length === 0}
 				<EmptyState title={t('admin.smime_trust.none')} />
 			{:else}
+				<!-- Keep the trust anchors table keyboard-scrollable on narrow screens. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div class="table-scroll" role="region" tabindex="0" aria-label={t('admin.smime_trust.title')}>
 					<table class="sj-table">

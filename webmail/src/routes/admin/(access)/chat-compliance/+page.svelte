@@ -385,6 +385,7 @@
 			</Card>
 		{:else}
 			<Card flush>
+				<!-- Keep the policies table keyboard-scrollable on narrow screens. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div class="cc-scroll" role="region" tabindex="0" aria-label={t('admin.chatCompliance.tab.policies')}>
 					<table class="cc-table">
@@ -450,6 +451,7 @@
 			<Card><p class="cc-empty">{t('admin.chatCompliance.channels.empty')}</p></Card>
 		{:else}
 			<Card flush>
+				<!-- Keep the channels table keyboard-scrollable on narrow screens. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div class="cc-scroll" role="region" tabindex="0" aria-label={t('admin.chatCompliance.tab.channels')}>
 					<table class="cc-table">
