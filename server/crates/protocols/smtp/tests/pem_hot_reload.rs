@@ -284,9 +284,7 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     let (starttls_stop, starttls_rx) = watch::channel(false);
     tokio::spawn(starttls.serve(starttls_l, starttls_rx));
 
-    let db =
-        setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 2)
-            .unwrap();
+    let db = setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 2).unwrap();
     let sub = Arc::new(
         Submission::new(db.clone())
             .with_starttls_files(cert_path.clone(), key_path.clone())

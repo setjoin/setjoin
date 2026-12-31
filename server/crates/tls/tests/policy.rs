@@ -72,11 +72,7 @@ fn cases() -> [Case; 10] {
     );
     p384.only_group = Some(kx::SECP384R1);
     cases.push(p384);
-    let mut p384 = base(
-        "tls13-p384-only",
-        0x304,
-        vec![cs::TLS13_AES_128_GCM_SHA256],
-    );
+    let mut p384 = base("tls13-p384-only", 0x304, vec![cs::TLS13_AES_128_GCM_SHA256]);
     p384.only_group = Some(kx::SECP384R1);
     cases.push(p384);
     let mut unsupported = base(
