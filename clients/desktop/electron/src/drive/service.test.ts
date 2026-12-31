@@ -2095,7 +2095,9 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		await svc.resync(1);
 
 		const filePath = path.join(rootOf(svc), 'plan.txt');
-		await writeFile(filePath, 'hi');
+		await writeFile(filePath, 'hi', { mode: 0o600 });
+		const initialMode = (await stat(filePath)).mode & 0o777;
+		expect(initialMode & 0o200).toBe(0o200);
 		native.db
 			.prepare(
 				`INSERT INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
@@ -2117,7 +2119,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			},
 		];
 		await svc.resync(1);
-		expect((await stat(filePath)).mode & 0o777).toBe(0o644); // soft lock: presence only, no chmod
+		expect((await stat(filePath)).mode & 0o777).toBe(initialMode);
 
 		state.locks = [
 			{
@@ -2133,7 +2135,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			},
 		];
 		await svc.resync(1);
-		expect((await stat(filePath)).mode & 0o777).toBe(0o644); // own hard lock is not "another user"
+		expect((await stat(filePath)).mode & 0o777).toBe(initialMode);
 	});
 
 	it('a poisoned mirror row (relPath escaping the root) is never chmodded outside the mirror (D-CLIENTS-DESKTOP-008)', async () => {
