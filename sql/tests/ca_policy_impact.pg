@@ -2,7 +2,7 @@
 -- would_block_admins, blocked_users list with admin_users uncapped.
 -- Read-only reducer: no audit/notify.
 BEGIN;
-SELECT plan(50);
+SELECT plan(52);
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL app.capture_notify = 'on';
 
@@ -260,6 +260,16 @@ SELECT is(rust_ca_policy_impact_reach(84001, 900001, '24h', '{access.policy_writ
           'a reachable history cannot substitute for current target reach');
 SELECT is(rust_ca_policy_impact_reach(84001, 999999999, NULL, '{access.policy_write}'), false,
           'missing policy IDs stay hidden from scoped callers');
+
+GRANT EXECUTE ON FUNCTION public.rust_ca_policy_impact_reach(bigint,bigint,text,text[]) TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+SELECT ok(has_function_privilege('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', 'EXECUTE'),
+          'the stale grant fixture lets the app enter the reach function');
+SELECT throws_ok(
+  $$ SELECT public.rust_ca_policy_impact_reach(84002, 900001, '7d', '{access.policy_read}') $$,
+  '42501', 'insufficient privilege for worker-only reducer',
+  'even a stale grant cannot let the app choose a policy reader');
+RESET ROLE;
 
 SELECT finish();
 ROLLBACK;

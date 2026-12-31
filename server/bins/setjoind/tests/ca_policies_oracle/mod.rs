@@ -105,11 +105,12 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     };
     let retargeted = matches!(
         label,
-        "retargeted-own" | "retargeted-mixed" | "retargeted-org"
+        "retargeted-own" | "retargeted-mixed" | "retargeted-org" | "retargeted-confirm"
     );
     // Test global, scoped and unprivileged callers.
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
         "denied" => (vec!["users.read"], None),
+        "retargeted-confirm" => (vec!["access.policy_write"], Some(a.domain)),
         "retargeted-own" | "retargeted-mixed" => (
             vec!["access.policy_read", "access.policy_write"],
             Some(a.domain),
@@ -412,7 +413,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     "null-confirm"=>r#"{"confirm":null}"#.into(),
                     "bad-json" => String::from("{"),
                     "empty-body" => String::from(""),
-                    "success" | "repeat" | "lockout" | "already-on" | "missing-confirm" | "foreign" => String::from("{\"confirm\":true}"),
+                    "success" | "repeat" | "lockout" | "already-on" | "missing-confirm" | "foreign" | "retargeted-confirm" => String::from("{\"confirm\":true}"),
                     "folded" => String::from("{\"CONFIRM\":true} trailing"),
                     _ => String::from("{}"),
                 },
@@ -486,7 +487,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                 )
             } else if label == "retargeted-mixed" {
                 (404, check::problem(404, "", "policy not found"))
-            } else if retargeted || label == "preview-blocked" {
+            } else if matches!(label, "retargeted-org" | "retargeted-own" | "preview-blocked") {
                 let other = if label == "retargeted-own" {
                     None
                 } else {

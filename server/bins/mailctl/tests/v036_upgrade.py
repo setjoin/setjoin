@@ -4056,6 +4056,39 @@ def exercise_ca_promotion(app, worker):
         INSERT INTO public.admin_role_groups(id,name,permissions,sod_class)
         VALUES (75602,'V036 policy writer',ARRAY['access.policy_write'],'security');
         INSERT INTO public.admin_role_assignments(user_id,role_group_id) VALUES (73602,75602);
+        -- A retargeted policy can have blocked sign-ins from outside the current writer's domain.
+        SAVEPOINT scoped_history;
+        INSERT INTO public.admin_role_assignments(id,user_id,role_group_id,domain_override)
+        VALUES (75603,73604,75602,73600);
+        UPDATE public.conditional_access_policies SET scope_type='user',scope_target='73601'
+         WHERE id=75601 AND scope_type='group' AND scope_target='75600';
+        DO $history$
+        DECLARE
+            perms CONSTANT text[] := ARRAY['access.policy_write'];
+            blocked jsonb;
+            summary jsonb;
+        BEGIN
+            SELECT public.ca_policy_impact(75601,'7d','blocked_users') INTO blocked
+            WHERE public.rust_ca_policy_impact_reach(73604,75601,'7d',perms);
+            IF public.admin_org_wide_grant(73604,perms) IS NOT FALSE
+               OR (blocked @> '{"total":2,"users":[{"id":73602},{"id":73603}]}') IS NOT TRUE THEN
+                RAISE EXCEPTION 'expected domain writer to see both local blocked users';
+            END IF;
+            INSERT INTO public.domains(id,name,is_local) VALUES (75604,'other-v036.invalid',true);
+            INSERT INTO public.users(id,username,domain_id,email,display_name,enabled)
+            VALUES (75605,'outside',75604,'outside@other-v036.invalid','Outside',true);
+            INSERT INTO public.ca_signin_log(id,user_id,matched_policy_id,decision,would_decision,report_only,occurred_at)
+            OVERRIDING SYSTEM VALUE VALUES (75606,75605,75601,'allow','block',true,now()-interval '7 days');
+            IF public.rust_ca_policy_impact_reach(73604,75601,'7d',perms) IS NOT FALSE THEN
+                RAISE EXCEPTION 'domain writer reached foreign blocked history';
+            END IF;
+            SELECT public.ca_policy_impact(75601,'7d',NULL) INTO summary
+            WHERE public.rust_ca_policy_impact_reach(73604,75601,NULL,perms);
+            IF (summary @> '{"would_block":5,"distinct_users":4}') IS NOT TRUE THEN
+                RAISE EXCEPTION 'domain writer lost aggregate impact after a foreign block';
+            END IF;
+        END $history$;
+        ROLLBACK TO scoped_history;
         DO $promotion$
         DECLARE summary jsonb; blocked jsonb; receipt jsonb; expected_users integer;
         BEGIN
