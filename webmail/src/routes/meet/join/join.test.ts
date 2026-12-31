@@ -182,7 +182,7 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		const auth = await import('$lib/stores/auth');
 		const { mount, tick, unmount } = await import('svelte');
 		page.url.pathname = '/meet/join/meet-slug-1';
-		auth.authInitializing.set(true);
+		expect(get(auth.authInitializing)).toBe(true);
 		expect(get(auth.authResolution)).toEqual({ state: 'probing', attempt: 0 });
 		const session = Promise.withResolvers<Response>();
 		const fetchMock = vi.fn<typeof fetch>().mockReturnValue(session.promise);
@@ -193,7 +193,7 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 			await tick();
 			const lobby = within(screen.getByRole('main'));
 			expect(lobby.getByRole('heading', { name: 'Join meeting' })).toBeVisible();
-			expect(lobby.getByRole('status')).toHaveTextContent(t('common.loading'));
+			expect(lobby.getByRole('status')).toHaveTextContent(locale.t('common.loading'));
 			expect(lobby.queryByLabelText('Your name')).toBeNull();
 			await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
 				'/auth/me', expect.objectContaining({ method: 'GET' }),
