@@ -44,7 +44,7 @@ Propose ==
     /\ UNCHANGED <<admission, history>>
 
 \* A writer can win up to the point where execution locks its inputs.
-\* ca_policy_promote.sql:54-86 and feature_toggle_set.sql:39-47.
+\* ca_policy_promote.sql:28-36,55-96 and feature_toggle_set.sql:39-47.
 CanTighten ==
     /\ phase = "pending" /\ policy = "open"
     /\ gate \in {"waiting", "devicePassed", "admitted", "checked"}

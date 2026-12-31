@@ -5,7 +5,7 @@ description: Check human approval, Conditional Access step-up, device lockdown a
 
 # Verify Conditional Access and agent confirmation
 
-Last confirmed sync commit: `f5b9bc78e7b2a093e6d00826b904cfec42ec0235`
+Last confirmed sync commit: `e427dcfdf2074d194acb6a6648c19e935189c39b`
 
 The model includes W158 A7 changes over `adb571b4f4d48d8e5ac7cfe90c4104df33ffd1bf`. The final execution check covers the original request and a fresh policy decision.
 
@@ -20,7 +20,7 @@ Use the pstack `/statechart` skill with `model/ConditionalAccessAgentOauth.tla`,
 | `sql/reducers/agent_pending_action_stage.sql:56-82,102-144` | `agent_pending_action_stage` locks the grant, checks lifetime and scope, caps outstanding actions and inserts the expiring proposal. |
 | `server/crates/authz/src/policy_gate.rs` | `PolicyGate::admit` checks device trust, lockdown and Conditional Access. `check_conditional_access` retains the verified HTTP evidence for a human confirmation. |
 | `server/crates/authz/src/policy/eval.rs:273-314` and `server/crates/authz/src/policy/grants.rs:40-53,92-109` | `evaluate` selects the first enforcing match. `grant` uses `acr_satisfies` for `require_acr`. An unconditional `step_up` has different semantics. |
-| `server/crates/domains/conditional-access/src/policies.rs:446-467` and `sql/reducers/ca_policy_promote.sql:29-36,54-86` | `promote` calls `ca_policy_promote` to enforce a reporting rule and notify listeners. `feature_toggle_set` at `sql/reducers/feature_toggle_set.sql:39-47` can independently turn on device lockdown. |
+| `server/crates/domains/conditional-access/src/policies.rs:459-480` and `sql/reducers/ca_policy_promote.sql:28-36,55-96` | `PromotePolicy` represents the committed change from reporting to enforcement. The preview, distinct blocked people and sign-in audit counts are outside the model. `feature_toggle_set` at `sql/reducers/feature_toggle_set.sql:39-47` can independently turn on device lockdown. |
 | `server/crates/admin-adapters/src/agent.rs` and `server/crates/domains/agent/src/actions.rs` | The confirmation POST requires a non-guest human HTTP bearer. `confirm_decide` reads the owned proposal, handles rejection and calls `revalidate_agent_grant` before the write. |
 | `server/crates/domains/agent/src/{actions,sql}.rs` | `verified_approval_snapshot` checks the locked facts before the caller submits them in the same user, mailbox or mail worker transaction. |
 | `sql/reducers/agent_pending_action_execution_policy.sql` | The projection binds current facts to the actor, action, grant, context and transaction. Locks order changes to policy, grant and device data. |
