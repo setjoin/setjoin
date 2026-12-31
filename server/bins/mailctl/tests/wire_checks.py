@@ -3,7 +3,7 @@
 import base64
 import json
 
-from cli_contract import admin, api, check, flag, pretty, prompt
+from cli_contract import admin, api, check, flag, ordered, pretty, prompt
 
 
 def check_query_targets(binary, observe):
@@ -317,7 +317,7 @@ def check_role_reconciliation(binary, observe):
     reads = [admin("GET", path, headers=headers) for path in ("roles", "users")]
     check(
         run({"roles": [entry]}, [], [], {}),
-        calls=[*reads, admin("POST", "roles", role, headers=headers)],
+        calls=[*reads, admin("POST", "roles", ordered(role), headers=headers)],
         code=1,
         err="Error: invalid role ID in creation response\n",
     )
@@ -332,7 +332,7 @@ def check_role_reconciliation(binary, observe):
     for current, target in (({}, scoped), (scoped, {})):
         desired = {"domainScope": target.get("domainScope", 0)}
         doc = {"roles": [entry | desired]}
-        update = role | desired
+        update = ordered(role | desired)
         check(
             run(doc, [dict(role, id=7) | current], [], {}, {"members": []}),
             calls=[*reads, admin("PUT", "roles/7", update, headers=headers), detail],
