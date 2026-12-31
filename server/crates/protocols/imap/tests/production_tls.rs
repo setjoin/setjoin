@@ -393,7 +393,7 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
         inspect_implicit_handshake(classical.clone(), imaps_addr)
             .await
             .unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     assert_eq!(
         inspect_implicit_handshake(p256.clone(), imaps_addr)
@@ -401,11 +401,11 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
             .unwrap(),
         (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1)
     );
-    assert!(
+    assert_eq!(
         inspect_implicit_handshake(p384.clone(), imaps_addr)
             .await
-            .is_err(),
-        "IMAPS must refuse P-384"
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
 
     assert_eq!(
@@ -418,7 +418,7 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
         inspect_starttls_handshake(classical, starttls_addr)
             .await
             .unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     assert_eq!(
         inspect_starttls_handshake(p256, starttls_addr)
@@ -426,17 +426,16 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
             .unwrap(),
         (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1)
     );
-    assert!(
+    assert_eq!(
         inspect_starttls_handshake(p384, starttls_addr)
             .await
-            .is_err(),
-        "IMAP STARTTLS must refuse P-384"
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
 
     imaps_stop.send(true).unwrap();
     starttls_stop.send(true).unwrap();
 
-    // TLS_PQC=0 suppresses X25519MLKEM768 and falls back to X25519 even for a hybrid client.
     let imaps_no_pqc = Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
         .with_tls(production_tls_with_pqc(&cert, &key, false).unwrap());
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -448,7 +447,7 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
         inspect_implicit_handshake(hybrid_again.clone(), a1)
             .await
             .unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     s1.send(true).unwrap();
 
@@ -460,7 +459,7 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
     tokio::spawn(Arc::new(starttls_no_pqc).serve(l2, r2));
     assert_eq!(
         inspect_starttls_handshake(hybrid_again, a2).await.unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     s2.send(true).unwrap();
 }

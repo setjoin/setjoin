@@ -2992,17 +2992,16 @@ mod unit_tests {
         .await
         .unwrap();
         assert_eq!(ver, ProtocolVersion::TLSv1_3);
-        assert_eq!(kx, NamedGroup::X25519);
+        assert_eq!(kx, NamedGroup::secp384r1);
         assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
 
         let mut p384 = aws_lc_rs::default_provider();
         p384.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1];
-        assert!(
-            connect(der1.clone(), Arc::new(p384), TLS13_ONLY, b"h2")
-                .await
-                .is_err(),
-            "setjoin-auth must refuse P-384"
-        );
+        let (ver, kx, _, _, _) = connect(der1.clone(), Arc::new(p384), TLS13_ONLY, b"h2")
+            .await
+            .unwrap();
+        assert_eq!(ver, ProtocolVersion::TLSv1_3);
+        assert_eq!(kx, NamedGroup::secp384r1);
 
         let mut tls12_chacha = aws_lc_rs::default_provider();
         tls12_chacha
@@ -3043,7 +3042,6 @@ mod unit_tests {
         let _ = stop_tx.send(true);
         let _ = srv.await;
 
-        // TLS_PQC=0 suppresses X25519MLKEM768 and falls back to X25519.
         let acc_no_pqc = load_reloading_tls_config_with_pqc(
             cert_path.to_str().unwrap(),
             key_path.to_str().unwrap(),
@@ -3081,7 +3079,7 @@ mod unit_tests {
                 .1
                 .negotiated_key_exchange_group()
                 .map(|g| g.name()),
-            Some(NamedGroup::X25519)
+            Some(NamedGroup::secp384r1)
         );
         let _ = stop2.send(true);
         let _ = srv2.await;

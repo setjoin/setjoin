@@ -700,7 +700,7 @@ async fn hybrid_pqc_mx_negotiates_x25519mlkem768_on_single_connection_without_ca
 }
 
 #[tokio::test]
-async fn classical_only_mx_negotiates_x25519_on_single_connection_without_fallback() {
+async fn classical_only_mx_negotiates_p384_on_single_connection_without_fallback() {
     let _serial = support::SERIAL.lock().await;
     let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-pqc-classical-mx") else {
         return;
@@ -739,7 +739,7 @@ async fn classical_only_mx_negotiates_x25519_on_single_connection_without_fallba
     assert_eq!(accepts, 1);
     assert_eq!(delivered, 1);
     assert!(hellos[0].offered_pqc());
-    assert_eq!(groups, vec![NamedGroup::X25519]);
+    assert_eq!(groups, vec![NamedGroup::secp384r1]);
     assert_eq!(
         fetch_tlsrpt_rows(&owner).await,
         vec![("success".into(), 1, "".into())]
@@ -1497,7 +1497,7 @@ async fn with_pqc_enabled_false_sends_classical_client_hello_on_first_attempt() 
     assert_eq!(accepts, 1);
     assert_eq!(delivered, 1);
     assert!(!hellos[0].offered_pqc());
-    assert_eq!(groups, vec![NamedGroup::X25519]);
+    assert_eq!(groups, vec![NamedGroup::secp384r1]);
 
     cleanup_db(&owner).await;
 }
@@ -1579,8 +1579,8 @@ async fn policy_pqc_matrix_and_native_jsonb_arrays_control_outbound_pqc() {
     // (env_pqc, db_pqc, expected_offer_pqc, expected_group)
     for (idx, (env_pqc, db_pqc, expected_offer_pqc, expected_group)) in [
         (true, true, true, NamedGroup::X25519MLKEM768),
-        (true, false, false, NamedGroup::X25519),
-        (false, true, false, NamedGroup::X25519),
+        (true, false, false, NamedGroup::secp384r1),
+        (false, true, false, NamedGroup::secp384r1),
     ]
     .into_iter()
     .enumerate()

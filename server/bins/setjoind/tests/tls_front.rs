@@ -1355,7 +1355,7 @@ async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
     drop(sender);
     driver.await.unwrap().unwrap();
 
-    // 2. Classical client without client cert -> X25519 + PeerCertificate absent.
+    // 2. Classical client without client cert -> P-384 + PeerCertificate absent.
     let mut cfg_no_cert =
         rustls::ClientConfig::builder_with_provider(setjoin_tls::classical_client_provider())
             .with_safe_default_protocol_versions()
@@ -1373,7 +1373,7 @@ async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
             .1
             .negotiated_key_exchange_group()
             .map(|g| g.name()),
-        Some(NamedGroup::X25519)
+        Some(NamedGroup::secp384r1)
     );
     let (mut sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(tls2))
         .await

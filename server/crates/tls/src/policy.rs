@@ -61,9 +61,9 @@ pub fn pqc_enabled() -> bool {
 }
 fn kx_groups(pqc: bool) -> Vec<&'static dyn SupportedKxGroup> {
     if pqc {
-        vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1]
+        vec![kx::X25519MLKEM768, kx::SECP384R1, kx::X25519, kx::SECP256R1]
     } else {
-        vec![kx::X25519, kx::SECP256R1]
+        vec![kx::SECP384R1, kx::X25519, kx::SECP256R1]
     }
 }
 
@@ -71,13 +71,13 @@ fn tls13_suites(chacha: bool) -> Vec<SupportedCipherSuite> {
     if chacha {
         vec![
             cs::TLS13_CHACHA20_POLY1305_SHA256,
-            cs::TLS13_AES_128_GCM_SHA256,
             cs::TLS13_AES_256_GCM_SHA384,
+            cs::TLS13_AES_128_GCM_SHA256,
         ]
     } else {
         vec![
-            cs::TLS13_AES_128_GCM_SHA256,
             cs::TLS13_AES_256_GCM_SHA384,
+            cs::TLS13_AES_128_GCM_SHA256,
             cs::TLS13_CHACHA20_POLY1305_SHA256,
         ]
     }
@@ -95,17 +95,18 @@ fn client_provider_raw(pqc: bool) -> CryptoProvider {
 
 /// Build the server `CryptoProvider` enforcing Setjoin's cipher suite policy
 /// (TLS 1.3 ordered by `chacha`, plus strictly the four TLS 1.2 ECDHE-AES-GCM
-/// suites) and key exchange groups (`[X25519MLKEM768, X25519, secp256r1]` when
-/// `pqc` is true, otherwise `[X25519, secp256r1]`).
+/// suites). Both versions prefer AES-256 over AES-128. Rustls selects the
+/// first compatible group in the client's supported_groups list. Disabling
+/// `pqc` removes only `X25519MLKEM768`.
 pub fn server_provider_with_pqc(chacha: bool, pqc: bool) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = kx_groups(pqc);
     provider.cipher_suites = tls13_suites(chacha);
     provider.cipher_suites.extend([
-        cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-        cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
     ]);
     Arc::new(provider)
 }
@@ -141,13 +142,13 @@ pub fn federation_provider() -> Arc<CryptoProvider> {
 }
 
 /// Build the hybrid post-quantum client `CryptoProvider` offering
-/// `[X25519MLKEM768, X25519, secp256r1]`.
+/// `[X25519MLKEM768, secp384r1, X25519, secp256r1]`.
 pub fn hybrid_client_provider() -> Arc<CryptoProvider> {
     Arc::new(client_provider_raw(true))
 }
 
 /// Build the classical-only client `CryptoProvider` offering
-/// `[X25519, secp256r1]`.
+/// `[secp384r1, X25519, secp256r1]`.
 pub fn classical_client_provider() -> Arc<CryptoProvider> {
     Arc::new(client_provider_raw(false))
 }

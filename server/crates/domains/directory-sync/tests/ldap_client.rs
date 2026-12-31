@@ -307,8 +307,8 @@ async fn ldaps_and_starttls_negotiate_pqc_and_honor_toggle() {
         // server task has recorded `last_kx_group`.
         client.bind(&mut ldap).await.unwrap();
         assert_eq!(
-            server.last_kx_group().map(|g| format!("{g:?}")),
-            Some("X25519MLKEM768".to_owned()),
+            server.last_kx_group(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
             "expected hybrid PQC on {transport:?}"
         );
 
@@ -316,9 +316,9 @@ async fn ldaps_and_starttls_negotiate_pqc_and_honor_toggle() {
         let mut ldap2 = classical.connect().await.unwrap();
         classical.bind(&mut ldap2).await.unwrap();
         assert_eq!(
-            server.last_kx_group().map(|g| format!("{g:?}")),
-            Some("X25519".to_owned()),
-            "expected classical X25519 fallback on {transport:?}"
+            server.last_kx_group(),
+            Some(rustls::NamedGroup::secp384r1),
+            "expected classical P-384 fallback on {transport:?}"
         );
     }
 }

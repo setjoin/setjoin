@@ -327,13 +327,16 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     );
     assert_eq!(
         inspect_smtps(classical.clone(), smtps_addr).await.unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     assert_eq!(
         inspect_smtps(p256.clone(), smtps_addr).await.unwrap(),
         (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1)
     );
-    assert!(inspect_smtps(p384.clone(), smtps_addr).await.is_err());
+    assert_eq!(
+        inspect_smtps(p384.clone(), smtps_addr).await.unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
+    );
     assert!(inspect_smtps(chacha12.clone(), smtps_addr).await.is_err());
 
     assert_eq!(
@@ -346,11 +349,14 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
         inspect_smtp_starttls(classical.clone(), starttls_addr)
             .await
             .unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
-    assert!(inspect_smtp_starttls(p384.clone(), starttls_addr)
-        .await
-        .is_err());
+    assert_eq!(
+        inspect_smtp_starttls(p384.clone(), starttls_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
+    );
     assert!(inspect_smtp_starttls(chacha12.clone(), starttls_addr)
         .await
         .is_err());
@@ -363,9 +369,12 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     );
     assert_eq!(
         inspect_smtp_starttls(classical, sub_addr).await.unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
-    assert!(inspect_smtp_starttls(p384, sub_addr).await.is_err());
+    assert_eq!(
+        inspect_smtp_starttls(p384, sub_addr).await.unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
+    );
     assert!(inspect_smtp_starttls(chacha12, sub_addr).await.is_err());
 
     smtps_stop.send(true).unwrap();
@@ -382,7 +391,7 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     tokio::spawn(smtps_np.serve(smtps_np_l, r1));
     assert_eq!(
         inspect_smtps(hybrid.clone(), smtps_np_addr).await.unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     s1.send(true).unwrap();
 
@@ -395,7 +404,7 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
         inspect_smtp_starttls(hybrid.clone(), starttls_np_addr)
             .await
             .unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     s2.send(true).unwrap();
 
@@ -406,7 +415,7 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     tokio::spawn(sub_np.serve(sub_np_l, r3));
     assert_eq!(
         inspect_smtp_starttls(hybrid, sub_np_addr).await.unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     s3.send(true).unwrap();
 }

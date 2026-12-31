@@ -246,7 +246,7 @@ async fn ldaps_negotiates_x25519mlkem768_and_enforces_cipher_curve_policy() {
         )
         .await
         .unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
 
     let mut p256_only = aws_lc_rs::default_provider();
@@ -263,14 +263,14 @@ async fn ldaps_negotiates_x25519mlkem768_and_enforces_cipher_curve_policy() {
 
     let mut p384_only = aws_lc_rs::default_provider();
     p384_only.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1];
-    assert!(
+    assert_eq!(
         inspect_ldaps(
             connector_with_provider(der1.clone(), Arc::new(p384_only), &[&TLS13]),
             addr,
         )
         .await
-        .is_err(),
-        "LDAPS must refuse P-384"
+        .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
 
     let mut tls12_chacha = aws_lc_rs::default_provider();
@@ -290,7 +290,6 @@ async fn ldaps_negotiates_x25519mlkem768_and_enforces_cipher_curve_policy() {
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
 
-    // TLS_PQC=0 suppresses X25519MLKEM768 and falls back to X25519.
     let no_pqc_server = Arc::new(
         Server::default()
             .with_threat_gate(Arc::new(AllowAllGate))
@@ -307,7 +306,7 @@ async fn ldaps_negotiates_x25519mlkem768_and_enforces_cipher_curve_policy() {
         )
         .await
         .unwrap(),
-        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp384r1)
     );
     stop2.send(true).unwrap();
     task2.await.unwrap().unwrap();
