@@ -3589,6 +3589,7 @@ async fn agent_pending_action_confirmation_flow_724() {
     let bob_uid = common::seed_test_user(&owner_dsn, &bob_email, password).await;
 
     let owner = db_connect(&owner_dsn).await;
+    let before = execution::markers(&owner).await;
     let worker = db_connect(&worker_dsn).await;
     owner
         .execute(
@@ -3969,7 +3970,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         "executed"
     );
     assert_eq!(poll(&second_grant_token).await.unwrap().status(), 404);
-    execution::assert_effects(&owner, &alice_act_grant_id).await;
+    execution::assert_effects(&owner, &alice_act_grant_id, &before).await;
 
     // Verify dual-layer audit attribution on mailbox_audit_log + agent_audit_log.
     let mb_audit_grant: String = owner
@@ -4298,7 +4299,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         .get(0);
     assert_eq!(open_after_revoke, 0);
     assert_eq!(poll(&alice_act_sja).await.unwrap().status(), 401);
-    execution::assert_effects(&owner, &alice_act_grant_id).await;
+    execution::assert_effects(&owner, &alice_act_grant_id, &before).await;
     let cancelled_preview: Value = client
         .get(format!("{base}/api/v1/agent/confirm/{}", staged_ids[1]))
         .header("authorization", format!("Bearer {alice_jwt}"))
@@ -4388,6 +4389,7 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
     let bob_uid = common::seed_test_user(&owner_dsn, &bob_email, password).await;
 
     let owner = db_connect(&owner_dsn).await;
+    let before = execution::markers(&owner).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = TRUE WHERE key IN ('feature.agent_access', 'feature.drive', 'feature.drive_compliance', 'feature.chat', 'feature.federation')",
@@ -5215,7 +5217,7 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
         .unwrap()
         .get(0);
     assert!(chat_audit_ok);
-    execution::assert_effects(&owner, &alice_act_grant_id).await;
+    execution::assert_effects(&owner, &alice_act_grant_id, &before).await;
 
     let finish_result = proc.finish_checked(&notify_sock).await;
     owner

@@ -1099,18 +1099,7 @@ fn client_type<'a>(protocol: &'a str, agent: &str, post: bool) -> &'a str {
         "imap" | "smtp" if post => "legacy",
         "imap" | "smtp" | "caldav" => protocol,
         "carddav" => "caldav",
-        "http" => {
-            let agent = agent.to_lowercase();
-            if agent.contains("mozilla")
-                && ["mobile", "iphone", "android"]
-                    .iter()
-                    .any(|v| agent.contains(v))
-            {
-                "mobile"
-            } else {
-                "web"
-            }
-        }
+        "http" => setjoin_authz::policy::http_client_type(agent),
         _ => "web",
     }
 }

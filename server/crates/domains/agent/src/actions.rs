@@ -17,7 +17,7 @@ use setjoin_contracts::{json::parse_json, rfc3339::parse_strict};
 use setjoin_edge_contract::generated::{
     AgentConfirmDecisionResponse, AgentConfirmationRequiredPayload, AgentPendingActionResponse,
 };
-use setjoin_pg::{CommandOutcome, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, Rejection, Row, StatementFailure};
 
 /// Canonical compact JSON serialization with recursively sorted object keys so
 /// `payload_sha256` is deterministic across Rust/PG/browser layers.
@@ -387,6 +387,7 @@ pub enum ConfirmExecution {
     Done(ConfirmDecisionOutcome),
     ExecuteMailSendWorker {
         action_id: String,
+        grant_id: String,
         submit_cap: SubmitCapability,
         operation: OperationId,
     },
@@ -545,10 +546,10 @@ pub async fn confirm_decide<K: KeySource + 'static>(
         Err(GateDenial::Unavailable(msg)) => {
             return Err(AgentError::Unavailable(msg));
         }
-        Err(other) => {
-            return Err(AgentError::Forbidden(format!(
-                "policy gate denied confirmation: {other:?}"
-            )));
+        Err(_) => {
+            return Err(AgentError::Forbidden(
+                "policy gate denied confirmation".into(),
+            ));
         }
     }
 
@@ -573,44 +574,40 @@ pub async fn confirm_decide<K: KeySource + 'static>(
                 &format!("confirm-approve:{clean_id}"),
                 &clean_id,
             );
-            match tool_name.as_str() {
-                "mail_send" => {
-                    let submit_cap = mb_principal.require_submit().map_err(map_principal_error)?;
-                    return Ok(ConfirmExecution::ExecuteMailSendWorker {
-                        action_id: clean_id,
-                        submit_cap,
-                        operation: env.operation,
-                    });
-                }
-                "mail_trash" => {
-                    let cap = mb_principal.require_mutate().map_err(map_principal_error)?;
-                    tx.run_mailbox_write(&cap, &env, deadline(), async |tx| {
-                        let rows = tx
-                            .query_contract(
-                                &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
-                                &[&uid, &clean_id, &client_ip],
-                            )
-                            .await?;
-                        execution.decode(rows, &clean_id)
-                    })
-                    .await
-                }
-                "calendar_propose_mutate" => {
-                    let cap = mb_principal
-                        .require_manage_calendar()
-                        .map_err(map_principal_error)?;
-                    tx.run_calendar_write(&cap, &env, deadline(), async |tx| {
-                        let rows = tx
-                            .query_contract(
-                                &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
-                                &[&uid, &clean_id, &client_ip],
-                            )
-                            .await?;
-                        execution.decode(rows, &clean_id)
-                    })
-                    .await
-                }
-                _ => unreachable!(),
+            if tool_name == "mail_send" {
+                let submit_cap = mb_principal.require_submit().map_err(map_principal_error)?;
+                return Ok(ConfirmExecution::ExecuteMailSendWorker {
+                    action_id: clean_id,
+                    grant_id,
+                    submit_cap,
+                    operation: env.operation,
+                });
+            }
+            let claim = async |tx: &mut MailboxTx<ReadWrite>| {
+                let context = admission.agent_execution_context(&grant_id);
+                let policy = tx
+                    .query_contract(
+                        &sql::PENDING_ACTION_EXECUTION_POLICY_MAILBOX,
+                        &[&uid, &clean_id, &context],
+                    )
+                    .await?;
+                let snapshot = verified_approval_snapshot(admission, &clean_id, &grant_id, policy)?;
+                let rows = tx
+                    .query_contract(
+                        &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
+                        &[&uid, &clean_id, &client_ip, &context, &snapshot],
+                    )
+                    .await?;
+                execution.decode(rows, &clean_id)
+            };
+            if tool_name == "mail_trash" {
+                let cap = mb_principal.require_mutate().map_err(map_principal_error)?;
+                tx.run_mailbox_write(&cap, &env, deadline(), claim).await
+            } else {
+                let cap = mb_principal
+                    .require_manage_calendar()
+                    .map_err(map_principal_error)?;
+                tx.run_calendar_write(&cap, &env, deadline(), claim).await
             }
         }
         _ => {
@@ -624,10 +621,18 @@ pub async fn confirm_decide<K: KeySource + 'static>(
                 &clean_id,
             );
             tx.run_user_write(&attributed_user, &env, deadline(), async |tx| {
+                let context = admission.agent_execution_context(&grant_id);
+                let policy = tx
+                    .query_contract(
+                        &sql::PENDING_ACTION_EXECUTION_POLICY,
+                        &[&uid, &clean_id, &context],
+                    )
+                    .await?;
+                let snapshot = verified_approval_snapshot(admission, &clean_id, &grant_id, policy)?;
                 let rows = tx
                     .query_contract(
                         &sql::PENDING_ACTION_CLAIM_AND_EXECUTE,
-                        &[&uid, &clean_id, &client_ip],
+                        &[&uid, &clean_id, &client_ip, &context, &snapshot],
                     )
                     .await?;
                 execution.decode(rows, &clean_id)
@@ -649,6 +654,30 @@ pub struct ExecutionResult {
 /// projection is a statement failure and must abort the transaction instead.
 type Decision = Result<ConfirmDecisionOutcome, AgentError>;
 
+const POLICY_DENIED: &str = "approval denied by current access policy";
+
+/// The claim must present these same locked facts on the transaction that read them.
+pub fn verified_approval_snapshot(
+    admission: &GateAdmission,
+    action_id: &str,
+    grant_id: &str,
+    rows: Vec<Row>,
+) -> Result<String, StatementFailure> {
+    let denied = || StatementFailure {
+        sqlstate: Some("42501".into()),
+        hint: None,
+        message: POLICY_DENIED.into(),
+    };
+    let [row] = rows.as_slice() else {
+        return Err(denied());
+    };
+    let snapshot: String = row.try_get(0).map_err(|_| denied())?;
+    if !admission.agent_execution_allowed(action_id, grant_id, &snapshot) {
+        return Err(denied());
+    }
+    Ok(snapshot)
+}
+
 impl ExecutionResult {
     pub fn decode(
         &mut self,
@@ -663,12 +692,17 @@ impl ExecutionResult {
     }
 
     pub fn finish(self, outcome: CommandOutcome<Decision, StatementFailure>) -> Decision {
-        if let CommandOutcome::Unknown { operation } = outcome {
-            if self.accepted {
-                return Err(AgentError::UnknownExecution(operation));
+        match outcome {
+            CommandOutcome::Unknown { operation } if self.accepted => {
+                Err(AgentError::UnknownExecution(operation))
             }
+            CommandOutcome::RolledBack(
+                Rejection::Body(failure) | Rejection::Statement(failure),
+            ) if failure.sqlstate.as_deref() == Some("42501") => {
+                Err(AgentError::Forbidden(POLICY_DENIED.into()))
+            }
+            other => unwrap_user_outcome(other)?,
         }
-        unwrap_user_outcome(outcome)?
     }
 }
 
@@ -830,6 +864,33 @@ mod tests {
             Some("chat")
         );
         assert_eq!(app_for_pending_action("mail_trash", ""), Some("mail"));
+    }
+
+    #[test]
+    fn approval_refusal_omits_policy_and_operation_details() {
+        let refusal = StatementFailure {
+            sqlstate: Some("42501".into()),
+            message: "confidential policy name".into(),
+            hint: Some("confidential evidence".into()),
+        };
+        for rejection in [
+            Rejection::Body(refusal.clone()),
+            Rejection::Statement(refusal),
+        ] {
+            let result = ExecutionResult::default().finish(CommandOutcome::RolledBack(rejection));
+            assert!(matches!(
+                result,
+                Err(AgentError::Forbidden(message))
+                    if message == "approval denied by current access policy"
+            ));
+        }
+    }
+
+    #[test]
+    fn approval_without_accepted_claim_never_reports_an_execution_receipt() {
+        let operation = OperationId([7; 16]);
+        let result = ExecutionResult::default().finish(CommandOutcome::Unknown { operation });
+        assert!(matches!(result, Err(AgentError::UnknownOutcome(id)) if id == operation));
     }
 
     #[test]

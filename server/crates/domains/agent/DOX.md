@@ -20,6 +20,28 @@ Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#
 See [request validation and error responses](requests.DOX.md#agent-request-and-error-contracts)
 and [confirmation outcomes](requests.DOX.md#confirmation-outcomes).
 
+## Confirmation at execution
+
+Only a sealed human HTTP admission supplies signed assurance, factor
+evidence and the original device proof. [Actions](src/actions.rs) and
+the [mail worker path](../../admin-adapters/src/agent.rs) run
+`verified_approval_snapshot` on the same READ COMMITTED transaction as
+the claim. Use the caller's user, mailbox or worker scope. Load current
+policy, grants, JIT, groups, terms and device facts from the
+[locked projection](../../../../sql/reducers/agent_pending_action_execution_policy.sql).
+Require an explicit permitted result from the shared evaluator. Reuse
+neither a cached permit nor an assurance field from the request body.
+
+The [claim](../../../../sql/reducers/agent_pending_action_claim_and_execute.sql)
+checks that snapshot before claiming and checks it again with the live
+action and grant deadlines before publishing success. A policy refusal
+returns 403 without an operation ID and permits a fresh review of a
+still-pending proposal. Keep the existing grant cancellation outcomes
+and reconcile an uncertain COMMIT by reading the proposal. Run `suite_misc`
+group `agent_access::` for promotion during a wait, active authentication
+strength, emergency access, device lockdown, an unrelated device heartbeat,
+reverse lock order, duplicate approval and COMMIT loss.
+
 ## Reply drafts
 
 For `mail_upsert_draft`, omit `inReplyTo` (REST) or `in_reply_to` (MCP) to keep

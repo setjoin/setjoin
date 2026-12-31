@@ -2,7 +2,7 @@
 //!
 //! - `/mcp` and `/api/v1/agent/me` authenticate exclusively through
 //!   [`PolicyGate`] on [`ProtocolSurface::Agent`] (`sja_...` personal tokens or
-//!   15-min ES256 `agent_access` JWTs; strict `Origin` / `Sec-Fetch-Site: cross-site`
+//!   15-minute ES256 or ES384 `agent_access` JWTs; strict `Origin` / `Sec-Fetch-Site: cross-site`
 //!   validation -> `403`; zero permissive CORS headers; `AdminPrincipal` unreachable).
 //!   Unauthorized `/mcp` responses emit RFC 9728 `WWW-Authenticate` challenges when
 //!   `feature.agent_access` is enabled.
@@ -51,7 +51,7 @@ use setjoin_authz::{
 };
 use setjoin_contracts::ids::{ActorId, OperationId};
 use setjoin_http_wire::{input, problem::Problem, response};
-use setjoin_pg::{AppPool, WorkerPool};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -358,6 +358,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                             Ok(
                                 setjoin_agent::actions::ConfirmExecution::ExecuteMailSendWorker {
                                     action_id: clean_id,
+                                    grant_id,
                                     submit_cap,
                                     operation,
                                 },
@@ -365,7 +366,9 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                 worker_claim_and_execute_mail_send(
                                     &worker,
                                     &submit_cap,
+                                    &admission,
                                     &clean_id,
+                                    &grant_id,
                                     operation,
                                     &client_ip,
                                 )
@@ -543,37 +546,49 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
 async fn worker_claim_and_execute_mail_send(
     worker: &WorkerPool,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
+    admission: &GateAdmission,
     action_id: &str,
+    grant_id: &str,
     operation: OperationId,
     client_ip: &str,
 ) -> Result<setjoin_agent::actions::ConfirmDecisionOutcome, AgentError> {
+    if submit_cap.actor() != admission.actor() {
+        return Err(AgentError::Forbidden("approval actor mismatch".into()));
+    }
     let mut wtx = worker
         .begin_read_write()
         .await
         .map_err(AgentError::from_failure)?;
-    let uid = submit_cap.actor().get();
-    let rows = match wtx
-        .query_contract(
-            &setjoin_agent::sql::PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
-            &[&uid, &action_id, &client_ip],
-        )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(failure) => {
-            let _ = wtx.rollback().await;
-            return Err(AgentError::from_failure(failure));
-        }
-    };
     let mut execution = setjoin_agent::actions::ExecutionResult::default();
-    let res = match execution.decode(rows, action_id) {
-        Ok(v) => v,
+    let uid = submit_cap.actor().get();
+    let context = admission.agent_execution_context(grant_id);
+    let result = async {
+        let policy = wtx
+            .query_contract(
+                &setjoin_agent::sql::PENDING_ACTION_EXECUTION_POLICY_WORKER,
+                &[&uid, &action_id, &context],
+            )
+            .await?;
+        let snapshot = setjoin_agent::actions::verified_approval_snapshot(
+            admission, action_id, grant_id, policy,
+        )?;
+        let rows = wtx
+            .query_contract(
+                &setjoin_agent::sql::PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
+                &[&uid, &action_id, &client_ip, &context, &snapshot],
+            )
+            .await?;
+        execution.decode(rows, action_id)
+    }
+    .await;
+    let outcome = match result {
+        Ok(decision) => wtx.commit_outcome(operation, decision).await,
         Err(failure) => {
             let _ = wtx.rollback().await;
-            return Err(AgentError::from_failure(failure));
+            CommandOutcome::RolledBack(Rejection::Body(failure))
         }
     };
-    execution.finish(wtx.commit_outcome(operation, res).await)
+    execution.finish(outcome)
 }
 
 async fn handle_oauth_discovery(

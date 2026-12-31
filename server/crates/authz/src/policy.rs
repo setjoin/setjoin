@@ -96,6 +96,20 @@ pub fn allowed_action_names() -> Vec<&'static str> {
 pub fn allowed_operator_names() -> Vec<&'static str> {
     sorted(OPERATORS.to_vec())
 }
+/// Classify the HTTP client consistently at threat admission and confirmation.
+pub fn http_client_type(agent: &str) -> &'static str {
+    let agent = agent.to_lowercase();
+    if agent.contains("mozilla")
+        && ["mobile", "iphone", "android"]
+            .iter()
+            .any(|v| agent.contains(v))
+    {
+        "mobile"
+    } else {
+        "web"
+    }
+}
+
 /// Sorted `client_type` condition domain (Go `AllowedClientTypeValues`).
 pub fn allowed_client_type_values() -> Vec<&'static str> {
     sorted(CLIENT_TYPES.to_vec())

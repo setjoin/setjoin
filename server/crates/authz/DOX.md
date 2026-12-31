@@ -555,6 +555,24 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
   `TxFactory::resolve_agent_oauth_code_user` / `resolve_agent_oauth_refresh_user` map OAuth credentials
   to owning `(user_id, email)` via private `AdminWorkerPool` `PreAuthReadTx`.
 
+### Human approval evidence
+
+For a human JWT POST to the agent confirmation route, `PolicyGate` captures
+the actor, action, signed ACR, completed factors and request context in
+[sealed approval evidence](src/policy_gate/agent_approval.rs). The HTTP
+client classifier matches threat admission for web and mobile requests.
+Recognize `pwd` as password, `hwk` as WebAuthn and `swk` with `user` as
+push. Keep explicit `totp`. The first-party issuer uses `otp` for both
+TOTP and backup codes, so it alone cannot establish a TOTP-specific
+factor. An ACR or `mfa` marker alone supplies no completed factor.
+
+Capture the proven numeric device binding once. Never replay the proof
+or use a token's session identifier in its place. Worker denylist checks
+remain at admission. If device trust is active at claim, require an
+admission that checked it, then deny a current actor-specific wipe or
+revocation. [Execution](../domains/agent/DOX.md#confirmation-at-execution)
+uses fresh scoped facts even if the request's policy cache is stale.
+
 ## Shared policy runtime (#678)
 
 `policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The session denylist reconciles against the worker database every 30 seconds for the lifetime of the policy runtime. A connected listener also applies revocations as they arrive. Durable revocations continue to take effect if the listener stops. The request pool performs actor-scoped policy reads. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.

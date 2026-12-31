@@ -30,6 +30,8 @@
 //! 9. **Sealed Principal Minting:** [`GateAdmission`] mints [`UserPrincipal`],
 //!    [`MailboxPrincipal`], or [`AdminPrincipal`] via [`TxFactory`].
 
+mod agent_approval;
+
 use crate::{
     auth_chain::Chain,
     basic::{self, Accept, GuestAppPasswords, PasswordCache, Policy, TotpAccountPassword, Verdict},
@@ -50,6 +52,7 @@ use crate::{
     runtime::Proof,
     token::{self, KeySource},
 };
+use agent_approval::AgentApproval;
 use hyper::HeaderMap;
 use serde_json::Value;
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
@@ -560,7 +563,7 @@ pub struct AgentAdmissionMeta {
 /// [`Self::mint_user`], [`Self::mint_mailbox`], [`Self::mint_primary_mailbox`],
 /// or [`Self::mint_admin`] together with [`TxFactory`] to obtain capability-gated
 /// principals.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GateAdmission {
     surface: ProtocolSurface,
     auth_kind: AuthKind,
@@ -585,6 +588,17 @@ pub struct GateAdmission {
     permissions: Vec<String>,
     acr: String,
     amr: Vec<String>,
+    agent_approval: Option<Arc<AgentApproval>>,
+}
+
+impl fmt::Debug for GateAdmission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GateAdmission")
+            .field("surface", &self.surface)
+            .field("auth_kind", &self.auth_kind)
+            .field("actor", &self.actor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GateAdmission {
@@ -1446,7 +1460,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             .map_err(|e| (e, None))?;
 
         // ── Stage 7: Conditional Access (shared GroupResolver + live JIT) ────
-        let limited_web = self
+        let (limited_web, agent_approval) = self
             .check_conditional_access(req, &verified, &flags, is_guest, device_binding, now)
             .await
             .map_err(|e| (e, None))?;
@@ -1622,6 +1636,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             permissions,
             acr,
             amr,
+            agent_approval,
         })
     }
 
@@ -2906,25 +2921,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 AuthKind::AgentToken | AuthKind::AgentOAuthJwt
             )
         {
-            let device = &verified.claims["device"];
-            if device.is_null() {
-                return Err(GateDenial::DeviceComplianceFailed {
-                    title: "device_compliance_unverifiable",
-                    detail: "Device compliance could not be verified from this token. Sign in again from your device.",
-                });
-            }
-            if device["wipe_requested"] == true {
-                return Err(GateDenial::DeviceComplianceFailed {
-                    title: "Forbidden",
-                    detail: "Device has been wiped. Contact your administrator.",
-                });
-            }
-            if device["trust_tier"] == "quarantined" {
-                return Err(GateDenial::DeviceComplianceFailed {
-                    title: "Forbidden",
-                    detail: "Device is quarantined. Check compliance status in device settings.",
-                });
-            }
+            check_device_claim(&verified.claims)?;
             if req.surface != ProtocolSurface::WebSocket && !verified.device_id.is_empty() {
                 if let Some(view) = &self.device_revocation {
                     if view
@@ -2961,9 +2958,12 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         is_guest: bool,
         device_binding: Option<crate::device::Binding>,
         now: f64,
-    ) -> Result<bool, GateDenial> {
-        let Some(subject) = conditional_access_subject(flags, verified.user_id, is_guest) else {
-            return Ok(false);
+    ) -> Result<(bool, Option<Arc<AgentApproval>>), GateDenial> {
+        let action = agent_approval::confirmation_id(req, verified.auth_kind, is_guest);
+        let Some(mut subject) =
+            conditional_access_subject(flags, verified.user_id, is_guest, action.is_some())
+        else {
+            return Ok((false, None));
         };
         let auth_method = {
             let m = text(&verified.claims, "auth_method");
@@ -2977,6 +2977,13 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             Some(b) => b,
             None => self.resolve_device_binding_for_request(req, verified).await,
         };
+        if action.is_some() {
+            subject.client_type = crate::policy::http_client_type(req.user_agent).into();
+            subject.completed_factors = Some(
+                agent_approval::completed_factors(verified.claims.get("amr"))
+                    .ok_or(GateDenial::InvalidCredential)?,
+            );
+        }
         let ctx = PolicyContext {
             source_ip: req.client_ip.to_string(),
             protocol: req.surface.protocol_name().to_owned(),
@@ -2994,6 +3001,19 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             enroll_state: binding.enroll_state,
             ..subject
         };
+        let approval = action.map(|action_id| {
+            Arc::new(AgentApproval {
+                action_id: action_id.to_owned(),
+                request: ctx.clone(),
+                proven_device: binding.bound.then_some(binding.device_id),
+                device_trust_checked: flags.device_trust_enforcement
+                    && self.device_revocation.is_some()
+                    && !verified.device_id.is_empty(),
+            })
+        });
+        if !flags.conditional_access {
+            return Ok((false, approval));
+        }
         let result = self.engine.evaluate(ctx).await;
         match result.decision.as_str() {
             "block" => {
@@ -3017,7 +3037,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     .map_err(|_| GateDenial::Unavailable("terms_of_use lookup timed out".into()))?
                     .map_err(|e| GateDenial::Unavailable(e.message))?;
                     if rows.first().is_some_and(|r| !r.get::<_, bool>(0)) {
-                        return Ok(result.limited_web);
+                        return Ok((result.limited_web, approval));
                     }
                 }
                 Err(GateDenial::PolicyBlocked {
@@ -3042,9 +3062,32 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     })
                 }
             }
-            _ => Ok(result.limited_web),
+            _ => Ok((result.limited_web, approval)),
         }
     }
+}
+
+fn check_device_claim(claims: &Value) -> Result<(), GateDenial> {
+    let device = &claims["device"];
+    if device.is_null() {
+        return Err(GateDenial::DeviceComplianceFailed {
+            title: "device_compliance_unverifiable",
+            detail: "Device compliance could not be verified from this token. Sign in again from your device.",
+        });
+    }
+    if device["wipe_requested"] == true {
+        return Err(GateDenial::DeviceComplianceFailed {
+            title: "Forbidden",
+            detail: "Device has been wiped. Contact your administrator.",
+        });
+    }
+    if device["trust_tier"] == "quarantined" {
+        return Err(GateDenial::DeviceComplianceFailed {
+            title: "Forbidden",
+            detail: "Device is quarantined. Check compliance status in device settings.",
+        });
+    }
+    Ok(())
 }
 
 // Stage 7 uses the live guest belt result even when the token omits the guest claim.
@@ -3052,8 +3095,9 @@ fn conditional_access_subject(
     flags: &RuntimeFlags,
     user_id: i64,
     is_guest: bool,
+    capture_approval: bool,
 ) -> Option<PolicyContext> {
-    if flags.conditional_access {
+    if flags.conditional_access || capture_approval {
         Some(PolicyContext {
             user_id,
             is_guest,
@@ -3439,10 +3483,12 @@ mod tests {
             ..Default::default()
         };
         for is_guest in [true, false] {
-            let ctx = conditional_access_subject(&enabled, 42, is_guest).unwrap();
+            let ctx = conditional_access_subject(&enabled, 42, is_guest, false).unwrap();
             assert_eq!(ctx.user_id, 42);
             assert_eq!(ctx.is_guest, is_guest);
-            assert!(conditional_access_subject(&RuntimeFlags::default(), 42, is_guest).is_none());
+            assert!(
+                conditional_access_subject(&RuntimeFlags::default(), 42, is_guest, false).is_none()
+            );
         }
     }
 

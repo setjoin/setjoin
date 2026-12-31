@@ -704,11 +704,44 @@ pub const PENDING_ACTION_REJECT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const PENDING_ACTION_EXECUTION_POLICY: SqlContract = SqlContract {
+    id: "agent.pending_action_execution_policy",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_execution_policy($1, $2::text::uuid, $3::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PENDING_ACTION_EXECUTION_POLICY_MAILBOX: SqlContract = SqlContract {
+    id: "agent.pending_action_execution_policy_mailbox",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_execution_policy($1, $2::text::uuid, $3::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PENDING_ACTION_EXECUTION_POLICY_WORKER: SqlContract = SqlContract {
+    id: "agent.pending_action_execution_policy_worker",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_execution_policy($1, $2::text::uuid, $3::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const PENDING_ACTION_CLAIM_AND_EXECUTE: SqlContract = SqlContract {
     id: "agent.pending_action_claim_and_execute",
     domain: "agent",
-    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet, $4::text::jsonb, $5::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -718,8 +751,8 @@ pub const PENDING_ACTION_CLAIM_AND_EXECUTE: SqlContract = SqlContract {
 pub const PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX: SqlContract = SqlContract {
     id: "agent.pending_action_claim_and_execute_mailbox",
     domain: "agent",
-    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet, $4::text::jsonb, $5::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -729,8 +762,8 @@ pub const PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX: SqlContract = SqlContract {
 pub const PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER: SqlContract = SqlContract {
     id: "agent.pending_action_claim_and_execute_worker",
     domain: "agent",
-    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet, $4::text::jsonb, $5::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1024,6 +1057,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     PENDING_ACTION_GET,
     PENDING_ACTION_DECISION_INPUT,
     PENDING_ACTION_REJECT,
+    PENDING_ACTION_EXECUTION_POLICY,
+    PENDING_ACTION_EXECUTION_POLICY_MAILBOX,
+    PENDING_ACTION_EXECUTION_POLICY_WORKER,
     PENDING_ACTION_CLAIM_AND_EXECUTE,
     PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
     PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
