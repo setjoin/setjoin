@@ -105,6 +105,17 @@ pub struct DeliveryReceipt {
     pub report_sha256: [u8; 32],
 }
 
+impl DeliveryReceipt {
+    /// Bind the transport before the policy checks the tenant, mailbox and digest.
+    pub fn for_transport(&self, transport_id: &str) -> Option<PolicyReceipt> {
+        (self.transport_id == transport_id).then_some(PolicyReceipt {
+            tenant_id: self.tenant_id,
+            journal_mailbox_id: self.journal_mailbox_id,
+            report_sha256: self.report_sha256,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct History {
     pub latest: Option<DeadLetterRecord>,
@@ -263,8 +274,7 @@ impl Prepared<'_> {
             report_sha256: Sha256::digest(&self.report.bytes).into(),
         };
         let History { latest, receipt } = claim.history(self.selection, &key).await?;
-        // The replay policy only knows the report scope. Bind the transport first.
-        let receipt = receipt.filter(|saved| saved.transport_id == key.transport_id);
+        let receipt = receipt.and_then(|saved| saved.for_transport(&key.transport_id));
         let retry = if let Some(record) = &latest {
             if record.rule_id() != self.policy.rule_id {
                 return Err(Rejection::Policy(Denial::InvalidRule));
@@ -273,11 +283,7 @@ impl Prepared<'_> {
                 record,
                 key.tenant_id,
                 &self.report,
-                receipt.map(|saved| PolicyReceipt {
-                    tenant_id: saved.tenant_id,
-                    journal_mailbox_id: saved.journal_mailbox_id,
-                    report_sha256: saved.report_sha256,
-                }),
+                receipt,
                 claim.now_unix(),
             )
             .map_err(Rejection::Policy)?

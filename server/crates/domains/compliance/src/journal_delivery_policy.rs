@@ -280,7 +280,7 @@ impl ReplayAttempt<'_> {
     }
 }
 
-/// Durable evidence of successful delivery to one journal mailbox.
+/// Policy fields of a receipt already matched to the selected transport.
 #[derive(Clone, Copy)]
 pub struct DeliveryReceipt {
     pub tenant_id: i64,
@@ -288,10 +288,10 @@ pub struct DeliveryReceipt {
     pub report_sha256: [u8; 32],
 }
 
-/// Under the queue's exclusive claim, read the latest record and the durable
-/// receipt keyed by (tenant_id, journal_mailbox_id, report_sha256). An unrelated
-/// receipt leaves the retry schedule intact. Publish only the checked bytes to
-/// the pinned journal mailbox. On denial, retain the record and stop.
+/// Under the exclusive claim, read the latest record for the selected copy.
+/// Look up the receipt by tenant, mailbox, transport ID and report digest.
+/// Pass None for a different transport even if the bytes match. Publish only
+/// the checked bytes to the pinned mailbox. On denial, retain the record and stop.
 pub fn plan_replay<'a>(
     record: &'a DeadLetterRecord,
     tenant_id: i64,
