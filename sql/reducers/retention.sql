@@ -41,79 +41,79 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- enforce_retention: pg_cron worker. Processes message_retention_tags whose
--- expires_at is in the past. Only the 'delete' action is processed; 'hold'
--- is a no-op (leave the message in place).
---
--- Exclude item and mailbox holds before both limits so expired held tags
--- cannot fill every batch. The DELETE triggers still catch concurrent holds.
+-- Keep held messages and mailboxes out of the batch limit. A candidate can
+-- become protected while the worker waits, so recheck under the row locks.
 CREATE OR REPLACE FUNCTION enforce_retention(p_batch_size INT DEFAULT 1000) RETURNS INT
 SET search_path = pg_catalog, public AS $$
 DECLARE
+  v_cutoff          CONSTANT TIMESTAMPTZ := now();
   v_row             RECORD;
+  v_policy_id       BIGINT;
   v_removed         RECORD;
   v_refs            TEXT[] := ARRAY[]::TEXT[];
   v_new_email_state BIGINT;
   v_deleted         INT := 0;
 BEGIN
-  -- Canonical #481 lock order: pre-lock all distinct affected mailboxes in
-  -- deterministic ascending order before deleting retention tags / messages.
-  PERFORM 1
-    FROM mailboxes
-   WHERE id IN (
-     SELECT m.mailbox_id
-       FROM message_retention_tags t
-       JOIN retention_policies p ON p.id = t.policy_id
-       JOIN messages m ON m.id = t.message_id AND m.received_at = t.received_at
-       JOIN mailboxes mb ON mb.id = m.mailbox_id
-      WHERE t.expires_at IS NOT NULL
-        AND t.expires_at <= now()
-        AND p.action = 'delete'
-        AND NOT m.held
-        AND NOT mb.litigation_hold
-      ORDER BY t.expires_at, t.message_id, t.received_at
-      LIMIT p_batch_size
-   )
-   ORDER BY id
-   FOR UPDATE;
-
   FOR v_row IN
-    SELECT * FROM (
-      SELECT t.message_id, t.received_at, p.action,
-             m.message_id AS rfc_msgid, m.from_addr, m.mailbox_id,
-             m.imap_uid, m.folder_id,
-             (SELECT mt.tag_id FROM message_tags mt
-               WHERE mt.message_id = m.id AND mt.received_at = m.received_at AND mt.is_primary = TRUE
-               LIMIT 1) AS primary_tag_id
+    WITH batch AS MATERIALIZED (
+      SELECT m.mailbox_id, t.message_id, t.received_at, t.policy_id
       FROM message_retention_tags t
       JOIN retention_policies p ON p.id = t.policy_id
       JOIN messages m ON m.id = t.message_id AND m.received_at = t.received_at
       JOIN mailboxes mb ON mb.id = m.mailbox_id
       WHERE t.expires_at IS NOT NULL
-        AND t.expires_at <= now()
+        AND t.expires_at <= v_cutoff
         AND p.action = 'delete'
         AND NOT m.held
         AND NOT mb.litigation_hold
       ORDER BY t.expires_at, t.message_id, t.received_at
       LIMIT p_batch_size
-    ) batch
-    ORDER BY batch.mailbox_id, batch.message_id, batch.received_at
+    )
+    SELECT b.* FROM batch b
+    -- Finish locking all selected mailboxes in #481 order before the first message.
+    WHERE b.mailbox_id = ANY (ARRAY(
+      SELECT mb.id FROM mailboxes mb
+      WHERE mb.id IN (SELECT mailbox_id FROM batch)
+      ORDER BY mb.id FOR UPDATE
+    ))
+    ORDER BY b.mailbox_id, b.message_id, b.received_at
   LOOP
     BEGIN
-      PERFORM 1 FROM mailboxes WHERE id = v_row.mailbox_id FOR UPDATE;
+      -- The parent lock also fences new tag references through the FK.
+      PERFORM 1 FROM messages m
+      WHERE m.mailbox_id = v_row.mailbox_id
+        AND m.id = v_row.message_id AND m.received_at = v_row.received_at
+      FOR UPDATE;
+      CONTINUE WHEN NOT FOUND;
 
-      DELETE FROM message_retention_tags
-      WHERE message_id = v_row.message_id AND received_at = v_row.received_at;
+      -- Follow the locked tag to its policy in a fresh statement. Both
+      -- expires_at and action can change without changing a key.
+      SELECT t.policy_id INTO v_policy_id FROM message_retention_tags t
+      WHERE t.message_id = v_row.message_id AND t.received_at = v_row.received_at
+      FOR SHARE;
+      CONTINUE WHEN NOT FOUND OR v_policy_id <> v_row.policy_id;
 
-      DELETE FROM messages
-      WHERE id = v_row.message_id AND received_at = v_row.received_at
-        AND mailbox_id = v_row.mailbox_id
-      RETURNING is_deleted, size_bytes, raw_ref INTO v_removed;
-      IF NOT FOUND THEN
-        CONTINUE;
-      END IF;
+      PERFORM 1 FROM retention_policies p WHERE p.id = v_policy_id FOR SHARE;
+      CONTINUE WHEN NOT FOUND;
 
-      PERFORM trace(v_row.rfc_msgid, 'expired', v_row.from_addr, '',
+      -- Leave the tag visible to recoverable_item_capture until the FK cascade.
+      DELETE FROM messages m
+      USING mailboxes mb, message_retention_tags t, retention_policies p
+      WHERE m.mailbox_id = v_row.mailbox_id
+        AND m.id = v_row.message_id AND m.received_at = v_row.received_at
+        AND NOT m.held AND mb.id = m.mailbox_id AND NOT mb.litigation_hold
+        AND t.message_id = m.id AND t.received_at = m.received_at
+        AND t.policy_id = v_policy_id AND p.id = t.policy_id AND p.action = 'delete'
+        AND t.expires_at IS NOT NULL AND t.expires_at <= v_cutoff
+      RETURNING m.is_deleted, m.size_bytes, m.raw_ref,
+                m.message_id AS rfc_msgid, m.from_addr, m.imap_uid, m.folder_id,
+                (SELECT mt.tag_id FROM message_tags mt
+                 WHERE mt.message_id = m.id AND mt.received_at = m.received_at
+                   AND mt.is_primary LIMIT 1) AS primary_tag_id
+      INTO v_removed;
+      CONTINUE WHEN NOT FOUND;
+
+      PERFORM trace(v_removed.rfc_msgid, 'expired', v_removed.from_addr, '',
         NULL, jsonb_build_object('policy_action', 'delete',
                                  'mailbox_id', v_row.mailbox_id));
 
@@ -131,7 +131,7 @@ BEGIN
       RETURNING jmap_email_state INTO v_new_email_state;
       PERFORM append_email_change(
         v_row.mailbox_id, v_new_email_state, v_row.message_id, 'destroyed',
-        COALESCE(v_row.primary_tag_id, v_row.folder_id), v_row.imap_uid
+        COALESCE(v_removed.primary_tag_id, v_removed.folder_id), v_removed.imap_uid
       );
 
     EXCEPTION WHEN SQLSTATE 'BZ015' THEN

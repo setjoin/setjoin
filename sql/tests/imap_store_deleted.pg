@@ -304,8 +304,8 @@ SELECT ok((SELECT count(*)=2 FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:s
                  AND mt.imap_modseq=:sent_checkpoint+1 AND (
                      (mt.tag_id=:inbox AND mt.is_primary)
                      OR (mt.tag_id=:label AND mt.imap_uid=74 AND NOT mt.is_primary)
-                     OR (mt.tag_id=:kept AND mt.imap_uid=75 AND mt.is_primary))),
-          'the retired Sent UID, both folders and surviving memberships share the new MODSEQ');
+                     OR (mt.tag_id=:kept AND mt.imap_uid=75 AND NOT mt.is_primary))),
+          'Inbox alone is primary and the retired Sent UID, both folders and surviving labels share the new MODSEQ');
 SELECT is(imap_vanished_uids_since(:mb,:sent,:sent_checkpoint,true,NULL),
           jsonb_build_object('highestModseq',:sent_checkpoint+1,'resyncRequired',false,'vanished','[73]'::jsonb),
           'membership mode reports only the old Sent membership UID after STORE');

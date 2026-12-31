@@ -3,7 +3,7 @@
 -- login_events) has NO DEFAULT partition, so a missing month hard-fails the
 -- insert and silently kills audit + auth logging on any long-running gateway.
 BEGIN;
-SELECT plan(22);
+SELECT plan(28);
 
 SELECT lives_ok('SELECT create_monthly_partitions()', 'rotator runs clean (default = current + next month)');
 
@@ -125,6 +125,41 @@ SELECT throws_ok(
   'non-benign partition DDL failure (42501) on missing partition raises an exception instead of silent success (#297)'
 );
 RESET ROLE;
+
+-- Use an empty, unseeded parent so both runtime refusals have real work.
+CREATE TABLE public.monthly_rotation_probe(at_utc timestamptz NOT NULL)
+PARTITION BY RANGE (at_utc);
+SELECT 'monthly_rotation_probe_' ||
+       to_char(date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month', 'YYYY_MM') AS next_leaf \gset
+SELECT ok(to_regclass('public.' || :'next_leaf') IS NULL
+          AND to_regprocedure('public.create_monthly_partitions()') IS NULL
+          AND (SELECT NOT prosecdef AND pronargdefaults = 1
+                 AND pg_get_expr(proargdefaults,0) = '1'
+                 AND proconfig = ARRAY['search_path=pg_catalog, public, pg_temp']
+               FROM pg_proc WHERE oid = 'public.create_monthly_partitions(integer)'::regprocedure),
+          'only the scoped invoker with one default month is installed');
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok('SELECT public.create_monthly_partitions()', 'P0001', NULL,
+                 'the worker cannot provision a missing partition');
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok('SELECT public.create_monthly_partitions()', 'P0001', NULL,
+                 'the application cannot provision a missing partition');
+RESET ROLE;
+
+SET LOCAL TIME ZONE 'Asia/Kathmandu';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
+SELECT lives_ok('SELECT public.create_monthly_partitions()',
+                'default rotation targets public even for a non-UTC owner');
+SET LOCAL TIME ZONE 'UTC';
+SELECT ok((SELECT c.relispartition AND i.inhparent = 'public.monthly_rotation_probe'::regclass
+              AND pg_get_expr(c.relpartbound,c.oid) = format('FOR VALUES FROM (%L) TO (%L)',
+                  date_trunc('month', now()) + interval '1 month',
+                  date_trunc('month', now()) + interval '2 months')
+           FROM pg_class c JOIN pg_inherits i ON i.inhrelid=c.oid
+           WHERE c.oid=to_regclass('public.' || :'next_leaf')),
+          'next public leaf has the exact UTC month boundaries');
+SELECT lives_ok('SELECT public.create_monthly_partitions(1)', 'same month replay is idempotent');
 
 SELECT * FROM finish();
 ROLLBACK;

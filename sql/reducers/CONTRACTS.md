@@ -104,6 +104,60 @@ pending and approved external sends, including owner requests without
 delegation evidence. The [orphan worker](../../server/crates/worker-adapters/src/blob_gc.rs)
 rechecks full object keys under the publication and queue locks.
 
+### V036 concurrency and signed decisions
+
+`enforce_retention` fixes a batch cutoff and an ordered candidate set. It
+locks affected mailboxes in ID order, the exact message for update, then
+the current tag and its policy for share. The delete statement rechecks
+ownership, hold flags, policy identity, the delete action and a non-null
+expiry at or before the cutoff. A changed or missing row can leave the
+batch short. A recoverable-item veto (`BZ015`) preserves the message and
+tag. Only a completed deletion releases quota and publishes a trace,
+mailbox and email state, the destroyed locator and applicable blob hints.
+
+`office_wopi_lock_apply` and `office_save_accept` require READ COMMITTED.
+Both reserve the Drive tree before locking the launch, session and file
+state. Recheck lease and launch time after waiting. A live lock in a peer
+session blocks new acquisition and fresh saves, including a save without
+a lock header. Never return the other session's lock value. A matching
+unlock may retire an old duplicate. Authorized receipt replay preserves
+its original outcome. Keep the tree lock through `drive_file_put_version`.
+
+Source rebind preview uses the old source and link for `attributeChanges`.
+Under the person, source, link and attribute locks, execution reconstructs
+the sorted list of fields, generations and local override states. Missing,
+malformed or stale evidence raises `BZ235` before spending execution proof.
+This includes a same-value SCIM write that advanced a generation. Re-preview
+and authorize again. Execution uses the same fields for rollback evidence.
+
+The three-argument `agent_pending_action_execution_policy` is worker-owned.
+It requires READ COMMITTED, the current actor and the matching grant and
+action. The verified HTTP context supplies a proven numeric device ID when
+available, hashes and the country. Lock policy and registry changes before
+the grant and proposal, then lock the actor and scoped trust facts. Return
+only the two emergency-account flags and the current actor's revocation
+status for those decisions. The caller evaluates the locked facts with the
+existing policy engine. The five-argument `agent_pending_action_claim_and_execute`
+compares the evaluated projection in the same transaction before claiming
+and again after domain work. A mismatch or expired authority rolls back
+the effects and receipt. The old three-argument overload refuses protected
+execution when conditional access or device trust enforcement is active.
+
+For a signed decision, the verified capability supplies `p_signed_exp` in
+whole Unix seconds. The share and export wrappers reserve the space before
+decision. The external mail and group moderation wrappers also forward
+the deadline. The guarded update in `approval_decide` checks that the
+wall clock precedes both deadlines and the signed deadline does not
+exceed the request deadline. Expiry raises `BZ108` before effects, audit
+or notification. The four-argument member entry points preserve their
+existing authority checks. Clearing a delegation leaves existing pending
+assignments intact.
+
+`create_monthly_partitions(integer DEFAULT 1)` remains an invoker. The
+DDL owner creates children in `public` with explicit UTC month boundaries.
+A repeat preserves existing children. The request and worker roles retain
+no schema CREATE permission. Their calls cannot create missing leaves.
+
 ### ActiveSync policy and wipe
 
 The app calls [eas_partnership_apply_bound](ex13_09_11_ics_eas.sql) or
@@ -272,7 +326,7 @@ Only the worker executes `notes_prune_import_batches`.
 | `identity_transition_challenge_issue` / `identity_transition_challenge_complete` / `identity_transition_elevation_issue` / `identity_transition_elevation_consume` | matching one-function files | Issues a durable five-minute browser-handoff challenge with a non-secret ID-derived display code. Complete accepts only HTTP-verified semantic AAL2 (`acr=aal2`, `mfa`, two concrete factors), exact session/factor digests, and the bound actor+transition+preview+generation; it atomically creates one elevation through the challenge-required issue seam. Exact replay returns the original elevation; mismatch, cross-actor, expiry, drift, or a second completion fail closed. Consume is one-use and repeats actor liveness/database-time binding | actor, transition, challenge, preview digest, session+factor digests, AMR/ACR, idempotency; elevation id | challenge completion→one elevation; atomic `consumed_at`; drift/cancel invalidates unused rows |
 | `identity_transition_preview` / `identity_transition_read` | identity_transition_preview.sql, identity_transition_read.sql | Builds the canonical 15-minute directory-to-local snapshot/digest with exact generations, recovery/protection facts, grants, sessions, and preserved ownership IDs; re-preview keeps the stable transition ID while invalidating stale approval/elevation. Read is domain-scoped and exposes stable steps/effects without raw subjects | actor, target, reason, idempotency, optional stable transition id; actor + transition id | draft→previewed; append-only preview event |
 | `identity_transition_request` / `identity_transition_approve` / `identity_transition_deny` / `identity_transition_cancel` / `identity_transition_expire` | matching one-function files | Request consumes a fresh elevation and binds digest/generation/elevation into a four-hour approval when protected. Approval/denial requires a different active break-glass admin and its own elevation. Cancel requires caller expected-generation CAS; cancel and database-time expiry invalidate every unused challenge/elevation and pending approval | actor/transition/digest/elevation/expected generation/reason/idempotency | previewed→authorized or awaiting_approval; exact legal cancel/deny/expiry edges |
-| `identity_transition_execute` | identity_transition_execute.sql | Atomically consumes the authorized-generation elevation, rechecks reach/recovery/protection and all source/link/lifecycle generations under total lock order, commits local lifecycle + detached subject tombstone, revokes sessions, then creates exact durable external effects. Exact replay returns the same durable read model | actor, transition, preview digest, elevation, optional approval id, reason, idempotency | authorized→executing→authority_committed→effects_pending |
+| `identity_transition_execute` | identity_transition_execute.sql | Rechecks reach, recovery, protection and source, link, lifecycle and field generations under lock before consuming the execution elevation, then commits local lifecycle + detached subject tombstone, revokes sessions, then creates exact durable external effects. Exact replay returns the same durable read model | actor, transition, preview digest, elevation, optional approval id, reason, idempotency | authorized→executing→authority_committed→effects_pending |
 | `identity_transition_retry` | identity_transition_retry.sql | Retries only the named failed `effect_id` below the attempt cap; generic retry and unrelated effects are rejected. Forward mandatory recovery resumes `effects_pending`; rollback mandatory recovery resumes `rolling_back`; optional notice retry preserves the current or terminal authority state | actor, transition, effect id, reason, idempotency | phase-correct exact retry event |
 | `identity_recovery_available` | identity_recovery_available.sql | Conservative shared recovery predicate used by unlink, transition preview, and final execution; revoked passkeys and links on inactive sources never count | person, optional excluded link | read-only eligibility decision |
 | `identity_transition_rollback_preview` / `identity_transition_rollback` | identity_transition_rollback_preview.sql, identity_transition_rollback.sql | Server-computes the four-hour/no-new-login/no-irreversible-effect rollback boundary. Preview requires caller expected-generation CAS. Eligible rollback gets a new 15-minute digest, step-up, and independent approval; execution restores recorded authority/grants, advances generations, revokes sessions again, and creates rollback-specific convergence effects without deleting tombstone/audit history | actor, transition, expected generation, rollback digest/elevation/approval/reason/idempotency | failed_recoverable→rollback_previewed→rolling_back |
@@ -693,7 +747,7 @@ These functions share [the SQL ownership and verification contract](../DOX.md#au
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `tag_retention` | retention.sql | Tag message with governing retention policy (domain-specific preferred over global default) | p_message_id, p_received_at, p_mailbox_id | Inserts message_retention_tags |
-| `enforce_retention` | retention.sql | Delete expired messages under a delete policy, skipping message and mailbox holds. | p_batch_size | Trace each deletion, release quota only for live mail, advance Mailbox and Email state and journal `destroyed` with tag and UID. Queue unreferenced `inbound/` and `blobs/` keys after the batch. |
+| `enforce_retention` | retention.sql | Lock each candidate, tag and policy. Delete only a still-expired, unheld message under the same delete policy. | p_batch_size | Trace each deletion, release quota only for live mail, advance Mailbox and Email state and journal `destroyed` with tag and UID. Queue unreferenced `inbound/` and `blobs/` keys after the batch. |
 
 ### Cron retention sweeps (med-shard3-010)
 
@@ -805,7 +859,7 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 | `approval_personal_consumer` | approval_personal_consumer.sql | Identify personal decision consumers for capabilities, cancellation and expiry. | consumer type | read-only |
 | `approval_resolve_approver` | approval_resolve_approver.sql | Resolve an approver spec and substitute one active delegate for a user. | requester, approver spec | read-only |
 | `approval_request_create` | approval_request_create.sql | Store a caller-scoped request with a resolved approver. Moderation may have an external requester. | consumer, requester, subject, payload, policy, approver kind and reference, TTL, optional domain | revision 1, core audit, `approval_created` |
-| `approval_decide` | approval_decide.sql | Consumer wrappers lock and decide an unexpired pending request. Separate the requester from the reviewer and require the assigned user or active role group. | request, actor, decision, comment | revision, core audit, `approval_decided` |
+| `approval_decide` | approval_decide.sql | Consumer wrappers lock the request and enforce both request and optional signed expiry at the decision write. Separate the requester from the reviewer and require the assigned user or active role group. | request, actor, decision, comment | revision, core audit, `approval_decided` |
 | `approval_request_cancel` | approval_request_cancel.sql | Withdraw the requester's pending personal request. | request, actor | revision, core audit, `approval_decided` |
 | `approval_expire_due` | approval_expire_due.sql | Worker sweeps at most 100 due personal requests, skipping locked rows and applying consumer cleanup. | none | revision, core audit, `approval_decided` |
 

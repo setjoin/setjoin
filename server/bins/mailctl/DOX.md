@@ -468,7 +468,11 @@ that checkout. The harness rebuilds the exact predecessor using the
 and rollback, then verifies one committed apply and a repeatable no-op.
 
 The [V036 rehearsal](tests/v036_upgrade.py) requires the pinned V035 tree
-in `REDUCERS_ROOT` and app, worker and direct owner logins on the same
+in `REDUCERS_ROOT`, including `sql/` and the unmodified
+`scripts/provision-roles.sql` from `88bc6c9f`. Its digest is checked before
+fixture reset. The three V035 database-local grant passes finish the old
+installation before V036 inspects privileges. Keep the current cluster
+bootstrap. Use app, worker and direct owner logins on the same
 disposable database with [current cluster grants](../../../docs/guides/UPGRADE.md#function-settings-before-v036).
 It verifies that repeated parameter grants leave existing ACLs unchanged
 and uses the non-superuser owner for apply and repair. A historical APPEND
@@ -485,6 +489,16 @@ without repairing it first. Exercise extra direct grants and grant options
 on invokers and definers. Compare the ledger, data, definitions, grants and
 queue state after rejected upgrades, standalone grants and operator retries.
 Exercise SMTP recipient case and delegated blind copies on the worker.
+The [identity fixture](tests/identity_transition_race.py) exercises a
+V035 source rebind and a same-value SCIM write on a second backend. Its
+commit invalidates the review and preserves the proof. Rollback permits
+one authorized transition. The retention probe requires an observed lock
+wait before resolving a competing edit. Both historical Exchange receipt
+types survive before and after role repair. Check UTC partition bounds
+with an owner in Asia/Kathmandu and require both runtime callers to fail
+on a missing child. The [ownership guard](../../../scripts/guards/check-identity-owner-migrations.sh)
+pins V019 and V020, verifies their CREATE windows and checks the actual
+helper denial, transfer, direct grants and rollback on PostgreSQL.
 The ERP fixture demonstrates that the owner cannot see historical duplicates
 under forced RLS. The unique index build refuses both attempts and the
 fixture restores its independently verified invoice link before retrying.

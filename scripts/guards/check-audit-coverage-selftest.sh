@@ -320,10 +320,13 @@ cp "$GUARD" "$SBX/checkout/scripts/guards/" || fail "copy guard"
 cp "$SBX/reducers/audit_write.sql" "$SBX/checkout/sql/reducers/" || fail "copy sink"
 GUARD="$SBX/checkout/scripts/guards/check-audit-coverage.sh" \
   expect_fire "missing both files in a checkout" "PURGE-DRIFT.*require both" "$SBX/checkout/sql/reducers"
+GUARD="$SBX/checkout/scripts/guards/check-audit-coverage.sh" \
+  expect_fire "missing approval inputs in a checkout" "APPROVAL-DRIFT" "$SBX/checkout/sql/reducers"
 
 # (17) Mutate the real pair only inside isolated fixtures. An independent
 # digest must reject identical edits to both files, even with valid-looking SQL.
-python3 - "$ROOT" "$SBX" <<'PYEOF' || fail "prepare chat purge fixtures"
+python3 - "$ROOT" "$SBX" <<'PYEOF' || fail "prepare audit fixtures"
+import re
 import sys
 from pathlib import Path
 
@@ -336,7 +339,7 @@ sink = (sandbox / "reducers/audit_write.sql").read_text(encoding="utf-8")
 
 
 def plant(label, reducer=purge, migration=v023, *, extra=None, want="PURGE-DRIFT"):
-    case = sandbox / "purge" / label
+    case = sandbox / "cases" / label
     inputs = {"reducers/audit_write.sql": sink, source: reducer, schema: migration}
     inputs.update(extra or {})
     for name, text in inputs.items():
@@ -410,9 +413,80 @@ plant("explicit MUST still fires", "-- audit: MUST core\n" + purge, want="MUST-N
 insert = "INSERT INTO admin_audit_log DEFAULT VALUES; "
 plant("wrapper direct insert still fires", changed(purge, wrapper, insert + wrapper),
       want="UNAUTHORIZED-AUDIT-INSERT.*chat_purge_expired")
+
+# (18) Preserve the four-argument member ABI. Only the five-argument
+# command owns the decision, applied and apply_failed audit events.
+decision = "reducers/approval_decide.sql"
+moderation = "reducers/group_moderation_approval_decide.sql"
+external = "reducers/mail_external_approval_decide.sql"
+upgrade = "dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql"
+commands = {p: (root / "sql" / p).read_text(encoding="utf-8") for p in (decision, moderation, external)}
+ddl = (root / "sql" / upgrade).read_text(encoding="utf-8")
+blocks = {}
+for path in commands:
+    marker = f"-- Source: sql/{path}\n\n"
+    blocks[path] = marker + ddl.split(marker)[1].split("-- Source: ", 1)[0]
+v036 = "\n\n" + "".join(blocks.values()) + "-- Source: sql/reducers/other.sql\n"
+inputs = {**commands, upgrade: v036}
+
+
+def approval(label, edits=None, want="APPROVAL-DRIFT"):
+    plant(label, None, None, extra={**inputs, **(edits or {})}, want=want)
+
+
+approval("reviewed approval commands", want="clean")
+approval("missing approval migration", {upgrade: None})
+approval("missing approval reducer", {decision: None})
+approval("duplicate approval version", {"dbschema/V036__extra.sql": "SELECT 1;"})
+shadow = 'CREATE FUNCTION "public"."APPROVAL_DECIDE"() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;'
+approval("approval overload in another reducer", {"reducers/extra.sql": shadow})
+approval("extra overload in approval reducer", {decision: commands[decision] + shadow})
+approval("approval overload after source blocks", {upgrade: v036 + "\n" + shadow})
+approval("approval overload in later migration", {"dbschema/V999__extra.sql": shadow})
+approval("commented approval definitions", {upgrade: "/*" + v036 + "*/"})
+other = commands[decision].replace("approval_decide", "other_decide")
+approval("unrelated member entry still fires", {"reducers/other.sql": other}, "MUST-NO-CALL.*other_decide")
+marker = f"-- Source: sql/{decision}\n"
+approval("missing approval marker", {upgrade: changed(v036, marker, "")})
+approval("duplicate approval marker", {upgrade: v036 + marker})
+
+for path, sql in commands.items():
+    name = Path(path).stem
+    block = blocks[path]
+    wrapper = re.search(rf"RETURN public\.{name}\(.*?;", sql)[0]
+    swapped = re.sub(r"p_request_id, (p_actor\w*)", r"\1, p_request_id", wrapper)
+    approval(f"{name} reducer only", {path: changed(sql, wrapper, swapped)})
+    approval(f"{name} migration only", {upgrade: changed(v036, wrapper, swapped)})
+    mutations = [
+        ("argument order", wrapper, swapped),
+        ("wrong target", wrapper, wrapper.replace(name, "other_command")),
+        ("untyped deadline", wrapper, wrapper.replace("NULL::bigint", "NULL")),
+        ("conditional return", wrapper, "IF false THEN " + wrapper + " END IF;"),
+        ("extra DML", wrapper, "DELETE FROM things; " + wrapper),
+        ("default deadline", "p_signed_exp bigint", "p_signed_exp bigint DEFAULT NULL"),
+    ]
+    if path == moderation:
+        settings = "SET app.smtp_moderation_replay = 'true' AS $$\nBEGIN"
+        mutations.append(("wrapper setting", settings, settings.replace("true", "false")))
+    if path == decision:
+        settings = "SECURITY INVOKER\nSET search_path = pg_catalog, public, pg_temp AS $$\nBEGIN"
+        mutations.append(("security definer", settings, settings.replace("INVOKER", "DEFINER")))
+        mutations.append(("search path", settings, settings.replace("pg_catalog, ", "")))
+    calls = re.findall(r"PERFORM (?:public\.)?audit_write\([^;]*;", sql)
+    if len(calls) != (2 if path == external else 1):
+        raise ValueError(f"unexpected audit sites for {name}")
+    for i, call in enumerate(calls):
+        mutations.append((f"missing audit {i}", call, "NULL;"))
+        mutations.append((f"fake audit {i}", call, "RAISE NOTICE 'PERFORM audit_write()';"))
+    for label, old, new in mutations:
+        # Mirror the same mutation so a parity-only guard cannot pass this case.
+        approval(f"{name} {label}", {
+            path: changed(sql, old, new),
+            upgrade: changed(v036, block, changed(block, old, new)),
+        })
 PYEOF
 
-for fixture in "$SBX"/purge/*; do
+for fixture in "$SBX"/cases/*; do
   label="${fixture##*/}"
   want=$(<"$fixture/expected") || fail "read expectation for $label"
   if [ "$want" = clean ]; then

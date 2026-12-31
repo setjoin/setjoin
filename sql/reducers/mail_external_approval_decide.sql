@@ -12,7 +12,8 @@ CREATE OR REPLACE FUNCTION mail_external_approval_decide(
   p_request_id bigint,
   p_actor      bigint,
   p_decision   text,
-  p_comment    text
+  p_comment    text,
+  p_signed_exp bigint
 ) RETURNS text
 SET search_path = pg_catalog, public, pg_temp
 AS $$
@@ -48,7 +49,7 @@ BEGIN
   IF NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
     RAISE serialization_failure USING MESSAGE='Unexpected SMTP transfer during approval';
   END IF;
-  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment, p_signed_exp);
 
   SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
    WHERE id = p_request_id AND consumer_type = 'mail.external_send'
@@ -250,7 +251,19 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
 
+CREATE OR REPLACE FUNCTION mail_external_approval_decide(
+  p_request_id bigint, p_actor bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.mail_external_approval_decide(p_request_id, p_actor, p_decision, p_comment, NULL::bigint);
+END;
+$$;
+
 -- V017 execution boundary (also enforced after role provisioning).
 ALTER FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) TO setjoin_app, setjoin_worker;
+ALTER FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text,bigint) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text,bigint) TO setjoin_app, setjoin_worker;

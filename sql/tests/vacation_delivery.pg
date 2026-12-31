@@ -1,7 +1,7 @@
 -- V036. Exercise delivery through the worker entry points with divergent
 -- account IDs, the actual SMTP envelope, local recursion and held replay.
 BEGIN;
-SELECT plan(29);
+SELECT plan(49);
 
 CREATE FUNCTION pg_temp.vacation_params(p_to text,p_ref text,p_author text)
 RETURNS jsonb LANGUAGE sql AS $$
@@ -17,6 +17,14 @@ CREATE FUNCTION pg_temp.receive_vacation(p_to text,p_ref text,p_path text,p_chan
 RETURNS jsonb LANGUAGE sql AS $$
   SELECT delivery_evidence FROM public.smtp_inbound_deliver_v2(
     pg_temp.vacation_params(p_to,p_ref,'visible@author.test')||p_changes,p_path,p_to)
+$$;
+-- Approval governance requires the decision and application audits to commit
+-- with the release. The reviewer is distinct from the original requester.
+CREATE FUNCTION pg_temp.reviewer_actions(p_request_id bigint, p_reviewer bigint)
+RETURNS text[] LANGUAGE sql STABLE AS $$
+  SELECT ARRAY(SELECT action FROM public.admin_audit_log
+    WHERE target_type='approval_request' AND target_id=p_request_id AND user_id=p_reviewer
+    ORDER BY id)
 $$;
 SELECT mk_shared_mailbox('vacation-group') AS group_mb, mk_account('vacation-mod') AS moderator \gset
 SELECT email AS group_address FROM mailboxes WHERE id=:group_mb \gset
@@ -140,6 +148,17 @@ SELECT id AS hold FROM approval_requests WHERE consumer_type='mail.group_moderat
  AND payload->>'group_id'=:grp::text AND status='pending' \gset
 SELECT ok(NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id=:r AND sender_email='held@outside.test'),
   'holding a post cannot reserve the reply');
+SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS cutoff \gset
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,%s,''approve'',NULL,%s)',
+  :hold,:moderator_user,:cutoff),'BZ108',NULL,'an expired link cannot release a moderated message');
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,%s,''deny'',NULL,%s)',
+  :hold,:moderator_user,:cutoff),'BZ108',NULL,'an expired link cannot discard a moderated message');
+SELECT is(pg_temp.reviewer_actions(:hold,:moderator_user),ARRAY[]::text[],
+  'expired moderation links leave no reviewer audit');
+SELECT ok(EXISTS (SELECT FROM held_inbound_messages h JOIN approval_requests a ON a.id=h.approval_request_id
+    WHERE h.group_id=:grp AND a.id=:hold AND a.status='pending' AND a.revision=1)
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='held'),
+  'the held group post remains available without a member copy');
 SAVEPOINT protected_member;
 INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status)
   VALUES (:reviewer,'ews',:r,'completed') RETURNING id AS protected_run \gset
@@ -154,6 +173,10 @@ SELECT ok(EXISTS (SELECT FROM held_inbound_messages h JOIN approval_requests a O
 ROLLBACK TO protected_member;
 SELECT is(group_moderation_approval_decide(:hold,:moderator_user,'approve','reviewed'),'applied',
   'moderator releases the held group');
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,%s,''approve'',NULL)',:hold,:moderator_user),
+  'BZ108',NULL,'the moderator cannot release the same post twice');
+SELECT is(pg_temp.reviewer_actions(:hold,:moderator_user),ARRAY['approval_approved','approval_applied'],
+  'member moderation records one approval and one release despite replay');
 SELECT ok((SELECT from_addr=:'personal' FROM messages WHERE mailbox_id=:r AND raw_ref='held')
   AND (SELECT q.from_addr='' AND m.body_text='public' AND m.body_html='<p>public</p>'
       AND m.from_addr=:'recipient' AND m.raw_ref=q.raw_ref
@@ -164,10 +187,21 @@ SELECT ok((SELECT from_addr=:'personal' FROM messages WHERE mailbox_id=:r AND ra
 SELECT is((SELECT outcome FROM rust_smtp_inbound_security_v2(
   pg_temp.vacation_params(:'group_address','held-auto',:'personal')||'{"p_suppress_vacation":true}',
   'held-auto@outside.test',:'group_address',true,'')),'held','an automatic post can be held');
-SELECT id AS auto_hold FROM approval_requests WHERE consumer_type='mail.group_moderation'
+SELECT id AS auto_hold, floor(extract(epoch FROM expires_at))::bigint AS signed_exp
+  FROM approval_requests WHERE consumer_type='mail.group_moderation'
  AND payload->>'group_id'=:grp::text AND status='pending' \gset
-SELECT is(group_moderation_approval_decide(:auto_hold,:moderator_user,'approve','reviewed'),'applied',
-  'an automatic held post is released normally');
+SAVEPOINT signed_group_denial;
+SELECT is(group_moderation_approval_decide(:auto_hold,:moderator_user,'deny',NULL,:signed_exp),'denied',
+  'a live link can deny a held post');
+SELECT is(pg_temp.reviewer_actions(:auto_hold,:moderator_user),ARRAY['approval_denied'],
+  'signed moderation denial records only the denial');
+ROLLBACK TO signed_group_denial;
+SELECT is(group_moderation_approval_decide(:auto_hold,:moderator_user,'approve',NULL,:signed_exp),'applied',
+  'a live link releases an automatic held post');
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,%s,''approve'',NULL,%s)',
+  :auto_hold,:moderator_user,:signed_exp),'BZ108',NULL,'a live link cannot release a post twice');
+SELECT is(pg_temp.reviewer_actions(:auto_hold,:moderator_user),ARRAY['approval_approved','approval_applied'],
+  'signed moderation records one approval and one release despite replay');
 SELECT ok(EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='held-auto')
   AND NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id=:r AND sender_email='held-auto@outside.test'),
   'the suppression verdict survives moderation replay');
@@ -185,6 +219,10 @@ INSERT INTO ews_cutover_heads(run_id,tenant_id,mailbox_id,holder_id,fence_epoch,
   VALUES (:nested_run,:domain,:d,:actor,1,1,sha256('version'));
 SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,%s,''approve'',''reviewed'')',:nested_hold,:moderator_user),
   '40001','Moderation release requires EWS verification','a protected vacation destination also blocks release');
+SELECT is(group_moderation_approval_decide(:nested_hold,:moderator_user,'deny',NULL),'denied',
+  'the moderator can still deny the protected post');
+SELECT is(pg_temp.reviewer_actions(:nested_hold,:moderator_user),ARRAY['approval_denied'],
+  'the failed release leaves only the subsequent member denial');
 ROLLBACK TO protected_reply;
 
 -- The personal selector, wire From and visible Sender are three different
@@ -213,10 +251,32 @@ SELECT is((SELECT message_id FROM smtp_submission_send(:actor,:d,'held-msa','<he
   'auto-select@mk.test','[]','[]','[]','held-msa',NULL,NULL,'body',NULL,4,false,NULL,
   jsonb_build_array(:'recipient','external@outside.test'))),NULL::bigint,'the MSA accepted a pending hold');
 SET LOCAL app.skip_vacation='false';
-SELECT id AS msa_hold FROM approval_requests WHERE consumer_type='mail.external_send'
+SELECT id AS msa_hold, floor(extract(epoch FROM expires_at))::bigint AS signed_exp
+  FROM approval_requests WHERE consumer_type='mail.external_send'
   AND requester_user_id=:actor AND payload->>'p_raw_ref'='held-msa' AND status='pending' \gset
-SELECT is(mail_external_approval_decide(:msa_hold,:moderator_user,'approve','reviewed'),'applied',
-  'an automatic submission replays without re-parsing raw storage');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,%s,''approve'',NULL,%s)',
+  :msa_hold,:moderator_user,:cutoff),'BZ108',NULL,'an expired link cannot send external mail');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,%s,''deny'',NULL,%s)',
+  :msa_hold,:moderator_user,:cutoff),'BZ108',NULL,'an expired link cannot deny external mail');
+SELECT is(pg_temp.reviewer_actions(:msa_hold,:moderator_user),ARRAY[]::text[],
+  'expired external send links leave no reviewer audit');
+SELECT ok((SELECT status='pending' AND revision=1 AND decided_at IS NULL FROM approval_requests WHERE id=:msa_hold)
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='held-msa')
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:d AND raw_ref='held-msa' AND NOT is_draft)
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='held-msa'),
+  'the external send stays pending without sent or delivered copies or queued delivery');
+SAVEPOINT signed_send_denial;
+SELECT is(mail_external_approval_decide(:msa_hold,:moderator_user,'deny',NULL,:signed_exp),'denied',
+  'a live link can deny an external send');
+SELECT is(pg_temp.reviewer_actions(:msa_hold,:moderator_user),ARRAY['approval_denied'],
+  'signed external send denial records only the denial');
+ROLLBACK TO signed_send_denial;
+SELECT is(mail_external_approval_decide(:msa_hold,:moderator_user,'approve',NULL,:signed_exp),'applied',
+  'a live link replays the automatic submission without re-parsing raw storage');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,%s,''approve'',NULL,%s)',
+  :msa_hold,:moderator_user,:signed_exp),'BZ108',NULL,'a live link cannot release external mail twice');
+SELECT is(pg_temp.reviewer_actions(:msa_hold,:moderator_user),ARRAY['approval_approved','approval_applied'],
+  'signed external send records one approval and one release despite replay');
 SELECT ok(EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='held-msa')
   AND NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id=:r AND sender_email='auto-select@mk.test')
   AND current_setting('app.skip_vacation',true)='false',

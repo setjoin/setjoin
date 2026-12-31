@@ -577,6 +577,16 @@ and cascade on page deletion. See [pgTAP](tests/notes_e02.pg) and the
 
 ### V036 upgrade
 
+Apply the migration and verify the [operation contracts](reducers/CONTRACTS.md#v036-concurrency-and-signed-decisions)
+before starting new writers. The V036 [rehearsal](../server/bins/mailctl/DOX.md#direct-database-commands-354)
+checks stale rebinds, concurrent retention decisions, both historical
+Exchange signature formats and UTC partition creation. Reissue previews
+when a V035 source rebind recorded an empty field list for a person with
+governed fields. Re-authenticate for a stricter approval policy or request
+a new link after expiry. Keep the original actor and existing delegation
+assignments. Stop new-format writers before rollback and keep readers and
+trusted public keys for any already committed v2 evidence.
+
 First verify the [cluster parameter grants](../docs/guides/UPGRADE.md#function-settings-before-v036)
 for `setjoin_owner`. Keep function declarations, dispatch settings and
 runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
@@ -1755,7 +1765,7 @@ All auth cases run through `sql/tests/*.pg` with the shared fixtures. They cover
 ### Retention & compliance
 
 - **`tag_retention()`** (`reducers/retention.sql`) — picks the governing `retention_policies` row (domain-specific > global default) for a message at delivery time; inserts into `message_retention_tags`. Called from `deliver()` and `send()`.
-- **`enforce_retention()`** (`reducers/retention.sql`) — cron (daily 02:05): deletes expired messages (action=`delete`); skips litigation-held; per-row exception handling.
+- **`enforce_retention()`** (`reducers/retention.sql`) — cron (daily 02:05): locks the message, tag and policy and deletes only when the same delete policy and expiry still apply. Message and mailbox holds and a late `BZ015` veto prevent deletion.
 - **`journal_if_policy_matches()`** (`reducers/journal.sql`) — evaluates `journaling_policies`; enqueues to `journal_queue` (BCC-style archive) if matching. Notifies admin on queue backlog >10000.
 - **`drain_journal_queue()`** (`reducers/journal.sql`) — cron: materializes `journal_queue` rows as messages in the designated journal mailbox (`FOR UPDATE SKIP LOCKED`).
 - **`content_purge_messages()`** (`reducers/content_purge.sql`) — admin eDiscovery hard-delete: skips litigation-held, logs single `admin_audit_log` entry per run. `p_admin_user_id` always logged (R2/R3).

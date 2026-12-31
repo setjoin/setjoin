@@ -1,8 +1,10 @@
 -- ── 4. Atomic claim + live re-evaluation + savepoint domain execution ────────
-CREATE OR REPLACE FUNCTION agent_pending_action_claim_and_execute(
+CREATE OR REPLACE FUNCTION public.agent_pending_action_claim_and_execute(
   p_user_id BIGINT,
   p_action_id UUID,
-  p_ip INET DEFAULT NULL
+  p_ip INET,
+  p_context JSONB,
+  p_snapshot JSONB
 ) RETURNS JSONB
 LANGUAGE plpgsql
 VOLATILE
@@ -11,8 +13,6 @@ SET search_path = pg_catalog, public, pg_temp
 SET timezone = 'UTC'
 AS $$
 DECLARE
-  v_enabled BOOLEAN;
-  v_user_enabled BOOLEAN;
   v_user_email TEXT;
   v_user_name TEXT;
   v_act public.agent_pending_actions%ROWTYPE;
@@ -21,7 +21,6 @@ DECLARE
   v_grant public.agent_grants%ROWTYPE;
   v_policy public.agent_org_policies%ROWTYPE;
   v_cancel_reason TEXT := NULL;
-  v_grant_guc TEXT := NULLIF(current_setting('app.current_agent_grant_id', TRUE), '');
   v_grant_txt TEXT;
   v_primary_mb BIGINT;
   v_mb_id BIGINT;
@@ -37,32 +36,13 @@ DECLARE
   v_err_msg TEXT;
   v_err_hint TEXT;
 BEGIN
-  IF p_user_id IS NULL OR p_user_id <= 0 THEN
-    RAISE EXCEPTION 'agent access unavailable'
-      USING ERRCODE = 'BZ330', HINT = '{"type":"agent_access_disabled"}';
+  IF public.agent_pending_action_execution_policy(p_user_id, p_action_id, p_context)
+     IS DISTINCT FROM p_snapshot THEN
+    RAISE EXCEPTION 'Agent approval policy changed' USING ERRCODE = '42501';
   END IF;
 
-  IF NOT public.rls_caller_is_privileged() THEN
-    IF p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
-      RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
-    END IF;
-  END IF;
-
-  SELECT COALESCE((SELECT enabled FROM public.feature_toggles WHERE key = 'feature.agent_access'), FALSE)
-    INTO v_enabled;
-  IF NOT v_enabled THEN
-    RAISE EXCEPTION 'agent access is disabled'
-      USING ERRCODE = 'BZ330', HINT = '{"type":"agent_access_disabled"}';
-  END IF;
-
-  SELECT enabled, email, display_name
-    INTO v_user_enabled, v_user_email, v_user_name
-    FROM public.users
-   WHERE id = p_user_id;
-  IF v_user_enabled IS DISTINCT FROM TRUE OR public.is_guest_account(p_user_id) THEN
-    RAISE EXCEPTION 'user cannot approve agent actions'
-      USING ERRCODE = 'BZ330', HINT = '{"type":"agent_access_disabled"}';
-  END IF;
+  SELECT email, display_name INTO STRICT v_user_email, v_user_name
+    FROM public.users WHERE id = p_user_id;
 
   -- Atomic single-use claim: concurrent calls serialize on the row lock,
   -- and at most one transitions status from 'pending' -> 'executing'.
@@ -72,11 +52,12 @@ BEGIN
    WHERE id = p_action_id
      AND user_id = p_user_id
      AND status = 'pending'
-     AND expires_at > now()
+     AND agent_grant_id::text = p_context->>'grant_id'
+     AND expires_at > clock_timestamp()
    RETURNING * INTO v_act;
 
   IF NOT FOUND THEN
-    SELECT status, (expires_at <= now())
+    SELECT status, (expires_at <= clock_timestamp())
       INTO v_cur_status, v_cur_expired
       FROM public.agent_pending_actions
      WHERE id = p_action_id
@@ -94,11 +75,7 @@ BEGIN
     RETURN jsonb_build_object('status', 'conflict', 'actionStatus', v_cur_status);
   END IF;
 
-  v_grant_txt := COALESCE(v_grant_guc, v_act.agent_grant_id::TEXT);
-  IF v_grant_guc IS NOT NULL AND v_grant_guc <> v_act.agent_grant_id::TEXT THEN
-    RAISE EXCEPTION 'mismatched app.current_agent_grant_id GUC'
-      USING ERRCODE = '42501';
-  END IF;
+  v_grant_txt := v_act.agent_grant_id::text;
 
   -- Live re-evaluation of AgentGrant & org policy bounds at approval time.
   SELECT * INTO STRICT v_policy FROM public.agent_org_policies WHERE id = 1;
@@ -112,9 +89,9 @@ BEGIN
     v_cancel_reason := 'grant_not_found';
   ELSIF v_grant.revoked_at IS NOT NULL THEN
     v_cancel_reason := 'grant_revoked';
-  ELSIF v_grant.expires_at <= now() THEN
+  ELSIF v_grant.expires_at <= clock_timestamp() THEN
     v_cancel_reason := 'grant_expired';
-  ELSIF v_grant.last_used_at + make_interval(secs => v_policy.grant_idle_ttl_seconds) <= now() THEN
+  ELSIF v_grant.last_used_at + make_interval(secs => v_policy.grant_idle_ttl_seconds) <= clock_timestamp() THEN
     v_cancel_reason := 'grant_idle_expired';
   ELSIF NOT (v_act.required_scope = ANY(v_grant.scopes)) THEN
     v_cancel_reason := 'grant_scope_revoked';
@@ -1063,7 +1040,9 @@ BEGIN
         USING ERRCODE = 'BZ331';
     END IF;
 
-  EXCEPTION WHEN OTHERS THEN
+  EXCEPTION WHEN transaction_rollback THEN
+    RAISE;
+  WHEN OTHERS THEN
     GET STACKED DIAGNOSTICS
       v_err_state = RETURNED_SQLSTATE,
       v_err_msg = MESSAGE_TEXT,
@@ -1138,6 +1117,16 @@ BEGIN
     PERFORM public.emit_wakeup_bell('sync', 'mailbox:' || v_primary_mb || ':0:AgentPending');
   END IF;
 
+  -- A domain or receipt wait can outlast a JIT window. Refuse outside the
+  -- savepoint so the claim, effects, audit, receipt and notifications roll back.
+  IF public.agent_pending_action_execution_policy(p_user_id, p_action_id, p_context)
+       IS DISTINCT FROM p_snapshot
+     OR v_act.expires_at <= clock_timestamp()
+     OR v_grant.expires_at <= clock_timestamp()
+     OR v_grant.last_used_at + make_interval(secs => v_policy.grant_idle_ttl_seconds) <= clock_timestamp() THEN
+    RAISE EXCEPTION 'Agent approval expired or policy changed' USING ERRCODE = '42501';
+  END IF;
+
   RETURN jsonb_strip_nulls(jsonb_build_object(
     'status', v_final_status,
     'actionId', v_act.id::TEXT,
@@ -1146,6 +1135,44 @@ BEGIN
     'resultSummary', v_result_summary,
     'errorDetail', v_error_detail
   ));
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.agent_pending_action_claim_and_execute(bigint,uuid,inet,jsonb,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.agent_pending_action_claim_and_execute(bigint,uuid,inet,jsonb,jsonb) TO setjoin_app, setjoin_worker;
+
+CREATE OR REPLACE FUNCTION public.agent_pending_action_claim_and_execute(
+  p_user_id BIGINT, p_action_id UUID, p_ip INET DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+SET timezone = 'UTC'
+AS $$
+DECLARE
+  v_context jsonb;
+  v_snapshot jsonb;
+BEGIN
+  IF p_user_id IS NULL OR p_user_id <= 0 THEN
+    RAISE EXCEPTION 'agent access unavailable'
+      USING ERRCODE = 'BZ330', HINT = '{"type":"agent_access_disabled"}';
+  END IF;
+  IF NOT public.rls_caller_is_privileged()
+     AND p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+  END IF;
+  SELECT jsonb_build_object('grant_id', agent_grant_id, 'device_id', NULL,
+                            'device_hash', '', 'session_device_hash', '', 'country', '')
+    INTO v_context FROM public.agent_pending_actions
+   WHERE id = p_action_id AND user_id = p_user_id;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'not_found');
+  END IF;
+  v_snapshot := public.agent_pending_action_execution_policy(p_user_id, p_action_id, v_context);
+  IF v_snapshot->'conditional_access' IS DISTINCT FROM 'false'::jsonb
+     OR v_snapshot->'device_trust_enforcement' IS DISTINCT FROM 'false'::jsonb THEN
+    RAISE EXCEPTION 'Agent approval requires verified policy evidence' USING ERRCODE = '42501';
+  END IF;
+  RETURN public.agent_pending_action_claim_and_execute(p_user_id, p_action_id, p_ip, v_context, v_snapshot);
 END;
 $$;
 

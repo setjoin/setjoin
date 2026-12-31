@@ -43,6 +43,21 @@ and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
 The [transport worker](../../server/crates/protocols/smtp/src/outbound/DOX.md#claims-and-recovery)
 commits each checkpoint before acting on it. No database lock spans network I/O.
 
+### V036 guarded operations
+
+The [locking and expiry contracts](CONTRACTS.md#v036-concurrency-and-signed-decisions)
+apply on a clean installation and on the embedded upgrade.
+
+| Operation | Entry points and evidence |
+| --- | --- |
+| Retention | [Sweep](retention.sql) and [veto cases](../tests/retention.pg) |
+| Office | [Lock](office_wopi_lock_apply.sql), [save](office_save_accept.sql) and [handoff cases](../tests/office_version_handoff.pg) |
+| Identity | [Preview](identity_source_rebind_preview.sql), [execute](identity_transition_execute.sql) and [protocol cases](../tests/identity_transition_protocol.pg) |
+| Agent | [Policy projection](agent_pending_action_execution_policy.sql), [claim](agent_pending_action_claim_and_execute.sql) and [scope cases](../tests/agent_pending_action_execution_policy.pg) |
+| Signed email | [Decision](approval_decide.sql), [Drive share](drive_share_approval_decide.sql), [export](drive_export_approval_decide.sql), [external mail](mail_external_approval_decide.sql) and [group mail](group_moderation_approval_decide.sql) |
+| Exchange | [Publication](exchange_assessment_publish_signed.sql), [deletion](exchange_assessment_delete_finalize.sql) and [historical signatures](../tests/exchange_assessment_import.pg) |
+| Monthly partitions | [Rotation](create_monthly_partitions.sql) and [non-UTC calls](../tests/create_monthly_partitions.pg) |
+
 ## Drive object retention and restore
 
 See the [Drive transaction and lock order](../REFERENCE.md#drive-version-checkouts).

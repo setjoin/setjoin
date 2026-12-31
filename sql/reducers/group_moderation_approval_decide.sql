@@ -14,8 +14,10 @@ CREATE OR REPLACE FUNCTION group_moderation_approval_decide(
   p_request_id bigint,
   p_actor      bigint,
   p_decision   text,
-  p_comment    text
-) RETURNS text SET app.smtp_moderation_replay = 'true' AS $$
+  p_comment    text,
+  p_signed_exp bigint
+) RETURNS text SET search_path = pg_catalog, public, pg_temp
+SET app.smtp_moderation_replay = 'true' AS $$
 DECLARE
   v_status text;
   v_p      jsonb;
@@ -23,7 +25,7 @@ DECLARE
   v_envelope jsonb;
   v_result jsonb;
 BEGIN
-  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment, p_signed_exp);
 
   -- Consume the hold exactly once. A missing or duplicate hold cannot be
   -- reported as a successful release. Delivery failure restores the hold.
@@ -69,3 +71,13 @@ BEGIN
   RETURN v_status;
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
+
+CREATE OR REPLACE FUNCTION group_moderation_approval_decide(
+  p_request_id bigint, p_actor bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp
+SET app.smtp_moderation_replay = 'true' AS $$
+BEGIN
+  RETURN public.group_moderation_approval_decide(p_request_id, p_actor, p_decision, p_comment, NULL::bigint);
+END;
+$$;

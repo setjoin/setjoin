@@ -99,6 +99,23 @@ BEGIN
    WHERE oid = pg_catalog.to_regclass('public.schema_migrations');
   CREATE TEMP TABLE v036_functions ON COMMIT DROP AS
   SELECT * FROM (VALUES
+    ('public.agent_pending_action_claim_and_execute(bigint,uuid,inet)', true, true, false, false, true, NULL),
+    ('public.agent_pending_action_claim_and_execute(bigint,uuid,inet,jsonb,jsonb)', true, true, false, false, true, NULL),
+    ('public.agent_pending_action_execution_policy(bigint,uuid,jsonb)', true, true, true, true, true, NULL),
+    ('public.approval_decide(bigint,bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.approval_decide(bigint,bigint,text,text,bigint)', true, true, false, false, false, NULL),
+    ('public.drive_export_approval_decide(bigint,bigint,text,text)', true, true, true, true, false, NULL),
+    ('public.drive_export_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.drive_share_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.exchange_assessment_delete_finalize(bigint,text,jsonb,text,text,bytea)', true, true, true, true, false, NULL),
+    ('public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea)', true, true, true, true, false, NULL),
+    ('public.group_moderation_approval_decide(bigint,bigint,text,text,bigint)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
+    ('public.identity_source_rebind_preview(bigint,bigint,bigint,text,uuid)', true, true, true, true, false, NULL),
+    ('public.identity_transition_execute(bigint,uuid,text,uuid,bigint,text,uuid)', true, true, true, true, false, NULL),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, false, false, NULL),
+    ('public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)', true, true, true, true, false, NULL),
+    ('public.office_wopi_lock_apply(uuid,text,text,text,text,integer)', true, true, true, true, false, NULL),
+    ('public.create_monthly_partitions(integer)', true, true, false, false, false, NULL),
     ('public.admin_reset_password(bigint,bigint,bigint,text,boolean)', true, true, true, true, false, NULL),
     ('public.agent_mail_draft_pending_approval(bigint,bigint,timestamptz)', true, true, true, true, false, NULL),
     ('public.chat_ediscovery_message_json(bigint)', false, true, true, true, false, NULL),
@@ -679,6 +696,23 @@ END;
 $webcal$;
 SET LOCAL ROLE NONE;
 ALTER TABLE public.eas_device_partnerships VALIDATE CONSTRAINT eas_activation_history;
+
+ALTER TABLE public.exchange_assessment_receipts
+  DROP CONSTRAINT exchange_assessment_receipts_signature_algorithm_check,
+  DROP CONSTRAINT exchange_assessment_receipts_signature_check,
+  ADD CONSTRAINT exchange_assessment_receipts_signature_algorithm_check CHECK (
+    signature_algorithm IN ('ed25519','sm2') OR (
+      signature_algorithm='ml-dsa-65'
+      AND receipt->'algorithm'='"ml-dsa-65"'::jsonb
+      AND receipt#>'{claims,schemaVersion}'='"setjoin.exchange.receipt/v2"'::jsonb
+      AND receipt#>'{claims,signing_algorithm}'='"ml-dsa-65"'::jsonb
+      AND NOT (receipt ? 'signing_algorithm')
+    ) IS TRUE
+  ),
+  ADD CONSTRAINT exchange_assessment_receipts_signature_check CHECK (
+    CASE WHEN signature_algorithm='ml-dsa-65' THEN octet_length(signature)=3309
+         ELSE octet_length(signature) BETWEEN 64 AND 512 END
+  );
 
 -- Existing message identities and MIME remain untouched. The validated
 -- outer Message-ID is optional IMAP metadata and can repeat across rows.
@@ -4317,9 +4351,10 @@ CREATE OR REPLACE FUNCTION drive_share_approval_decide(
   p_request_id bigint,
   p_actor      bigint,
   p_decision   text,
-  p_comment    text
+  p_comment    text,
+  p_signed_exp bigint
 ) RETURNS text
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_status text;
   v_req    record;
@@ -4342,7 +4377,7 @@ BEGIN
          SELECT 1 FROM public.admin_role_assignments a
           WHERE a.user_id=p_actor AND a.role_group_id=r.approver_ref)));
   IF FOUND THEN PERFORM public.drive_tree_lock(v_space_id); END IF;
-  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment, p_signed_exp);
 
   SELECT requester_user_id, payload INTO v_req
     FROM public.approval_requests
@@ -4395,6 +4430,15 @@ BEGIN
                              'user', (v_req.payload->>'grantee')::bigint,
                              NULL, jsonb_build_object('request_id', p_request_id), NULL, p_comment);
   RETURN v_status;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION drive_share_approval_decide(
+  p_request_id bigint, p_actor bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE
+SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.drive_share_approval_decide(p_request_id, p_actor, p_decision, p_comment, NULL::bigint);
 END;
 $$;
 
@@ -5102,8 +5146,10 @@ CREATE OR REPLACE FUNCTION group_moderation_approval_decide(
   p_request_id bigint,
   p_actor      bigint,
   p_decision   text,
-  p_comment    text
-) RETURNS text SET app.smtp_moderation_replay = 'true' AS $$
+  p_comment    text,
+  p_signed_exp bigint
+) RETURNS text SET search_path = pg_catalog, public, pg_temp
+SET app.smtp_moderation_replay = 'true' AS $$
 DECLARE
   v_status text;
   v_p      jsonb;
@@ -5111,7 +5157,7 @@ DECLARE
   v_envelope jsonb;
   v_result jsonb;
 BEGIN
-  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment, p_signed_exp);
 
   -- Consume the hold exactly once. A missing or duplicate hold cannot be
   -- reported as a successful release. Delivery failure restores the hold.
@@ -5157,6 +5203,16 @@ BEGIN
   RETURN v_status;
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
+
+CREATE OR REPLACE FUNCTION group_moderation_approval_decide(
+  p_request_id bigint, p_actor bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp
+SET app.smtp_moderation_replay = 'true' AS $$
+BEGIN
+  RETURN public.group_moderation_approval_decide(p_request_id, p_actor, p_decision, p_comment, NULL::bigint);
+END;
+$$;
 
 -- Source: sql/reducers/guest_account.sql
 
@@ -11149,7 +11205,8 @@ CREATE OR REPLACE FUNCTION mail_external_approval_decide(
   p_request_id bigint,
   p_actor      bigint,
   p_decision   text,
-  p_comment    text
+  p_comment    text,
+  p_signed_exp bigint
 ) RETURNS text
 SET search_path = pg_catalog, public, pg_temp
 AS $$
@@ -11185,7 +11242,7 @@ BEGIN
   IF NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
     RAISE serialization_failure USING MESSAGE='Unexpected SMTP transfer during approval';
   END IF;
-  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment, p_signed_exp);
 
   SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
    WHERE id = p_request_id AND consumer_type = 'mail.external_send'
@@ -11386,6 +11443,15 @@ BEGIN
   RETURN v_status;
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
+
+CREATE OR REPLACE FUNCTION mail_external_approval_decide(
+  p_request_id bigint, p_actor bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.mail_external_approval_decide(p_request_id, p_actor, p_decision, p_comment, NULL::bigint);
+END;
+$$;
 
 -- Source: sql/reducers/mail_submit_identity.sql
 
@@ -13819,70 +13885,74 @@ $$ LANGUAGE plpgsql STABLE;
 CREATE OR REPLACE FUNCTION enforce_retention(p_batch_size INT DEFAULT 1000) RETURNS INT
 SET search_path = pg_catalog, public AS $$
 DECLARE
+  v_cutoff          CONSTANT TIMESTAMPTZ := now();
   v_row             RECORD;
+  v_policy_id       BIGINT;
   v_removed         RECORD;
   v_refs            TEXT[] := ARRAY[]::TEXT[];
   v_new_email_state BIGINT;
   v_deleted         INT := 0;
 BEGIN
-  -- Canonical #481 lock order: pre-lock all distinct affected mailboxes in
-  -- deterministic ascending order before deleting retention tags / messages.
-  PERFORM 1
-    FROM mailboxes
-   WHERE id IN (
-     SELECT m.mailbox_id
-       FROM message_retention_tags t
-       JOIN retention_policies p ON p.id = t.policy_id
-       JOIN messages m ON m.id = t.message_id AND m.received_at = t.received_at
-       JOIN mailboxes mb ON mb.id = m.mailbox_id
-      WHERE t.expires_at IS NOT NULL
-        AND t.expires_at <= now()
-        AND p.action = 'delete'
-        AND NOT m.held
-        AND NOT mb.litigation_hold
-      ORDER BY t.expires_at, t.message_id, t.received_at
-      LIMIT p_batch_size
-   )
-   ORDER BY id
-   FOR UPDATE;
-
   FOR v_row IN
-    SELECT * FROM (
-      SELECT t.message_id, t.received_at, p.action,
-             m.message_id AS rfc_msgid, m.from_addr, m.mailbox_id,
-             m.imap_uid, m.folder_id,
-             (SELECT mt.tag_id FROM message_tags mt
-               WHERE mt.message_id = m.id AND mt.received_at = m.received_at AND mt.is_primary = TRUE
-               LIMIT 1) AS primary_tag_id
+    WITH batch AS MATERIALIZED (
+      SELECT m.mailbox_id, t.message_id, t.received_at, t.policy_id
       FROM message_retention_tags t
       JOIN retention_policies p ON p.id = t.policy_id
       JOIN messages m ON m.id = t.message_id AND m.received_at = t.received_at
       JOIN mailboxes mb ON mb.id = m.mailbox_id
       WHERE t.expires_at IS NOT NULL
-        AND t.expires_at <= now()
+        AND t.expires_at <= v_cutoff
         AND p.action = 'delete'
         AND NOT m.held
         AND NOT mb.litigation_hold
       ORDER BY t.expires_at, t.message_id, t.received_at
       LIMIT p_batch_size
-    ) batch
-    ORDER BY batch.mailbox_id, batch.message_id, batch.received_at
+    )
+    SELECT b.* FROM batch b
+    -- Finish locking all selected mailboxes in #481 order before the first message.
+    WHERE b.mailbox_id = ANY (ARRAY(
+      SELECT mb.id FROM mailboxes mb
+      WHERE mb.id IN (SELECT mailbox_id FROM batch)
+      ORDER BY mb.id FOR UPDATE
+    ))
+    ORDER BY b.mailbox_id, b.message_id, b.received_at
   LOOP
     BEGIN
-      PERFORM 1 FROM mailboxes WHERE id = v_row.mailbox_id FOR UPDATE;
+      -- The parent lock also fences new tag references through the FK.
+      PERFORM 1 FROM messages m
+      WHERE m.mailbox_id = v_row.mailbox_id
+        AND m.id = v_row.message_id AND m.received_at = v_row.received_at
+      FOR UPDATE;
+      CONTINUE WHEN NOT FOUND;
 
-      DELETE FROM message_retention_tags
-      WHERE message_id = v_row.message_id AND received_at = v_row.received_at;
+      -- Follow the locked tag to its policy in a fresh statement. Both
+      -- expires_at and action can change without changing a key.
+      SELECT t.policy_id INTO v_policy_id FROM message_retention_tags t
+      WHERE t.message_id = v_row.message_id AND t.received_at = v_row.received_at
+      FOR SHARE;
+      CONTINUE WHEN NOT FOUND OR v_policy_id <> v_row.policy_id;
 
-      DELETE FROM messages
-      WHERE id = v_row.message_id AND received_at = v_row.received_at
-        AND mailbox_id = v_row.mailbox_id
-      RETURNING is_deleted, size_bytes, raw_ref INTO v_removed;
-      IF NOT FOUND THEN
-        CONTINUE;
-      END IF;
+      PERFORM 1 FROM retention_policies p WHERE p.id = v_policy_id FOR SHARE;
+      CONTINUE WHEN NOT FOUND;
 
-      PERFORM trace(v_row.rfc_msgid, 'expired', v_row.from_addr, '',
+      -- Leave the tag visible to recoverable_item_capture until the FK cascade.
+      DELETE FROM messages m
+      USING mailboxes mb, message_retention_tags t, retention_policies p
+      WHERE m.mailbox_id = v_row.mailbox_id
+        AND m.id = v_row.message_id AND m.received_at = v_row.received_at
+        AND NOT m.held AND mb.id = m.mailbox_id AND NOT mb.litigation_hold
+        AND t.message_id = m.id AND t.received_at = m.received_at
+        AND t.policy_id = v_policy_id AND p.id = t.policy_id AND p.action = 'delete'
+        AND t.expires_at IS NOT NULL AND t.expires_at <= v_cutoff
+      RETURNING m.is_deleted, m.size_bytes, m.raw_ref,
+                m.message_id AS rfc_msgid, m.from_addr, m.imap_uid, m.folder_id,
+                (SELECT mt.tag_id FROM message_tags mt
+                 WHERE mt.message_id = m.id AND mt.received_at = m.received_at
+                   AND mt.is_primary LIMIT 1) AS primary_tag_id
+      INTO v_removed;
+      CONTINUE WHEN NOT FOUND;
+
+      PERFORM trace(v_removed.rfc_msgid, 'expired', v_removed.from_addr, '',
         NULL, jsonb_build_object('policy_action', 'delete',
                                  'mailbox_id', v_row.mailbox_id));
 
@@ -13900,7 +13970,7 @@ BEGIN
       RETURNING jmap_email_state INTO v_new_email_state;
       PERFORM append_email_change(
         v_row.mailbox_id, v_new_email_state, v_row.message_id, 'destroyed',
-        COALESCE(v_row.primary_tag_id, v_row.folder_id), v_row.imap_uid
+        COALESCE(v_removed.primary_tag_id, v_removed.folder_id), v_removed.imap_uid
       );
 
     EXCEPTION WHEN SQLSTATE 'BZ015' THEN
@@ -18211,6 +18281,2719 @@ END;
 $$;
 
 
+-- Source: sql/reducers/identity_transition_execute.sql
+
+CREATE OR REPLACE FUNCTION identity_transition_execute(
+    p_actor BIGINT,
+    p_transition_id UUID,
+    p_preview_digest TEXT,
+    p_elevation_id UUID,
+    p_approval_request_id BIGINT,
+    p_reason TEXT,
+    p_idempotency_key UUID
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+    v_t identity_transitions%ROWTYPE;
+    v_a user_lifecycle_authorities%ROWTYPE;
+    v_l user_identity_links%ROWTYPE;
+    v_s identity_sources%ROWTYPE;
+    v_target_l user_identity_links%ROWTYPE;
+    v_target_s identity_sources%ROWTYPE;
+    v_digest BYTEA;
+    v_request_digest BYTEA;
+    v_recovery BOOLEAN;
+    v_protected BOOLEAN;
+    v_before JSONB;
+    v_attributes JSONB;
+    v_fields JSONB;
+    v_rows INTEGER;
+    v_generation BIGINT;
+BEGIN
+    IF p_actor IS NULL OR p_transition_id IS NULL
+       OR p_preview_digest IS NULL
+       OR p_preview_digest !~ '^[0-9a-fA-F]{64}$'
+       OR p_elevation_id IS NULL
+       OR p_reason IS NULL
+       OR octet_length(p_reason) NOT BETWEEN 1 AND 1024
+       OR p_reason ~ '[[:cntrl:]]'
+       OR p_idempotency_key IS NULL THEN
+        RAISE EXCEPTION 'invalid identity transition execution'
+            USING ERRCODE='BZ241';
+    END IF;
+
+    SELECT * INTO v_t
+      FROM identity_transitions
+     WHERE id=p_transition_id
+       AND actor_user_id=p_actor
+     FOR UPDATE;
+    IF NOT FOUND OR NOT admin_can_reach(p_actor,v_t.user_id) THEN
+        RAISE EXCEPTION 'identity transition not found'
+            USING ERRCODE='BZ234';
+    END IF;
+    v_digest := decode(lower(p_preview_digest),'hex');
+    IF v_t.preview_digest<>v_digest THEN
+        RAISE EXCEPTION 'identity transition preview is stale'
+            USING ERRCODE='BZ235',
+                  HINT='{"type":"identity_preview_stale"}';
+    END IF;
+    IF v_t.reason<>p_reason THEN
+        RAISE EXCEPTION 'identity transition reason differs from the preview'
+            USING ERRCODE='BZ240',
+                  HINT='{"type":"identity_idempotency_conflict","operation":"transition_execute"}';
+    END IF;
+    IF v_t.authorized_generation IS NULL THEN
+        RAISE EXCEPTION 'identity transition is not authorized'
+            USING ERRCODE='BZ236',
+                  HINT='{"type":"identity_approval_invalid"}';
+    END IF;
+
+    v_request_digest := digest(jsonb_build_object(
+        'operation','execute',
+        'transitionId',p_transition_id::text,
+        'authorizedGeneration',v_t.authorized_generation::text,
+        'previewDigest',lower(p_preview_digest),
+        'elevationId',p_elevation_id::text,
+        'approvalRequestId',p_approval_request_id::text,
+        'reason',p_reason
+    )::text,'sha256');
+    IF NOT identity_transition_idempotency_claim(
+        p_actor,'execute',p_idempotency_key,p_transition_id,
+        v_request_digest
+    ) THEN
+        RETURN identity_transition_read(p_actor,p_transition_id)
+               || '{"replayed":true}'::jsonb;
+    END IF;
+
+    IF v_t.state<>'authorized'
+       OR v_t.transition_generation<>v_t.authorized_generation
+       OR v_t.preview_expires_at<=statement_timestamp() THEN
+        RAISE EXCEPTION 'identity transition authorization is stale'
+            USING ERRCODE='BZ235',
+                  HINT='{"type":"identity_preview_stale"}';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM users WHERE id=p_actor AND enabled
+    ) THEN
+        RAISE EXCEPTION 'identity transition requester is disabled'
+            USING ERRCODE='BZ236',
+                  HINT='{"type":"identity_approval_invalid"}';
+    END IF;
+    IF v_t.protected AND (
+        p_approval_request_id IS DISTINCT FROM v_t.approval_request_id
+        OR NOT EXISTS (
+            SELECT 1
+              FROM approval_requests ar
+              JOIN users requester
+                ON requester.id=ar.requester_user_id AND requester.enabled
+              JOIN users approver
+                ON approver.id=ar.decided_by_user_id AND approver.enabled
+             WHERE ar.id=v_t.approval_request_id
+               AND ar.consumer_type='identity.transition'
+               AND ar.status='approved'
+               AND ar.requester_user_id=p_actor
+               AND ar.decided_by_user_id IS DISTINCT FROM p_actor
+               AND ar.payload->>'transitionId'=v_t.id::text
+               AND ar.payload->>'previewDigest'=lower(p_preview_digest)
+               AND ar.payload->>'transitionGeneration'=
+                   v_t.requested_generation::text
+               AND ar.expires_at>ar.decided_at
+        )
+    ) THEN
+        RAISE EXCEPTION 'independent approval is missing, stale, or disabled'
+            USING ERRCODE='BZ236',
+                  HINT='{"type":"identity_approval_invalid"}';
+    END IF;
+
+    PERFORM pg_advisory_xact_lock(hashtextextended(
+        'identity-person:'||v_t.user_id::text,0
+    ));
+    PERFORM 1 FROM users WHERE id=v_t.user_id FOR UPDATE;
+    SELECT * INTO v_a
+      FROM user_lifecycle_authorities
+     WHERE user_id=v_t.user_id
+     FOR UPDATE;
+    PERFORM pg_advisory_xact_lock(hashtextextended(
+        'identity-source:'||v_t.source_id::text,0
+    ));
+    SELECT * INTO v_s
+      FROM identity_sources
+     WHERE id=v_t.source_id
+     FOR UPDATE;
+    SELECT * INTO v_l
+      FROM user_identity_links
+     WHERE id=v_t.link_id;
+    PERFORM pg_advisory_xact_lock(hashtextextended(
+        'identity-subject:'||v_t.source_id::text||':'||
+        encode(digest(v_l.external_subject,'sha256'),'hex'),0
+    ));
+    PERFORM pg_advisory_xact_lock(hashtextextended(
+        'identity-link:'||v_t.link_id::text,0
+    ));
+    SELECT * INTO v_l
+      FROM user_identity_links
+     WHERE id=v_t.link_id
+     FOR UPDATE;
+
+    IF v_t.kind='source_to_source' THEN
+        PERFORM pg_advisory_xact_lock(hashtextextended('identity-source:'||v_t.target_source_id::text,0));
+        SELECT * INTO v_target_s FROM identity_sources WHERE id=v_t.target_source_id FOR UPDATE;
+        PERFORM pg_advisory_xact_lock(hashtextextended('identity-link:'||v_t.target_link_id::text,0));
+        SELECT * INTO v_target_l FROM user_identity_links WHERE id=v_t.target_link_id FOR UPDATE;
+    END IF;
+
+    IF v_a.generation<>v_t.lifecycle_generation
+       OR v_a.authority_kind<>'source'
+       OR v_a.link_id<>v_t.link_id
+       OR v_s.generation<>v_t.source_generation
+       OR v_l.generation<>v_t.link_generation
+       OR v_l.user_id<>v_t.user_id
+       OR v_l.source_id<>v_t.source_id
+       OR v_l.state<>'active'
+       OR NOT ('provision'=ANY(v_l.purposes))
+       OR (v_t.kind='source_to_source' AND (
+           v_target_s.id IS NULL OR v_target_s.state<>'active'
+           OR v_target_s.generation<>v_t.target_source_generation
+           OR v_target_l.id IS NULL OR v_target_l.user_id<>v_t.user_id
+           OR v_target_l.source_id<>v_t.target_source_id
+           OR v_target_l.state<>'active' OR v_target_l.generation<>v_t.target_link_generation
+           OR NOT ('provision'=ANY(v_target_l.purposes)))) THEN
+        RAISE EXCEPTION 'identity transition state changed after preview'
+            USING ERRCODE='BZ235',
+                  HINT='{"type":"identity_preview_stale"}';
+    END IF;
+
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+               'field',a.field,
+               'generation',a.generation::text,
+               'localOverride',a.local_override_state
+           ) ORDER BY a.field),'[]'::jsonb),
+           COALESCE(jsonb_agg(a.field ORDER BY a.field),'[]'::jsonb)
+      INTO v_attributes,v_fields
+      FROM (
+        SELECT field,generation,local_override_state
+          FROM identity_attribute_authority
+         WHERE user_id=v_t.user_id AND source_id=v_t.source_id AND link_id=v_t.link_id
+         ORDER BY field
+         FOR UPDATE
+      ) a;
+    IF v_attributes IS DISTINCT FROM v_t.preview_snapshot->'attributeChanges' THEN
+        RAISE EXCEPTION 'identity attributes changed after preview'
+            USING ERRCODE='BZ235',
+                  HINT='{"type":"identity_preview_stale"}';
+    END IF;
+
+    v_recovery := identity_recovery_available(v_t.user_id,v_l.id);
+    IF NOT v_recovery THEN
+        RAISE EXCEPTION 'alternate authentication and recovery are required'
+            USING ERRCODE='BZ237',
+                  HINT='{"type":"identity_recovery_missing"}';
+    END IF;
+
+    v_protected := EXISTS (
+        SELECT 1
+          FROM admin_role_assignments a
+          JOIN admin_role_groups g ON g.id=a.role_group_id
+         WHERE a.user_id=v_t.user_id
+           AND (a.expires_at IS NULL
+                OR a.expires_at>statement_timestamp())
+           AND admin_assignment_active(a.eligible,a.activated_until)
+           AND EXISTS (
+               SELECT 1 FROM admin_permissions p
+                WHERE p.permission_key=ANY(g.permissions)
+                  AND p.is_sensitive
+           )
+    ) OR EXISTS (
+        SELECT 1
+          FROM system_config c,
+               LATERAL jsonb_array_elements_text(c.value) x(raw)
+         WHERE c.key='ca_break_glass_user_ids'
+           AND x.raw::bigint=v_t.user_id
+    );
+    IF v_protected AND NOT v_t.protected THEN
+        RAISE EXCEPTION 'identity transition protection posture changed'
+            USING ERRCODE='BZ236',
+                  HINT='{"type":"identity_approval_required","remediation":"re-preview and obtain independent approval"}';
+    END IF;
+
+    PERFORM identity_transition_elevation_consume(
+        p_elevation_id,p_actor,p_transition_id,v_digest,
+        v_t.authorized_generation
+    );
+    UPDATE identity_transitions
+       SET execution_elevation_id=p_elevation_id
+     WHERE id=p_transition_id
+       AND state='authorized'
+       AND transition_generation=v_t.authorized_generation;
+    GET DIAGNOSTICS v_rows=ROW_COUNT;
+    IF v_rows<>1 THEN
+        RAISE EXCEPTION 'identity transition authorization was consumed concurrently'
+            USING ERRCODE='BZ235';
+    END IF;
+    PERFORM identity_transition_set_state(
+        p_transition_id,'authorized','executing',NULL
+    );
+
+    SELECT jsonb_build_object(
+        'authorityKind',v_a.authority_kind,
+        'authorityLinkId',v_a.link_id::text,
+        'authorityGeneration',v_a.generation::text,
+        'linkState',v_l.state,
+        'linkPurposes',to_jsonb(v_l.purposes),
+        'linkGeneration',v_l.generation::text,
+        'syncSource',(SELECT sync_source FROM users WHERE id=v_t.user_id),
+        'mailboxInvariant',identity_mailbox_invariant_snapshot(v_t.user_id),
+        'targetLinkState',CASE WHEN v_t.kind='source_to_source' THEN v_target_l.state ELSE NULL END,
+        'targetLinkGeneration',CASE WHEN v_t.kind='source_to_source' THEN v_target_l.generation::text ELSE NULL END,
+        'attributeFields',v_fields,
+        'grantIds',COALESCE((
+            SELECT jsonb_agg(g.id::text ORDER BY g.id)
+              FROM identity_entitlement_grants g
+             WHERE g.user_id=v_t.user_id
+               AND g.source_id=v_t.source_id
+               AND g.link_id=v_t.link_id
+               AND g.revoked_at IS NULL
+        ),'[]'::jsonb)
+    ) INTO v_before;
+
+    UPDATE user_lifecycle_authorities
+       SET authority_kind=CASE WHEN v_t.kind='source_to_source' THEN 'source' ELSE 'local' END,
+           link_id=CASE WHEN v_t.kind='source_to_source' THEN v_t.target_link_id ELSE NULL END,
+           generation=generation+1,
+           established_by=p_actor,
+           established_at=statement_timestamp(),
+           updated_at=statement_timestamp()
+     WHERE user_id=v_t.user_id
+       AND generation=v_t.lifecycle_generation
+       AND authority_kind='source'
+       AND link_id=v_t.link_id;
+    GET DIAGNOSTICS v_rows=ROW_COUNT;
+    IF v_rows<>1 THEN
+        RAISE EXCEPTION 'identity lifecycle generation changed'
+            USING ERRCODE='BZ235';
+    END IF;
+    UPDATE user_identity_links
+       SET state='detached',
+           generation=generation+1,
+           detached_by=p_actor,
+           detached_at=statement_timestamp(),
+           detached_reason=CASE WHEN v_t.kind='source_to_source' THEN 'source_to_source transition' ELSE 'directory_to_local transition' END,
+           updated_at=statement_timestamp()
+     WHERE id=v_t.link_id
+       AND user_id=v_t.user_id
+       AND source_id=v_t.source_id
+       AND generation=v_t.link_generation
+       AND state='active';
+    GET DIAGNOSTICS v_rows=ROW_COUNT;
+    IF v_rows<>1 THEN
+        RAISE EXCEPTION 'identity link generation changed'
+            USING ERRCODE='BZ235';
+    END IF;
+    UPDATE identity_attribute_authority
+       SET authority_kind=CASE WHEN v_t.kind='source_to_source' THEN 'source' ELSE 'local' END,
+           source_id=CASE WHEN v_t.kind='source_to_source' THEN v_t.target_source_id ELSE NULL END,
+           link_id=CASE WHEN v_t.kind='source_to_source' THEN v_t.target_link_id ELSE NULL END,
+           local_override_state='none',
+           generation=generation+1,
+           updated_at=statement_timestamp()
+     WHERE user_id=v_t.user_id
+       AND source_id=v_t.source_id
+       AND link_id=v_t.link_id;
+    UPDATE identity_entitlement_grants
+       SET revoked_at=statement_timestamp(),
+           updated_at=statement_timestamp()
+     WHERE user_id=v_t.user_id
+       AND source_id=v_t.source_id
+       AND link_id=v_t.link_id
+       AND revoked_at IS NULL;
+    UPDATE users
+       SET sync_source=CASE WHEN v_t.kind='source_to_source' THEN v_target_s.kind ELSE 'local' END,
+           updated_at=statement_timestamp()
+     WHERE id=v_t.user_id;
+
+    IF identity_mailbox_invariant_snapshot(v_t.user_id)<>v_before->'mailboxInvariant' THEN
+        RAISE EXCEPTION 'identity transition changed mailbox ownership or address claims' USING ERRCODE='BZ235';
+    END IF;
+
+    UPDATE oauth_tokens
+       SET revoked_at=statement_timestamp(),revoked_by=p_actor
+     WHERE user_id=v_t.user_id AND revoked_at IS NULL;
+    PERFORM revoke_user_sessions(
+        v_t.user_id,'all','identity_directory_to_local',
+        p_actor,NULL,NULL
+    );
+    DELETE FROM sessions WHERE user_id=v_t.user_id;
+    DELETE FROM ws_subscriptions WHERE user_id=v_t.user_id;
+
+    INSERT INTO identity_transition_steps(
+        transition_id,ordinal,stage,state,attempt_count,
+        input_digest,output_digest,started_at,finished_at
+    ) VALUES(
+        v_t.id,4,'authority_commit','completed',1,
+        v_digest,digest(v_before::text,'sha256'),
+        statement_timestamp(),statement_timestamp()
+    );
+    v_generation := identity_transition_set_state(
+        p_transition_id,'executing','authority_committed',NULL
+    );
+    UPDATE identity_transitions
+       SET authority_before=v_before,
+           committed_lifecycle_generation=(
+               SELECT generation FROM user_lifecycle_authorities
+                WHERE user_id=v_t.user_id
+           ),
+           committed_link_generation=(
+               SELECT generation FROM user_identity_links
+                WHERE id=v_t.link_id
+           ),
+           committed_target_link_generation=CASE WHEN v_t.kind='source_to_source' THEN (
+               SELECT generation FROM user_identity_links WHERE id=v_t.target_link_id
+           ) ELSE NULL END,
+           rollback_boundary='reversible',
+           committed_at=statement_timestamp(),
+           updated_at=statement_timestamp()
+     WHERE id=v_t.id
+       AND state='authority_committed'
+       AND transition_generation=v_generation;
+
+    INSERT INTO identity_transition_effects(
+        transition_id,effect_kind
+    ) VALUES
+        (v_t.id,'auth_sessions'),
+        (v_t.id,'livekit_sessions'),
+        (v_t.id,'subscriber_notice');
+    INSERT INTO identity_transition_effect_targets(
+        transition_id,effect_kind,target_key
+    )
+    SELECT v_t.id,'livekit_sessions',
+           m.room_name::text||'|u:'||v_t.user_id::text
+      FROM meeting_participants p
+      JOIN meetings m ON m.id=p.meeting_id
+     WHERE p.identity='u:'||v_t.user_id::text
+       AND p.left_at IS NULL
+    ON CONFLICT DO NOTHING;
+    INSERT INTO identity_transition_effect_targets(
+        transition_id,effect_kind,target_key,evict_until
+    )
+    SELECT v_t.id,'livekit_sessions',
+           a.room_name||'|'||a.identity,
+           a.expires_at
+      FROM identity_media_admissions a
+     WHERE a.user_id=v_t.user_id
+       AND a.expires_at>statement_timestamp()
+    ON CONFLICT(transition_id,effect_kind,target_key) DO UPDATE
+      SET evict_until=GREATEST(
+          identity_transition_effect_targets.evict_until,
+          EXCLUDED.evict_until
+      );
+    UPDATE identity_transition_effects
+       SET state='completed',
+           attempt_count=1,
+           completed_at=statement_timestamp(),
+           updated_at=statement_timestamp()
+     WHERE transition_id=v_t.id
+       AND effect_kind='auth_sessions';
+    INSERT INTO identity_transition_steps(
+        transition_id,ordinal,stage,state,attempt_count,
+        input_digest,output_digest,started_at,finished_at
+    ) VALUES
+        (v_t.id,5,'auth_sessions','completed',1,v_digest,v_digest,
+         statement_timestamp(),statement_timestamp()),
+        (v_t.id,6,'livekit_sessions','pending',0,v_digest,NULL,NULL,NULL),
+        (v_t.id,7,'subscriber_notice','pending',0,v_digest,NULL,NULL,NULL);
+    PERFORM identity_transition_set_state(
+        p_transition_id,'authority_committed','effects_pending',NULL
+    );
+
+    INSERT INTO identity_link_events(
+        actor_user_id,user_id,source_id,link_id,transition_id,
+        action,reason,before_digest,after_digest,metadata
+    ) VALUES(
+        p_actor,v_t.user_id,v_t.source_id,v_t.link_id,v_t.id,
+        'transition_committed',p_reason,
+        digest(v_before::text,'sha256'),
+        digest(v_t.id::text||':effects_pending','sha256'),
+        jsonb_build_object(
+            'kind',v_t.kind,
+            'targetSourceId',v_t.target_source_id,
+            'targetLinkId',v_t.target_link_id,
+            'personPreserved',true,
+            'sourceGeneration',v_t.source_generation,
+            'linkGeneration',v_t.link_generation,
+            'lifecycleGeneration',v_t.lifecycle_generation
+        )
+    );
+    RETURN identity_transition_read(p_actor,p_transition_id);
+END;
+$$;
+
+-- Source: sql/reducers/identity_source_rebind_preview.sql
+
+CREATE OR REPLACE FUNCTION identity_source_rebind_preview(
+  p_actor bigint,p_user_id bigint,p_target_link_id bigint,p_reason text,p_idempotency_key uuid
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE v_a user_lifecycle_authorities%ROWTYPE; v_old user_identity_links%ROWTYPE;
+  v_target user_identity_links%ROWTYPE; v_os identity_sources%ROWTYPE; v_ts identity_sources%ROWTYPE;
+  v_snapshot jsonb; v_digest bytea; v_request bytea; v_id uuid; v_existing identity_transitions%ROWTYPE;
+  v_protected boolean; v_expires timestamptz:=statement_timestamp()+interval '15 minutes'; v_replayed boolean:=false;
+BEGIN
+  IF p_actor IS NULL OR p_user_id IS NULL OR p_target_link_id IS NULL OR p_idempotency_key IS NULL
+     OR p_reason IS NULL OR octet_length(p_reason) NOT BETWEEN 1 AND 1024 OR p_reason~'[[:cntrl:]]'
+     OR NOT admin_can_reach(p_actor,p_user_id) THEN
+    RAISE EXCEPTION 'invalid identity transition preview'
+      USING ERRCODE='BZ241';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('identity-person:'||p_user_id,0));
+  SELECT * INTO v_a FROM user_lifecycle_authorities WHERE user_id=p_user_id FOR UPDATE;
+  IF NOT FOUND OR v_a.authority_kind<>'source' THEN
+    RAISE EXCEPTION 'person is not directory lifecycle-owned'
+      USING ERRCODE='BZ234';
+  END IF;
+  SELECT * INTO v_old FROM user_identity_links WHERE id=v_a.link_id AND user_id=p_user_id FOR UPDATE;
+  SELECT * INTO v_target FROM user_identity_links WHERE id=p_target_link_id AND user_id=p_user_id FOR UPDATE;
+  IF v_old.id IS NULL OR v_target.id IS NULL OR v_old.state<>'active' OR v_target.state<>'active'
+     OR NOT ('provision'=ANY(v_old.purposes)) OR NOT ('provision'=ANY(v_target.purposes))
+     OR v_old.id=v_target.id OR v_old.source_id=v_target.source_id THEN
+    RAISE EXCEPTION 'target must be a different active provisioning link for the same person' USING ERRCODE='BZ233';
+  END IF;
+  SELECT * INTO v_os FROM identity_sources WHERE id=v_old.source_id AND state='active' FOR UPDATE;
+  SELECT * INTO v_ts FROM identity_sources WHERE id=v_target.source_id AND state='active' FOR UPDATE;
+  IF v_os.id IS NULL OR v_ts.id IS NULL
+     OR v_os.kind NOT IN ('ad','ldap','scim') OR v_ts.kind NOT IN ('ad','ldap','scim') THEN
+    RAISE EXCEPTION 'source pair is not supported'
+      USING ERRCODE='BZ234';
+  END IF;
+  IF NOT identity_recovery_available(p_user_id,v_old.id) THEN
+    RAISE EXCEPTION 'alternate authentication and recovery are required' USING ERRCODE='BZ237';
+  END IF;
+  v_protected:=EXISTS(SELECT 1 FROM admin_role_assignments a JOIN admin_role_groups g ON g.id=a.role_group_id
+    WHERE a.user_id=p_user_id AND (a.expires_at IS NULL OR a.expires_at>statement_timestamp())
+      AND admin_assignment_active(a.eligible,a.activated_until)
+      AND EXISTS(SELECT 1 FROM admin_permissions p WHERE p.permission_key=ANY(g.permissions) AND p.is_sensitive));
+  v_snapshot:=jsonb_build_object('version',1,'type','source_to_source','personId',p_user_id::text,
+    'oldSourceId',v_os.id::text,'oldLinkId',v_old.id::text,'targetSourceId',v_ts.id::text,
+    'targetLinkId',v_target.id::text,'mailboxInvariant',identity_mailbox_invariant_snapshot(p_user_id),
+    'generations',jsonb_build_object('source',v_os.generation::text,'mapping',v_os.mapping_version::text,'link',v_old.generation::text,
+      'targetSource',v_ts.generation::text,'targetLink',v_target.generation::text,'lifecycle',v_a.generation::text),
+    'attributeChanges',COALESCE((
+      SELECT jsonb_agg(jsonb_build_object(
+        'field',a.field,'generation',a.generation::text,'localOverride',a.local_override_state
+      ) ORDER BY a.field)
+        FROM identity_attribute_authority a
+       WHERE a.user_id=p_user_id AND a.source_id=v_os.id AND a.link_id=v_old.id
+    ),'[]'::jsonb),
+    'sourceGrantIds','[]'::jsonb,
+    'sessions',jsonb_build_object('oauthFamilies',(SELECT count(*) FROM oauth_tokens WHERE user_id=p_user_id AND revoked_at IS NULL),
+      'webSessions',(SELECT count(*) FROM sessions WHERE user_id=p_user_id),'livekitTargets',0),
+    'ownershipIdsPreserved',true,'protected',v_protected,'recoveryReady',true,'expiresAt',v_expires);
+  v_digest:=digest(v_snapshot::text,'sha256');
+  v_request:=digest(jsonb_build_object('type','source_to_source','actor',p_actor::text,'personId',p_user_id::text,
+    'oldSourceId',v_os.id::text,'oldSourceGeneration',v_os.generation::text,
+    'oldLinkId',v_old.id::text,'oldLinkGeneration',v_old.generation::text,
+    'targetSourceId',v_ts.id::text,'targetSourceGeneration',v_ts.generation::text,
+    'targetLinkId',p_target_link_id::text,'targetLinkGeneration',v_target.generation::text,
+    'lifecycleGeneration',v_a.generation::text,'reason',p_reason)::text,'sha256');
+  INSERT INTO identity_transitions(user_id,kind,state,source_id,link_id,source_generation,link_generation,
+    target_source_id,target_link_id,target_source_generation,target_link_generation,lifecycle_generation,
+    preview_digest,preview_snapshot,preview_expires_at,actor_user_id,reason,idempotency_key,request_digest,protected)
+  VALUES(p_user_id,'source_to_source','draft',v_os.id,v_old.id,v_os.generation,v_old.generation,
+    v_ts.id,v_target.id,v_ts.generation,v_target.generation,v_a.generation,v_digest,v_snapshot,v_expires,
+    p_actor,p_reason,p_idempotency_key,v_request,v_protected)
+  ON CONFLICT(actor_user_id,kind,idempotency_key) DO NOTHING RETURNING id INTO v_id;
+  IF v_id IS NULL THEN
+    SELECT * INTO v_existing FROM identity_transitions WHERE actor_user_id=p_actor AND kind='source_to_source'
+      AND idempotency_key=p_idempotency_key FOR UPDATE;
+    IF NOT FOUND OR v_existing.user_id<>p_user_id OR v_existing.target_link_id<>p_target_link_id
+       OR v_existing.request_digest<>v_request THEN
+      RAISE EXCEPTION 'identity transition idempotency key was reused with different input' USING ERRCODE='BZ240';
+    END IF;
+    v_id:=v_existing.id; v_replayed:=true;
+  ELSE
+    PERFORM identity_transition_set_state(v_id,'draft','previewed',NULL);
+    INSERT INTO identity_transition_steps(transition_id,ordinal,stage,state,attempt_count,input_digest,output_digest,started_at,finished_at)
+    VALUES(v_id,1,'preview','completed',1,v_request,v_digest,statement_timestamp(),statement_timestamp());
+    INSERT INTO identity_link_events(actor_user_id,user_id,source_id,link_id,transition_id,action,reason,after_digest,metadata)
+    VALUES(p_actor,p_user_id,v_os.id,v_old.id,v_id,'transition_previewed',p_reason,v_digest,
+      jsonb_build_object('kind','source_to_source','targetSourceId',v_ts.id,'targetLinkId',v_target.id));
+  END IF;
+  RETURN (SELECT jsonb_build_object('transitionId',t.id,'state',t.state,
+    'transitionGeneration',t.transition_generation::text,'previewVersion',t.preview_version::text,
+    'previewDigest',encode(t.preview_digest,'hex'),'previewExpiresAt',t.preview_expires_at,
+    'protected',t.protected,'recoveryReady',t.preview_snapshot->'recoveryReady',
+    'sourceGeneration',t.source_generation::text,'linkGeneration',t.link_generation::text,
+    'targetSourceGeneration',t.target_source_generation::text,'targetLinkGeneration',t.target_link_generation::text,
+    'lifecycleGeneration',t.lifecycle_generation::text,'preview',t.preview_snapshot,'replayed',v_replayed)
+    FROM identity_transitions t WHERE t.id=v_id);
+END $$;
+
+-- Source: sql/reducers/office_save_accept.sql
+
+CREATE OR REPLACE FUNCTION public.office_save_accept(
+  p_launch_id uuid,p_token_hash text,p_operation_key text,p_expected_base_id bigint,
+  p_content_sha256 text,p_size bigint,p_content_type text,p_manifest jsonb,
+  p_lock_hash text DEFAULT NULL
+) RETURNS jsonb
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_launch public.office_editor_launches%ROWTYPE;
+  v_session public.office_editor_sessions%ROWTYPE;
+  v_receipt public.office_save_receipts%ROWTYPE;
+  v_lock public.office_wopi_locks%ROWTYPE;
+  v_prev_status text;
+  v_next_status text;
+  v_result jsonb;
+  v_class text;
+  v_space bigint;
+  v_file bigint;
+  v_now timestamptz;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Office save requires READ COMMITTED' USING ERRCODE='25001';
+  END IF;
+  IF p_operation_key IS NULL OR length(p_operation_key) NOT BETWEEN 1 AND 200
+     OR p_token_hash !~ '^[0-9a-f]{64}$'
+     OR p_content_sha256 IS NULL OR p_content_sha256 !~ '^[0-9a-f]{64}$' THEN
+    RAISE EXCEPTION 'invalid Office save' USING ERRCODE='BZ322',
+      HINT='{"type":"invalidArguments","detail":"invalid Office save arguments"}';
+  END IF;
+  -- The tree covers absent peer rows too. A fresh snapshot after the wait
+  -- sees the preceding cohort's committed lock or save.
+  SELECT space_id,file_node_id INTO v_space,v_file FROM public.office_editor_launches
+   WHERE id=p_launch_id AND token_hash=p_token_hash AND revoked_at IS NULL;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  SELECT * INTO v_launch FROM public.office_editor_launches
+   WHERE id=p_launch_id AND token_hash=p_token_hash AND revoked_at IS NULL
+     AND space_id=v_space AND file_node_id=v_file FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  SELECT s.* INTO v_session FROM public.office_editor_sessions s
+    JOIN public.drive_nodes n ON n.id=s.file_node_id AND n.space_id=s.space_id
+   WHERE s.id=v_launch.session_id AND s.space_id=v_space AND s.file_node_id=v_file
+   FOR UPDATE OF s;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  SELECT * INTO v_lock FROM public.office_wopi_locks
+   WHERE session_id=v_session.id FOR UPDATE;
+  v_now := clock_timestamp();
+  IF v_launch.expires_at<=v_now THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  -- Check live actor, node, and provider write authority before inspecting
+  -- session/lease/fence state so revoked members get BZ323 with no cohort oracle.
+  IF NOT EXISTS (
+       SELECT 1
+         FROM public.office_provider_policies p
+         JOIN public.drive_nodes n ON n.id=v_file AND n.space_id=v_space
+        WHERE p.provider_id=v_session.provider_id
+          AND n.deleted_at IS NULL AND n.purged_at IS NULL
+          AND p.removed_at IS NULL
+          AND p.route_state IN ('active_for_scope','draining')
+          AND p.entitlement_state IN ('evaluation','valid','expiring')
+          AND public.drive_runtime_has_node_capability(
+                v_launch.actor_user_id,v_session.file_node_id,'modify_content')
+     ) THEN
+    RAISE EXCEPTION 'Office save forbidden' USING ERRCODE='BZ323',
+      HINT='{"type":"forbidden","detail":"Office write authority is no longer current"}';
+  END IF;
+  IF v_session.status NOT IN ('active','saving','draining') OR v_session.lease_expires_at<=v_now
+     OR v_launch.fence_generation<>v_session.fence_generation THEN
+    RAISE EXCEPTION 'Office session fenced' USING ERRCODE='BZ324',
+      HINT='{"type":"stateMismatch","detail":"Office session is no longer current"}';
+  END IF;
+  IF NOT public.office_wopi_callback_allowed(p_launch_id,p_token_hash,'modify_content') THEN
+    RAISE EXCEPTION 'Office save forbidden' USING ERRCODE='BZ323',
+      HINT='{"type":"forbidden","detail":"Office write authority is no longer current"}';
+  END IF;
+  SELECT * INTO v_receipt FROM public.office_save_receipts
+   WHERE provider_id=v_session.provider_id AND session_id=v_session.id AND operation_key=p_operation_key
+     AND space_id=v_space AND file_node_id=v_file;
+  IF FOUND THEN
+    -- The first accepted save advances the session base. A transport retry is
+    -- consequently projected against that newer base even though it carries
+    -- the same provider operation key and bytes. The durable operation key is
+    -- scoped to this provider session, so content identity is the replay fence;
+    -- requiring the now-advanced projection base would make successful saves
+    -- non-idempotent at the WOPI edge.
+    IF v_receipt.content_sha256<>p_content_sha256 THEN
+      RAISE EXCEPTION 'Office save replay mismatch' USING ERRCODE='BZ326',
+        HINT='{"type":"stateMismatch","detail":"operation key was already used for different content"}';
+    END IF;
+    RETURN jsonb_build_object('versionId',v_receipt.result_version_id,
+      'branchId',v_receipt.result_branch_id,'conflict',v_receipt.response_class='branched','replayed',true);
+  END IF;
+  IF v_lock.session_id IS NOT NULL THEN
+    IF v_lock.space_id<>v_space OR v_lock.file_node_id<>v_file
+       OR v_lock.expires_at<=v_now
+       OR p_lock_hash IS NULL
+       OR v_lock.opaque_lock_hash<>p_lock_hash
+       OR v_lock.fence_generation<>v_session.fence_generation THEN
+      RAISE EXCEPTION 'WOPI lock mismatch' USING ERRCODE='BZ325',
+        HINT='{"type":"conflict","detail":"WOPI lock mismatch"}';
+    END IF;
+  ELSIF p_lock_hash IS NOT NULL THEN
+    RAISE EXCEPTION 'WOPI lock mismatch' USING ERRCODE='BZ325',
+      HINT='{"type":"conflict","detail":"WOPI lock mismatch"}';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.office_wopi_locks
+     WHERE space_id=v_space AND file_node_id=v_file
+       AND session_id<>v_session.id AND expires_at>v_now
+  ) THEN
+    RAISE EXCEPTION 'WOPI lock mismatch' USING ERRCODE='BZ325',
+      HINT='{"type":"conflict","detail":"WOPI lock held by another active session"}';
+  END IF;
+
+  v_prev_status := v_session.status;
+  UPDATE public.office_editor_sessions SET status='saving',updated_at=now()
+   WHERE id=v_session.id AND space_id=v_space AND file_node_id=v_file;
+  v_result := public.drive_file_put_version(v_launch.actor_user_id,v_session.file_node_id,
+    p_content_sha256,p_size,p_content_type,p_expected_base_id,p_manifest,
+    'Office save via '||v_session.provider_id,'office:'||v_session.provider_id,v_session.branch_id);
+  v_class := CASE WHEN COALESCE((v_result->>'conflict')::boolean,false) THEN 'branched' ELSE 'accepted' END;
+  v_next_status := CASE WHEN v_prev_status='draining' THEN 'draining' ELSE 'active' END;
+  INSERT INTO public.office_save_receipts(session_id,space_id,file_node_id,provider_id,
+    operation_key,expected_base_id,content_sha256,result_version_id,result_branch_id,response_class)
+  VALUES(v_session.id,v_session.space_id,v_session.file_node_id,v_session.provider_id,
+    p_operation_key,p_expected_base_id,p_content_sha256,(v_result->>'versionId')::bigint,
+    NULLIF(v_result->>'branchId','')::bigint,v_class);
+  IF v_class='branched' THEN
+    -- Keep the shared cohort session on main when a stale save branches; the
+    -- conflict version/branch are persisted in office_save_receipts and returned.
+    UPDATE public.office_editor_sessions SET status=v_next_status,updated_at=now()
+     WHERE id=v_session.id AND space_id=v_space AND file_node_id=v_file;
+  ELSE
+    UPDATE public.office_editor_sessions SET base_version_id=(v_result->>'versionId')::bigint,
+      branch_id=NULLIF(v_result->>'branchId','')::bigint,status=v_next_status,updated_at=now()
+     WHERE id=v_session.id AND space_id=v_space AND file_node_id=v_file;
+  END IF;
+  PERFORM public.drive_access_audit(v_launch.actor_user_id,v_session.space_id,'office.save','file',v_session.file_node_id,
+    NULL,jsonb_build_object('sessionId',v_session.id,'providerId',v_session.provider_id,
+      'versionId',v_result->>'versionId','branchId',v_result->'branchId','responseClass',v_class),NULL,NULL);
+  RETURN v_result || jsonb_build_object('replayed',false,'responseClass',v_class);
+END;
+$$;
+
+-- Source: sql/reducers/office_wopi_lock_apply.sql
+
+CREATE OR REPLACE FUNCTION office_wopi_lock_apply(
+  p_launch_id uuid,p_token_hash text,p_operation text,p_lock_value text,
+  p_old_lock_value text DEFAULT NULL,p_ttl_seconds integer DEFAULT 1800
+) RETURNS jsonb
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_launch public.office_editor_launches%ROWTYPE;
+  v_session public.office_editor_sessions%ROWTYPE;
+  v_lock public.office_wopi_locks%ROWTYPE;
+  v_lock_hash text;
+  v_old_lock_hash text;
+  v_space bigint;
+  v_file bigint;
+  v_now timestamptz;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'WOPI lock requires READ COMMITTED' USING ERRCODE='25001';
+  END IF;
+  IF p_operation IS NULL OR p_operation NOT IN ('LOCK','REFRESH_LOCK','UNLOCK','UNLOCK_AND_RELOCK')
+     OR p_token_hash !~ '^[0-9a-f]{64}$'
+     OR p_lock_value IS NULL OR length(p_lock_value) NOT BETWEEN 1 AND 4096
+     OR (p_old_lock_value IS NOT NULL AND length(p_old_lock_value) NOT BETWEEN 1 AND 4096)
+     OR p_ttl_seconds IS NULL OR p_ttl_seconds NOT BETWEEN 60 AND 3600 THEN
+    RAISE EXCEPTION 'invalid WOPI lock request' USING ERRCODE='BZ322',
+      HINT='{"type":"invalidArguments","detail":"invalid WOPI lock request"}';
+  END IF;
+  v_lock_hash := encode(digest(p_lock_value,'sha256'),'hex');
+  v_old_lock_hash := CASE WHEN p_old_lock_value IS NULL THEN NULL
+    ELSE encode(digest(p_old_lock_value,'sha256'),'hex') END;
+  -- The tree covers absent peer rows too. A fresh snapshot after the wait
+  -- sees the preceding cohort's committed lock or save.
+  SELECT space_id,file_node_id INTO v_space,v_file FROM public.office_editor_launches
+   WHERE id=p_launch_id AND token_hash=p_token_hash AND revoked_at IS NULL;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  SELECT * INTO v_launch FROM public.office_editor_launches
+   WHERE id=p_launch_id AND token_hash=p_token_hash AND revoked_at IS NULL
+     AND space_id=v_space AND file_node_id=v_file FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  SELECT s.* INTO v_session FROM public.office_editor_sessions s
+    JOIN public.drive_nodes n ON n.id=s.file_node_id AND n.space_id=s.space_id
+   WHERE s.id=v_launch.session_id AND s.space_id=v_space AND s.file_node_id=v_file
+   FOR UPDATE OF s;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  SELECT * INTO v_lock FROM public.office_wopi_locks
+   WHERE session_id=v_session.id FOR UPDATE;
+  v_now := clock_timestamp();
+  IF v_launch.expires_at<=v_now THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  IF v_session.status NOT IN ('active','saving','draining')
+     OR v_session.lease_expires_at<=v_now
+     OR v_launch.fence_generation<>v_session.fence_generation THEN
+    RAISE EXCEPTION 'Office session fenced' USING ERRCODE='BZ324',
+      HINT='{"type":"stateMismatch","detail":"Office session is no longer current"}';
+  END IF;
+  IF NOT public.office_wopi_callback_allowed(p_launch_id,p_token_hash,'modify_content') THEN
+    RAISE EXCEPTION 'WOPI lock forbidden' USING ERRCODE='BZ323',
+      HINT='{"type":"forbidden","detail":"Office write authority is no longer current"}';
+  END IF;
+  IF v_lock.space_id<>v_space OR v_lock.file_node_id<>v_file THEN
+    RAISE EXCEPTION 'WOPI lock mismatch' USING ERRCODE='BZ325',
+      HINT='{"type":"conflict","detail":"WOPI lock mismatch"}';
+  END IF;
+  -- Legacy duplicates can be released but never extended over a live peer.
+  IF p_operation<>'UNLOCK' AND EXISTS (
+    SELECT 1 FROM public.office_wopi_locks
+     WHERE space_id=v_space AND file_node_id=v_file
+       AND session_id<>v_session.id AND expires_at>v_now
+  ) THEN
+    RETURN jsonb_build_object('ok',false,'conflict',true,'currentLock','');
+  END IF;
+  IF v_lock.expires_at<=v_now THEN
+    DELETE FROM public.office_wopi_locks
+     WHERE session_id=v_session.id AND space_id=v_space AND file_node_id=v_file;
+    v_lock := NULL;
+  END IF;
+
+  IF p_operation='LOCK' THEN
+    IF v_lock.session_id IS NOT NULL AND v_lock.opaque_lock_hash<>v_lock_hash THEN
+      RETURN jsonb_build_object('ok',false,'conflict',true,
+        'currentLock',v_lock.opaque_lock_value);
+    END IF;
+    INSERT INTO public.office_wopi_locks(session_id,space_id,file_node_id,opaque_lock_hash,opaque_lock_value,
+      fence_generation,lock_epoch,expires_at,updated_at)
+    VALUES(v_session.id,v_session.space_id,v_session.file_node_id,v_lock_hash,p_lock_value,
+      v_session.fence_generation,v_session.lock_epoch,v_now+make_interval(secs=>p_ttl_seconds),v_now)
+    ON CONFLICT(session_id) DO UPDATE SET opaque_lock_hash=EXCLUDED.opaque_lock_hash,
+      opaque_lock_value=EXCLUDED.opaque_lock_value,
+      fence_generation=EXCLUDED.fence_generation,lock_epoch=EXCLUDED.lock_epoch,
+      expires_at=EXCLUDED.expires_at,updated_at=EXCLUDED.updated_at
+     WHERE office_wopi_locks.space_id=v_space AND office_wopi_locks.file_node_id=v_file;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'WOPI lock mismatch' USING ERRCODE='BZ325',
+        HINT='{"type":"conflict","detail":"WOPI lock mismatch"}';
+    END IF;
+  ELSIF p_operation='REFRESH_LOCK' THEN
+    IF v_lock.session_id IS NULL OR v_lock.opaque_lock_hash<>v_lock_hash THEN
+      RETURN jsonb_build_object('ok',false,'conflict',true,
+        'currentLock',COALESCE(v_lock.opaque_lock_value,''));
+    END IF;
+    UPDATE public.office_wopi_locks SET expires_at=v_now+make_interval(secs=>p_ttl_seconds),updated_at=v_now
+     WHERE session_id=v_session.id AND space_id=v_space AND file_node_id=v_file;
+  ELSIF p_operation='UNLOCK' THEN
+    IF v_lock.session_id IS NULL OR v_lock.opaque_lock_hash<>v_lock_hash THEN
+      RETURN jsonb_build_object('ok',false,'conflict',true,
+        'currentLock',COALESCE(v_lock.opaque_lock_value,''));
+    END IF;
+    DELETE FROM public.office_wopi_locks
+     WHERE session_id=v_session.id AND space_id=v_space AND file_node_id=v_file;
+  ELSE
+    IF v_lock.session_id IS NULL OR v_old_lock_hash IS NULL OR v_lock.opaque_lock_hash<>v_old_lock_hash THEN
+      RETURN jsonb_build_object('ok',false,'conflict',true,
+        'currentLock',COALESCE(v_lock.opaque_lock_value,''));
+    END IF;
+    UPDATE public.office_wopi_locks SET opaque_lock_hash=v_lock_hash,opaque_lock_value=p_lock_value,
+      lock_epoch=lock_epoch+1,expires_at=v_now+make_interval(secs=>p_ttl_seconds),updated_at=v_now
+     WHERE session_id=v_session.id AND space_id=v_space AND file_node_id=v_file;
+    UPDATE public.office_editor_sessions SET lock_epoch=lock_epoch+1,updated_at=v_now
+     WHERE id=v_session.id AND space_id=v_space AND file_node_id=v_file;
+  END IF;
+  RETURN jsonb_build_object('ok',true,'sessionId',v_session.id);
+END;
+$$;
+
+-- Source: sql/reducers/agent_pending_action_execution_policy.sql
+
+CREATE OR REPLACE FUNCTION public.agent_pending_action_execution_policy(
+  p_user_id bigint, p_action_id uuid, p_context jsonb
+) RETURNS jsonb
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+SET timezone = 'UTC'
+AS $$
+DECLARE
+  v_actor bigint := NULLIF(current_setting('app.current_user_id', true), '')::bigint;
+  v_grant_guc text := NULLIF(current_setting('app.current_agent_grant_id', true), '');
+  v_grant_id uuid;
+  v_device_id bigint;
+  v_device_hash text := p_context->>'device_hash';
+  v_session_hash text := p_context->>'session_device_hash';
+  v_registry text;
+  v_ca boolean;
+  v_lockdown boolean;
+  v_trust boolean;
+  v_jit boolean;
+  v_enabled boolean;
+  v_session_revoked boolean := false;
+  v_bound boolean := false;
+  v_state text := '';
+  v_tier text := 'unknown';
+  v_geo text := 'low';
+  v_now timestamptz;
+  v_minute bigint := 0;
+  v_break_glass jsonb := '[]';
+  v_groups bigint[] := '{}';
+  v_roles bigint[] := '{}';
+  v_terms bigint[] := '{}';
+  v_policies jsonb := '[]';
+  v_locations jsonb := '[]';
+  v_strengths jsonb := '[]';
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Agent approval requires READ COMMITTED' USING ERRCODE = '25001';
+  END IF;
+  IF p_user_id IS NULL OR p_user_id <= 0
+     OR (p_user_id IS DISTINCT FROM v_actor AND (v_actor IS NOT NULL OR NOT public.rls_caller_is_privileged()))
+     OR jsonb_typeof(p_context) IS DISTINCT FROM 'object' THEN
+    RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT agent_grant_id INTO v_grant_id
+    FROM public.agent_pending_actions
+   WHERE id = p_action_id AND user_id = p_user_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Agent action not found' USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+  END IF;
+  IF (v_grant_guc IS NOT NULL AND v_grant_guc <> v_grant_id::text)
+     OR p_context->>'grant_id' IS DISTINCT FROM v_grant_id::text
+     OR p_context - ARRAY['grant_id','device_id','device_hash','session_device_hash','country'] <> '{}'
+     OR jsonb_typeof(p_context->'device_hash') IS DISTINCT FROM 'string'
+     OR jsonb_typeof(p_context->'session_device_hash') IS DISTINCT FROM 'string'
+     OR jsonb_typeof(p_context->'country') IS DISTINCT FROM 'string'
+     OR v_device_hash !~ '^([0-9a-f]{64})?$'
+     OR v_session_hash !~ '^([0-9a-f]{64})?$'
+     OR p_context->>'country' !~ '^([A-Za-z]{2})?$'
+     OR (p_context->'device_id' <> 'null'::jsonb AND
+         (jsonb_typeof(p_context->'device_id') <> 'number'
+          OR p_context->>'device_id' !~ '^[1-9][0-9]*$'
+          OR NOT pg_input_is_valid(p_context->>'device_id', 'bigint')))
+     OR NOT (p_context ? 'device_id') THEN
+    RAISE EXCEPTION 'Invalid approval context' USING ERRCODE = '42501';
+  END IF;
+  v_device_id := (p_context->>'device_id')::bigint;
+
+  -- CA reachability and feature registry writers take these keys exclusively
+  -- before touching rows. A table SHARE on their trigger tables would invert that order.
+  PERFORM pg_advisory_xact_lock_shared(831755170172::bigint);
+  PERFORM pg_advisory_xact_lock_shared(783104532, 183);
+  SELECT mode || ':' || registry_digest INTO STRICT v_registry
+    FROM public.feature_toggle_registry_state WHERE singleton FOR SHARE;
+  SELECT EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.conditional_access' AND enabled),
+         EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.device_lockdown' AND enabled),
+         EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.device_trust_enforcement' AND enabled),
+         EXISTS (SELECT FROM public.feature_toggles WHERE key = 'rbac.jit' AND enabled),
+         EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.agent_access' AND enabled)
+    INTO v_ca, v_lockdown, v_trust, v_jit, v_enabled;
+  IF NOT v_enabled THEN
+    RAISE EXCEPTION 'Agent access is disabled'
+      USING ERRCODE = 'BZ330', HINT = '{"type":"agent_access_disabled"}';
+  END IF;
+  IF v_ca THEN
+    LOCK TABLE public.conditional_access_policies, public.named_locations,
+               public.auth_strengths, public.geo_country_tiers, public.terms_of_use IN SHARE MODE;
+  END IF;
+
+  -- Policy tightening locks the singleton before grants. Revocation and
+  -- staging lock the grant before touching the action or taking user FK locks.
+  PERFORM 1 FROM public.agent_org_policies WHERE id = 1 FOR SHARE;
+  PERFORM 1 FROM public.agent_grants WHERE user_id = p_user_id AND id = v_grant_id FOR SHARE;
+  PERFORM 1 FROM public.agent_pending_actions
+   WHERE id = p_action_id AND user_id = p_user_id AND agent_grant_id = v_grant_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Agent action not found' USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+  END IF;
+  IF v_ca OR (v_trust AND v_session_hash <> '') THEN
+    -- Exclude new actor-owned FK children, including previously absent trust facts.
+    SELECT enabled INTO v_enabled FROM public.users WHERE id = p_user_id FOR UPDATE;
+  ELSE
+    SELECT enabled INTO v_enabled FROM public.users WHERE id = p_user_id FOR SHARE;
+  END IF;
+  IF v_enabled IS DISTINCT FROM true OR public.is_guest_account(p_user_id) THEN
+    RAISE EXCEPTION 'User cannot approve agent actions'
+      USING ERRCODE = 'BZ330', HINT = '{"type":"agent_access_disabled"}';
+  END IF;
+
+  IF v_device_id IS NOT NULL THEN
+    SELECT revoked_at IS NULL AND enroll_state <> 'revoked', enroll_state
+      INTO v_bound, v_state FROM public.devices
+     WHERE user_id = p_user_id AND id = v_device_id FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF v_ca THEN
+    PERFORM 1 FROM public.terms_of_use_acceptance WHERE user_id = p_user_id ORDER BY tou_id, version FOR SHARE;
+    IF v_device_hash <> '' THEN
+      PERFORM 1 FROM public.managed_devices WHERE user_id = p_user_id ORDER BY device_hash FOR SHARE;
+      PERFORM 1 FROM public.device_registry WHERE user_id = p_user_id ORDER BY id FOR SHARE;
+    END IF;
+  END IF;
+
+  IF v_trust AND v_session_hash <> '' THEN
+    -- The worker checks its global denylist at admission. Only this actor's
+    -- current device state belongs in the application transaction.
+    PERFORM 1 FROM public.user_devices
+     WHERE user_id = p_user_id ORDER BY id FOR SHARE;
+    SELECT EXISTS (
+      SELECT FROM public.user_devices
+       WHERE user_id = p_user_id AND fingerprint_hash = decode(v_session_hash, 'hex')
+         AND (wipe_requested OR offline_approval = 'revoked')
+    ) INTO v_session_revoked;
+  END IF;
+
+  IF v_ca THEN
+    v_now := clock_timestamp();
+    SELECT value INTO STRICT v_break_glass FROM public.system_config WHERE key = 'ca_break_glass_user_ids';
+    IF jsonb_typeof(v_break_glass) IS DISTINCT FROM 'array' OR EXISTS (
+      SELECT FROM jsonb_array_elements(v_break_glass) AS item(id)
+       WHERE jsonb_typeof(id) <> 'number' OR id::text !~ '^[1-9][0-9]*$'
+          OR NOT pg_input_is_valid(id::text, 'bigint')
+    ) THEN
+      RAISE EXCEPTION 'Invalid conditional access emergency accounts' USING ERRCODE = '42501';
+    END IF;
+    v_groups := ARRAY(SELECT group_id FROM public.user_group_members WHERE user_id = p_user_id ORDER BY group_id);
+    v_roles := ARRAY(SELECT role_group_id FROM public.admin_role_assignments
+                      WHERE user_id = p_user_id AND (expires_at IS NULL OR expires_at > v_now)
+                        AND (NOT v_jit OR NOT eligible OR activated_until > v_now)
+                      ORDER BY role_group_id);
+    v_terms := ARRAY(SELECT t.id FROM public.terms_of_use t WHERE t.enabled
+                       AND NOT EXISTS (SELECT FROM public.terms_of_use_acceptance a
+                                        WHERE a.user_id = p_user_id AND a.tou_id = t.id AND a.version = t.version)
+                     ORDER BY t.id);
+    IF v_device_hash <> '' THEN
+      IF EXISTS (SELECT FROM public.managed_devices WHERE user_id = p_user_id
+                  AND device_hash = v_device_hash AND compliance_status = 'compliant') THEN
+        v_tier := 'managed';
+      ELSIF EXISTS (SELECT FROM public.device_registry WHERE user_id = p_user_id
+                     AND device_hash = v_device_hash AND auth_count >= 3
+                     AND last_seen > v_now - interval '90 days') THEN
+        v_tier := 'known';
+      END IF;
+    END IF;
+    SELECT COALESCE((SELECT tier FROM public.geo_country_tiers WHERE country_code = p_context->>'country'), 'low')
+      INTO v_geo;
+
+    SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.priority, p.id), '[]'),
+           CASE WHEN bool_or(p.conditions ? 'time_of_day')
+                THEN floor(extract(epoch FROM v_now) / 60)::bigint ELSE 0 END
+      INTO v_policies, v_minute
+      FROM (
+        SELECT id, priority, name, state, scope_type, scope_target, conditions, actions,
+               ARRAY(SELECT x FROM jsonb_array_elements(exclude_users) x WHERE x = to_jsonb(p_user_id)) AS exclude_users,
+               ARRAY(SELECT x FROM jsonb_array_elements(exclude_groups) x WHERE to_jsonb(v_groups) @> x ORDER BY x) AS exclude_groups
+          FROM public.conditional_access_policies
+         WHERE state IN ('on', 'report_only') AND deleted_at IS NULL
+           AND (scope_type = 'global' OR
+                (scope_target ~ '^[+]?[0-9]+$' AND CASE scope_type
+                   WHEN 'user' THEN ltrim(scope_target, '+0') = p_user_id::text
+                   WHEN 'group' THEN ltrim(scope_target, '+0') = ANY(v_groups::text[])
+                   WHEN 'role' THEN ltrim(scope_target, '+0') = ANY(v_roles::text[])
+                   ELSE false END))
+      ) p;
+    SELECT COALESCE(jsonb_agg(to_jsonb(l) ORDER BY l.id), '[]') INTO v_locations
+      FROM (SELECT id, ip_ranges, countries, is_trusted FROM public.named_locations WHERE deleted_at IS NULL) l;
+    SELECT COALESCE(jsonb_agg(to_jsonb(s) ORDER BY s.id), '[]') INTO v_strengths
+      FROM (SELECT id, requirement, min_acr FROM public.auth_strengths) s;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'actor_id', p_user_id, 'action_id', p_action_id, 'grant_id', v_grant_id,
+    'transaction_id', pg_current_xact_id()::text, 'registry', v_registry,
+    'context_hash', encode(sha256(convert_to(p_context::text, 'UTF8')), 'hex'),
+    'conditional_access', v_ca, 'device_lockdown', v_lockdown, 'device_trust_enforcement', v_trust,
+    'session_revoked', v_session_revoked, 'device_bound', v_bound, 'enroll_state', v_state,
+    'trust_tier', v_tier, 'geo_tier', v_geo, 'minute', v_minute,
+    'break_glass_active', jsonb_array_length(v_break_glass) > 0,
+    'break_glass_actor', v_break_glass @> jsonb_build_array(p_user_id),
+    'groups', v_groups, 'roles', v_roles, 'unmet_terms', v_terms,
+    'policies', v_policies, 'locations', v_locations, 'strengths', v_strengths
+  );
+END;
+$$;
+
+-- Source: sql/reducers/agent_pending_action_claim_and_execute.sql
+
+CREATE OR REPLACE FUNCTION public.agent_pending_action_claim_and_execute(
+  p_user_id BIGINT,
+  p_action_id UUID,
+  p_ip INET,
+  p_context JSONB,
+  p_snapshot JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+SET timezone = 'UTC'
+AS $$
+DECLARE
+  v_user_email TEXT;
+  v_user_name TEXT;
+  v_act public.agent_pending_actions%ROWTYPE;
+  v_cur_status TEXT;
+  v_cur_expired BOOLEAN;
+  v_grant public.agent_grants%ROWTYPE;
+  v_policy public.agent_org_policies%ROWTYPE;
+  v_cancel_reason TEXT := NULL;
+  v_grant_txt TEXT;
+  v_primary_mb BIGINT;
+  v_mb_id BIGINT;
+  v_mb_row public.mailboxes%ROWTYPE;
+  v_is_owner BOOLEAN := FALSE;
+  v_payload JSONB;
+  v_final_status TEXT := 'executed';
+  v_result_summary JSONB := '{}'::JSONB;
+  v_error_detail TEXT := NULL;
+  v_imip_payload JSONB := NULL;
+  v_operation_id UUID;
+  v_err_state TEXT;
+  v_err_msg TEXT;
+  v_err_hint TEXT;
+BEGIN
+  IF public.agent_pending_action_execution_policy(p_user_id, p_action_id, p_context)
+     IS DISTINCT FROM p_snapshot THEN
+    RAISE EXCEPTION 'Agent approval policy changed' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT email, display_name INTO STRICT v_user_email, v_user_name
+    FROM public.users WHERE id = p_user_id;
+
+  -- Atomic single-use claim: concurrent calls serialize on the row lock,
+  -- and at most one transitions status from 'pending' -> 'executing'.
+  UPDATE public.agent_pending_actions
+     SET status = 'executing',
+         decided_at = now()
+   WHERE id = p_action_id
+     AND user_id = p_user_id
+     AND status = 'pending'
+     AND agent_grant_id::text = p_context->>'grant_id'
+     AND expires_at > clock_timestamp()
+   RETURNING * INTO v_act;
+
+  IF NOT FOUND THEN
+    SELECT status, (expires_at <= clock_timestamp())
+      INTO v_cur_status, v_cur_expired
+      FROM public.agent_pending_actions
+     WHERE id = p_action_id
+       AND user_id = p_user_id;
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('status', 'not_found');
+    END IF;
+    IF v_cur_status = 'pending' AND v_cur_expired THEN
+      UPDATE public.agent_pending_actions
+         SET status = 'expired',
+             decided_at = COALESCE(decided_at, now())
+       WHERE id = p_action_id AND user_id = p_user_id AND status = 'pending';
+      RETURN jsonb_build_object('status', 'expired', 'actionStatus', 'expired');
+    END IF;
+    RETURN jsonb_build_object('status', 'conflict', 'actionStatus', v_cur_status);
+  END IF;
+
+  v_grant_txt := v_act.agent_grant_id::text;
+
+  -- Live re-evaluation of AgentGrant & org policy bounds at approval time.
+  SELECT * INTO STRICT v_policy FROM public.agent_org_policies WHERE id = 1;
+  SELECT * INTO v_grant
+    FROM public.agent_grants
+   WHERE id = v_act.agent_grant_id
+     AND user_id = p_user_id
+   FOR SHARE;
+
+  IF NOT FOUND THEN
+    v_cancel_reason := 'grant_not_found';
+  ELSIF v_grant.revoked_at IS NOT NULL THEN
+    v_cancel_reason := 'grant_revoked';
+  ELSIF v_grant.expires_at <= clock_timestamp() THEN
+    v_cancel_reason := 'grant_expired';
+  ELSIF v_grant.last_used_at + make_interval(secs => v_policy.grant_idle_ttl_seconds) <= clock_timestamp() THEN
+    v_cancel_reason := 'grant_idle_expired';
+  ELSIF NOT (v_act.required_scope = ANY(v_grant.scopes)) THEN
+    v_cancel_reason := 'grant_scope_revoked';
+  ELSIF NOT (v_act.required_scope = ANY(v_policy.max_scopes)) THEN
+    v_cancel_reason := 'org_policy_scope_disallowed';
+  END IF;
+
+  IF v_cancel_reason IS NOT NULL THEN
+    UPDATE public.agent_pending_actions
+       SET status = 'cancelled',
+           error_detail = v_cancel_reason
+     WHERE id = v_act.id AND user_id = p_user_id;
+
+    INSERT INTO public.agent_audit_log (
+      user_id, agent_grant_id, client_id, surface, tool_or_action,
+      target_type, target_ids, outcome, confirmation_id, metadata, client_ip
+    )
+    VALUES (
+      p_user_id, v_act.agent_grant_id, v_act.client_id, 'http',
+      'action.approve.' || v_act.tool_name, 'agent_pending_action',
+      ARRAY[v_act.id::TEXT], 'denied', v_act.id,
+      jsonb_build_object('reason', v_cancel_reason), p_ip
+    );
+
+    PERFORM public.app_notify(
+      'agent_pending',
+      jsonb_build_object('event', 'cancelled', 'user_id', p_user_id, 'action_id', v_act.id::TEXT, 'reason', v_cancel_reason)::text
+    );
+
+    RETURN jsonb_build_object(
+      'status', 'cancelled',
+      'actionId', v_act.id::TEXT,
+      'actionStatus', 'cancelled',
+      'reason', v_cancel_reason,
+      'errorDetail', v_cancel_reason,
+      'decidedAt', to_char(v_act.decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+    );
+  END IF;
+
+  SELECT id INTO v_primary_mb
+    FROM public.mailboxes
+   WHERE user_id = p_user_id AND is_primary = TRUE
+   LIMIT 1;
+
+  v_payload := v_act.payload;
+
+  -- Execute domain mutation inside an implicit savepoint so any BZxxx or
+  -- domain rejection transitions the row cleanly to 'failed' with error_detail
+  -- instead of leaving 'executing' or rolling back to 'pending'.
+  BEGIN
+    IF v_act.tool_name = 'mail_send' THEN
+      v_mb_id := COALESCE(
+        v_act.target_mailbox_id,
+        NULLIF(v_payload->>'mailboxId', '')::BIGINT,
+        v_primary_mb
+      );
+      IF v_mb_id IS NULL THEN
+        RAISE EXCEPTION 'no target mailbox' USING ERRCODE = 'BZ332';
+      END IF;
+      IF NOT public.rls_caller_is_privileged() AND NOT public.rls_mailbox_in_scope(v_mb_id) THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+      END IF;
+
+      PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
+      PERFORM 1 FROM public.mailboxes WHERE id=v_mb_id OR (user_id=p_user_id AND is_primary)
+        ORDER BY id FOR UPDATE;
+      SELECT * INTO v_mb_row FROM public.mailboxes WHERE id = v_mb_id AND enabled = TRUE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'mailbox unavailable' USING ERRCODE = 'BZ002';
+      END IF;
+      v_is_owner := (v_mb_row.user_id IS NOT DISTINCT FROM p_user_id);
+      IF NOT v_is_owner AND NOT v_grant.allow_delegated_mailboxes THEN
+        RAISE EXCEPTION 'delegated mailboxes disabled on grant'
+          USING ERRCODE = 'BZ330', HINT = '{"type":"delegated_mailboxes_disabled"}';
+      END IF;
+
+      DECLARE
+        v_draft_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'draftId', '')), '')::BIGINT;
+        v_expected_snap TEXT := NULLIF(btrim(COALESCE(v_payload->>'draftSnapshotSha256', '')), '');
+        v_draft_msg public.messages%ROWTYPE;
+        v_live_snap JSONB;
+        v_from_addr TEXT;
+        v_to JSONB;
+        v_cc JSONB;
+        v_bcc JSONB;
+        v_subject TEXT;
+        v_body_text TEXT;
+        v_in_reply_to TEXT;
+        v_references TEXT;
+        v_raw_ref TEXT;
+        v_msg_id_hdr TEXT;
+        v_size_bytes BIGINT;
+        v_has_att BOOLEAN := FALSE;
+        v_src_id BIGINT := NULL;
+        v_src_rec TIMESTAMPTZ := NULL;
+        v_sent_id BIGINT;
+        v_shared_id BIGINT;
+        v_draft_tag_id BIGINT;
+        v_cur_state BIGINT;
+      BEGIN
+        IF v_draft_id IS NOT NULL THEN
+          PERFORM 1 FROM public.mailboxes WHERE id = v_mb_id FOR UPDATE;
+          SELECT * INTO v_draft_msg
+            FROM public.messages
+           WHERE id = v_draft_id
+             AND mailbox_id = v_mb_id
+             AND NOT is_deleted
+           FOR UPDATE;
+          IF NOT FOUND THEN
+            RAISE EXCEPTION 'draft no longer exists'
+              USING ERRCODE = 'BZ332', HINT = '{"type":"draft_not_found"}';
+          END IF;
+          IF NOT v_draft_msg.is_draft THEN
+            RAISE EXCEPTION 'target message is no longer a draft'
+              USING ERRCODE = 'BZ331', HINT = '{"type":"not_a_draft"}';
+          END IF;
+          IF EXISTS (
+            SELECT 1
+              FROM public.message_tags mt
+              JOIN public.tags t ON t.id = mt.tag_id
+             WHERE mt.message_id = v_draft_msg.id
+               AND mt.received_at = v_draft_msg.received_at
+               AND t.mailbox_id = v_mb_id
+               AND ((t.exclusive_group = 'location' AND t.name = 'Spam')
+                    OR t.exclusive_group = 'quarantine'
+                    OR t.name = 'Quarantined')
+          ) THEN
+            RAISE EXCEPTION 'draft is in Spam or Quarantined'
+              USING ERRCODE = 'BZ330', HINT = '{"type":"spam_or_quarantined_excluded"}';
+          END IF;
+
+          -- Reuse the staging digest under the draft lock. An unavailable
+          -- snapshot must fail closed just like an altered one. Compare the
+          -- staged wire headers too. Before V322 the digest omitted them, so
+          -- clearing a reply could otherwise match an ordinary draft digest.
+          v_live_snap := public.agent_pending_action_draft_snapshot(p_user_id, v_mb_id, v_draft_id);
+          IF v_expected_snap IS NULL OR
+             v_payload->>'inReplyTo' IS DISTINCT FROM v_draft_msg.in_reply_to OR
+             v_payload->>'references' IS DISTINCT FROM v_draft_msg.references_hdr OR
+             v_live_snap->>'draftSnapshotSha256' IS DISTINCT FROM v_expected_snap THEN
+            RAISE EXCEPTION 'draft_modified_after_staging'
+              USING ERRCODE = 'BZ331', HINT = '{"type":"draft_modified_after_staging"}';
+          END IF;
+
+          v_raw_ref := v_draft_msg.raw_ref;
+          v_msg_id_hdr := v_draft_msg.message_id;
+          v_from_addr := v_draft_msg.from_addr;
+          v_to := v_draft_msg.to_addrs;
+          v_cc := v_draft_msg.cc_addrs;
+          v_bcc := v_draft_msg.bcc_addrs;
+          v_subject := v_draft_msg.subject;
+          v_in_reply_to := v_draft_msg.in_reply_to;
+          v_references := v_draft_msg.references_hdr;
+          v_body_text := COALESCE(v_draft_msg.body_text, '');
+          v_size_bytes := v_draft_msg.size_bytes;
+          v_has_att := (v_draft_msg.has_attachments OR jsonb_array_length(v_live_snap->'attachments') > 0);
+          v_src_id := v_draft_msg.id;
+          v_src_rec := v_draft_msg.received_at;
+        ELSE
+          v_from_addr := COALESCE(NULLIF(btrim(COALESCE(v_payload->>'fromAddr', '')), ''), v_mb_row.email);
+          v_to := COALESCE(v_payload->'to', '[]'::jsonb);
+          v_cc := COALESCE(v_payload->'cc', '[]'::jsonb);
+          v_bcc := COALESCE(v_payload->'bcc', '[]'::jsonb);
+          v_subject := COALESCE(v_payload->>'subject', '');
+          v_body_text := COALESCE(v_payload->>'bodyText', '');
+          v_in_reply_to := NULLIF(btrim(COALESCE(v_payload->>'inReplyTo', '')), '');
+          v_references := NULLIF(btrim(COALESCE(v_payload->>'references', '')), '');
+          v_msg_id_hdr := '<' || gen_random_uuid()::text || '@agent.setjoin.local>';
+          v_raw_ref := 'Message-ID: ' || v_msg_id_hdr || E'\r\n'
+            || 'From: ' || public.email_header_value(v_from_addr) || E'\r\n'
+            || 'To: ' || public.email_header_value(COALESCE((
+                 SELECT string_agg(
+                   COALESCE(NULLIF(r->>'name', ''), r->>'email') || ' <' || (r->>'email') || '>', ', '
+                 ) FROM jsonb_array_elements(v_to) AS r
+               ), '')) || E'\r\n'
+            || 'Subject: ' || public.email_header_value(v_subject) || E'\r\n'
+            || 'Date: ' || to_char(now() AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n'
+            || 'Content-Type: text/plain; charset=utf-8' || E'\r\n\r\n' || v_body_text;
+          v_size_bytes := octet_length(v_raw_ref);
+        END IF;
+
+        v_sent_id := public.send(
+          p_user_id, v_mb_id, v_raw_ref, v_msg_id_hdr, v_from_addr,
+          v_to, v_cc, v_bcc, v_subject,
+          v_in_reply_to, v_references, v_body_text, NULL,
+          v_size_bytes, v_has_att,
+          NULL, FALSE, FALSE,
+          v_src_id, v_src_rec
+        );
+
+        -- Only expose the canonical id if the target actually retained it.
+        IF v_is_owner OR EXISTS (
+          SELECT 1 FROM public.messages m
+          WHERE m.mailbox_id=v_mb_id AND m.id=v_sent_id AND m.received_at=now()
+            AND m.submission_handed_off
+        ) THEN
+          v_shared_id := v_sent_id;
+        END IF;
+        IF v_sent_id IS NULL THEN
+          v_final_status := 'awaiting_org_approval';
+          v_result_summary := jsonb_build_object(
+            'heldForApproval', TRUE,
+            'mailboxId', v_mb_id
+          );
+          INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+          VALUES (
+            v_mb_id, p_user_id, 'email_set', v_draft_id,
+            jsonb_strip_nulls(jsonb_build_object(
+              'operation', 'agent_mail_send_held',
+              'agent_grant_id', v_grant_txt,
+              'confirmation_id', v_act.id::TEXT
+            ))
+          );
+        ELSE
+          IF v_draft_id IS NOT NULL THEN
+            IF v_is_owner AND v_has_att THEN
+              INSERT INTO public.message_attachments
+                (message_id, received_at, blob_sha256, content_type, filename, content_id, disposition, size_bytes)
+              SELECT v_sent_id, ms.received_at, ma.blob_sha256, ma.content_type, ma.filename,
+                     ma.content_id, ma.disposition, ma.size_bytes
+                FROM public.message_attachments ma, public.messages ms
+               WHERE ma.message_id = v_draft_id AND ma.received_at = v_src_rec
+                 AND ms.id=v_sent_id AND ms.mailbox_id=v_mb_id AND ms.received_at=now();
+            END IF;
+            SELECT mt.tag_id INTO v_draft_tag_id
+              FROM public.message_tags mt
+              JOIN public.tags t ON t.id = mt.tag_id
+             WHERE mt.message_id = v_draft_id AND mt.received_at = v_src_rec
+               AND t.mailbox_id = v_mb_id AND mt.is_primary = TRUE
+             LIMIT 1;
+            SELECT jmap_email_state INTO v_cur_state FROM public.mailboxes WHERE id = v_mb_id;
+            PERFORM public.delete_draft_message(v_draft_id, v_src_rec, v_mb_id, v_shared_id IS NULL);
+            IF v_shared_id IS NOT NULL AND v_cur_state IS NOT NULL THEN
+              PERFORM public.append_email_change(
+                v_mb_id, v_cur_state, v_draft_id, 'destroyed',
+                COALESCE(v_draft_tag_id, v_draft_msg.folder_id), v_draft_msg.imap_uid
+              );
+            END IF;
+          END IF;
+
+          INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+          VALUES (
+            v_mb_id, p_user_id, 'email_set', v_shared_id,
+            jsonb_strip_nulls(jsonb_build_object(
+              'operation', 'agent_mail_send',
+              'agent_grant_id', v_grant_txt,
+              'confirmation_id', v_act.id::TEXT
+            ))
+          );
+
+          v_final_status := 'executed';
+          v_result_summary := jsonb_build_object(
+            'sentMessageId', v_shared_id::TEXT,
+            'mailboxId', v_mb_id
+          );
+        END IF;
+      END;
+
+    ELSIF v_act.tool_name = 'mail_trash' THEN
+      v_mb_id := COALESCE(
+        v_act.target_mailbox_id,
+        NULLIF(v_payload->>'mailboxId', '')::BIGINT,
+        v_primary_mb
+      );
+      IF v_mb_id IS NULL THEN
+        RAISE EXCEPTION 'no target mailbox' USING ERRCODE = 'BZ332';
+      END IF;
+      IF NOT public.rls_caller_is_privileged() AND NOT public.rls_mailbox_in_scope(v_mb_id) THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+      END IF;
+
+      SELECT * INTO v_mb_row FROM public.mailboxes WHERE id = v_mb_id AND enabled = TRUE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'mailbox unavailable' USING ERRCODE = 'BZ002';
+      END IF;
+      v_is_owner := (v_mb_row.user_id IS NOT DISTINCT FROM p_user_id);
+      IF NOT v_is_owner AND NOT v_grant.allow_delegated_mailboxes THEN
+        RAISE EXCEPTION 'delegated mailboxes disabled on grant'
+          USING ERRCODE = 'BZ330', HINT = '{"type":"delegated_mailboxes_disabled"}';
+      END IF;
+      IF NOT v_is_owner AND NOT EXISTS (
+        SELECT 1 FROM public.mailbox_delegates
+         WHERE mailbox_id = v_mb_id AND user_id = p_user_id AND permission = 'full_access'
+      ) THEN
+        RAISE EXCEPTION 'full_access required to trash delegated mail' USING ERRCODE = 'BZ002';
+      END IF;
+
+      DECLARE
+        v_msg_ids BIGINT[];
+        v_found_count INT;
+        v_destroy_res JSONB;
+        v_tid BIGINT;
+      BEGIN
+        SELECT COALESCE(array_agg(DISTINCT el::BIGINT ORDER BY el::BIGINT), '{}'::BIGINT[])
+          INTO v_msg_ids
+          FROM jsonb_array_elements_text(COALESCE(v_payload->'messageIds', '[]'::jsonb)) AS el
+         WHERE el ~ '^[1-9][0-9]{0,18}$';
+
+        IF cardinality(v_msg_ids) < 1 OR cardinality(v_msg_ids) > 25 THEN
+          RAISE EXCEPTION 'messageIds must contain 1..25 valid IDs' USING ERRCODE = 'BZ331';
+        END IF;
+
+        IF EXISTS (
+          SELECT 1
+            FROM public.messages m
+            JOIN public.message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at
+            JOIN public.tags t ON t.id = mt.tag_id
+           WHERE m.mailbox_id = v_mb_id
+             AND m.id = ANY(v_msg_ids)
+             AND ((t.exclusive_group = 'location' AND t.name = 'Spam')
+                  OR t.exclusive_group = 'quarantine'
+                  OR t.name = 'Quarantined')
+        ) THEN
+          RAISE EXCEPTION 'Spam or Quarantined messages excluded'
+            USING ERRCODE = 'BZ330', HINT = '{"type":"spam_or_quarantined_excluded"}';
+        END IF;
+
+        SELECT count(*)::int INTO v_found_count
+          FROM public.messages
+         WHERE mailbox_id = v_mb_id AND id = ANY(v_msg_ids) AND NOT is_deleted;
+        IF v_found_count <> cardinality(v_msg_ids) THEN
+          RAISE EXCEPTION 'one or more messages not found' USING ERRCODE = 'BZ332';
+        END IF;
+
+        v_destroy_res := public.jmap_email_set_destroy(v_mb_id, v_msg_ids);
+        IF jsonb_array_length(COALESCE(v_destroy_res->'destroyed', '[]'::jsonb)) = 0 THEN
+          RAISE EXCEPTION 'failed to trash messages' USING ERRCODE = 'BZ331';
+        END IF;
+
+        FOREACH v_tid IN ARRAY v_msg_ids LOOP
+          INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+          VALUES (
+            v_mb_id, p_user_id, 'email_set', v_tid,
+            jsonb_strip_nulls(jsonb_build_object(
+              'operation', 'agent_mail_trash',
+              'agent_grant_id', v_grant_txt,
+              'confirmation_id', v_act.id::TEXT
+            ))
+          );
+        END LOOP;
+
+        v_final_status := 'executed';
+        v_result_summary := jsonb_build_object(
+          'mailboxId', v_mb_id,
+          'trashedIds', v_destroy_res->'destroyed',
+          'state', COALESCE(v_destroy_res->>'newState', '')
+        );
+      END;
+
+    ELSIF v_act.tool_name = 'calendar_propose_mutate' THEN
+      v_mb_id := COALESCE(
+        v_act.target_mailbox_id,
+        NULLIF(v_payload->>'mailboxId', '')::BIGINT,
+        v_primary_mb
+      );
+      IF v_mb_id IS NULL THEN
+        RAISE EXCEPTION 'no target mailbox' USING ERRCODE = 'BZ332';
+      END IF;
+
+      DECLARE
+        v_cal_action TEXT := lower(btrim(COALESCE(v_payload->>'action', '')));
+        v_cal_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'calendarId', '')), '')::BIGINT;
+        v_ev_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'eventId', '')), '')::BIGINT;
+        v_delegated_from TEXT := NULLIF(btrim(COALESCE(v_payload->>'delegatedFrom', '')), '');
+        v_delegator_id BIGINT;
+        v_cal_mb_id BIGINT := v_mb_id;
+        v_cal_audit_mb_id BIGINT := v_mb_id;
+        v_cal_owner_uid BIGINT;
+        v_org_email TEXT := COALESCE(v_delegated_from, v_user_email);
+        v_org_name TEXT := COALESCE(v_user_name, '');
+        v_clean JSONB;
+        v_res JSONB;
+        v_created_id BIGINT;
+        v_ev_row RECORD;
+        v_att JSONB;
+        v_has_non_org_att BOOLEAN := FALSE;
+        v_invite_row JSONB;
+      BEGIN
+        IF v_cal_action NOT IN ('create', 'update', 'delete', 'cancel') THEN
+          RAISE EXCEPTION 'invalid calendar action' USING ERRCODE = 'BZ331';
+        END IF;
+
+        IF v_cal_id IS NOT NULL THEN
+          SELECT c.mailbox_id, m.user_id INTO v_cal_mb_id, v_cal_owner_uid
+            FROM public.calendars c
+            JOIN public.mailboxes m ON m.id = c.mailbox_id
+           WHERE c.id = v_cal_id;
+          IF NOT FOUND THEN
+            RAISE EXCEPTION 'calendar not found' USING ERRCODE = 'BZ332';
+          END IF;
+        END IF;
+
+        IF v_ev_id IS NOT NULL THEN
+          SELECT ce.*, c.mailbox_id AS cal_mailbox_id, m.user_id AS cal_owner_uid
+            INTO v_ev_row
+            FROM public.calendar_events ce
+            JOIN public.calendars c ON c.id = ce.calendar_id
+            JOIN public.mailboxes m ON m.id = c.mailbox_id
+           WHERE ce.id = v_ev_id
+           FOR UPDATE OF ce;
+          IF NOT FOUND THEN
+            RAISE EXCEPTION 'calendar event not found' USING ERRCODE = 'BZ332';
+          END IF;
+          v_cal_id := v_ev_row.calendar_id;
+          v_cal_mb_id := v_ev_row.cal_mailbox_id;
+          v_cal_owner_uid := v_ev_row.cal_owner_uid;
+        END IF;
+
+        v_cal_audit_mb_id := CASE
+          WHEN public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope(v_cal_mb_id)
+            THEN v_cal_mb_id
+          ELSE v_mb_id
+        END;
+
+        -- Verify authorization on v_cal_mb_id / v_cal_id:
+        -- either owner, delegated mailbox (with allow_delegated_mailboxes + permission),
+        -- or shared calendar ACL ('write'/'admin').
+        IF v_cal_mb_id <> v_primary_mb OR v_delegated_from IS NOT NULL THEN
+          IF NOT v_grant.allow_delegated_mailboxes AND v_cal_id IS NULL THEN
+            RAISE EXCEPTION 'delegated mailboxes disabled on grant' USING ERRCODE = 'BZ330';
+          END IF;
+          IF v_cal_owner_uid IS DISTINCT FROM p_user_id THEN
+            IF NOT (
+              (v_grant.allow_delegated_mailboxes AND EXISTS (
+                SELECT 1 FROM public.mailbox_delegates
+                 WHERE mailbox_id = v_cal_mb_id
+                   AND user_id = p_user_id
+                   AND permission IN ('full_access', 'manage_calendar', 'send_as')
+              ))
+              OR (v_cal_id IS NOT NULL AND (
+                public.rls_calendar_acl_for_current_user(v_cal_id, ARRAY['write', 'admin'])
+                OR (v_cal_owner_uid IS NOT NULL AND public.calendar_effective_acl(p_user_id, v_cal_owner_uid) IN ('write', 'admin'))
+              ))
+            ) THEN
+              RAISE EXCEPTION 'calendar write permission denied' USING ERRCODE = 'BZ330';
+            END IF;
+          END IF;
+        END IF;
+
+        -- Calendar write access alone never grants the organizer's identity.
+        IF v_delegated_from IS NOT NULL THEN
+          -- Under application RLS the delegate can read the primary mailbox,
+          -- while the delegator's users row may be invisible.
+          SELECT ri.user_id, COALESCE(u.display_name, mb.display_name, '')
+            INTO v_delegator_id, v_org_name
+            FROM public.resolve_identity(v_delegated_from) ri
+            JOIN public.mailboxes mb ON mb.id = ri.primary_mailbox
+              AND mb.user_id = ri.user_id AND mb.is_primary AND mb.enabled
+            LEFT JOIN public.users u ON u.id = ri.user_id
+           WHERE ri.user_id = p_user_id OR EXISTS (
+             SELECT 1 FROM public.mailbox_delegates d
+              WHERE d.mailbox_id = ri.primary_mailbox AND d.user_id = p_user_id
+                AND d.permission = 'send_as'
+           );
+          IF NOT FOUND THEN
+            RAISE EXCEPTION 'Organizer identity unavailable'
+              USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
+          END IF;
+          -- An organizer patch must not override the verified identity.
+          v_payload := v_payload - 'organizer';
+          IF v_cal_action = 'create' AND v_delegator_id = p_user_id THEN
+            -- JMAP treats delegatedFrom as a request for a third-party grant.
+            v_payload := (v_payload - 'delegatedFrom') || jsonb_build_object(
+              'organizer', jsonb_build_object('email', v_org_email, 'name', v_org_name));
+          END IF;
+        END IF;
+
+        IF v_cal_action = 'create' THEN
+          IF v_cal_id IS NULL THEN
+            SELECT id INTO v_cal_id
+              FROM public.calendars
+             WHERE mailbox_id = v_cal_mb_id AND is_default = TRUE
+             LIMIT 1;
+            IF v_cal_id IS NULL THEN
+              RAISE EXCEPTION 'no default calendar' USING ERRCODE = 'BZ332';
+            END IF;
+          END IF;
+
+          v_clean := (v_payload - 'action' - 'mailboxId' - 'eventId')
+                     || jsonb_build_object('calendarId', v_cal_id::text);
+          v_res := public.jmap_calendar_event_set_create(
+            v_cal_mb_id,
+            p_user_id,
+            v_org_email,
+            jsonb_build_object('ev', v_clean)
+          );
+          v_created_id := NULLIF(v_res->'created'->>'ev', '')::BIGINT;
+          IF v_created_id IS NULL THEN
+            RAISE EXCEPTION 'calendar event creation failed: %', COALESCE((v_res->'notCreated'->'ev')::text, '{}')
+              USING ERRCODE = 'BZ331';
+          END IF;
+
+          IF EXISTS (
+            SELECT 1 FROM public.event_attendees ea
+             WHERE ea.event_id = v_created_id
+               AND lower(btrim(ea.email)) <> lower(btrim(v_org_email))
+          ) THEN
+            UPDATE public.calendar_events
+               SET is_meeting = TRUE,
+                   organizer_email = COALESCE(NULLIF(organizer_email, ''), v_org_email),
+                   organizer_name = COALESCE(NULLIF(organizer_name, ''), v_org_name)
+             WHERE id = v_created_id AND calendar_id = v_cal_id;
+
+            SELECT p INTO v_imip_payload
+              FROM public.calendar_finalize_create_invites(
+                v_cal_mb_id, ARRAY[v_created_id], v_org_email, v_org_name
+              ) AS p
+             LIMIT 1;
+          END IF;
+
+          INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+          VALUES (
+            v_cal_audit_mb_id, p_user_id, 'calendar_event_act', NULL,
+            jsonb_strip_nulls(jsonb_build_object(
+              'operation', 'agent_calendar_create',
+              'event_id', v_created_id::TEXT,
+              'calendar_id', v_cal_id::TEXT,
+              'calendar_mailbox_id', CASE WHEN v_cal_audit_mb_id <> v_cal_mb_id THEN v_cal_mb_id ELSE NULL END,
+              'agent_grant_id', v_grant_txt,
+              'confirmation_id', v_act.id::TEXT
+            ))
+          );
+
+          v_final_status := 'executed';
+          v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+            'action', 'create',
+            'eventId', v_created_id::TEXT,
+            'calendarId', v_cal_id::TEXT,
+            'state', COALESCE(v_res->>'newState', ''),
+            'imipPayload', v_imip_payload
+          ));
+
+        ELSIF v_cal_action = 'update' THEN
+          IF v_ev_id IS NULL THEN
+            RAISE EXCEPTION 'eventId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          v_clean := (v_payload - 'action' - 'mailboxId' - 'eventId' - 'calendarId' - 'attendees' - 'delegatedFrom');
+          v_res := public.jmap_calendar_event_set_update(
+            v_cal_mb_id,
+            jsonb_build_object(v_ev_id::text, v_clean)
+          );
+          IF (v_res->'notUpdated'->(v_ev_id::text)) IS NOT NULL THEN
+            RAISE EXCEPTION 'calendar event update failed' USING ERRCODE = 'BZ331';
+          END IF;
+
+          IF v_payload ? 'attendees' AND jsonb_typeof(v_payload->'attendees') = 'array' THEN
+            DELETE FROM public.event_attendees WHERE event_id = v_ev_id;
+            FOR v_att IN SELECT * FROM jsonb_array_elements(v_payload->'attendees') LOOP
+              INSERT INTO public.event_attendees (event_id, email, name, role, status, rsvp)
+              VALUES (
+                v_ev_id,
+                v_att->>'email',
+                v_att->>'name',
+                COALESCE(v_att->>'role', 'required'),
+                'needs-action',
+                TRUE
+              );
+            END LOOP;
+          END IF;
+
+          SELECT EXISTS (
+            SELECT 1 FROM public.event_attendees ea
+             WHERE ea.event_id = v_ev_id
+               AND lower(btrim(ea.email)) <> lower(btrim(COALESCE(NULLIF(v_ev_row.organizer_email, ''), v_org_email)))
+          ) INTO v_has_non_org_att;
+
+          IF v_has_non_org_att THEN
+            UPDATE public.calendar_events
+               SET is_meeting = TRUE,
+                   organizer_email = COALESCE(NULLIF(organizer_email, ''), v_org_email),
+                   organizer_name = COALESCE(NULLIF(organizer_name, ''), v_org_name)
+             WHERE id = v_ev_id AND calendar_id = v_cal_id;
+
+            v_invite_row := public.jmap_calendar_event_send_update(v_cal_mb_id, v_ev_id);
+            IF v_invite_row ? 'uid' THEN
+              v_imip_payload := v_invite_row || jsonb_build_object('method', 'REQUEST');
+            END IF;
+          END IF;
+
+          INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+          VALUES (
+            v_cal_audit_mb_id, p_user_id, 'calendar_event_act', NULL,
+            jsonb_strip_nulls(jsonb_build_object(
+              'operation', 'agent_calendar_update',
+              'event_id', v_ev_id::TEXT,
+              'calendar_id', v_cal_id::TEXT,
+              'calendar_mailbox_id', CASE WHEN v_cal_audit_mb_id <> v_cal_mb_id THEN v_cal_mb_id ELSE NULL END,
+              'agent_grant_id', v_grant_txt,
+              'confirmation_id', v_act.id::TEXT
+            ))
+          );
+
+          v_final_status := 'executed';
+          v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+            'action', 'update',
+            'eventId', v_ev_id::TEXT,
+            'calendarId', v_cal_id::TEXT,
+            'state', COALESCE(v_res->>'newState', ''),
+            'imipPayload', v_imip_payload
+          ));
+
+        ELSIF v_cal_action = 'cancel' THEN
+          IF v_ev_id IS NULL THEN
+            RAISE EXCEPTION 'eventId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          IF v_ev_row.is_meeting THEN
+            v_invite_row := public.calendar_send_invite(
+              v_ev_id,
+              COALESCE(NULLIF(v_ev_row.organizer_email, ''), v_org_email),
+              v_cal_mb_id
+            );
+            IF v_invite_row ? 'uid' THEN
+              v_imip_payload := v_invite_row || jsonb_build_object('method', 'CANCEL', 'status', 'cancelled');
+            END IF;
+          END IF;
+          v_res := public.calendar_process_itip_cancel(
+            v_ev_row.uid,
+            v_cal_mb_id,
+            COALESCE(NULLIF(v_ev_row.organizer_email, ''), v_org_email),
+            NULL
+          );
+          INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+          VALUES (
+            v_cal_audit_mb_id, p_user_id, 'calendar_event_act', NULL,
+            jsonb_strip_nulls(jsonb_build_object(
+              'operation', 'agent_calendar_cancel',
+              'event_id', v_ev_id::TEXT,
+              'calendar_id', v_cal_id::TEXT,
+              'calendar_mailbox_id', CASE WHEN v_cal_audit_mb_id <> v_cal_mb_id THEN v_cal_mb_id ELSE NULL END,
+              'agent_grant_id', v_grant_txt,
+              'confirmation_id', v_act.id::TEXT
+            ))
+          );
+          v_final_status := 'executed';
+          v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+            'action', 'cancel',
+            'eventId', v_ev_id::TEXT,
+            'calendarId', v_cal_id::TEXT,
+            'cancelled', TRUE,
+            'imipPayload', v_imip_payload
+          ));
+
+        ELSIF v_cal_action = 'delete' THEN
+          IF v_ev_id IS NULL THEN
+            RAISE EXCEPTION 'eventId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          IF v_ev_row.is_meeting THEN
+            v_invite_row := public.calendar_send_invite(
+              v_ev_id,
+              COALESCE(NULLIF(v_ev_row.organizer_email, ''), v_org_email),
+              v_cal_mb_id
+            );
+            IF v_invite_row ? 'uid' THEN
+              v_imip_payload := v_invite_row || jsonb_build_object('method', 'CANCEL', 'status', 'cancelled');
+            END IF;
+          END IF;
+          v_res := public.jmap_calendar_event_set_destroy(v_cal_mb_id, ARRAY[v_ev_id]);
+          IF jsonb_array_length(COALESCE(v_res->'destroyed', '[]'::jsonb)) = 0 THEN
+            RAISE EXCEPTION 'calendar event delete failed' USING ERRCODE = 'BZ332';
+          END IF;
+          INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+          VALUES (
+            v_cal_audit_mb_id, p_user_id, 'calendar_event_act', NULL,
+            jsonb_strip_nulls(jsonb_build_object(
+              'operation', 'agent_calendar_delete',
+              'event_id', v_ev_id::TEXT,
+              'calendar_id', v_cal_id::TEXT,
+              'calendar_mailbox_id', CASE WHEN v_cal_audit_mb_id <> v_cal_mb_id THEN v_cal_mb_id ELSE NULL END,
+              'agent_grant_id', v_grant_txt,
+              'confirmation_id', v_act.id::TEXT
+            ))
+          );
+          v_final_status := 'executed';
+          v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+            'action', 'delete',
+            'eventId', v_ev_id::TEXT,
+            'calendarId', v_cal_id::TEXT,
+            'state', COALESCE(v_res->>'newState', ''),
+            'imipPayload', v_imip_payload
+          ));
+        END IF;
+      END;
+
+    ELSIF v_act.tool_name = 'drive_share' THEN
+      DECLARE
+        v_space_id       BIGINT := NULLIF(btrim(COALESCE(v_payload->>'spaceId', '')), '')::BIGINT;
+        v_folder_node_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'folderNodeId', '')), '')::BIGINT;
+        v_grantee_id     BIGINT := NULLIF(btrim(COALESCE(v_payload->>'granteeUserId', '')), '')::BIGINT;
+        v_role           TEXT := lower(btrim(COALESCE(v_payload->>'role', '')));
+        v_space          public.drive_spaces%ROWTYPE;
+        v_folder_space   BIGINT;
+        v_folder_kind    TEXT;
+        v_precheck       JSONB;
+        v_res            JSONB;
+      BEGIN
+        IF v_space_id IS NULL OR v_grantee_id IS NULL OR v_role = '' THEN
+          RAISE EXCEPTION 'invalid drive_share payload' USING ERRCODE = 'BZ331';
+        END IF;
+
+        PERFORM public.drive_tree_lock(v_space_id);
+        SELECT * INTO v_space FROM public.drive_spaces WHERE id = v_space_id FOR SHARE;
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'drive space not found'
+            USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+        END IF;
+        IF v_space.classification <> 'regular'
+           OR v_space.chat_channel_id IS NOT NULL
+           OR v_space.meeting_id IS NOT NULL THEN
+          RAISE EXCEPTION 'drive space is excluded from agent access'
+            USING ERRCODE = 'BZ330', HINT = '{"type":"excluded_space"}';
+        END IF;
+
+        v_precheck := public.agent_drive_share_precheck(
+          p_user_id, v_space_id, v_folder_node_id, NULL, v_grantee_id, v_role
+        );
+        IF COALESCE(v_precheck->>'status', '') <> 'ok' THEN
+          IF v_precheck->>'status' = 'not_found' THEN
+            RAISE EXCEPTION 'drive share target not found'
+              USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+          ELSIF v_precheck->>'status' = 'excluded' THEN
+            RAISE EXCEPTION 'drive space is excluded from agent access'
+              USING ERRCODE = 'BZ330', HINT = '{"type":"excluded_space"}';
+          ELSIF v_precheck->>'status' = 'forbidden' THEN
+            RAISE EXCEPTION 'drive share forbidden: %', COALESCE(v_precheck->>'reason', 'forbidden')
+              USING ERRCODE = 'BZ215', HINT = '{"type":"forbidden"}';
+          ELSE
+            RAISE EXCEPTION 'invalid drive_share arguments: %', COALESCE(v_precheck->>'detail', 'invalid')
+              USING ERRCODE = 'BZ331', HINT = '{"type":"invalid"}';
+          END IF;
+        END IF;
+
+        IF v_folder_node_id IS NOT NULL THEN
+          SELECT space_id, kind INTO v_folder_space, v_folder_kind
+            FROM public.drive_nodes
+           WHERE id = v_folder_node_id AND deleted_at IS NULL AND purged_at IS NULL
+           FOR SHARE;
+          IF NOT FOUND OR v_folder_space <> v_space_id OR v_folder_kind <> 'folder' THEN
+            RAISE EXCEPTION 'target folder not found' USING ERRCODE = 'BZ332';
+          END IF;
+          IF NOT public.drive_subtree_admin(p_user_id, v_folder_node_id) THEN
+            RAISE EXCEPTION 'folder-admin rights required' USING ERRCODE = 'BZ140';
+          END IF;
+          v_res := public.drive_folder_member_grant(
+            p_user_id, v_space_id, v_folder_node_id, v_grantee_id, v_role
+          );
+        ELSE
+          IF NOT public.drive_runtime_has_space_root_capability(p_user_id, v_space_id, 'manage_acl') THEN
+            RAISE EXCEPTION 'manager role required' USING ERRCODE = 'BZ140';
+          END IF;
+          v_res := public.drive_member_grant(
+            p_user_id, v_space_id, v_grantee_id, v_role
+          );
+        END IF;
+
+        IF v_res->>'status' = 'pending' THEN
+          v_final_status := 'awaiting_org_approval';
+          v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+            'heldForApproval', TRUE,
+            'approvalRequestId', v_res->'requestId',
+            'spaceId', v_space_id,
+            'folderNodeId', CASE WHEN v_folder_node_id IS NULL THEN NULL ELSE v_folder_node_id::TEXT END,
+            'granteeUserId', v_grantee_id,
+            'role', v_role
+          ));
+        ELSE
+          v_final_status := 'executed';
+          v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+            'status', COALESCE(v_res->>'status', 'granted'),
+            'spaceId', v_space_id,
+            'folderNodeId', CASE WHEN v_folder_node_id IS NULL THEN NULL ELSE v_folder_node_id::TEXT END,
+            'granteeUserId', v_grantee_id,
+            'role', v_role
+          ));
+        END IF;
+      END;
+
+    ELSIF v_act.tool_name = 'drive_delete' THEN
+      DECLARE
+        v_node_id           BIGINT := NULLIF(btrim(COALESCE(v_payload->>'nodeId', '')), '')::BIGINT;
+        v_expected_space_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'spaceId', '')), '')::BIGINT;
+        v_locked_space_id   BIGINT;
+        v_permanent         BOOLEAN := COALESCE((v_payload->>'permanent')::BOOLEAN, FALSE);
+        v_node              public.drive_nodes%ROWTYPE;
+        v_space             public.drive_spaces%ROWTYPE;
+      BEGIN
+        IF v_node_id IS NULL THEN
+          RAISE EXCEPTION 'nodeId is required' USING ERRCODE = 'BZ331';
+        END IF;
+
+        SELECT n.space_id INTO v_locked_space_id FROM public.drive_nodes n
+         WHERE n.id = v_node_id AND n.purged_at IS NULL
+           AND public.drive_user_has_space_access(p_user_id,n.space_id);
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'drive node not found'
+            USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+        END IF;
+        PERFORM public.drive_tree_lock(v_locked_space_id);
+        SELECT * INTO v_node
+          FROM public.drive_nodes
+         WHERE id = v_node_id AND space_id = v_locked_space_id
+         FOR UPDATE;
+        IF NOT FOUND OR v_node.purged_at IS NOT NULL THEN
+          RAISE EXCEPTION 'drive node not found'
+            USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+        END IF;
+        IF v_expected_space_id IS NOT NULL AND v_node.space_id <> v_expected_space_id THEN
+          RAISE EXCEPTION 'drive node moved after staging'
+            USING ERRCODE = 'BZ331', HINT = '{"type":"node_moved_after_staging"}';
+        END IF;
+
+        SELECT * INTO v_space FROM public.drive_spaces WHERE id = v_node.space_id FOR SHARE;
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'drive space not found'
+            USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+        END IF;
+        IF v_space.classification <> 'regular'
+           OR v_space.chat_channel_id IS NOT NULL
+           OR v_space.meeting_id IS NOT NULL THEN
+          RAISE EXCEPTION 'drive space is excluded from agent access'
+            USING ERRCODE = 'BZ330', HINT = '{"type":"excluded_space"}';
+        END IF;
+
+        IF NOT public.drive_runtime_has_node_capability(p_user_id, v_node_id, 'delete') THEN
+          RAISE EXCEPTION 'delete capability required' USING ERRCODE = 'BZ140';
+        END IF;
+
+        IF v_permanent THEN
+          IF v_node.deleted_at IS NULL THEN
+            RAISE EXCEPTION 'node must be trashed first' USING ERRCODE = 'BZ141';
+          END IF;
+          IF NOT public.drive_runtime_has_node_capability(p_user_id, v_node_id, 'manage_acl') THEN
+            RAISE EXCEPTION 'manage_acl capability required' USING ERRCODE = 'BZ140';
+          END IF;
+          PERFORM public.drive_node_destroy(p_user_id, v_node_id);
+        ELSE
+          IF v_node.deleted_at IS NOT NULL THEN
+            RAISE EXCEPTION 'node already deleted' USING ERRCODE = 'BZ332';
+          END IF;
+          PERFORM public.drive_node_trash(p_user_id, v_node_id);
+        END IF;
+
+        v_final_status := 'executed';
+        v_result_summary := jsonb_build_object(
+          'nodeId', v_node_id::TEXT,
+          'spaceId', v_node.space_id,
+          'permanent', v_permanent,
+          'action', CASE WHEN v_permanent THEN 'destroyed' ELSE 'trashed' END
+        );
+      END;
+
+    ELSIF v_act.tool_name = 'chat_post_message' THEN
+      DECLARE
+        v_chat_action   TEXT := lower(btrim(COALESCE(v_payload->>'action', 'post')));
+        v_channel_id    BIGINT := NULLIF(btrim(COALESCE(v_payload->>'channelId', '')), '')::BIGINT;
+        v_message_id    BIGINT := NULLIF(btrim(COALESCE(v_payload->>'messageId', '')), '')::BIGINT;
+        v_parent_id     BIGINT := NULLIF(btrim(COALESCE(v_payload->>'parentMessageId', '')), '')::BIGINT;
+        v_body          TEXT := v_payload->>'body';
+        v_compliance_on BOOLEAN := COALESCE(
+          (SELECT enabled FROM public.feature_toggles WHERE key = 'feature.chat_compliance'),
+          FALSE
+        );
+        v_send_res      JSONB;
+        v_new_msg_id    BIGINT;
+        v_new_seq       BIGINT;
+        v_msg_channel   BIGINT;
+      BEGIN
+        IF v_chat_action = 'post' THEN
+          IF v_channel_id IS NULL THEN
+            RAISE EXCEPTION 'channelId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          v_send_res := public.chat_message_send(
+            p_user_id, v_channel_id, v_body, v_parent_id
+          );
+          v_new_msg_id := (v_send_res->>'messageId')::BIGINT;
+          v_new_seq := (v_send_res->>'seq')::BIGINT;
+          PERFORM public.chat_access_audit(
+            p_user_id, v_channel_id, 'message.send', 'message', v_new_msg_id,
+            NULL, jsonb_build_object('seq', v_new_seq, 'confirmation_id', v_act.id::TEXT),
+            p_ip, NULL
+          );
+          v_final_status := 'executed';
+          v_result_summary := jsonb_build_object(
+            'action', 'post',
+            'channelId', v_channel_id::TEXT,
+            'messageId', v_new_msg_id::TEXT,
+            'seq', v_new_seq
+          );
+        ELSIF v_chat_action = 'edit' THEN
+          IF v_message_id IS NULL THEN
+            RAISE EXCEPTION 'messageId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          SELECT channel_id INTO v_msg_channel
+            FROM public.chat_messages
+           WHERE id = v_message_id;
+          IF v_msg_channel IS NULL OR (v_channel_id IS NOT NULL AND v_msg_channel <> v_channel_id) THEN
+            RAISE EXCEPTION 'chat message not found or channel mismatch' USING ERRCODE = 'BZ167';
+          END IF;
+          v_new_seq := public.chat_message_edit(p_user_id, v_message_id, v_body);
+          IF NOT v_compliance_on THEN
+            PERFORM public.chat_access_audit(
+              p_user_id, v_msg_channel, 'message.edit', 'message', v_message_id,
+              NULL, jsonb_build_object('seq', v_new_seq, 'confirmation_id', v_act.id::TEXT),
+              p_ip, NULL
+            );
+          END IF;
+          v_final_status := 'executed';
+          v_result_summary := jsonb_build_object(
+            'action', 'edit',
+            'channelId', v_msg_channel::TEXT,
+            'messageId', v_message_id::TEXT,
+            'seq', v_new_seq
+          );
+        ELSIF v_chat_action = 'delete' THEN
+          IF v_message_id IS NULL THEN
+            RAISE EXCEPTION 'messageId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          SELECT channel_id INTO v_msg_channel
+            FROM public.chat_messages
+           WHERE id = v_message_id;
+          IF v_msg_channel IS NULL OR (v_channel_id IS NOT NULL AND v_msg_channel <> v_channel_id) THEN
+            RAISE EXCEPTION 'chat message not found or channel mismatch' USING ERRCODE = 'BZ167';
+          END IF;
+          v_new_seq := public.chat_message_delete(p_user_id, v_message_id);
+          IF NOT v_compliance_on THEN
+            PERFORM public.chat_access_audit(
+              p_user_id, v_msg_channel, 'message.delete', 'message', v_message_id,
+              NULL, jsonb_build_object('seq', v_new_seq, 'confirmation_id', v_act.id::TEXT),
+              p_ip, NULL
+            );
+          END IF;
+          v_final_status := 'executed';
+          v_result_summary := jsonb_build_object(
+            'action', 'delete',
+            'channelId', v_msg_channel::TEXT,
+            'messageId', v_message_id::TEXT,
+            'seq', v_new_seq
+          );
+        ELSE
+          RAISE EXCEPTION 'invalid chat_post_message action: %', v_chat_action
+            USING ERRCODE = 'BZ331';
+        END IF;
+      END;
+
+    ELSE
+      RAISE EXCEPTION 'unsupported pending action tool: %', v_act.tool_name
+        USING ERRCODE = 'BZ331';
+    END IF;
+
+  EXCEPTION WHEN transaction_rollback THEN
+    RAISE;
+  WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS
+      v_err_state = RETURNED_SQLSTATE,
+      v_err_msg = MESSAGE_TEXT,
+      v_err_hint = PG_EXCEPTION_HINT;
+    v_final_status := 'failed';
+    v_error_detail := left(
+      COALESCE(NULLIF(v_err_state, ''), 'ERR') || ': ' || COALESCE(NULLIF(v_err_msg, ''), 'execution failed'),
+      1024
+    );
+    v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+      'sqlstate', NULLIF(v_err_state, ''),
+      'hint', NULLIF(v_err_hint, '')
+    ));
+  END;
+
+  UPDATE public.agent_pending_actions
+     SET status = v_final_status,
+         result_summary = v_result_summary,
+         error_detail = v_error_detail
+   WHERE id = v_act.id
+     AND user_id = p_user_id
+     AND status = 'executing'
+   RETURNING * INTO STRICT v_act;
+
+  -- The winning claim holds the action lock through COMMIT. Keep this
+  -- outside the domain savepoint so a missing receipt aborts the effect.
+  -- Match the Rust confirm-approve envelope using PostgreSQL's canonical UUID.
+  IF v_final_status IN ('executed', 'awaiting_org_approval') THEN
+    INSERT INTO public.rust_operation_receipts (operation_id, family, command)
+    VALUES (
+      left(encode(sha256(convert_to('agent-op:confirm-approve:' || v_act.id::text, 'UTF8')), 'hex'), 32)::uuid,
+      'agent', 'pending_action.execute'
+    )
+    RETURNING operation_id INTO STRICT v_operation_id;
+  END IF;
+
+  INSERT INTO public.agent_audit_log (
+    user_id, agent_grant_id, client_id, surface, tool_or_action,
+    target_type, target_ids, outcome, confirmation_id, metadata, client_ip
+  )
+  VALUES (
+    p_user_id,
+    v_act.agent_grant_id,
+    v_act.client_id,
+    'http',
+    'action.approve.' || v_act.tool_name,
+    'agent_pending_action',
+    ARRAY[v_act.id::TEXT],
+    CASE
+      WHEN v_final_status = 'executed' THEN 'ok'
+      WHEN v_final_status = 'awaiting_org_approval' THEN 'confirmation_required'
+      ELSE 'error'
+    END,
+    v_act.id,
+    jsonb_strip_nulls(jsonb_build_object(
+      'final_status', v_final_status,
+      'mailbox_id', v_act.target_mailbox_id,
+      'error_detail', v_error_detail
+    )),
+    p_ip
+  );
+
+  PERFORM public.app_notify(
+    'agent_pending',
+    jsonb_build_object(
+      'event', v_final_status,
+      'user_id', p_user_id,
+      'action_id', v_act.id::TEXT
+    )::text
+  );
+  IF v_primary_mb IS NOT NULL THEN
+    PERFORM public.emit_wakeup_bell('sync', 'mailbox:' || v_primary_mb || ':0:AgentPending');
+  END IF;
+
+  -- A domain or receipt wait can outlast a JIT window. Refuse outside the
+  -- savepoint so the claim, effects, audit, receipt and notifications roll back.
+  IF public.agent_pending_action_execution_policy(p_user_id, p_action_id, p_context)
+       IS DISTINCT FROM p_snapshot
+     OR v_act.expires_at <= clock_timestamp()
+     OR v_grant.expires_at <= clock_timestamp()
+     OR v_grant.last_used_at + make_interval(secs => v_policy.grant_idle_ttl_seconds) <= clock_timestamp() THEN
+    RAISE EXCEPTION 'Agent approval expired or policy changed' USING ERRCODE = '42501';
+  END IF;
+
+  RETURN jsonb_strip_nulls(jsonb_build_object(
+    'status', v_final_status,
+    'actionId', v_act.id::TEXT,
+    'actionStatus', v_final_status,
+    'decidedAt', to_char(v_act.decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'resultSummary', v_result_summary,
+    'errorDetail', v_error_detail
+  ));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.agent_pending_action_claim_and_execute(
+  p_user_id BIGINT, p_action_id UUID, p_ip INET DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+SET timezone = 'UTC'
+AS $$
+DECLARE
+  v_context jsonb;
+  v_snapshot jsonb;
+BEGIN
+  IF p_user_id IS NULL OR p_user_id <= 0 THEN
+    RAISE EXCEPTION 'agent access unavailable'
+      USING ERRCODE = 'BZ330', HINT = '{"type":"agent_access_disabled"}';
+  END IF;
+  IF NOT public.rls_caller_is_privileged()
+     AND p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+  END IF;
+  SELECT jsonb_build_object('grant_id', agent_grant_id, 'device_id', NULL,
+                            'device_hash', '', 'session_device_hash', '', 'country', '')
+    INTO v_context FROM public.agent_pending_actions
+   WHERE id = p_action_id AND user_id = p_user_id;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'not_found');
+  END IF;
+  v_snapshot := public.agent_pending_action_execution_policy(p_user_id, p_action_id, v_context);
+  IF v_snapshot->'conditional_access' IS DISTINCT FROM 'false'::jsonb
+     OR v_snapshot->'device_trust_enforcement' IS DISTINCT FROM 'false'::jsonb THEN
+    RAISE EXCEPTION 'Agent approval requires verified policy evidence' USING ERRCODE = '42501';
+  END IF;
+  RETURN public.agent_pending_action_claim_and_execute(p_user_id, p_action_id, p_ip, v_context, v_snapshot);
+END;
+$$;
+
+-- Source: sql/reducers/approval_decide.sql
+
+CREATE OR REPLACE FUNCTION approval_decide(
+  p_request_id bigint, p_actor_user_id bigint, p_decision text, p_comment text, p_signed_exp bigint
+) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_req record;
+  v_status text;
+BEGIN
+  IF p_actor_user_id IS NULL OR (NOT public.rls_caller_is_privileged() AND
+      p_actor_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint) THEN
+    RAISE EXCEPTION 'actor is not authorized to decide this request' USING ERRCODE = 'BZ107';
+  END IF;
+
+  SELECT requester_user_id, approver_kind, approver_ref, consumer_type, expires_at
+    INTO v_req FROM public.approval_requests
+   WHERE id = p_request_id AND status = 'pending'
+     AND (public.approval_personal_consumer(consumer_type)
+          OR current_user = 'setjoin_worker')
+     AND (requester_user_id = p_actor_user_id
+          OR (approver_kind = 'user' AND approver_ref = p_actor_user_id)
+          OR (approver_kind = 'role_group' AND EXISTS (
+            SELECT 1 FROM public.admin_role_assignments a
+             WHERE a.user_id = p_actor_user_id AND a.role_group_id = approver_ref))
+          -- Mailbox purge has already resolved and locked the protected
+          -- request in a worker-owned function. Preserve BZ107 for a different
+          -- reviewer. The UPDATE still requires the live assigned approver.
+          OR (consumer_type = 'mailbox.purge' AND current_user = 'setjoin_worker')
+          OR public.rls_caller_is_privileged())
+   FOR UPDATE;
+  IF NOT FOUND OR v_req.expires_at <= clock_timestamp() THEN
+    RAISE EXCEPTION 'approval request not found or not pending' USING ERRCODE = 'BZ108';
+  END IF;
+  IF v_req.requester_user_id = p_actor_user_id THEN
+    RAISE EXCEPTION 'requester cannot decide their own request' USING ERRCODE = 'BZ106';
+  END IF;
+  v_status := CASE p_decision WHEN 'approve' THEN 'approved' WHEN 'deny' THEN 'denied' END;
+  IF v_status IS NULL THEN
+    RAISE EXCEPTION 'decision must be ''approve'' or ''deny''' USING ERRCODE = 'BZ108';
+  END IF;
+
+  -- now() is fixed at transaction start. Recheck all time windows against
+  -- the wall clock after the lock, including an eligible role's JIT window.
+  UPDATE public.approval_requests r
+     SET status = v_status, decided_by_user_id = p_actor_user_id,
+         decided_at = clock_timestamp(), decision_comment = p_comment
+   WHERE r.id = p_request_id AND r.consumer_type = v_req.consumer_type
+     AND r.status = 'pending' AND r.expires_at > clock_timestamp()
+     AND (p_signed_exp IS NULL OR
+          (p_signed_exp > extract(epoch FROM clock_timestamp())
+           AND p_signed_exp <= extract(epoch FROM r.expires_at)))
+     AND r.requester_user_id IS DISTINCT FROM p_actor_user_id
+     AND EXISTS (SELECT 1 FROM public.users u WHERE u.id = p_actor_user_id AND u.enabled)
+     AND ((r.approver_kind = 'user' AND r.approver_ref = p_actor_user_id)
+       OR (r.approver_kind = 'role_group' AND EXISTS (
+           SELECT 1 FROM public.admin_role_assignments a
+            WHERE a.user_id = p_actor_user_id AND a.role_group_id = r.approver_ref
+              AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
+              AND public.admin_assignment_active(a.eligible,
+                    CASE WHEN a.activated_until > clock_timestamp() THEN a.activated_until END)
+       )));
+  IF NOT FOUND THEN
+    IF v_req.expires_at <= clock_timestamp()
+       OR p_signed_exp <= extract(epoch FROM clock_timestamp())
+       OR p_signed_exp > extract(epoch FROM v_req.expires_at) THEN
+      RAISE EXCEPTION 'approval request not found or not pending' USING ERRCODE = 'BZ108';
+    END IF;
+    RAISE EXCEPTION 'actor is not authorized to decide this request' USING ERRCODE = 'BZ107';
+  END IF;
+  PERFORM public.audit_write(p_actor_user_id, 'approval_' || v_status, 'approval_request',
+                             p_request_id, NULL, NULL, NULL, p_comment, 'core');
+  PERFORM public.app_notify('approval_decided',
+    json_build_object('request_id', p_request_id, 'status', v_status)::text);
+  RETURN v_status;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION approval_decide(
+  p_request_id bigint, p_actor_user_id bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.approval_decide(p_request_id, p_actor_user_id, p_decision, p_comment, NULL::bigint);
+END;
+$$;
+
+-- Source: sql/reducers/drive_export_approval_decide.sql
+
+CREATE OR REPLACE FUNCTION drive_export_approval_decide(
+  p_request_id bigint,
+  p_actor      bigint,
+  p_decision   text,
+  p_comment    text,
+  p_signed_exp bigint
+) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_status text;
+  v_space_id bigint;
+  v_req    record;
+BEGIN
+  IF NOT public.rls_caller_is_privileged()
+     AND (p_actor IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_actor) THEN
+      RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+  END IF;
+  -- approval_decide takes the global audit lock. Reserve the reviewed
+  -- space first, then verify that the locked decision still names it.
+  SELECT (r.payload->>'space_id')::bigint INTO v_space_id
+    FROM public.approval_requests r
+   WHERE r.id=p_request_id AND r.consumer_type='drive.export' AND r.status='pending'
+     AND ((r.approver_kind='user' AND r.approver_ref=p_actor)
+       OR (r.approver_kind='role_group' AND EXISTS (
+         SELECT 1 FROM public.admin_role_assignments a
+          WHERE a.user_id=p_actor AND a.role_group_id=r.approver_ref)));
+  IF FOUND THEN PERFORM public.drive_tree_lock(v_space_id); END IF;
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment, p_signed_exp);
+
+  SELECT requester_user_id, payload INTO v_req
+    FROM public.approval_requests
+   WHERE id = p_request_id AND consumer_type = 'drive.export'
+     AND (payload->>'space_id')::bigint = v_space_id
+     AND status = v_status AND decided_by_user_id = p_actor;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval request does not match drive.export' USING ERRCODE = 'BZ108';
+  END IF;
+
+  IF v_status = 'approved' THEN
+    INSERT INTO drive_export_grants
+      (version_id, space_id, grantee, action, token_hash, approval_id, minted_by, expires_at)
+    VALUES ((v_req.payload->>'version_id')::bigint,
+            (v_req.payload->>'space_id')::bigint,
+            v_req.requester_user_id,
+            v_req.payload->>'action',
+            v_req.payload->>'token_hash',
+            p_request_id,
+            p_actor,
+            now() + ((v_req.payload->>'ttl_minutes')::int || ' minutes')::interval);  -- G2
+
+    UPDATE public.approval_requests ar SET status = 'applied'
+     WHERE ar.id = p_request_id AND ar.consumer_type = 'drive.export'
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+    END IF;
+    PERFORM drive_access_audit(p_actor, (v_req.payload->>'space_id')::bigint, 'export.approve',
+                               'version', (v_req.payload->>'version_id')::bigint,
+                               NULL, jsonb_build_object('request_id', p_request_id,
+                                                        'action', v_req.payload->>'action'),
+                               NULL, p_comment);
+    RETURN 'applied';
+  END IF;
+
+  PERFORM drive_access_audit(p_actor, (v_req.payload->>'space_id')::bigint, 'export.deny',
+                             'version', (v_req.payload->>'version_id')::bigint,
+                             NULL, jsonb_build_object('request_id', p_request_id), NULL, p_comment);
+  RETURN v_status;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION drive_export_approval_decide(
+  p_request_id bigint, p_actor bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE
+SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.drive_export_approval_decide(p_request_id, p_actor, p_decision, p_comment, NULL::bigint);
+END;
+$$;
+
+-- Source: sql/reducers/exchange_assessment_publish_signed.sql
+
+CREATE OR REPLACE FUNCTION public.exchange_assessment_publish_signed(
+  p_actor_id bigint, p_run_id bigint, p_projection_digest text,
+  p_receipt_sha256 text, p_object_key text, p_crypto_profile text, p_key_id text,
+  p_ciphertext_size bigint, p_nonce bytea, p_wrapped_dek bytea, p_aad_sha256 text,
+  p_receipt jsonb, p_signature_algorithm text, p_signing_key_id text, p_signature bytea
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_now timestamptz := pg_catalog.statement_timestamp();
+  v_run public.exchange_assessment_runs%ROWTYPE;
+  v_claims jsonb;
+  v_snapshot public.exchange_assessment_claim_snapshots%ROWTYPE;
+  v_artifact public.exchange_assessment_artifacts%ROWTYPE;
+  v_publication public.exchange_assessment_publications%ROWTYPE;
+BEGIN
+  SELECT r.* INTO v_run FROM public.exchange_assessment_runs r
+  JOIN public.exchange_assessment_projects p ON p.id=r.project_id
+  WHERE r.id=p_run_id AND public.exchange_assessment_domain_authorized(p_actor_id,p.domain_id,'exchange.assessment.publish')
+  FOR UPDATE OF r;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Exchange assessment run not found' USING ERRCODE='BZ317'; END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.exchange_assessment_decisions d
+    WHERE d.run_id=p_run_id AND (
+      (d.decision='waived' AND (d.waiver_expires_at IS NULL OR NOT pg_catalog.isfinite(d.waiver_expires_at)
+                                OR d.waiver_expires_at <= v_now))
+      OR (d.decision<>'waived' AND d.waiver_expires_at IS NOT NULL)
+    )
+  ) THEN
+    RAISE EXCEPTION 'Exchange assessment publication evidence is incomplete' USING ERRCODE='BZ320',HINT='{"type":"evidenceIncomplete"}';
+  END IF;
+
+  v_claims := p_receipt->'claims';
+  IF (
+    p_projection_digest ~ '^[0-9a-f]{64}$'
+    AND octet_length(p_receipt::text)<=262144
+    AND p_signing_key_id COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9_:.-]{0,63}$'
+    AND v_claims->>'receiptId' ~ '^[0-9a-f]{64}$'
+    AND v_claims->>'installationId'<>''
+    AND v_claims->>'issuedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+    AND EXISTS (
+      SELECT 1 FROM public.exchange_assessment_projects p
+      WHERE p.id=v_run.project_id
+        AND v_claims=jsonb_build_object(
+          'kind','publication','subjectSha256',p_projection_digest,
+          'disposition','published_evidence_snapshot','keyId',p_signing_key_id,
+          'projectId',p.id,'tenantId',p.domain_id,'receiptId',v_claims->>'receiptId',
+          'installationId',v_claims->>'installationId','issuedAt',v_claims->>'issuedAt'
+        ) || CASE
+          WHEN p_signature_algorithm='ed25519' AND octet_length(p_signature)=64
+            THEN '{"schemaVersion":"setjoin.exchange.receipt/v1"}'::jsonb
+          WHEN p_signature_algorithm='ml-dsa-65' AND octet_length(p_signature)=3309
+            THEN '{"schemaVersion":"setjoin.exchange.receipt/v2","signing_algorithm":"ml-dsa-65"}'::jsonb
+        END
+    )
+    AND p_receipt=jsonb_build_object('claims',v_claims,'algorithm',p_signature_algorithm,
+      'signature',translate(encode(p_signature,'base64'),E'+/\n=','-_'))
+  ) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Invalid signed Exchange publication receipt' USING ERRCODE='BZ316';
+  END IF;
+
+  SELECT * INTO v_publication FROM public.exchange_assessment_publications
+  WHERE run_id=p_run_id AND projection_digest=p_projection_digest AND revoked_at IS NULL;
+  IF FOUND THEN RETURN to_jsonb(v_publication)||'{"replayed":true}'::jsonb; END IF;
+
+  SELECT * INTO v_snapshot FROM public.exchange_assessment_claim_snapshots
+  WHERE run_id=p_run_id AND projection_digest=p_projection_digest AND invalidated_at IS NULL;
+  IF NOT FOUND OR v_snapshot.run_generation<>v_run.generation OR v_run.state<>'ready'
+     OR v_snapshot.projection->>'supportCellStale'='true'
+     OR EXISTS(SELECT 1 FROM jsonb_array_elements(v_snapshot.projection->'rows') row
+       WHERE row->>'claimState' IN ('unassessed','stale')) THEN
+    RAISE EXCEPTION 'Exchange assessment publication evidence is incomplete' USING ERRCODE='BZ320',HINT='{"type":"evidenceIncomplete"}';
+  END IF;
+  IF EXISTS(SELECT 1 FROM public.exchange_assessment_decisions d
+    WHERE d.run_id=p_run_id AND d.actor_id=p_actor_id AND d.decision='waived') THEN
+    RAISE EXCEPTION 'Waiver decider cannot publish the dependent claim' USING ERRCODE='BZ320',HINT='{"type":"separation_of_duties"}';
+  END IF;
+  IF p_receipt_sha256 !~ '^[0-9a-f]{64}$'
+     OR p_aad_sha256 !~ '^[0-9a-f]{64}$' OR octet_length(p_object_key) NOT BETWEEN 1 AND 1024
+     OR p_crypto_profile NOT IN ('standard','smx','hybrid') OR octet_length(p_key_id) NOT BETWEEN 1 AND 128
+     OR p_ciphertext_size NOT BETWEEN 1 AND 1073741952 OR octet_length(p_nonce) NOT BETWEEN 12 AND 32
+     OR octet_length(p_wrapped_dek) NOT BETWEEN 32 AND 4096 THEN
+    RAISE EXCEPTION 'Invalid signed Exchange publication receipt' USING ERRCODE='BZ316';
+  END IF;
+
+  INSERT INTO public.exchange_assessment_artifacts(run_id,kind,object_key,sha256,crypto_profile,key_id,
+    disposition,ciphertext_size,nonce,wrapped_dek,aad_sha256,created_at)
+  VALUES(p_run_id,'receipt',p_object_key,p_receipt_sha256,p_crypto_profile,p_key_id,'active',
+    p_ciphertext_size,p_nonce,p_wrapped_dek,p_aad_sha256,v_now) RETURNING * INTO v_artifact;
+  INSERT INTO public.exchange_assessment_receipts(run_id,kind,subject_digest,receipt,
+    signature_algorithm,signing_key_id,signature,created_by,created_at)
+  VALUES(p_run_id,'publication',p_projection_digest,p_receipt,p_signature_algorithm,
+    p_signing_key_id,p_signature,p_actor_id,v_now);
+  INSERT INTO public.exchange_assessment_publications(run_id,projection_digest,receipt_artifact_id,published_by,published_at)
+  VALUES(p_run_id,p_projection_digest,v_artifact.id,p_actor_id,v_now) RETURNING * INTO v_publication;
+  PERFORM public.audit_write(p_actor_id,'exchange.assessment.publish','exchange_assessment_run',p_run_id,NULL,
+    jsonb_build_object('projectionDigest',p_projection_digest,'receiptArtifactId',v_artifact.id),NULL,NULL,'core');
+  PERFORM public.app_notify('exchange_assessment',jsonb_build_object('event','publication.created','runId',p_run_id)::text);
+  RETURN to_jsonb(v_publication)||jsonb_build_object('receiptArtifactId',v_artifact.id);
+END;
+$$;
+
+-- Source: sql/reducers/exchange_assessment_delete_finalize.sql
+
+CREATE OR REPLACE FUNCTION public.exchange_assessment_delete_finalize(
+  p_request_id bigint, p_subject_digest text, p_receipt jsonb,
+  p_signature_algorithm text, p_signing_key_id text, p_signature bytea
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_request exchange_assessment_deletion_requests%ROWTYPE;
+  v_claims jsonb;
+  v_receipt exchange_assessment_receipts%ROWTYPE;
+  v_artifact exchange_assessment_artifacts%ROWTYPE;
+BEGIN
+  SELECT * INTO v_request FROM exchange_assessment_deletion_requests
+  WHERE id=p_request_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Exchange assessment deletion request not found' USING ERRCODE='BZ317';
+  END IF;
+  v_claims := p_receipt->'claims';
+  IF (
+    p_subject_digest ~ '^[0-9a-f]{64}$'
+    AND octet_length(p_receipt::text)<=262144
+    AND p_signing_key_id COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9_:.-]{0,63}$'
+    AND v_claims->>'receiptId' ~ '^[0-9a-f]{64}$'
+    AND v_claims->>'installationId'<>''
+    AND v_claims->>'issuedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+    AND EXISTS (
+      SELECT 1 FROM public.exchange_assessment_projects p
+      WHERE p.id=v_request.project_id
+        AND v_claims=jsonb_build_object(
+          'kind','deletion','subjectSha256',p_subject_digest,
+          'disposition','backup_expiry_pending','keyId',p_signing_key_id,
+          'projectId',p.id,'tenantId',p.domain_id,'receiptId',v_claims->>'receiptId',
+          'installationId',v_claims->>'installationId','issuedAt',v_claims->>'issuedAt'
+        ) || CASE
+          WHEN p_signature_algorithm='ed25519' AND octet_length(p_signature)=64
+            THEN '{"schemaVersion":"setjoin.exchange.receipt/v1"}'::jsonb
+          WHEN p_signature_algorithm='ml-dsa-65' AND octet_length(p_signature)=3309
+            THEN '{"schemaVersion":"setjoin.exchange.receipt/v2","signing_algorithm":"ml-dsa-65"}'::jsonb
+        END
+    )
+    AND p_receipt=jsonb_build_object('claims',v_claims,'algorithm',p_signature_algorithm,
+      'signature',translate(encode(p_signature,'base64'),E'+/\n=','-_'))
+  ) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Invalid Exchange assessment deletion receipt' USING ERRCODE='BZ316';
+  END IF;
+  SELECT * INTO v_receipt FROM exchange_assessment_receipts
+  WHERE kind='deletion' AND subject_digest=p_subject_digest;
+  IF FOUND THEN
+    IF v_request.state='backup_pending' THEN
+      RETURN to_jsonb(v_request)||jsonb_build_object('replayed',true,'receiptId',v_receipt.id);
+    END IF;
+    RAISE EXCEPTION 'Conflicting Exchange assessment deletion receipt' USING ERRCODE='BZ319';
+  END IF;
+  IF v_request.state<>'requested' THEN
+    RAISE EXCEPTION 'Exchange assessment deletion request is not executable' USING ERRCODE='BZ319';
+  END IF;
+
+  INSERT INTO exchange_assessment_receipts(run_id,kind,subject_digest,receipt,
+    signature_algorithm,signing_key_id,signature,created_by)
+  VALUES(v_request.run_id,'deletion',p_subject_digest,p_receipt,
+    p_signature_algorithm,p_signing_key_id,p_signature,v_request.requested_by)
+  RETURNING * INTO v_receipt;
+
+  FOR v_artifact IN
+    SELECT a.* FROM exchange_assessment_artifacts a
+    JOIN exchange_assessment_runs r ON r.id=a.run_id
+    WHERE (v_request.scope='artifact' AND a.id=v_request.artifact_id)
+       OR (v_request.scope='run' AND a.run_id=v_request.run_id)
+       OR (v_request.scope='project' AND r.project_id=v_request.project_id)
+    FOR UPDATE OF a
+  LOOP
+    UPDATE exchange_assessment_artifacts SET disposition='backup_expiry_pending',
+      deleted_at=COALESCE(deleted_at,statement_timestamp())
+    WHERE id=v_artifact.id AND run_id=v_artifact.run_id;
+    INSERT INTO exchange_assessment_tombstones(artifact_digest,run_id,disposition,
+      requested_by,receipt_id)
+    VALUES(v_artifact.sha256,v_artifact.run_id,'backup_expiry_pending',
+      v_request.requested_by,(p_receipt#>>'{claims,receiptId}')||'-'||v_artifact.id::text)
+    ON CONFLICT(run_id,artifact_digest) DO NOTHING;
+  END LOOP;
+
+  UPDATE exchange_assessment_deletion_requests SET state='backup_pending',
+    updated_at=statement_timestamp() WHERE id=v_request.id AND project_id=v_request.project_id;
+  PERFORM audit_write(v_request.requested_by,'exchange.assessment.delete.active_store',
+    'exchange_assessment_project',v_request.project_id,NULL,
+    jsonb_build_object('requestId',v_request.id,'receiptId',v_receipt.id,
+      'disposition','backup_expiry_pending'),NULL,v_request.reason,'core');
+  PERFORM app_notify('exchange_assessment',jsonb_build_object('event','deletion.backup_pending',
+    'projectId',v_request.project_id,'requestId',v_request.id)::text);
+  RETURN to_jsonb(v_request)||jsonb_build_object('state','backup_pending',
+    'receiptId',v_receipt.id,'disposition','backup_expiry_pending');
+END;
+$$;
+
+-- Source: sql/reducers/create_monthly_partitions.sql
+
+CREATE OR REPLACE FUNCTION public.create_monthly_partitions(p_months_ahead INT DEFAULT 1)
+RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  v_tbl               TEXT;
+  v_has_default       BOOLEAN;
+  v_offset            INT;
+  v_month_utc         CONSTANT TIMESTAMP := date_trunc('month', now() AT TIME ZONE 'UTC');
+  v_start             TIMESTAMP;
+  v_end               TIMESTAMP;
+  v_name              TEXT;
+  v_prev_lock_timeout TEXT;
+  v_lock_timeout_ms   BIGINT;
+  v_failures          TEXT[] := '{}'::TEXT[];
+BEGIN
+  FOR v_tbl, v_has_default IN
+    SELECT c.relname, (p.partdefid <> 0)
+    FROM pg_partitioned_table p
+    JOIN pg_class     c ON c.oid = p.partrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum = p.partattrs[0]
+    WHERE n.nspname = 'public'
+      AND p.partstrat = 'r'                       -- RANGE only
+      AND p.partnatts = 1                         -- single-column key (excludes expression keys: attnum 0 never joins)
+      AND a.atttypid = 'timestamptz'::regtype     -- month-partitioned by time
+    ORDER BY
+      -- #334: safety-critical no-DEFAULT tables first, then every other
+      -- DEFAULT-backed parent (including `mailbox_audit_log` and `messages`,
+      -- both of which hold FKs to `mailboxes`), and `message_tags` LAST (FK to
+      -- `tags`) so partition FK locks always acquire `mailboxes` -> `tags` in
+      -- the same order as mailbox creation (`INSERT INTO mailboxes` ->
+      -- `trg_mailbox_tag_after_insert` -> `INSERT INTO tags`) and canonical
+      -- #481 lock order, preventing 40P01 deadlocks even if `messages_YYYY_MM`
+      -- already existed or timed out.
+      CASE
+        WHEN p.partdefid = 0 THEN 0
+        WHEN c.relname = 'message_tags' THEN 2
+        ELSE 1
+      END,
+      c.relname
+  LOOP
+    FOR v_offset IN 0..p_months_ahead LOOP
+      v_start := v_month_utc + make_interval(months => v_offset);
+      v_end   := v_start + INTERVAL '1 month';
+      v_name  := v_tbl || '_' || to_char(v_start, 'YYYY_MM');
+      IF NOT EXISTS (
+        SELECT 1
+        FROM pg_class pc
+        JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+        WHERE pn.nspname = 'public' AND pc.relname = v_name
+      ) THEN
+        -- Per-table isolation: one table's failure must NOT abort creating the
+        -- remaining tables' partitions, especially the no-DEFAULT audit trio.
+        -- Only known benign skip conditions are downgraded to WARNING:
+        --   * 42P07: concurrent caller created the partition first.
+        --   * 23514 on a DEFAULT-backed parent: future-dated rows already sit
+        --     in the DEFAULT partition — inserts keep working via the default.
+        --   * 55P03: lock_timeout expired because a concurrent transaction
+        --     holds an incompatible lock — skip cleanly instead of deadlocking
+        --     live traffic (boot and monthly cron retry).
+        -- All other DDL errors (e.g. 42501 insufficient_privilege, 53100
+        -- disk_full, or 23514 on a no-DEFAULT parent) are collected and raised
+        -- after the loop so missing partitions are never silently swallowed
+        -- (#297).
+        v_prev_lock_timeout := current_setting('lock_timeout');
+        SELECT setting::bigint INTO v_lock_timeout_ms
+        FROM pg_settings
+        WHERE name = 'lock_timeout';
+        BEGIN
+          IF v_lock_timeout_ms = 0 OR v_lock_timeout_ms > 2000 THEN
+            PERFORM set_config('lock_timeout', '2s', TRUE);
+          END IF;
+          -- Match the seeded UTC bounds even when the session uses a different time zone.
+          EXECUTE format('CREATE TABLE public.%I PARTITION OF public.%I FOR VALUES FROM (%L) TO (%L)',
+            v_name, v_tbl,
+            to_char(v_start, 'YYYY-MM-DD"T"00:00:00+00'),
+            to_char(v_end, 'YYYY-MM-DD"T"00:00:00+00'));
+          -- V287/V307 defense-in-depth: revoke direct-leaf app grants on newly rolled
+          -- audit partitions (via-parent access stays governed by the parent's
+          -- FORCE RLS policy).
+          IF v_tbl IN ('mailbox_audit_log', 'agent_audit_log') THEN
+            EXECUTE format('REVOKE ALL ON TABLE public.%I FROM setjoin_app', v_name);
+          END IF;
+          IF v_lock_timeout_ms = 0 OR v_lock_timeout_ms > 2000 THEN
+            PERFORM set_config('lock_timeout', v_prev_lock_timeout, TRUE);
+          END IF;
+        EXCEPTION
+          WHEN duplicate_table THEN
+            NULL;
+          WHEN check_violation THEN
+            IF v_has_default THEN
+              RAISE WARNING 'create_monthly_partitions: % skipped (%: %)', v_name, SQLSTATE, SQLERRM;
+            ELSE
+              v_failures := array_append(v_failures, format('%s (%s: %s)', v_name, SQLSTATE, SQLERRM));
+              RAISE WARNING 'create_monthly_partitions: % failed (%: %)', v_name, SQLSTATE, SQLERRM;
+            END IF;
+          WHEN lock_not_available THEN
+            RAISE WARNING 'create_monthly_partitions: % skipped (%: %)', v_name, SQLSTATE, SQLERRM;
+          WHEN OTHERS THEN
+            v_failures := array_append(v_failures, format('%s (%s: %s)', v_name, SQLSTATE, SQLERRM));
+            RAISE WARNING 'create_monthly_partitions: % failed (%: %)', v_name, SQLSTATE, SQLERRM;
+        END;
+      END IF;
+    END LOOP;
+  END LOOP;
+  IF array_length(v_failures, 1) > 0 THEN
+    RAISE EXCEPTION 'create_monthly_partitions: failed partitions: %',
+      array_to_string(v_failures, '; ');
+  END IF;
+END;
+$$;
+
 -- End V036 canonical reducers.
 
 -- Bind policy changes only after installing both worker helpers.
@@ -18399,6 +21182,29 @@ BEGIN
   END IF;
   -- End V036 ERP allocation and migration.
 
+  -- V036 Exchange receipt signatures.
+  IF NOT (
+    (SELECT count(*) = 2 AND bool_and(k.contype='c' AND k.convalidated AND NOT k.connoinherit
+       AND pg_catalog.regexp_replace(pg_catalog.pg_get_constraintdef(k.oid),'[[:space:]]+',' ','g')
+            IS NOT DISTINCT FROM wanted.definition)
+       FROM (VALUES
+         ('exchange_assessment_receipts_signature_algorithm_check',
+          'CHECK (((signature_algorithm = ANY (ARRAY[''ed25519''::text, ''sm2''::text])) OR'
+          || ' (((signature_algorithm = ''ml-dsa-65''::text) AND ((receipt -> ''algorithm''::text)'
+          || ' = ''"ml-dsa-65"''::jsonb) AND ((receipt #> ''{claims,schemaVersion}''::text[])'
+          || ' = ''"setjoin.exchange.receipt/v2"''::jsonb) AND ((receipt #> ''{claims,signing_algorithm}''::text[])'
+          || ' = ''"ml-dsa-65"''::jsonb) AND (NOT (receipt ? ''signing_algorithm''::text))) IS TRUE)))'),
+         ('exchange_assessment_receipts_signature_check',
+          'CHECK ( CASE WHEN (signature_algorithm = ''ml-dsa-65''::text) THEN (octet_length(signature) = 3309)'
+          || ' ELSE ((octet_length(signature) >= 64) AND (octet_length(signature) <= 512)) END)')
+       ) AS wanted(name,definition)
+       JOIN pg_catalog.pg_constraint k ON k.conrelid='public.exchange_assessment_receipts'::regclass
+        AND k.conname=wanted.name)
+  ) THEN
+    RAISE EXCEPTION 'V036 requires both Exchange receipt signature constraints';
+  END IF;
+  -- End V036 Exchange receipt signatures.
+
   -- V036 enrollment and retention bodies. A grants retry cannot replace
   -- stale executable code. Compare prosrc across LF and CRLF reloads.
   IF NOT (
@@ -18428,8 +21234,10 @@ BEGIN
          'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407', 3),
         ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)',
          '6b4f9e491b795215fb482f7247c9cf5a2ce113b6a36e39411ebf30c1856ddfe8', 0),
+        ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)',
+         '1db685b52553eee005274e36c6fc2b18a8a80a9fc18c725945bd8d6245e916c7', 0),
         ('public.mail_external_approval_decide(bigint,bigint,text,text)',
-         'acdb2c4777f0a1fffaa73968b5f1606f53c58b321bb6bf0bb79e88dbbd113af2', 0),
+         '9c1c85d384e2b24d2a62d62dc56c574662264d3fc92cc1fdece55c42bef57fbc', 0),
         ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
          'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',

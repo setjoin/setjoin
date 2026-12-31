@@ -2,7 +2,7 @@
 CREATE OR REPLACE FUNCTION identity_source_rebind_preview(
   p_actor bigint,p_user_id bigint,p_target_link_id bigint,p_reason text,p_idempotency_key uuid
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path=pg_catalog,public AS $$
+SET search_path=pg_catalog,public,pg_temp AS $$
 DECLARE v_a user_lifecycle_authorities%ROWTYPE; v_old user_identity_links%ROWTYPE;
   v_target user_identity_links%ROWTYPE; v_os identity_sources%ROWTYPE; v_ts identity_sources%ROWTYPE;
   v_snapshot jsonb; v_digest bytea; v_request bytea; v_id uuid; v_existing identity_transitions%ROWTYPE;
@@ -46,7 +46,14 @@ BEGIN
     'targetLinkId',v_target.id::text,'mailboxInvariant',identity_mailbox_invariant_snapshot(p_user_id),
     'generations',jsonb_build_object('source',v_os.generation::text,'mapping',v_os.mapping_version::text,'link',v_old.generation::text,
       'targetSource',v_ts.generation::text,'targetLink',v_target.generation::text,'lifecycle',v_a.generation::text),
-    'attributeChanges','[]'::jsonb,'sourceGrantIds','[]'::jsonb,
+    'attributeChanges',COALESCE((
+      SELECT jsonb_agg(jsonb_build_object(
+        'field',a.field,'generation',a.generation::text,'localOverride',a.local_override_state
+      ) ORDER BY a.field)
+        FROM identity_attribute_authority a
+       WHERE a.user_id=p_user_id AND a.source_id=v_os.id AND a.link_id=v_old.id
+    ),'[]'::jsonb),
+    'sourceGrantIds','[]'::jsonb,
     'sessions',jsonb_build_object('oauthFamilies',(SELECT count(*) FROM oauth_tokens WHERE user_id=p_user_id AND revoked_at IS NULL),
       'webSessions',(SELECT count(*) FROM sessions WHERE user_id=p_user_id),'livekitTargets',0),
     'ownershipIdsPreserved',true,'protected',v_protected,'recoveryReady',true,'expiresAt',v_expires);
@@ -90,4 +97,6 @@ BEGIN
     FROM identity_transitions t WHERE t.id=v_id);
 END $$;
 
-ALTER FUNCTION identity_source_rebind_preview(bigint,bigint,bigint,text,uuid) OWNER TO setjoin_worker;
+SELECT apply_worker_ownership(
+  'identity_source_rebind_preview(bigint,bigint,bigint,text,uuid)'::regprocedure
+);

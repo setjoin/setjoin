@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,10 @@ from urllib.parse import urlsplit
 
 from backup_support import clean_dsn, exclusive_database, pg_env, preserve_database, sql
 from direct_checks import CATALOG
+from identity_transition_race import (
+    exercise_identity_transition,
+    seed_identity_transition,
+)
 from schema_preimage import (
     LOCAL_PASS,
     ROOT,
@@ -69,7 +74,7 @@ DELIVER_V3 = (
     "text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,"
     "timestamptz,bigint,text,text)"
 )
-APPROVE = "public.mail_external_approval_decide(bigint,bigint,text,text)"
+APPROVE = "public.mail_external_approval_decide(bigint,bigint,text,text,bigint)"
 EMAIL_UPDATE = "public.jmap_email_set_update(bigint,jsonb)"
 SEEN = "public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)"
 CHAT = "public.chat_channel_set_classification(bigint,bigint,text)"
@@ -461,6 +466,12 @@ INSERT INTO public.approval_requests
 SELECT 'mail.external_send',73601,'V036 '||s,jsonb_build_object('p_raw_ref',repeat(k,64)),
        s,'user',73602,now()+interval '1 day',73600
 FROM (VALUES ('pending','c'),('approved','d'),('denied','e')) AS a(s,k);
+
+-- V035 stored untagged deletion receipts under both historical algorithms.
+INSERT INTO public.exchange_assessment_receipts
+    (kind,subject_digest,receipt,signature_algorithm,signing_key_id,signature,created_by)
+SELECT 'deletion',repeat(digit,64),'{}',alg,'historical',decode(repeat('ab',size),'hex'),73601
+FROM (VALUES ('a','ed25519',64),('b','sm2',512)) old(digit,alg,size);
 
 INSERT INTO public.tags (mailbox_id,name) VALUES (73611,'Copy target');
 INSERT INTO public.messages
@@ -1929,7 +1940,10 @@ def snapshot(dsn):
                               ORDER BY i.indexrelid)
                FROM pg_index i LEFT JOIN pg_constraint k ON k.conindid=i.indexrelid AND k.contype='u'
               WHERE i.indrelid='public.erp_bank_statements'::regclass
-                AND (i.indexrelid=to_regclass('public.erp_statement_invoice_idx') OR k.oid IS NOT NULL)))
+                AND (i.indexrelid=to_regclass('public.erp_statement_invoice_idx') OR k.oid IS NOT NULL)),
+            (SELECT jsonb_agg(r ORDER BY r.signature_algorithm)
+               FROM public.exchange_assessment_receipts r
+              WHERE created_by=73601 AND signing_key_id='historical'))
     """,
     )
 
@@ -2003,7 +2017,14 @@ def check_preserved(before, after):
         and len(expected[24]) == 2,
         "missing V035 allocation, migration, consolidation or disabled-tenant evidence",
     )
-    require(actual[15:] == expected[15:], "V036 edited ERP records or activated ERP")
+    require(
+        actual[15:25] == expected[15:25], "V036 edited ERP records or activated ERP"
+    )
+    require(
+        [r["signature_algorithm"] for r in expected[25]] == ["ed25519", "sm2"]
+        and actual[25:] == expected[25:],
+        "V036 failed to preserve both historical Exchange receipts",
+    )
     legacy = expected[10]
     require(
         [(e["policy_status"], e["policy_key"], e["wipe_state"]) for e in legacy]
@@ -2112,7 +2133,9 @@ def check_state(dsn, worker, *, upgraded):
         sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
     )
     require(sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants")
-    require(sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail or Drive invoker grants")
+    require(
+        sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail or Drive invoker grants"
+    )
     require(
         sql(
             dsn,
@@ -2144,6 +2167,16 @@ DEFINERS = """
         ('public.chat_channel_set_classification(bigint,bigint,text)', false),
         ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
         ('public.drive_member_grant(bigint,bigint,bigint,text)', true),
+        ('public.agent_pending_action_execution_policy(bigint,uuid,jsonb)', true),
+        ('public.drive_export_approval_decide(bigint,bigint,text,text)', true),
+        ('public.drive_export_approval_decide(bigint,bigint,text,text,bigint)', true),
+        ('public.drive_share_approval_decide(bigint,bigint,text,text,bigint)', true),
+        ('public.exchange_assessment_delete_finalize(bigint,text,jsonb,text,text,bytea)', true),
+        ('public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea)', true),
+        ('public.identity_source_rebind_preview(bigint,bigint,bigint,text,uuid)', true),
+        ('public.identity_transition_execute(bigint,uuid,text,uuid,bigint,text,uuid)', true),
+        ('public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)', true),
+        ('public.office_wopi_lock_apply(uuid,text,text,text,text,integer)', true),
         ('public.drive_share_approval_decide(bigint,bigint,text,text)', true),
         ('public.drive_space_members_list(bigint,bigint)', true),
         ('public.drive_worm_pending(bigint)', true),
@@ -2209,9 +2242,12 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
     ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)',
      false, true, false, false, 0, NULL::text,
      'jsonb', '6b4f9e491b795215fb482f7247c9cf5a2ce113b6a36e39411ebf30c1856ddfe8'),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)',
+     true, true, false, false, 0, NULL::text,
+     'text', '1db685b52553eee005274e36c6fc2b18a8a80a9fc18c725945bd8d6245e916c7'),
     ('public.mail_external_approval_decide(bigint,bigint,text,text)',
      true, true, false, false, 0, NULL::text,
-     'text', 'acdb2c4777f0a1fffaa73968b5f1606f53c58b321bb6bf0bb79e88dbbd113af2'),
+     'text', '9c1c85d384e2b24d2a62d62dc56c574662264d3fc92cc1fdece55c42bef57fbc'),
     ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
      true, false, false, false, 0, NULL::text,
      'boolean', 'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81'),
@@ -2259,7 +2295,7 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
 SUBMISSION_INSTALLED = (
     SUBMISSION_CATALOG
     + """
-SELECT count(*)=13 AND bool_and(valid AND settings) FROM observed
+SELECT count(*)=14 AND bool_and(valid AND settings) FROM observed
 """
 )
 
@@ -2268,7 +2304,7 @@ SELECT count(*)=13 AND bool_and(valid AND settings) FROM observed
 SUBMISSION_RELOADED = (
     SUBMISSION_CATALOG
     + """
-SELECT count(*)=13 AND bool_and((valid AND CASE
+SELECT count(*)=14 AND bool_and((valid AND CASE
     WHEN proname='mail_deliver_attributed_v3' THEN proconfig=ARRAY['search_path=pg_catalog, public']
     WHEN proname IN ('jmap_email_submission_query','drain_outbound_hot') THEN proconfig IS NULL
     WHEN proname='send' AND pronargs=22 THEN
@@ -2370,7 +2406,7 @@ OUTBOUND = """
             ('public.rust_mailsec_queue_bounce(bigint)'::regprocedure,false)
         ) AS r(signature,worker_owned) JOIN pg_proc p ON p.oid=r.signature
     ) AND (
-        SELECT count(*)=4 AND bool_and((r.setting=ANY(p.proconfig)) IS TRUE)
+        SELECT count(*)=5 AND bool_and((r.setting=ANY(p.proconfig)) IS TRUE)
         FROM (VALUES
             ('smtp_submission_send','app.smtp_submission_phase=dispatch'),
             ('smtp_submit_resolved','app.smtp_submission_phase=dispatch'),
@@ -2464,7 +2500,8 @@ def refusal_state(dsn, upgraded):
                                   'public.drive_version_chunks'::regclass,'public.drive_spaces'::regclass,
                                   'public.eas_device_partnerships'::regclass)),
             (SELECT jsonb_agg(k ORDER BY k.oid) FROM pg_constraint k
-              WHERE k.conrelid='public.eas_device_partnerships'::regclass),
+              WHERE k.conrelid IN ('public.eas_device_partnerships'::regclass,
+                                   'public.exchange_assessment_receipts'::regclass)),
             (SELECT jsonb_agg(p ORDER BY p.oid) FROM pg_policy p
               WHERE p.polrelid='public.eas_device_partnerships'::regclass),
             (SELECT jsonb_agg(a ORDER BY a.attnum) FROM pg_attribute a
@@ -2623,6 +2660,165 @@ def apply_while_acknowledging(dsn, worker, run):
                 writer.wait(timeout=10) == 0, "concurrent storage worker did not commit"
             )
         return result.result(), receipt
+
+
+def worker_race(worker, first, second, late, end):
+    def session():
+        return subprocess.Popen(
+            ["psql", clean_dsn(worker), "-XwqAt", "-v", "ON_ERROR_STOP=1"],
+            env=pg_env(worker) | {"PGCONNECT_TIMEOUT": "10"},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+    def start(actor, command):
+        actor.stdin.write(f"SET statement_timeout='15s'; {command};\n")
+        actor.stdin.flush()
+        require(
+            select.select([actor.stdout], [], [], 15)[0], "worker transaction stalled"
+        )
+        return int(actor.stdout.readline())
+
+    with session() as holder, session() as waiter:
+        try:
+            require(start(holder, f"BEGIN; {first}") == 1, "missing locked target")
+            pid = start(waiter, "SELECT pg_backend_pid()")
+            waiter.stdin.write(f"{second};\n")
+            waiter.stdin.flush()
+            output, _ = holder.communicate(
+                f"""
+                DO $wait$
+                BEGIN
+                    FOR attempt IN 1..1000 LOOP
+                        IF pg_backend_pid()=ANY(pg_blocking_pids({pid})) THEN RETURN; END IF;
+                        PERFORM pg_sleep(0.01);
+                    END LOOP;
+                    RAISE EXCEPTION 'worker transaction did not block';
+                END $wait$;
+                {late}
+                {end};
+                """,
+                timeout=20,
+            )
+            result, _ = waiter.communicate(timeout=20)
+            require(
+                holder.returncode == waiter.returncode == 0, "worker transaction failed"
+            )
+            require(output.strip() == ("1" if late else ""), "missing late edit")
+            return result.strip()
+        finally:
+            for actor in (holder, waiter):
+                if actor.poll() is None:
+                    actor.kill()
+
+
+def exercise_retention(worker):
+    """V029 forbids physical deletion after a hold. Only committed removals publish."""
+    sql(
+        worker,
+        """
+        INSERT INTO public.mailboxes(id,domain_id,email,display_name,type,is_primary)
+        VALUES (75411,73600,'retain@v036.invalid','Retention','personal',false);
+        INSERT INTO public.retention_policies(id,name,domain_id,retain_days,action)
+        VALUES (75401,'V036 expiry',73600,1,'delete'), (75402,'V036 replacement',73600,1,'delete');
+        """,
+    )
+    policy = "WHERE domain_id=73600 AND id=75401"
+    hold = f"UPDATE public.retention_policies SET action='hold' {policy} RETURNING 1"
+    lock_policy = f"SELECT 1 FROM public.retention_policies {policy} FOR UPDATE"
+    tag = """WHERE EXISTS (
+        SELECT FROM public.messages m WHERE m.mailbox_id=75411
+          AND (m.id,m.received_at)=(t.message_id,t.received_at))"""
+    lock_tag = f"SELECT 1 FROM public.message_retention_tags t {tag} FOR UPDATE OF t"
+
+    def edit(change):
+        return f"UPDATE public.message_retention_tags t SET {change} {tag} RETURNING 1"
+
+    extend = edit("expires_at='2099-01-01 UTC'")
+    forever = edit("expires_at=NULL")
+    replace = edit("policy_id=75402")
+    expire = edit("expires_at='2000-01-01 UTC'")
+    sweep = "SELECT public.enforce_retention(1)"
+    # The policy's FK probe needs KEY SHARE on the tag while the sweep waits
+    # for the policy. An exclusive tag lock would deadlock here.
+    refuse = f"""
+        DO $fk$
+        BEGIN
+            DELETE FROM public.retention_policies {policy};
+            RAISE EXCEPTION 'referenced policy was not protected';
+        EXCEPTION WHEN SQLSTATE '23503' THEN NULL;
+        END $fk$;
+        SELECT 1;
+    """
+    # Each expected survivor carries policy ID, action and UTC expiry date.
+    held = [75401, "hold", "2000-01-01"]
+    extended = [75401, "delete", "2099-01-01"]
+    replaced = [75402, "delete", "2000-01-01"]
+    number = 0
+    for name, first, second, late, on_commit, on_rollback in (
+        ("late hold", lock_tag, sweep, hold + ";", held, None),
+        ("policy first", hold, sweep, "", held, None),
+        ("extend", extend, sweep, "", extended, None),
+        ("forever", forever, sweep, "", [75401, "delete", None], None),
+        ("replace", replace, sweep, "", replaced, None),
+        ("policy FK", lock_policy, sweep, refuse, None, None),
+        ("sweep first", sweep, hold, "", None, held),
+    ):
+        for end, live in (("COMMIT", on_commit), ("ROLLBACK", on_rollback)):
+            number += 1
+            mid = 75420 + number
+            ref = f"inbound/{mid:064x}"
+            sql(
+                worker,
+                f"""
+                UPDATE public.mailboxes SET used_bytes=30 WHERE id=75411 AND domain_id=73600;
+                WITH m AS (
+                    INSERT INTO public.messages
+                        (id,mailbox_id,folder_id,message_id,from_addr,thread_id,size_bytes,raw_ref)
+                    VALUES ({mid},75411,public.get_tag_id('Inbox',75411),'ret-{mid}',
+                            'retain@v036.invalid','ret-{mid}',10,'{ref}')
+                    RETURNING id,received_at
+                )
+                INSERT INTO public.message_retention_tags(message_id,received_at,policy_id,expires_at)
+                SELECT id,received_at,75401,'2000-01-01 UTC' FROM m;
+                """,
+            )
+            effects = f"""
+                SELECT jsonb_build_array(used_bytes,jmap_email_state,jmap_mailbox_state,
+                    (SELECT count(*) FROM public.messages WHERE mailbox_id=75411 AND id={mid}),
+                    (SELECT jsonb_build_array(t.policy_id,p.action,(t.expires_at AT TIME ZONE 'UTC')::date)
+                       FROM public.message_retention_tags t JOIN public.retention_policies p ON p.id=t.policy_id
+                      WHERE t.message_id={mid} AND p.domain_id=73600),
+                    (SELECT count(*) FROM public.jmap_changes_journal WHERE mailbox_id=75411
+                      AND entity_id={mid} AND datatype='email' AND op='destroyed'),
+                    (SELECT count(*) FROM public.message_trace WHERE message_id='ret-{mid}'
+                      AND event='expired' AND details->>'mailbox_id'='75411'),
+                    (SELECT count(*) FROM public.orphaned_message_blobs WHERE raw_ref='{ref}'))
+                FROM public.mailboxes WHERE id=75411 AND domain_id=73600
+            """
+            result = worker_race(worker, first, second, late, end)
+            expected = "0" if live and second == sweep else "1"
+            require(result == expected, (name, end, result))
+            if live:
+                state = json.loads(sql(worker, effects))
+                require(
+                    state == [30, number - 1, number - 1, 1, live, 0, 0, 0],
+                    (name, end, state),
+                )
+            sql(
+                worker,
+                f"UPDATE public.retention_policies SET action='delete' {policy}; {expire}",
+            )
+            if live:
+                require(sql(worker, sweep) == "1", (name, end, "release"))
+            require(sql(worker, sweep) == "0", (name, end, "retry"))
+            state = json.loads(sql(worker, effects))
+            require(state == [20, number, number, 0, None, 1, 1, 1], (name, end, state))
+    sql(
+        worker,
+        "DELETE FROM public.retention_policies WHERE domain_id=73600 AND id IN (75401,75402)",
+    )
 
 
 def exercise_drive_drift(dsn, owner, run, *, upgraded):
@@ -3569,6 +3765,78 @@ def exercise_erp_contract(dsn, app):
     )
 
 
+def exercise_partition_rotation(owner, app, worker):
+    """Exercise the embedded UTC rotator before any canonical reload."""
+    require(
+        sql(
+            owner,
+            """
+            SELECT current_user=session_user AND current_user='setjoin_owner'
+               AND NOT p.prosecdef AND p.proowner=current_user::regrole
+               AND p.pronargdefaults=1 AND pg_get_expr(p.proargdefaults,0)='1'
+               AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+               AND to_regprocedure('public.create_monthly_partitions()') IS NULL
+               AND NOT has_schema_privilege('setjoin_worker','public','CREATE')
+               AND NOT has_schema_privilege('setjoin_app','public','CREATE')
+              FROM pg_proc p WHERE p.oid='public.create_monthly_partitions(integer)'::regprocedure
+            """,
+        )
+        == "t",
+        "invalid partition provisioning role, default or search path",
+    )
+    sql(
+        owner,
+        """
+        CREATE TABLE public.v036_rotation_probe(at_utc timestamptz NOT NULL)
+          PARTITION BY RANGE(at_utc)
+        """,
+    )
+    try:
+        for runtime in (app, worker):
+            sql(
+                runtime,
+                """
+                DO $probe$
+                BEGIN
+                    PERFORM public.create_monthly_partitions();
+                    RAISE EXCEPTION 'runtime partition creation succeeded';
+                EXCEPTION WHEN SQLSTATE 'P0001' THEN
+                    IF position('42501' in SQLERRM)=0 THEN RAISE; END IF;
+                END $probe$;
+                """,
+            )
+        sql(
+            owner,
+            """
+            BEGIN;
+            SET LOCAL TIME ZONE 'Asia/Kathmandu';
+            DO $probe$
+            DECLARE
+                month_utc timestamp := date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month';
+                child text := 'public.v036_rotation_probe_' || to_char(month_utc,'YYYY_MM');
+                leaf oid;
+            BEGIN
+                IF to_regclass(child) IS NOT NULL THEN RAISE EXCEPTION 'rotation probe already exists'; END IF;
+                PERFORM public.create_monthly_partitions();
+                leaf := to_regclass(child);
+                PERFORM set_config('TimeZone','UTC',true);
+                IF NOT EXISTS (
+                    SELECT FROM pg_class c JOIN pg_inherits i ON i.inhrelid=c.oid
+                     WHERE c.oid=leaf AND c.relowner=current_user::regrole AND c.relispartition
+                       AND i.inhparent='public.v036_rotation_probe'::regclass
+                       AND pg_get_expr(c.relpartbound,c.oid)=format('FOR VALUES FROM (%L) TO (%L)',
+                           month_utc::timestamptz,(month_utc+interval '1 month')::timestamptz)
+                ) THEN RAISE EXCEPTION 'incorrect UTC partition owner or bounds'; END IF;
+                PERFORM public.create_monthly_partitions(1);
+                IF to_regclass(child) IS DISTINCT FROM leaf THEN RAISE EXCEPTION 'rotation replaced a leaf'; END IF;
+            END $probe$;
+            ROLLBACK;
+            """,
+        )
+    finally:
+        sql(owner, "DROP TABLE public.v036_rotation_probe")
+
+
 def exercise_recovery_journal(app):
     """Exercise both UID namespaces from the pre-reload upgrade, then roll back."""
     sql(
@@ -3623,10 +3891,12 @@ def exercise_recovery_journal(app):
                 SELECT FROM public.imap_membership_uid_ledger l
                  WHERE l.tag_id=sent AND l.imap_uid=73 AND NOT l.active AND l.message_id=src.id
                    AND l.received_at=src.received_at AND l.retired_modseq=checkpoint+1
-               ) OR NOT EXISTS (
-                SELECT FROM public.message_tags mt JOIN public.tags t ON t.id=mt.tag_id
-                 WHERE t.mailbox_id=73613 AND mt.tag_id=kept AND mt.imap_uid=75
-                   AND mt.message_id=src.id AND mt.received_at=src.received_at AND mt.is_primary
+               ) OR NOT (
+                SELECT count(*)=2 AND count(*) FILTER (WHERE mt.tag_id=inbox AND mt.is_primary)=1
+                   AND count(*) FILTER (WHERE mt.tag_id=kept AND mt.imap_uid=75 AND NOT mt.is_primary)=1
+                   AND bool_and(mt.imap_modseq=checkpoint+1)
+                  FROM public.message_tags mt JOIN public.tags t ON t.id=mt.tag_id
+                 WHERE t.mailbox_id=73613 AND mt.message_id=src.id AND mt.received_at=src.received_at
                ) THEN RAISE EXCEPTION 'recovery lost its source or changed the surviving label'; END IF;
 
             IF public.imap_vanished_uids_since(73613,sent,checkpoint,true,ARRAY[73,701])->'vanished'
@@ -3912,7 +4182,7 @@ def runtime_dsn(dsn, variable, role):
     return candidate
 
 
-def rehearse(binary, dsn, owner, app, worker):
+def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -3955,12 +4225,13 @@ def rehearse(binary, dsn, owner, app, worker):
         return proc.stdout
 
     check_parameter_bootstrap(dsn, owner)
-    load_owned_catalog(dsn, CATALOG[:35])
+    load_owned_catalog(dsn, CATALOG[:35], local_grants=predecessor_grants)
     sql(dsn, SEED)
     archived = seed_archive_history(app, worker)
     old_token = cached_root_query(app)
     history = seed_ad_history(worker)
     pending = seed_open_page(worker)
+    seed_identity_transition(worker)
     events = calendar_history(worker)
     check_stored_moves(app, worker, events, upgraded=False)
     deliver_legacy_wipes(worker)
@@ -4091,6 +4362,7 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_open_page(worker, pending)
     exercise_archive(app, worker, archived)
     exercise_batch_limits(worker, history)
+    exercise_identity_transition(worker, worker_race)
     events = exercise_calendar(app, worker, events)
     check_submission_reads(app, worker, submissions, full_draft)
     check_stale_reply(dsn)
@@ -4124,6 +4396,7 @@ def rehearse(binary, dsn, owner, app, worker):
     installed_snapshot = snapshot(dsn)
     check_preserved(before, installed_snapshot)
     check_state(dsn, worker, upgraded=True)
+    exercise_partition_rotation(owner, app, worker)
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)
     exercise_smtp_recipients(worker)
@@ -4249,9 +4522,11 @@ def rehearse(binary, dsn, owner, app, worker):
         submission_history(worker) == submissions, "current apply changed schedules"
     )
     check_state(dsn, worker, upgraded=True)
+    exercise_partition_rotation(owner, app, worker)
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)
     exercise_smtp_recipients(worker)
+    exercise_retention(worker)
     # Replay the candidate source files, never the predecessor in
     # REDUCERS_ROOT. Examine the private footer before repair can hide drift.
     for _ in range(2):
@@ -4310,6 +4585,15 @@ def main(binary):
             == [name for _, name in CATALOG[:35]],
             "REDUCERS_ROOT must point to the pinned V035 tree",
         )
+        # Use V035's own grant phase to finish V035's worker-owned reducers.
+        # V036 must inspect a completed install before any repair can hide drift.
+        roles = (root / "scripts/provision-roles.sql").read_bytes()
+        require(
+            hashlib.sha256(roles).hexdigest()
+            == "c8181b1b087c30b9210c04af5e29a82f9567726daf2a43fc3facc9a292ab36d8",
+            "expected the pinned V035 database grants",
+        )
+        _, predecessor_grants = roles.decode("utf-8").split(LOCAL_PASS)
         # Share direct_db.py's fixture lock before acquiring the owner login.
         key = hashlib.sha256(dsn.encode()).hexdigest()[:16]
         lockfile = Path(tempfile.gettempdir()) / f"gofree-mctl3-{key}.lock"
@@ -4321,7 +4605,7 @@ def main(binary):
             app = runtime_dsn(dsn, "DB_APP_DSN", "setjoin_app")
             worker = runtime_dsn(dsn, "DB_WORKER_DSN", "setjoin_worker")
             with migration_owner(dsn) as owner, preserve_database(dsn, Path(tmp)):
-                rehearse(binary, dsn, owner, app, worker)
+                rehearse(binary, dsn, owner, app, worker, predecessor_grants)
                 owner_refusals(binary, dsn, owner)
 
 

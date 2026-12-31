@@ -19,14 +19,19 @@ CREATE OR REPLACE FUNCTION drive_export_approval_decide(
   p_request_id bigint,
   p_actor      bigint,
   p_decision   text,
-  p_comment    text
+  p_comment    text,
+  p_signed_exp bigint
 ) RETURNS text
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_status text;
   v_space_id bigint;
   v_req    record;
 BEGIN
+  IF NOT public.rls_caller_is_privileged()
+     AND (p_actor IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_actor) THEN
+      RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+  END IF;
   -- approval_decide takes the global audit lock. Reserve the reviewed
   -- space first, then verify that the locked decision still names it.
   SELECT (r.payload->>'space_id')::bigint INTO v_space_id
@@ -37,7 +42,7 @@ BEGIN
          SELECT 1 FROM public.admin_role_assignments a
           WHERE a.user_id=p_actor AND a.role_group_id=r.approver_ref)));
   IF FOUND THEN PERFORM public.drive_tree_lock(v_space_id); END IF;
-  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment, p_signed_exp);
 
   SELECT requester_user_id, payload INTO v_req
     FROM public.approval_requests
@@ -81,4 +86,14 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION drive_export_approval_decide(
+  p_request_id bigint, p_actor bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE
+SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.drive_export_approval_decide(p_request_id, p_actor, p_decision, p_comment, NULL::bigint);
+END;
+$$;
+
+SELECT apply_worker_ownership('drive_export_approval_decide(BIGINT, BIGINT, TEXT, TEXT, BIGINT)'::regprocedure);
 SELECT apply_worker_ownership('drive_export_approval_decide(BIGINT, BIGINT, TEXT, TEXT)'::regprocedure);

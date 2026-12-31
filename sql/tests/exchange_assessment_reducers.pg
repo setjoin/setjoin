@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(51);
+SELECT plan(52);
 SELECT set_config('app.capture_notify','on',true);
 
 INSERT INTO domains(id,name,is_local) OVERRIDING SYSTEM VALUE VALUES(98201,'exchange-assessment.test',true);
@@ -101,7 +101,7 @@ SELECT ok(EXISTS (
 
 SET LOCAL TIME ZONE 'UTC';
 CREATE TEMP VIEW cu1_run AS
-  SELECT id,generation,support_cell_digest FROM exchange_assessment_runs
+  SELECT id,project_id,generation,support_cell_digest FROM exchange_assessment_runs
   WHERE support_cell_id='EXSE-CU1-ONPREM';
 SELECT exchange_assessment_run_transition(98201,(SELECT id FROM cu1_run),4,'blocked','needs_review');
 SELECT throws_ok(
@@ -189,7 +189,7 @@ INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES(9820
 INSERT INTO exchange_assessment_artifacts(run_id,kind,object_key,sha256,crypto_profile,key_id)
 SELECT id,'receipt','exchange/cu1-receipt.json',repeat('a',64),'standard','test-key' FROM cu1_run;
 CREATE TEMP TABLE cu1_snapshot AS
-  SELECT s.run_id,s.projection_digest,a.id AS artifact_id
+  SELECT s.run_id,r.project_id,s.projection_digest,a.id AS artifact_id
   FROM exchange_assessment_claim_snapshots s JOIN cu1_run r ON r.id=s.run_id
   JOIN exchange_assessment_artifacts a ON a.run_id=r.id AND a.kind='receipt'
   WHERE s.run_generation=r.generation AND s.invalidated_at IS NULL;
@@ -199,8 +199,12 @@ PREPARE cu1_signed AS
   SELECT exchange_assessment_publish_signed(98202,run_id,projection_digest,
     repeat('b',64),'exchange/cu1-signed.json','standard','test-key',512,
     decode(repeat('01',12),'hex'),decode(repeat('02',32),'hex'),repeat('c',64),
-    jsonb_build_object('claims',jsonb_build_object('kind','publication','subjectSha256',projection_digest)),
-    'ed25519','test-continuity',decode(repeat('03',64),'hex')) FROM cu1_snapshot;
+    jsonb_build_object('algorithm','ed25519','signature',repeat('A',86),'claims',jsonb_build_object(
+      'schemaVersion','setjoin.exchange.receipt/v1','receiptId',repeat('1',64),
+      'subjectSha256',projection_digest,'kind','publication','disposition','published_evidence_snapshot',
+      'projectId',project_id,'tenantId',98201,'keyId','test-continuity',
+      'installationId','10000000-0000-4000-8000-000000000003','issuedAt','2026-01-01T00:00:00Z')),
+    'ed25519','test-continuity',decode(repeat('00',64),'hex')) FROM cu1_snapshot;
 SELECT is((SELECT count(*) FROM cu1_snapshot),1::bigint,'exactly one current CU1 snapshot is selected');
 UPDATE exchange_assessment_decisions SET waiver_expires_at=statement_timestamp()
 WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
@@ -212,6 +216,10 @@ SELECT throws_ok('cu1_signed','BZ320','Exchange assessment publication evidence 
 UPDATE exchange_assessment_decisions SET waiver_expires_at=now()+interval '1 day'
 WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
 SELECT lives_ok('cu1_signed','the same snapshot publishes with the original future expiry');
+SELECT ok(EXISTS (SELECT FROM exchange_assessment_receipts
+  WHERE run_id=(SELECT id FROM cu1_run) AND kind='publication' AND signature_algorithm='ed25519'
+    AND signature=decode(repeat('00',64),'hex') AND NOT ((receipt->'claims') ? 'signing_algorithm')),
+  'legacy v1 publication preserves the Ed25519 signature and absent algorithm claim');
 UPDATE exchange_assessment_decisions SET waiver_expires_at=statement_timestamp()
 WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
 DEALLOCATE cu1_unsigned;

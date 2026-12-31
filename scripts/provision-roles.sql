@@ -173,6 +173,23 @@ BEGIN
    WHERE oid = pg_catalog.to_regclass('public.schema_migrations');
   CREATE TEMP TABLE v036_functions ON COMMIT DROP AS
   SELECT * FROM (VALUES
+    ('public.agent_pending_action_claim_and_execute(bigint,uuid,inet)', true, true, false, false, true, NULL),
+    ('public.agent_pending_action_claim_and_execute(bigint,uuid,inet,jsonb,jsonb)', true, true, false, false, true, NULL),
+    ('public.agent_pending_action_execution_policy(bigint,uuid,jsonb)', true, true, true, true, true, NULL),
+    ('public.approval_decide(bigint,bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.approval_decide(bigint,bigint,text,text,bigint)', true, true, false, false, false, NULL),
+    ('public.drive_export_approval_decide(bigint,bigint,text,text)', true, true, true, true, false, NULL),
+    ('public.drive_export_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.drive_share_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.exchange_assessment_delete_finalize(bigint,text,jsonb,text,text,bytea)', true, true, true, true, false, NULL),
+    ('public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea)', true, true, true, true, false, NULL),
+    ('public.group_moderation_approval_decide(bigint,bigint,text,text,bigint)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
+    ('public.identity_source_rebind_preview(bigint,bigint,bigint,text,uuid)', true, true, true, true, false, NULL),
+    ('public.identity_transition_execute(bigint,uuid,text,uuid,bigint,text,uuid)', true, true, true, true, false, NULL),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, false, false, NULL),
+    ('public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)', true, true, true, true, false, NULL),
+    ('public.office_wopi_lock_apply(uuid,text,text,text,text,integer)', true, true, true, true, false, NULL),
+    ('public.create_monthly_partitions(integer)', true, true, false, false, false, NULL),
     ('public.admin_reset_password(bigint,bigint,bigint,text,boolean)', true, true, true, true, false, NULL),
     ('public.agent_mail_draft_pending_approval(bigint,bigint,timestamptz)', true, true, true, true, false, NULL),
     ('public.chat_ediscovery_message_json(bigint)', false, true, true, true, false, NULL),
@@ -2020,6 +2037,29 @@ BEGIN
   END IF;
   -- End V036 ERP allocation and migration.
 
+  -- V036 Exchange receipt signatures.
+  IF NOT (
+    (SELECT count(*) = 2 AND bool_and(k.contype='c' AND k.convalidated AND NOT k.connoinherit
+       AND pg_catalog.regexp_replace(pg_catalog.pg_get_constraintdef(k.oid),'[[:space:]]+',' ','g')
+            IS NOT DISTINCT FROM wanted.definition)
+       FROM (VALUES
+         ('exchange_assessment_receipts_signature_algorithm_check',
+          'CHECK (((signature_algorithm = ANY (ARRAY[''ed25519''::text, ''sm2''::text])) OR'
+          || ' (((signature_algorithm = ''ml-dsa-65''::text) AND ((receipt -> ''algorithm''::text)'
+          || ' = ''"ml-dsa-65"''::jsonb) AND ((receipt #> ''{claims,schemaVersion}''::text[])'
+          || ' = ''"setjoin.exchange.receipt/v2"''::jsonb) AND ((receipt #> ''{claims,signing_algorithm}''::text[])'
+          || ' = ''"ml-dsa-65"''::jsonb) AND (NOT (receipt ? ''signing_algorithm''::text))) IS TRUE)))'),
+         ('exchange_assessment_receipts_signature_check',
+          'CHECK ( CASE WHEN (signature_algorithm = ''ml-dsa-65''::text) THEN (octet_length(signature) = 3309)'
+          || ' ELSE ((octet_length(signature) >= 64) AND (octet_length(signature) <= 512)) END)')
+       ) AS wanted(name,definition)
+       JOIN pg_catalog.pg_constraint k ON k.conrelid='public.exchange_assessment_receipts'::regclass
+        AND k.conname=wanted.name)
+  ) THEN
+    RAISE EXCEPTION 'V036 requires both Exchange receipt signature constraints';
+  END IF;
+  -- End V036 Exchange receipt signatures.
+
   -- V036 enrollment and retention bodies. A grants retry cannot replace
   -- stale executable code. Compare prosrc across LF and CRLF reloads.
   IF NOT (
@@ -2049,8 +2089,10 @@ BEGIN
          'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407', 3),
         ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)',
          '6b4f9e491b795215fb482f7247c9cf5a2ce113b6a36e39411ebf30c1856ddfe8', 0),
+        ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)',
+         '1db685b52553eee005274e36c6fc2b18a8a80a9fc18c725945bd8d6245e916c7', 0),
         ('public.mail_external_approval_decide(bigint,bigint,text,text)',
-         'acdb2c4777f0a1fffaa73968b5f1606f53c58b321bb6bf0bb79e88dbbd113af2', 0),
+         '9c1c85d384e2b24d2a62d62dc56c574662264d3fc92cc1fdece55c42bef57fbc', 0),
         ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
          'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',

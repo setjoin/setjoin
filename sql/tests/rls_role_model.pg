@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(28);
+SELECT plan(29);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -151,9 +151,12 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
     ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)',
      false, true, false, false, 0, NULL::text,
      'jsonb', '6b4f9e491b795215fb482f7247c9cf5a2ce113b6a36e39411ebf30c1856ddfe8'),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)',
+     true, true, false, false, 0, NULL::text,
+     'text', '1db685b52553eee005274e36c6fc2b18a8a80a9fc18c725945bd8d6245e916c7'),
     ('public.mail_external_approval_decide(bigint,bigint,text,text)',
      true, true, false, false, 0, NULL::text,
-     'text', 'acdb2c4777f0a1fffaa73968b5f1606f53c58b321bb6bf0bb79e88dbbd113af2'),
+     'text', '9c1c85d384e2b24d2a62d62dc56c574662264d3fc92cc1fdece55c42bef57fbc'),
     ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
      true, false, false, false, 0, NULL::text,
      'boolean', 'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81'),
@@ -197,7 +200,7 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
       FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
       JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
 )
-SELECT count(*)=13 AND bool_and(valid AND settings) FROM observed
+SELECT count(*)=14 AND bool_and(valid AND settings) FROM observed
 ), 'all submission, reply and transfer invokers retain their exact bodies, defaults, roles and settings');
 
 SELECT ok((
@@ -226,6 +229,16 @@ WITH expected(signature, app_entry) AS (VALUES
   ('public.chat_channel_set_classification(bigint,bigint,text)', false),
   ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
   ('public.drive_member_grant(bigint,bigint,bigint,text)', true),
+  ('public.agent_pending_action_execution_policy(bigint,uuid,jsonb)', true),
+  ('public.drive_export_approval_decide(bigint,bigint,text,text)', true),
+  ('public.drive_export_approval_decide(bigint,bigint,text,text,bigint)', true),
+  ('public.drive_share_approval_decide(bigint,bigint,text,text,bigint)', true),
+  ('public.exchange_assessment_delete_finalize(bigint,text,jsonb,text,text,bytea)', true),
+  ('public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea)', true),
+  ('public.identity_source_rebind_preview(bigint,bigint,bigint,text,uuid)', true),
+  ('public.identity_transition_execute(bigint,uuid,text,uuid,bigint,text,uuid)', true),
+  ('public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)', true),
+  ('public.office_wopi_lock_apply(uuid,text,text,text,text,integer)', true),
   ('public.drive_share_approval_decide(bigint,bigint,text,text)', true),
   ('public.drive_space_members_list(bigint,bigint)', true),
   ('public.drive_worm_pending(bigint)', true),
@@ -297,7 +310,22 @@ SELECT ok(
       'public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text)'::regprocedure),
   'only worker authority can run the unscoped session revocation body');
 
+SELECT is((
+  SELECT count(*) FROM pg_proc p
+  JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
+  WHERE p.oid IN ('public.agent_pending_action_claim_and_execute(bigint,uuid,inet)'::regprocedure,
+                  'public.agent_pending_action_claim_and_execute(bigint,uuid,inet,jsonb,jsonb)'::regprocedure)
+    AND NOT p.prosecdef AND p.proowner=c.relowner
+    AND cardinality(p.proconfig)=2 AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+    AND EXISTS (SELECT FROM unnest(p.proconfig) AS cfg WHERE lower(cfg)='timezone=utc')
+    AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+    AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+    AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+), 2::bigint, 'both approval claim signatures retain scoped invoker rights and UTC');
+
 WITH expected(signature,app_entry,worker_entry) AS (VALUES
+  ('public.approval_decide(bigint,bigint,text,text)', true, true),
+  ('public.approval_decide(bigint,bigint,text,text,bigint)', true, true),
   ('public.agent_mail_upsert_draft(bigint,bigint,bigint,jsonb)', true, true),
   ('public.rust_platform_sod_mode_set(bigint,boolean,text)', true, true),
   ('public.chat_messages_page(bigint,bigint,bigint,bigint,bigint)', true, true),

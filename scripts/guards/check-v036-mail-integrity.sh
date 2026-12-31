@@ -73,7 +73,7 @@ def check(files):
     require('psql -Xw -v ON_ERROR_STOP=1 --single-transaction -f -' in files[deployment],
             "deployment grants must be atomic")
     require('"ON_ERROR_STOP=1"' in files[preimage] and
-            files[preimage].count('load("--single-transaction", "--file", "-", stdin=local)') == 3,
+            files[preimage].count('load("--single-transaction", "--file", "-", stdin=local_grants)') == 3,
             "preimage grants must be atomic")
     ordered(local, "DO $v036_inputs$", "pg_catalog.aclexplode(c.relacl)", "pg_catalog.aclexplode(a.attacl)",
             "g.grantor <> c.relowner OR g.is_grantable", "V036 queue defaults and sequence.",
@@ -299,7 +299,7 @@ def check(files):
     require("DO $eas_history$" not in local, "grant repair cannot infer historical activations")
     require(not re.search(r"\b(?:DISABLE TRIGGER|NO FORCE ROW LEVEL SECURITY|DISABLE ROW LEVEL SECURITY|"
                           r"session_replication_role)\b", ddl, re.I), "EAS migration bypasses evidence protection")
-    for marker in ("EAS evidence", "EAS enrollment contract", "enrollment and retention bodies"):
+    for marker in ("EAS evidence", "EAS enrollment contract", "Exchange receipt signatures", "enrollment and retention bodies"):
         contract = between(ddl, f"-- V036 {marker}.", f"-- End V036 {marker}.")
         require(contract in local, f"{marker} provisioning drift")
         proof = between(contract, "  IF NOT (\n", "\n  ) THEN")
@@ -471,7 +471,23 @@ def check(files):
     names = re.findall(r"^    \('public\.(\w+)\(", values, re.M)
     require(Counter(names) == Counter({n: len(fns) for n, fns in installed.items()}),
             "reducer and ACL counts differ")
-    for signature in ("jmap_mailbox_parent_valid(bigint,bigint,bigint)",
+    require(files[rehearsal].count("    exercise_partition_rotation(owner, app, worker)") == 2,
+            "check partition rotation before and after repair")
+    ordered(files[rehearsal], "def exercise_partition_rotation(owner, app, worker):",
+            "current_user=session_user AND current_user='setjoin_owner'",
+            "for runtime in (app, worker):", "position('42501' in SQLERRM)",
+            "SET LOCAL TIME ZONE 'Asia/Kathmandu'", "pg_get_expr(c.relpartbound,c.oid)",
+            "rotation replaced a leaf", "installed_snapshot = snapshot(dsn)",
+            "exercise_partition_rotation(owner, app, worker)", "exercise_recovery_journal(app)",
+            "exercise_erp_contract(dsn, app)")
+    ordered(installed["create_monthly_partitions"][0],
+            "public.create_monthly_partitions(p_months_ahead INT DEFAULT 1)",
+            "SET search_path = pg_catalog, public, pg_temp",
+            "date_trunc('month', now() AT TIME ZONE 'UTC')",
+            "CREATE TABLE public.%I PARTITION OF public.%I FOR VALUES FROM (%L) TO (%L)",
+            "to_char(v_start,", "00:00:00+00", "to_char(v_end,", "00:00:00+00")
+    for signature in ("create_monthly_partitions(integer)",
+                      "jmap_mailbox_parent_valid(bigint,bigint,bigint)",
                       "jmap_email_set_update(bigint,jsonb)",
                       "jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)",
                       "jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)",
@@ -500,6 +516,10 @@ def check(files):
                 f"GRANT EXECUTE ON FUNCTION {signature} TO setjoin_worker, setjoin_owner;")
     definer_names = {sig.split("(")[0].removeprefix("public.") for sig, _ in definers}
     require(definer_names == {"admin_reset_password", "agent_mail_draft_pending_approval",
+            "agent_pending_action_execution_policy", "drive_export_approval_decide",
+            "exchange_assessment_delete_finalize", "exchange_assessment_publish_signed",
+            "identity_source_rebind_preview", "identity_transition_execute",
+            "office_save_accept", "office_wopi_lock_apply",
             "chat_ediscovery_message_json", "guest_active_preview", "guest_transfer",
             "revoke_user_sessions", "rust_compliance_chat_command",
             "blob_live_catalog", "chat_channel_set_classification",
@@ -534,6 +554,7 @@ def check(files):
     for name, actor in (
         ("guest_set_status", "p_admin_user_id"), ("guest_active_preview", "p_user_id"),
         ("guest_transfer", "p_actor_user_id"), ("meeting_join_request_create", "p_user_id"),
+        ("drive_export_approval_decide", "p_actor"),
         ("admin_reset_password", "p_actor_id"), ("drive_share_approval_decide", "p_actor"),
         ("rust_compliance_chat_command", "p_actor"), ("rust_platform_sod_mode_set", "p_actor"),
         ("revoke_user_sessions", "p_user_id"),
@@ -714,7 +735,13 @@ def check(files):
             "CASE WHEN v_roots THEN 'root1-' ELSE '' END || v_current_state::TEXT",
             "v_roots AND p_since_query_state IS DISTINCT FROM v_query_state",
             "NOT v_roots AND v_since_state != v_current_state", "ERRCODE = 'BZ011'", "'newQueryState', v_query_state")
-    ordered(" ".join(files[rehearsal].split()), "load_owned_catalog(dsn, CATALOG[:35])", "sql(dsn, SEED)",
+    ordered(" ".join(files[rehearsal].split()), 'roles = (root / "scripts/provision-roles.sql").read_bytes()',
+            'hashlib.sha256(roles).hexdigest() == "c8181b1b087c30b9210c04af5e29a82f9567726daf2a43fc3facc9a292ab36d8"',
+            '_, predecessor_grants = roles.decode("utf-8").split(LOCAL_PASS)',
+            "with migration_owner(dsn) as owner, preserve_database(dsn, Path(tmp))",
+            "rehearse(binary, dsn, owner, app, worker, predecessor_grants)")
+    ordered(" ".join(files[rehearsal].split()), "load_owned_catalog(dsn, CATALOG[:35], local_grants=predecessor_grants)",
+            "sql(dsn, SEED)",
             "archived = seed_archive_history(app, worker)",
             "old_token = cached_root_query(app)", "history = seed_ad_history(worker)",
             "pending = seed_open_page(worker)",
@@ -863,6 +890,7 @@ def check(files):
         ("jmap_email_submission_get(bigint,bigint[])", True, False, True, False),
         ("jmap_email_submission_query(bigint,jsonb,integer,integer)", True, False, False, False),
         ("mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)", False, True, False, False),
+        ("mail_external_approval_decide(bigint,bigint,text,text,bigint)", True, True, False, False),
         ("mail_external_approval_decide(bigint,bigint,text,text)", True, True, False, False),
         ("rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)", True, False, False, False),
         ("send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)", True, False, True, False),
@@ -901,6 +929,9 @@ def check(files):
         candidates = installed[name]
         if name == "send":
             candidates = [s for s in candidates if ("p_mode text," in s.split("$$",1)[0]) == owned]
+        if name == "mail_external_approval_decide":
+            signed = signature.endswith("text,bigint)")
+            candidates = [s for s in candidates if ("p_signed_exp bigint" in s.split("$$",1)[0]) == signed]
         require(len(candidates)==1, f"wrong overload count for {signature}")
         header, body, _ = candidates[0].split("$$",2)
         digest = hashlib.sha256(body.encode()).hexdigest()
@@ -935,7 +966,7 @@ def check(files):
     require(columns in files[roles_test], "fresh and upgraded transfer column checks differ")
     ordered(columns, "c.relnatts=17 AND a.attnum=17", "a.attnotnull AND a.atthasdef",
             "a.atttypid='boolean'::regtype", "pg_get_expr(d.adbin,d.adrelid)='false'", "aclexplode(a.attacl)")
-    ordered(" ".join(files[rehearsal].split()), "load_owned_catalog(dsn, CATALOG[:35])",
+    ordered(" ".join(files[rehearsal].split()), "load_owned_catalog(dsn, CATALOG[:35], local_grants=predecessor_grants)",
             "submissions = seed_submission_history(worker)", "full_draft = check_personal_reply(app, upgraded=False)",
             "OR ({SUBMISSION_INSTALLED}) IS NOT TRUE", "OR ({TRANSFER_COLUMNS}) IS NOT TRUE",
             "submission_history(worker) == submissions", "check_personal_reply(app, upgraded=False) == full_draft",
@@ -1073,6 +1104,7 @@ if sys.argv[1:]:
         (migration, "p_received_at=transaction_timestamp() AND public.rls_caller_is_privileged()", "true"),
         (migration, "jsonb_build_array(p_mailbox_id,p_message_id,p_received_at)", "NULL"),
         (migration, "jsonb_build_array(v_mailbox.id,v_message_id,v_received_at)", "NULL"),
+        (rehearsal, "c8181b1b087c30b9210c04af5e29a82f9567726daf2a43fc3facc9a292ab36d8", "unverified"),
         (rehearsal, "WHEN proname='mail_deliver_attributed_v3' THEN proconfig=ARRAY['search_path=pg_catalog, public']",
                     "WHEN proname='mail_deliver_attributed_v3' THEN true"),
         (migration, "v_transfer - 'authority' - 'envelope'", "v_transfer"),
@@ -1138,7 +1170,7 @@ if sys.argv[1:]:
                     "jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, true"),
         (loader, "$PG --single-transaction -f provision-roles.sql", "$PG -f provision-roles.sql"),
         (deployment, "--single-transaction -f -", "-f -"),
-        (preimage, '"--file", "-", stdin=local', "stdin=local"),
+        (preimage, '"--file", "-", stdin=local_grants', "stdin=local_grants"),
         (migration, "c.display_name ASC, c.id ASC", "c.display_name ASC"),
         (provision, "g.grantor <> p.proowner OR g.is_grantable", "g.grantor <> p.proowner"),
         (migration, "v_bootstrap AND p.proowner = v_owner AND g.grantee = 0", "g.grantee = 0"),
@@ -1208,6 +1240,10 @@ if sys.argv[1:]:
         (roles_test, "jmap_calendar_event_get(bigint,bigint[])', true, true", "jmap_calendar_event_get(bigint,bigint[])', false, true"),
         (migration, "h.calendar_id = c.id AND h.uid = ce.uid", "h.uid = ce.uid"),
         (migration, "THEN v_patch->>'color' ELSE ce.color END", "THEN ce.color ELSE ce.color END"),
+        (rehearsal, "    exercise_partition_rotation(owner, app, worker)", ""),
+        (migration, "CREATE TABLE public.%I PARTITION OF public.%I", "CREATE TABLE %I PARTITION OF %I"),
+        (ownership, "create_monthly_partitions(integer)', true, true, false, false",
+                    "create_monthly_partitions(integer)', true, true, true, false"),
         (provision, "AND matviewowner <> 'setjoin_worker'", ""),
         (manifest, "AND ar.payload->>'p_raw_ref'", "AND ar.payload ? 'evidence' AND ar.payload->>'p_raw_ref'"),
         (worker, "ar.payload->>'p_raw_ref' = $1", "ar.payload->>'p_raw_ref' <> $1"),

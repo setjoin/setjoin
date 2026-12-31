@@ -1,7 +1,7 @@
 -- P02 (#1023, ARCH-046): Office<->Drive versioned handoff, lock expiry,
 -- draining/branch preservation, Drive lock/branch interop, and no-oracle auth.
 BEGIN;
-SELECT plan(54);
+SELECT plan(77);
 
 SELECT mk_account('p02-owner') AS mb \gset
 SELECT user_id AS u FROM mailboxes WHERE id=:mb \gset
@@ -296,6 +296,16 @@ SELECT (:'lcohort_b'::jsonb->>'sessionId')::uuid AS sess_b \gset
 SELECT (:'lcohort_b'::jsonb->>'launchId')::uuid AS lb2_id \gset
 SELECT isnt(:'sess_b'::uuid,:'sess_a'::uuid,
   '11a: cohort B uses an independent session on the same file');
+SELECT '{"ok":false,"conflict":true,"currentLock":""}'::jsonb AS peer_denied \gset
+SELECT is(office_wopi_lock_apply(:'lb2_id',repeat('d',64),'LOCK','peer-token'),
+  :'peer_denied'::jsonb,'a peer lock refusal reveals no opaque value');
+SELECT is(office_wopi_lock_apply(:'lb2_id',repeat('d',64),'LOCK','super-secret-wopi-opaque-token'),
+  :'peer_denied'::jsonb,'the same opaque value cannot join a different cohort');
+SELECT is((SELECT count(*) FROM office_wopi_locks WHERE file_node_id=:nid),1::bigint,
+  'the two refused lock requests leave only the original lock');
+SELECT is(office_wopi_lock_apply(:'lb_id',repeat('2',64),'LOCK','wrong-token'),
+  '{"ok":false,"conflict":true,"currentLock":"super-secret-wopi-opaque-token"}'::jsonb,
+  'a current launch in the owning cohort receives its own lock on conflict');
 SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-cross-cohort-blocked',%s,%L,25,
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   %L::jsonb,NULL)$$,:'lb2_id',repeat('d',64),:v_adopt,repeat('c',64),
@@ -304,7 +314,30 @@ SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-cross-cohor
   '11b: cohort B cannot bypass cohort A unexpired WOPI lock with NULL lock hash');
 SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v_adopt::bigint,
   '11c: blocked cross-cohort save leaves Drive head unchanged');
+SELECT is((SELECT count(*) FROM office_save_receipts WHERE session_id=:'sess_b'),0::bigint,
+  'a peer-blocked save leaves no receipt');
+
+-- Upgraded databases can already have two live locks. Neither may be renewed.
+INSERT INTO office_wopi_locks(session_id,space_id,file_node_id,opaque_lock_hash,opaque_lock_value,
+                              fence_generation,lock_epoch,expires_at)
+SELECT id,space_id,file_node_id,encode(digest('legacy-b','sha256'),'hex'),'legacy-b',
+       fence_generation,lock_epoch,now()+interval '5 minutes'
+  FROM office_editor_sessions WHERE id=:'sess_b';
+SELECT is(office_wopi_lock_apply(:'lb2_id',repeat('d',64),'LOCK','legacy-b'),
+  :'peer_denied'::jsonb,'a live peer prevents reacquiring a legacy duplicate');
+SELECT is(office_wopi_lock_apply(:'lb2_id',repeat('d',64),'REFRESH_LOCK','legacy-b'),
+  :'peer_denied'::jsonb,'a live peer prevents refreshing a legacy duplicate');
+SELECT is(office_wopi_lock_apply(:'lb2_id',repeat('d',64),'UNLOCK_AND_RELOCK','replacement','legacy-b'),
+  :'peer_denied'::jsonb,'a live peer prevents replacing a legacy duplicate');
+SELECT is((office_wopi_lock_apply(:'lb2_id',repeat('d',64),'UNLOCK','legacy-b')->>'ok')::boolean,
+  true,'a matching unlock can remove a legacy duplicate');
+SELECT is((SELECT session_id FROM office_wopi_locks WHERE file_node_id=:nid),:'sess_a'::uuid,
+  'unlocking a duplicate preserves the original lock');
 SELECT office_wopi_lock_apply(:'la_id'::uuid,repeat('1',64),'UNLOCK','super-secret-wopi-opaque-token',NULL,1800);
+SELECT is((office_wopi_lock_apply(:'lb2_id',repeat('d',64),'LOCK','peer-token')->>'ok')::boolean,
+  true,'cohort B can acquire the lock after release');
+SELECT is((office_wopi_lock_apply(:'lb2_id',repeat('d',64),'UNLOCK','peer-token')->>'ok')::boolean,
+  true,'cohort B releases its own lock');
 SELECT office_save_accept(:'lb2_id'::uuid,repeat('d',64),'p02-cross-cohort-ok',:v_adopt,
   repeat('c',64),25,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   format('[{"sha256":"%s","size":25}]',repeat('c',64))::jsonb,NULL) AS s_cb \gset
@@ -332,6 +365,48 @@ SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-clock-expir
 SELECT ok(position('clock_timestamp()' in pg_get_functiondef(
   'public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)'::regprocedure))>0,
   '12c: office_save_accept uses clock_timestamp() for post-lock expiry checks');
+
+SELECT is((office_wopi_lock_apply(:'lb2_id',repeat('d',64),'LOCK','after-expiry',NULL,60)->>'ok')::boolean,
+  true,'a peer can acquire after expiry even when the transaction started before expiry');
+SELECT ok((SELECT updated_at>now() AND expires_at=updated_at+interval '60 seconds'
+             FROM office_wopi_locks WHERE session_id=:'sess_b'),
+  'a new lock grants its full TTL from the decision time');
+SELECT is(office_wopi_lock_apply(:'la_id',repeat('1',64),'REFRESH_LOCK','p02-clock-lock'),
+  :'peer_denied'::jsonb,'an expired owner cannot renew over a live peer');
+
+-- A committed receipt is replayable after another session takes the lock.
+SELECT is(office_save_accept(:'la_id',repeat('1',64),'p02-stale-branch',:v_after_cb,
+    repeat('c',64),30,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    format('[{"sha256":"%s","size":30}]',repeat('3',64))::jsonb,NULL),
+  :'s_stale_replay'::jsonb,'a peer lock cannot invalidate the committed branch receipt');
+SELECT throws_ok(format($$SELECT office_save_accept(%L,%L,'p02-stale-branch',%s,%L,30,
+  NULL,'[]'::jsonb,NULL)$$,:'la_id',repeat('1',64),:v_after_cb,repeat('e',64)),
+  'BZ326',NULL,'changed bytes fail replay before peer lock validation');
+SELECT throws_ok(format($$SELECT office_save_accept(%L,%L,'p02-stale-branch',%s,%L,30,
+  NULL,'[]'::jsonb,NULL)$$,:'lrev_id',repeat('3',64),:v_after_cb,repeat('c',64)),
+  'BZ323',NULL,'a revoked member cannot replay a receipt while a peer holds the lock');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v_after_cb::bigint,
+  'the receipt retries leave the main head unchanged');
+
+-- A different file in this space remains available. Neither a file nor a
+-- space mismatch may turn a launch into authority over a different session.
+SELECT f.node_id AS other_file,f.head_version_id AS other_version
+  FROM drive_files f JOIN drive_nodes n ON n.id=f.node_id
+ WHERE n.space_id=:sid AND n.name='handoff-copy.docx' AND n.deleted_at IS NULL \gset
+SELECT office_launch_begin(:u,:other_file,:other_version,'p02fake','dev-copy','cohort-b',
+                           repeat('6',64),3600)->>'launchId' AS copy_launch \gset
+SELECT is((office_wopi_lock_apply(:'copy_launch',repeat('6',64),'LOCK','copy-lock')->>'ok')::boolean,
+  true,'a different file in the same Drive space can lock independently');
+UPDATE office_editor_launches SET file_node_id=:nid WHERE id=:'copy_launch';
+SELECT throws_ok(format($$SELECT office_wopi_lock_apply(%L,%L,'LOCK','copy-lock')$$,
+  :'copy_launch',repeat('6',64)),'BZ321',NULL,'lock rejects a launch and session file mismatch');
+SELECT drive_space_create(:u,'P02 other space','regular') AS other_space \gset
+UPDATE office_editor_launches SET file_node_id=:other_file,space_id=:other_space WHERE id=:'copy_launch';
+SELECT throws_ok(format($$SELECT office_save_accept(%L,%L,'p02-scope',%s,%L,30,NULL,'[]',NULL)$$,
+  :'copy_launch',repeat('6',64),:other_version,repeat('e',64)),
+  'BZ321',NULL,'save rejects a launch and session space mismatch');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:other_file),:other_version::bigint,
+  'a mismatched launch cannot publish a version');
 
 SELECT * FROM finish();
 ROLLBACK;

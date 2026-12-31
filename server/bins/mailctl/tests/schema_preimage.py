@@ -15,13 +15,13 @@ from pathlib import Path
 import all_mail_admission
 import all_mail_upgrade as all_mail
 import calendar_schedule_upgrade as scheduling
-import rule_audit_admission
-import rule_audit_upgrade as rule_audit
 import compliance_hold as hold
 import deleted_retention as retention
 import mailbox_entitlement as mailbox
 import retired_adapters as adapters
 import retired_identity as identity
+import rule_audit_admission
+import rule_audit_upgrade as rule_audit
 from backup_support import (
     clean_dsn,
     pg_env,
@@ -217,12 +217,14 @@ def load_owned_catalog(
     calendar_predecessor=False,
     mail_predecessor=False,
     rule_predecessor=False,
+    local_grants=None,
 ):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
     # forward SQL. Cluster-global roles were provisioned by the test loader.
-    roles = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8")
-    _, local = roles.split(LOCAL_PASS)
+    if local_grants is None:
+        roles = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8")
+        _, local_grants = roles.split(LOCAL_PASS)
     reset_public_fixture(dsn)
 
     def load(*args, stdin=None):
@@ -236,7 +238,7 @@ def load_owned_catalog(
             check=True,
         )
 
-    load("--single-transaction", "--file", "-", stdin=local)
+    load("--single-transaction", "--file", "-", stdin=local_grants)
     for _, filename in catalog:
         load("--single-transaction", "--file", str(MIGRATIONS / filename))
     if mail_predecessor:
@@ -256,7 +258,7 @@ def load_owned_catalog(
     if v005_identity and catalog[-1][0] == 5:
         identity.bootstrap(dsn)
     # Reproduce the fresh install grant phase before reducer replay.
-    load("--single-transaction", "--file", "-", stdin=local)
+    load("--single-transaction", "--file", "-", stdin=local_grants)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
     with reducer_env(dsn, catalog[-1][0]) as env:
         subprocess.run(
@@ -299,7 +301,7 @@ def load_owned_catalog(
     if v004_adapters:
         load("--single-transaction", "--file", str(adapters.PREDECESSOR))
     restore_predecessor(identity.PREDECESSOR, v005_identity)
-    load("--single-transaction", "--file", "-", stdin=local)
+    load("--single-transaction", "--file", "-", stdin=local_grants)
     if v006_retention:
         # Restore V006 grants after the current worker-only provisioning pass.
         load("--single-transaction", "--file", str(retention.PREDECESSOR))
@@ -657,7 +659,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                                 owner, "", "operator lock unavailable"
                             )
                 if check_rule:
-                    rules_pre = rule_audit.snapshot(dsn, version=10, historical=historical)
+                    rules_pre = rule_audit.snapshot(
+                        dsn, version=10, historical=historical
+                    )
                     if historical:
                         rule_audit_admission.installed(owner)
                         with advisory_lock(dsn, 21840):
@@ -774,8 +778,13 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 if check_rule:
                     installed_rules = rule_audit.snapshot(dsn, version=CATALOG[-1][0])
                     exercise(current, owner)
-                    if rule_audit.snapshot(dsn, version=CATALOG[-1][0]) != installed_rules:
-                        raise AssertionError("V011 replay changed installed rule routines")
+                    if (
+                        rule_audit.snapshot(dsn, version=CATALOG[-1][0])
+                        != installed_rules
+                    ):
+                        raise AssertionError(
+                            "V011 replay changed installed rule routines"
+                        )
                     check_catalog(dsn, CATALOG)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)

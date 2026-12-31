@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(34);
+SELECT plan(49);
 SELECT set_config('app.capture_notify','on',true);
 
 INSERT INTO domains(id,name,is_local) OVERRIDING SYSTEM VALUE VALUES(98301,'exchange-evidence.test',true);
@@ -60,13 +60,27 @@ PREPARE publish_unsigned AS
   SELECT exchange_assessment_publish(98302,s.run_id,s.projection_digest,a.id)
   FROM exchange_assessment_claim_snapshots s
   JOIN exchange_assessment_artifacts a ON a.run_id=s.run_id AND a.object_key='exchange/unsigned.json';
-PREPARE publish_signed AS
-  SELECT exchange_assessment_publish_signed(98302,s.run_id,s.projection_digest,
+-- FIPS 204 specifies 3309 bytes for ML-DSA-65. All 0xff maps to 4412
+-- underscores in unpadded base64url. The HTTP oracle checks cryptography.
+CREATE TEMP VIEW publication_input AS
+  SELECT jsonb_build_object('algorithm','ml-dsa-65','signature',repeat('_',4412),
+    'claims',jsonb_build_object(
+      'schemaVersion','setjoin.exchange.receipt/v2','signing_algorithm','ml-dsa-65',
+      'receiptId',repeat('2',64),'kind','publication','subjectSha256',s.projection_digest,
+      'projectId',r.project_id,'tenantId',98301,'keyId','test-continuity',
+      'installationId','10000000-0000-4000-8000-000000000003','issuedAt','2026-01-01T00:00:00Z',
+      'disposition','published_evidence_snapshot')) AS receipt
+  FROM exchange_assessment_claim_snapshots s JOIN exchange_assessment_runs r ON r.id=s.run_id;
+CREATE FUNCTION pg_temp.publish_receipt(p_receipt jsonb, p_algorithm text DEFAULT 'ml-dsa-65',
+    p_signature bytea DEFAULT decode(repeat('ff',3309),'hex'), p_actor bigint DEFAULT 98302)
+RETURNS jsonb LANGUAGE sql AS $$
+  SELECT exchange_assessment_publish_signed(p_actor,s.run_id,s.projection_digest,
     repeat('b',64),'exchange/signed.json','standard','test-key',512,
     decode(repeat('01',12),'hex'),decode(repeat('02',32),'hex'),repeat('c',64),
-    jsonb_build_object('claims',jsonb_build_object('kind','publication','subjectSha256',s.projection_digest)),
-    'ed25519','test-continuity',decode(repeat('03',64),'hex'))
-  FROM exchange_assessment_claim_snapshots s;
+    p_receipt,p_algorithm,'test-continuity',p_signature)
+  FROM exchange_assessment_claim_snapshots s
+$$;
+PREPARE publish_signed AS SELECT pg_temp.publish_receipt(receipt) FROM publication_input;
 
 SELECT throws_ok('publish_unsigned','BZ320','Exchange assessment publication evidence is incomplete',
   'a partial run cannot publish');
@@ -126,7 +140,34 @@ SELECT throws_ok('publish_unsigned','BZ320','Exchange assessment publication evi
 SELECT throws_ok('publish_signed','BZ320','Exchange assessment publication evidence is incomplete',
   'signed publication independently requires a ready run');
 DEALLOCATE publish_unsigned;
-DEALLOCATE publish_signed;
+UPDATE exchange_assessment_runs SET state='ready' WHERE id=(SELECT run_id FROM exchange_assessment_claim_snapshots);
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(NULL,p_actor=>98303)$$,
+  'BZ317',NULL,'authorization still precedes receipt validation');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(receipt #- '{claims,signing_algorithm}') FROM publication_input$$,
+  'BZ316',NULL,'publication rejects stripped ML algorithm');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(jsonb_set(receipt,'{claims,signing_algorithm}','null')) FROM publication_input$$,
+  'BZ316',NULL,'publication rejects explicit null algorithm');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(jsonb_set(receipt,'{algorithm}','"ed25519"')) FROM publication_input$$,
+  'BZ316',NULL,'publication rejects a conflicting envelope algorithm');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(receipt,'unknown') FROM publication_input$$,
+  'BZ316',NULL,'publication rejects unsupported storage algorithms');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(jsonb_set(receipt,'{claims,signingAlgorithm}','"ed25519"')) FROM publication_input$$,
+  'BZ316',NULL,'publication rejects a second algorithm field under an alias');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(receipt #- '{claims,issuedAt}') FROM publication_input$$,
+  'BZ316',NULL,'publication requires the signed timestamp');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(jsonb_set(receipt,'{claims,keyId}','"other"')) FROM publication_input$$,
+  'BZ316',NULL,'publication binds the signing key ID');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(jsonb_set(receipt,'{claims,tenantId}','98303')) FROM publication_input$$,
+  'BZ316',NULL,'publication rejects a different tenant');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(jsonb_set(receipt,'{signature}',to_jsonb(repeat('A',86))),
+  'ml-dsa-65',decode(repeat('00',64),'hex')) FROM publication_input$$,
+  'BZ316',NULL,'publication rejects an Ed25519 width under ML even when the bytes match');
+SELECT throws_ok($$SELECT pg_temp.publish_receipt(receipt,'ml-dsa-65',decode(repeat('00',3309),'hex')) FROM publication_input$$,
+  'BZ316',NULL,'publication rejects different signature bytes of the right size');
+SAVEPOINT publish_trial;
+EXECUTE publish_signed;
+ROLLBACK TO publish_trial;
+RELEASE SAVEPOINT publish_trial;
 SELECT is((SELECT array_agg(object_key ORDER BY object_key) FROM exchange_assessment_artifacts),
   ARRAY['exchange/evidence.json','exchange/unsigned.json']::text[],'refusals leave only the input artifacts');
 SELECT is((SELECT count(*) FROM exchange_assessment_receipts),0::bigint,'refusals store no signed receipt');
@@ -136,11 +177,22 @@ SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='exchange.assessmen
 SELECT is((SELECT count(*) FROM _test_notify_log
            WHERE channel='exchange_assessment' AND payload::jsonb->>'event'='publication.created'),
   0::bigint,'refusals emit no publication notification');
+SELECT lives_ok('publish_signed','the ML publication succeeds after rollback');
+SELECT is((SELECT pg_temp.publish_receipt(receipt)->>'replayed' FROM publication_input),
+  'true','a repeated publication replays the original receipt');
+DEALLOCATE publish_signed;
+SELECT is((SELECT count(*) FROM exchange_assessment_receipts r CROSS JOIN publication_input i
+  WHERE r.kind='publication' AND r.signature_algorithm='ml-dsa-65' AND r.signing_key_id='test-continuity'
+    AND r.receipt=i.receipt AND r.signature=decode(repeat('ff',3309),'hex')),
+  1::bigint,'publication preserves the signed ML envelope and exact bytes');
+SELECT is((SELECT count(*) FROM _test_notify_log
+           WHERE channel='exchange_assessment' AND payload::jsonb->>'event'='publication.created'),
+  1::bigint,'only the successful publication emits a notification');
 SELECT lives_ok(
   $$SELECT exchange_assessment_delete_request(98302,(SELECT id FROM exchange_assessment_projects),'project',NULL,NULL,'retention expired')$$,
   'authorized actor requests project deletion');
 SELECT is((SELECT state FROM exchange_assessment_projects),'deletion_pending','project deletion is explicit pending state');
-SELECT is((SELECT count(*)::integer FROM admin_audit_log WHERE action LIKE 'exchange.assessment.%'),12,'all material lifecycle mutations and exact replays are audited');
+SELECT is((SELECT count(*)::integer FROM admin_audit_log WHERE action LIKE 'exchange.assessment.%'),13,'all material lifecycle mutations and exact replays are audited');
 SELECT ok((SELECT count(*)>0 FROM _test_notify_log WHERE channel='exchange_assessment' AND payload::jsonb->>'event'='deletion.requested'),'deletion request notifies observers');
 SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='exchange_assessment_claim_snapshots'::regclass),'claim table has ENABLE + FORCE RLS backstop');
 SELECT ok(has_function_privilege('setjoin_worker','exchange_assessment_claim_resolve(bigint,bigint,bigint)','EXECUTE'),'worker role owns claim resolver execution');

@@ -19,7 +19,10 @@
 -- partitions); the cron monthly task calls the same. DDL requires parent-table
 -- ownership — native-RLS W4 moves the cron call to DB_OWNER_DSN.
 DROP FUNCTION IF EXISTS create_monthly_partitions();  -- pre-c11 zero-arg overload; kept would make no-arg calls ambiguous
-CREATE OR REPLACE FUNCTION create_monthly_partitions(p_months_ahead INT DEFAULT 1) RETURNS void AS $$
+CREATE OR REPLACE FUNCTION public.create_monthly_partitions(p_months_ahead INT DEFAULT 1)
+RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
   v_tbl               TEXT;
   v_has_default       BOOLEAN;
@@ -90,7 +93,7 @@ BEGIN
             PERFORM set_config('lock_timeout', '2s', TRUE);
           END IF;
           -- Match the seeded UTC bounds even when the session uses a different time zone.
-          EXECUTE format('CREATE TABLE %I PARTITION OF %I FOR VALUES FROM (%L) TO (%L)',
+          EXECUTE format('CREATE TABLE public.%I PARTITION OF public.%I FOR VALUES FROM (%L) TO (%L)',
             v_name, v_tbl,
             to_char(v_start, 'YYYY-MM-DD"T"00:00:00+00'),
             to_char(v_end, 'YYYY-MM-DD"T"00:00:00+00'));
@@ -127,4 +130,4 @@ BEGIN
       array_to_string(v_failures, '; ');
   END IF;
 END;
-$$ LANGUAGE plpgsql;
+$$;

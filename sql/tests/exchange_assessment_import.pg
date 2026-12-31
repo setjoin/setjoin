@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(20);
+SELECT plan(42);
 SELECT set_config('app.capture_notify','on',true);
 
 INSERT INTO domains(id,name,is_local) OVERRIDING SYSTEM VALUE VALUES(98401,'exchange-import.test',true);
@@ -25,13 +25,106 @@ SELECT lives_ok($$SELECT exchange_assessment_artifact_commit(98401,(SELECT id FR
 SELECT is((SELECT count(*)::integer FROM exchange_assessment_artifacts),1,'artifact replay creates no duplicate');
 
 SELECT lives_ok($$SELECT exchange_assessment_delete_request(98401,(SELECT id FROM exchange_assessment_projects),'artifact',(SELECT id FROM exchange_assessment_runs),(SELECT id FROM exchange_assessment_artifacts),'retention expired')$$,'artifact deletion request is durable');
-SELECT lives_ok($$SELECT exchange_assessment_delete_finalize((SELECT id FROM exchange_assessment_deletion_requests),repeat('f',64),jsonb_build_object('claims',jsonb_build_object('receiptId',repeat('1',64),'kind','deletion','subjectSha256',repeat('f',64),'disposition','backup_expiry_pending'),'algorithm','ed25519','signature',repeat('A',86)),'ed25519','continuity-v1',decode(repeat('03',64),'hex'))$$,'active-store deletion finalizes with honest backup-pending receipt');
+CREATE TEMP VIEW deletion_input AS
+  WITH subject AS (
+    SELECT jsonb_build_object('receiptId',repeat('1',64),'kind','deletion',
+      'subjectSha256',repeat('f',64),'disposition','backup_expiry_pending',
+      'projectId',project_id,'tenantId',98401,'keyId','continuity-v1',
+      'installationId','10000000-0000-4000-8000-000000000003','issuedAt','2026-01-01T00:00:00Z') AS claims
+    FROM exchange_assessment_deletion_requests
+  )
+  SELECT jsonb_build_object('algorithm','ed25519','signature',repeat('A',86),
+           'claims',claims||'{"schemaVersion":"setjoin.exchange.receipt/v1"}'::jsonb) AS legacy,
+         jsonb_build_object('algorithm','ml-dsa-65','signature',repeat('_',4412),
+           'claims',claims||'{"schemaVersion":"setjoin.exchange.receipt/v2","signing_algorithm":"ml-dsa-65"}'::jsonb) AS ml
+  FROM subject;
+CREATE FUNCTION pg_temp.finalize_receipt(p_receipt jsonb, p_algorithm text DEFAULT 'ml-dsa-65',
+    p_signature bytea DEFAULT decode(repeat('ff',3309),'hex'))
+RETURNS jsonb LANGUAGE sql AS $$
+  SELECT exchange_assessment_delete_finalize(id,repeat('f',64),p_receipt,p_algorithm,'continuity-v1',p_signature)
+  FROM exchange_assessment_deletion_requests
+$$;
+
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(ml,'ed25519') FROM deletion_input$$,
+  'BZ316',NULL,'deletion rejects a mismatched storage algorithm');
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(ml #- '{claims,signing_algorithm}') FROM deletion_input$$,
+  'BZ316',NULL,'deletion rejects a stripped ML tag');
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(jsonb_set(ml,'{claims,signing_algorithm}','["ml-dsa-65"]')) FROM deletion_input$$,
+  'BZ316',NULL,'deletion requires a string algorithm');
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(jsonb_set(ml,'{claims,schemaVersion}','"setjoin.exchange.receipt/v1"')) FROM deletion_input$$,
+  'BZ316',NULL,'deletion rejects ML under the v1 schema');
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(jsonb_set(ml,'{claims,projectId}','-1')) FROM deletion_input$$,
+  'BZ316',NULL,'deletion rejects another project');
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(ml,'ml-dsa-65',NULL) FROM deletion_input$$,
+  'BZ316',NULL,'deletion rejects a null signature');
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(jsonb_set(ml,'{signature}',to_jsonb(repeat('A',4411))),
+  'ml-dsa-65',decode(repeat('00',3308),'hex')) FROM deletion_input$$,
+  'BZ316',NULL,'deletion rejects a truncated ML signature even with matching bytes');
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(jsonb_set(legacy,'{claims,signing_algorithm}','null'),
+  'ed25519',decode(repeat('00',64),'hex')) FROM deletion_input$$,
+  'BZ316',NULL,'the Ed25519 v1 algorithm claim must be absent');
+SELECT throws_ok($$SELECT pg_temp.finalize_receipt(jsonb_set(legacy,'{signature}',to_jsonb(repeat('A',87))),
+  'ed25519',decode(repeat('00',65),'hex')) FROM deletion_input$$,
+  'BZ316',NULL,'new Ed25519 receipts require exactly 64 bytes');
+
+SAVEPOINT legacy_trial;
+SELECT pg_temp.finalize_receipt(legacy,'ed25519',decode(repeat('00',64),'hex')) FROM deletion_input;
+SELECT count(*) AS legacy_count FROM exchange_assessment_receipts r CROSS JOIN deletion_input i
+WHERE r.kind='deletion' AND r.receipt=i.legacy AND r.signature_algorithm='ed25519'
+  AND r.signature=decode(repeat('00',64),'hex') \gset
+ROLLBACK TO legacy_trial;
+RELEASE SAVEPOINT legacy_trial;
+SELECT is(:legacy_count,1,'the legacy Ed25519 delete stores its v1 receipt and exact bytes');
+SELECT ok((SELECT state='requested' FROM exchange_assessment_deletion_requests)
+  AND (SELECT deleted_at IS NULL FROM exchange_assessment_artifacts)
+  AND NOT EXISTS (SELECT FROM exchange_assessment_receipts)
+  AND NOT EXISTS (SELECT FROM exchange_assessment_tombstones)
+  AND NOT EXISTS (SELECT FROM admin_audit_log WHERE action='exchange.assessment.delete.active_store')
+  AND NOT EXISTS (SELECT FROM _test_notify_log WHERE channel='exchange_assessment'
+                   AND payload::jsonb->>'event'='deletion.backup_pending'),
+  'refusals and a rolled back Ed25519 finalization leave the request pending without side effects');
+
+SELECT lives_ok($$SELECT pg_temp.finalize_receipt(ml) FROM deletion_input$$,
+  'active-store deletion retries with a signed ML backup-pending receipt');
 SELECT is((SELECT state FROM exchange_assessment_deletion_requests),'backup_pending','deletion remains backup pending');
 SELECT is((SELECT disposition FROM exchange_assessment_artifacts),'backup_expiry_pending','artifact records backup-pending disposition');
 SELECT ok((SELECT deleted_at IS NOT NULL FROM exchange_assessment_artifacts),'active-store deletion timestamp is retained');
 SELECT is((SELECT count(*)::integer FROM exchange_assessment_receipts WHERE kind='deletion'),1,'one deletion receipt is retained');
 SELECT is((SELECT count(*)::integer FROM exchange_assessment_tombstones),1,'artifact tombstone prevents silent reappearance');
-SELECT lives_ok($$SELECT exchange_assessment_delete_finalize((SELECT id FROM exchange_assessment_deletion_requests),repeat('f',64),jsonb_build_object('claims',jsonb_build_object('receiptId',repeat('1',64),'kind','deletion','subjectSha256',repeat('f',64),'disposition','backup_expiry_pending'),'algorithm','ed25519','signature',repeat('A',86)),'ed25519','continuity-v1',decode(repeat('03',64),'hex'))$$,'exact deletion finalization replays');
+SELECT is((SELECT pg_temp.finalize_receipt(ml)->>'replayed' FROM deletion_input),
+  'true','exact deletion finalization replays');
+SELECT ok((SELECT receipt=ml AND signature=decode(repeat('ff',3309),'hex')
+             AND signature_algorithm='ml-dsa-65' AND signing_key_id='continuity-v1'
+           FROM exchange_assessment_receipts CROSS JOIN deletion_input WHERE kind='deletion'),
+  'deletion retains the exact ML envelope and signature bytes');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='exchange.assessment.delete.active_store'),
+  1::bigint,'only the successful deletion is audited');
+SELECT is((SELECT count(*) FROM _test_notify_log WHERE channel='exchange_assessment'
+           AND payload::jsonb->>'event'='deletion.backup_pending'),
+  1::bigint,'only the successful deletion notifies observers');
+
+-- V001 admitted Ed25519 and SM2 receipts up to 512 bytes, without a schema tag.
+INSERT INTO exchange_assessment_receipts(run_id,kind,subject_digest,receipt,
+  signature_algorithm,signing_key_id,signature,created_by)
+SELECT id,'import',repeat(digit,64),'{}',alg,'historical',decode(repeat('00',512),'hex'),98401
+FROM exchange_assessment_runs CROSS JOIN (VALUES ('1','ed25519'),('2','sm2')) AS old(digit,alg);
+SELECT is((SELECT array_agg(signature_algorithm ORDER BY signature_algorithm)
+  FROM exchange_assessment_receipts WHERE kind='import' AND octet_length(signature)=512 AND receipt='{}'),
+  ARRAY['ed25519','sm2']::text[],'both untagged V001 formats remain readable at their maximum width');
+SELECT throws_ok($$UPDATE exchange_assessment_receipts SET signature=decode(repeat('ff',3310),'hex')
+  WHERE kind='deletion'$$,'23514',NULL,'the table rejects oversized ML signatures');
+SELECT throws_ok($$UPDATE exchange_assessment_receipts SET signature=decode(repeat('ff',64),'hex')
+  WHERE kind='deletion'$$,'23514',NULL,'the table rejects legacy lengths for ML');
+SELECT throws_ok($$UPDATE exchange_assessment_receipts SET receipt=receipt #- '{claims,signing_algorithm}'
+  WHERE kind='deletion'$$,'23514',NULL,'the table rejects missing ML tags');
+SELECT throws_ok($$UPDATE exchange_assessment_receipts SET receipt=jsonb_set(receipt,'{claims,signing_algorithm}','null')
+  WHERE kind='deletion'$$,'23514',NULL,'the table rejects null ML tags');
+SELECT throws_ok($$UPDATE exchange_assessment_receipts SET receipt=jsonb_set(receipt,'{algorithm}','["ml-dsa-65"]')
+  WHERE kind='deletion'$$,'23514',NULL,'the table rejects non-string ML tags');
+SELECT throws_ok($$UPDATE exchange_assessment_receipts SET signature_algorithm='sm2'
+  WHERE kind='deletion'$$,'23514',NULL,'the table rejects an ML length under a legacy algorithm');
+SELECT throws_ok($$UPDATE exchange_assessment_receipts SET signature_algorithm='other'
+  WHERE kind='import'$$,'23514',NULL,'the table rejects an unknown algorithm at legacy widths');
 
 SELECT * FROM finish();
 ROLLBACK;

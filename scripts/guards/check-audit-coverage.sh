@@ -12,6 +12,7 @@
 #     live (non-comment, non-string-literal) audit_write() call, and explicit
 #     tier annotations must match the call's tier argument. Only V023's exact
 #     single-pass chat purge wrapper uses channel receipts for implicit MUST.
+#     V036's three pinned member entries return the audited command directly.
 #   - EXEMPT: remaining mutating functions; mutating any high-sensitivity
 #     authority/governance table without audit_write() requires an explicit
 #     in-source `-- audit: EXEMPT <reason>` directive (or internal-helper entry).
@@ -250,13 +251,25 @@ def extract_file_functions(src: str, fname: str):
 PURGE_FILE = "chat_purge_expired.sql"
 PURGE_MIGRATION = "V023__drive_delete_protected_version.sql"
 PURGE_SHA256 = "8dbe73b76381d0fe86c15f59f5938b8627d1bde48173bf454cc09ca1a3fd2853"
-PURGE_DDL = re.compile(
+ROUTINE_DDL = (
     r"\b(?:(?:CREATE(?:\s+OR\s+REPLACE)?|ALTER|DROP)\s+"
     r"(?:FUNCTION|PROCEDURE|ROUTINE)(?:\s+IF\s+EXISTS)?|RENAME\s+TO)\b\s*"
     r'(?:(?:(?:U&)?"(?:[^"]|"")*"|[\w$]+)\s*\.\s*)*'
-    r'(?:(?:U&)?")?(chat_purge_expired|chat_purge_run)\b',
-    re.I,
+    r'(?:(?:U&)?")?'
 )
+PURGE_DDL = re.compile(ROUTINE_DDL + r"(chat_purge_expired|chat_purge_run)\b", re.I)
+
+# Each reviewed file defines the audited command first, then a SECURITY
+# INVOKER member entry whose only statement returns public.<same name>
+# with unchanged arguments and NULL::bigint. Review both mail.external_send
+# branches (applied and apply_failed) before changing a digest.
+APPROVAL_MIGRATION = "V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql"
+APPROVAL_SHA256 = {
+    "approval_decide": "4b0e5e1085f8ba4887deeb480c69d9e91efd8dc465bfb0f23cad8dc8ee8c9acb",
+    "group_moderation_approval_decide": "6d12b68013fa40feca9c467717f6658f2b638155c43ac3daac95581359a380ae",
+    "mail_external_approval_decide": "ba7e4990a59fb764c80db027df78c8b917d8fdff82ac31a6bb81c61e555a2e27",
+}
+APPROVAL_DDL = re.compile(ROUTINE_DDL + "(" + "|".join(APPROVAL_SHA256) + r")\b", re.I)
 
 
 def read_sql_files(directory, optional=False):
@@ -330,6 +343,57 @@ def verify_purge_occurrence(reducers, migrations):
     return True
 
 
+def verify_approval_forwarders(reducers, migrations):
+    files = {f"{name}.sql" for name in APPROVAL_SHA256}
+    migration = migrations.get(APPROVAL_MIGRATION)
+    if (migration is None and files.isdisjoint(reducers)
+            and reducers_root.resolve() != (repo_root / "sql/reducers").resolve()):
+        return False  # Isolated fixtures without any of these commands.
+    if migration is None or sum(n.lower().startswith("v036__") for n in migrations) != 1:
+        raise ValueError(f"require exactly one dbschema/{APPROVAL_MIGRATION}")
+
+    masked = mask_comments_keep_len(migration)
+    for name, digest in APPROVAL_SHA256.items():
+        filename = f"{name}.sql"
+        sql = reducers.get(filename, "")
+        if hashlib.sha256(sql.encode("utf-8")).hexdigest() != digest:
+            raise ValueError(f"expected reviewed reducers/{filename} SHA-256 {digest}")
+        # V036 copies both complete declarations, without the file's opening
+        # comments or trailing grants. Neither copy may be commented out.
+        terminator = "\n$$;"
+        definitions = sql[sql.index("CREATE OR REPLACE FUNCTION "):sql.rindex(terminator) + len(terminator)]
+        marker = f"-- Source: sql/reducers/{filename}\n"
+        if migration.count(marker) != 1 or f"\n\n{marker}\n{definitions}\n\n-- Source: " not in migration:
+            raise ValueError(f"missing or changed V036 block for {filename}")
+        start = migration.index(marker) + len(marker) + 1
+        end = start + len(definitions)
+        if masked[start:end] != mask_comments_keep_len(definitions):
+            raise ValueError(f"masked V036 block for {filename}")
+        masked = masked[:start] + " " * len(definitions) + masked[end:]
+
+    if APPROVAL_DDL.search(masked):
+        raise ValueError("approval command redefined outside its V036 source block")
+    for folder, inputs in (("reducers", reducers), ("dbschema", migrations)):
+        for filename, sql in inputs.items():
+            if folder == "reducers" and filename in files:
+                continue
+            if folder == "dbschema" and filename == APPROVAL_MIGRATION:
+                continue
+            if "approval_decide" not in sql.lower():
+                continue
+            masked = mask_comments_keep_len(sql)
+            # V017 originally shipped the four-argument external-send command.
+            if folder == "dbschema" and filename == "V017__a03_shared_send.sql":
+                masked = masked.replace(
+                    "CREATE OR REPLACE FUNCTION mail_external_approval_decide(\n"
+                    "  p_request_id bigint,\n  p_actor      bigint,\n"
+                    "  p_decision   text,\n  p_comment    text\n) RETURNS text", "", 1)
+            found = APPROVAL_DDL.search(masked)
+            if found:
+                raise ValueError(f"{folder}/{filename}: ambiguous definition of {found.group(1)}")
+    return True
+
+
 # Verify the same bytes we classify, even when the global call has disappeared
 # and the ordinary any_audit test would no longer infer MUST.
 try:
@@ -343,6 +407,12 @@ except ValueError as exc:
     # Keep reporting ordinary MUST and direct-INSERT findings on readable SQL.
     purge_verified = False
     die(f"PURGE-DRIFT: {exc}. Review the single-pass and drain audit contract.")
+
+try:
+    approvals_verified = verify_approval_forwarders(reducers, migrations)
+except ValueError as exc:
+    approvals_verified = False
+    die(f"APPROVAL-DRIFT: {exc}. Review the member forwarder and command audits.")
 
 if not reducers:
     die(f"EMPTY-UNIVERSE: no .sql files found under {reducers_root}")
@@ -443,6 +513,11 @@ for fn, (relpath, fname, bodies, directives) in sorted(source.items()):
                 if (
                     purge_verified and eff_kind is None and fname == PURGE_FILE
                     and fn == "chat_purge_expired" and len(bodies) == 2 and index == 0
+                ):
+                    continue
+                if (
+                    approvals_verified and eff_kind is None and fn in APPROVAL_SHA256
+                    and fname == f"{fn}.sql" and len(bodies) == 2 and index == 1
                 ):
                     continue
                 die(
