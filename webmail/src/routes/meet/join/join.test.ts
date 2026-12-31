@@ -16,8 +16,7 @@ import { t } from '$lib/i18n';
 import { MeetError } from '$lib/meet/api';
 import { PreJoinRoom } from '$lib/meet/room.svelte';
 import GuestJoinPage from './[slug]/+page.svelte';
-import GuestJoinLayoutFixture from './GuestJoinLayoutFixture.svelte';
-import { authenticated, authInitializing, authResolution } from '$lib/stores/auth';
+import { authenticated, authInitializing } from '$lib/stores/auth';
 import { get } from 'svelte/store';
 
 const guestJoinRequest = vi.fn();
@@ -174,30 +173,43 @@ afterEach(() => {
 
 describe('/meet/join/[slug] (guest lobby page)', () => {
 	// meet-live-ui.spec.ts d1 opens a guest link in a fresh browser context.
-	it('opens the cold public lobby for a guest after one anonymous session check', async () => {
+	it('opens the cold public lobby for a guest after one anonymous session check', { repeats: 1 }, async () => {
+		vi.resetModules();
+		const { default: GuestJoinLayoutFixture } = await import('./GuestJoinLayoutFixture.svelte');
+		const locale = await import('$lib/i18n');
+		await locale.loadLocale('en');
+		locale.setLocale('en');
+		const auth = await import('$lib/stores/auth');
+		const { mount, tick, unmount } = await import('svelte');
 		page.url.pathname = '/meet/join/meet-slug-1';
-		authInitializing.set(true);
+		auth.authInitializing.set(true);
+		expect(get(auth.authResolution)).toEqual({ state: 'probing', attempt: 0 });
 		const session = Promise.withResolvers<Response>();
 		const fetchMock = vi.fn<typeof fetch>().mockReturnValue(session.promise);
 		vi.stubGlobal('fetch', fetchMock);
 
-		render(GuestJoinLayoutFixture);
-		const lobby = within(screen.getByRole('main'));
-		expect(lobby.getByRole('heading', { name: 'Join meeting' })).toBeVisible();
-		expect(lobby.getByRole('status')).toHaveTextContent(t('common.loading'));
-		expect(lobby.queryByLabelText('Your name')).toBeNull();
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
-			'/auth/me', expect.objectContaining({ method: 'GET' }),
-		));
-		expect(gotoMock).not.toHaveBeenCalled();
-		expect(guestJoinRequest).not.toHaveBeenCalled();
+		const layout = mount(GuestJoinLayoutFixture, { target: document.body });
+		try {
+			await tick();
+			const lobby = within(screen.getByRole('main'));
+			expect(lobby.getByRole('heading', { name: 'Join meeting' })).toBeVisible();
+			expect(lobby.getByRole('status')).toHaveTextContent(t('common.loading'));
+			expect(lobby.queryByLabelText('Your name')).toBeNull();
+			await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+				'/auth/me', expect.objectContaining({ method: 'GET' }),
+			));
+			expect(gotoMock).not.toHaveBeenCalled();
+			expect(guestJoinRequest).not.toHaveBeenCalled();
 
-		session.resolve(new Response(null, { status: 401 }));
-		expect(await lobby.findByLabelText('Your name')).toBeEnabled();
-		expect(get(authResolution)).toMatchObject({ state: 'anonymous', status: 401 });
-		expect(fetchMock).toHaveBeenCalledOnce();
-		expect(gotoMock).not.toHaveBeenCalled();
-		expect(guestJoinRequest).not.toHaveBeenCalled();
+			session.resolve(new Response(null, { status: 401 }));
+			expect(await lobby.findByLabelText('Your name')).toBeEnabled();
+			expect(get(auth.authResolution)).toMatchObject({ state: 'anonymous', status: 401 });
+			expect(fetchMock).toHaveBeenCalledOnce();
+			expect(gotoMock).not.toHaveBeenCalled();
+			expect(guestJoinRequest).not.toHaveBeenCalled();
+		} finally {
+			await unmount(layout);
+		}
 	});
 
 	it.each([true, false])('waits for authentication before choosing the join flow (signed in: %s)', async (signedIn) => {
