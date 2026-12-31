@@ -61,7 +61,7 @@ task_list_members	COVERED	rls_task_lists.pg	stranger / user GUC=C: sees ZERO ros
 # test exists today, not a proof that ANOTHER tenant's row is denied). Seeded
 # PENDING so the guard is green now; closing one = write the test, flip the row
 # to COVERED above, and it self-verifies from then on.
-ca_signin_log	PENDING	-	-	only a same-tenant append/no-update/no-delete + one INSERT-permission check exist (ca_signin_log.pg); no two-tenant SELECT/GUC denial proof.
+ca_signin_log	COVERED	ca_signin_log.pg	the app cannot read sign-ins for another user	The worker records a foreign sign-in. A scoped app SELECT raises 42501.
 device_enroll_events	PENDING	-	-	only table/column existence checked (device_lockdown_schema.pg); no SET ROLE two-tenant denial test.
 session_revocations	PENDING	-	-	only FORCE-flag + policy-existence checked (session_revocations_runtime_cae_rls.pg); no SET ROLE two-tenant denial test.
 session_activity	PENDING	-	-	only FORCE-flag checked (session_revocations_runtime_cae_rls.pg); no SET ROLE two-tenant denial test.

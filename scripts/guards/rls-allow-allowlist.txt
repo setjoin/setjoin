@@ -69,7 +69,6 @@ task_lists	COVERED	rls_task_lists.pg	stranger CAN create their OWN list (owner-w
 mailbox_delegates	COVERED	rls_mailbox_delegates.pg	owner INSERT (grant) SUCCEEDS under user GUC	owner INSERT+DELETE both succeed as setjoin_app (grant/revoke).
 jmap_changes_journal	COVERED	journal_op.pg	same-mailbox write journaled under setjoin_app	journal_op() INSERTs a journal row as setjoin_app when the mailbox GUC matches (F5 proof, also proves the cross-mailbox skip is best-effort not raised).
 messages	COVERED	rls_smtp_delivery.pg	setjoin_app WITH recipient''s own GUC: INSERT succeeds	recipient's own GUC admits the delivery INSERT as setjoin_app (proven alongside the cross-tenant/wrong-GUC denials).
-ca_signin_log	COVERED	ca_signin_log.pg	setjoin_app (NOBYPASSRLS) can INSERT via ca_signin_log_app_insert RLS policy	ca_signin_log_append() INSERTs a telemetry row as setjoin_app.
 
 # ── NEW as-setjoin_app flow proofs (sql/tests/rls_allow_backfill.pg,
 # arch review #A4). ──────────────────────────────────────────────────────────

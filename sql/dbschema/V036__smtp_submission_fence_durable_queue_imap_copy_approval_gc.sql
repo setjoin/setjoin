@@ -115,8 +115,14 @@ BEGIN
     ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, false, false, NULL),
     ('public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)', true, true, true, true, false, NULL),
     ('public.office_wopi_lock_apply(uuid,text,text,text,text,integer)', true, true, true, true, false, NULL),
-    ('public.ca_policy_impact(bigint,text,text)', true, true, false, false, false, NULL),
-    ('public.ca_policy_promote(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.dmarc_report_settle(text,text,text[],text,text,text[],text)', false, true, false, false, false, NULL),
+    ('public.ca_policy_impact(bigint,text,text)', false, true, false, false, false, NULL),
+    ('public.ca_policy_promote(bigint,bigint)', false, true, false, false, false, NULL),
+    ('public.ca_signin_log_append(jsonb)', false, true, false, false, false, NULL),
+    ('public.ca_signin_log_prune(integer)', false, true, false, false, false, NULL),
+    ('public.ca_coverage_report()', false, true, false, false, false, NULL),
+    ('public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb)', false, true, false, false, false, NULL),
+    ('public.ca_revalidate_active_lockout_policies()', false, true, true, true, false, NULL),
     ('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', false, true, false, false, false, NULL),
     ('public.create_monthly_partitions(integer)', true, true, false, false, false, NULL),
     ('public.admin_reset_password(bigint,bigint,bigint,text,boolean)', true, true, true, true, false, NULL),
@@ -375,6 +381,31 @@ BEGIN
   END IF;
   -- End V036 EAS evidence.
 
+  -- V036 conditional access inputs. Reject delegation and unknown readers
+  -- before replacing the view or normalizing any runtime grants.
+  IF EXISTS (
+    SELECT FROM pg_catalog.pg_class c
+      CROSS JOIN LATERAL (
+        SELECT * FROM pg_catalog.aclexplode(c.relacl)
+        UNION ALL
+        SELECT g.* FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
+         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      ) g
+     WHERE c.oid IN (pg_catalog.to_regclass('public.conditional_access_policies'),
+                     pg_catalog.to_regclass('public.ca_signin_log'),
+                     pg_catalog.to_regclass('public.conditional_access_policies_id_seq'),
+                     pg_catalog.to_regclass('public.ca_signin_log_id_seq'),
+                     pg_catalog.to_regclass('public.ca_runtime_policies'))
+       AND (g.grantor <> c.relowner OR g.is_grantable
+            OR g.grantee NOT IN (c.relowner, 'setjoin_app'::regrole, 'setjoin_worker'::regrole)
+            OR (g.grantee <> c.relowner AND
+                CASE WHEN c.relkind = 'S' THEN g.privilege_type NOT IN ('SELECT','USAGE','UPDATE')
+                     ELSE g.privilege_type NOT IN ('SELECT','INSERT','UPDATE','DELETE') END))
+  ) THEN
+    RAISE EXCEPTION 'V036 unexpected conditional access relation privileges';
+  END IF;
+  -- End V036 conditional access inputs.
+
   -- V023 created three invokers with PostgreSQL's default PUBLIC execution.
   -- Only a pristine installer can still have that first-load ACL. The
   -- application and worker grants are repaired separately after replacement.
@@ -405,6 +436,73 @@ BEGIN
 END;
 $v036_inputs$;
 -- End V036 role inputs.
+
+-- A report digest verifies bytes. Only the transport identifies the event.
+LOCK TABLE public.journaling_envelopes IN ACCESS EXCLUSIVE MODE;
+DO $journal_transport$
+DECLARE
+  v_digest_key name;
+BEGIN
+  WITH keys AS (
+    SELECT c.conname, c.conkey
+      FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid AND i.indrelid = c.conrelid
+     WHERE c.conrelid = 'public.journaling_envelopes'::regclass
+       AND c.contype = 'u' AND c.convalidated AND NOT c.condeferrable
+       AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+  ), cols AS (
+    SELECT attname, attnum FROM pg_catalog.pg_attribute
+     WHERE attrelid = 'public.journaling_envelopes'::regclass
+       AND attnum > 0 AND NOT attisdropped
+  )
+  SELECT d.conname INTO STRICT v_digest_key
+    FROM keys d, keys t, cols tenant, cols mailbox, cols digest, cols transport
+   WHERE tenant.attname = 'tenant_id' AND mailbox.attname = 'journal_mailbox_id'
+     AND digest.attname = 'report_sha256' AND transport.attname = 'transport_id'
+     AND d.conkey = ARRAY[tenant.attnum, mailbox.attnum, digest.attnum]
+     AND t.conkey = ARRAY[tenant.attnum, mailbox.attnum, transport.attnum];
+  IF v_digest_key <> 'journaling_envelopes_tenant_id_journal_mailbox_id_report_sh_key' THEN
+    RAISE EXCEPTION 'V036 unexpected journal digest constraint';
+  END IF;
+END;
+$journal_transport$;
+
+ALTER TABLE public.journaling_envelopes
+  DROP CONSTRAINT journaling_envelopes_tenant_id_journal_mailbox_id_report_sh_key RESTRICT;
+
+-- Separate reports when the evaluated policy changes during the same day.
+-- Keep the empty object for earlier records that never carried policy lines.
+LOCK TABLE public.tls_rpt_sessions IN ACCESS EXCLUSIVE MODE;
+DO $tls_report_input$
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+    JOIN pg_catalog.pg_class k ON k.oid = i.indexrelid
+    JOIN pg_catalog.pg_am m ON m.oid = k.relam
+    WHERE i.indexrelid = 'public.tls_rpt_sessions_uniq_idx'::regclass
+      AND c.oid = 'public.tls_rpt_sessions'::regclass
+      AND c.relrowsecurity AND c.relforcerowsecurity AND m.amname = 'btree'
+      AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+      AND NOT i.indnullsnotdistinct AND i.indnatts=5
+      AND i.indpred IS NULL AND i.indexprs IS NULL
+      AND (SELECT array_agg(a.attname::text ORDER BY w.pos)
+             FROM unnest(i.indkey) WITH ORDINALITY AS w(num,pos)
+             JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=w.num
+            WHERE NOT a.attisdropped) =
+          ARRAY['policy_domain','mx_host','mx_ip','result','report_date']
+  ) THEN
+    RAISE EXCEPTION 'V036 requires the prior TLS report aggregation index and forced RLS';
+  END IF;
+END;
+$tls_report_input$;
+
+ALTER TABLE public.tls_rpt_sessions ADD COLUMN policy_evidence jsonb NOT NULL DEFAULT '{}'::jsonb;
+DROP INDEX public.tls_rpt_sessions_uniq_idx RESTRICT;
+CREATE UNIQUE INDEX tls_rpt_sessions_uniq_idx ON public.tls_rpt_sessions (
+  policy_domain, mx_host, mx_ip, result, report_date, policy_type,
+  pg_catalog.sha256(pg_catalog.jsonb_send(policy_evidence))
+);
 
 -- The DDL owner is subject to FORCE RLS. Let the index build validate
 -- all historical rows and serialize new allocations in this transaction.
@@ -21015,8 +21113,178 @@ BEGIN
 END;
 $$;
 
+-- Source: sql/reducers/dmarc_report_settle.sql
+CREATE OR REPLACE FUNCTION public.dmarc_report_settle(
+  p_domain text, p_report_uri text, p_versions text[],
+  p_message_id text, p_sender text, p_recipients text[], p_raw text
+) RETURNS bigint
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_deleted bigint;
+  v_queue_id bigint;
+BEGIN
+  IF public.rls_caller_is_privileged() IS NOT TRUE THEN
+    RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+  END IF;
+
+  -- The worker selects one mailbox from the original RUA list and checks its size limit.
+  IF NULLIF(pg_catalog.btrim(p_domain), '') IS NULL
+     OR NULLIF(pg_catalog.btrim(p_report_uri), '') IS NULL
+     OR NULLIF(pg_catalog.btrim(p_message_id), '') IS NULL
+     OR NULLIF(pg_catalog.btrim(p_sender), '') IS NULL
+     OR pg_catalog.array_ndims(p_recipients) IS DISTINCT FROM 1
+     OR pg_catalog.cardinality(p_recipients) <> 1
+     OR NULLIF(pg_catalog.btrim(p_recipients[1]), '') IS NULL
+     OR NULLIF(p_raw, '') IS NULL THEN
+    RAISE EXCEPTION 'Invalid DMARC report envelope' USING ERRCODE = '22023';
+  END IF;
+
+  IF pg_catalog.array_ndims(p_versions) IS DISTINCT FROM 1
+     OR pg_catalog.cardinality(p_versions) <> (
+       SELECT pg_catalog.count(DISTINCT s.version COLLATE pg_catalog."C")
+         FROM pg_catalog.unnest(p_versions) AS s(version)
+        WHERE s.version COLLATE pg_catalog."C" ~ '^-?[0-9]+:[0-9]+:\([0-9]+,[0-9]+\)$'
+     ) THEN
+    RAISE EXCEPTION 'Invalid DMARC report snapshot' USING ERRCODE = '22023';
+  END IF;
+
+  DELETE FROM public.dmarc_reports AS r
+   WHERE r.domain COLLATE pg_catalog."C" = p_domain
+     AND r.report_uri COLLATE pg_catalog."C" = p_report_uri
+     AND (r.id::text || ':' || r.xmin::text || ':' || r.ctid::text) COLLATE pg_catalog."C" = ANY(p_versions);
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  IF v_deleted = 0 OR v_deleted <> pg_catalog.cardinality(p_versions) THEN
+    RAISE EXCEPTION 'DMARC report snapshot changed' USING ERRCODE = '40001';
+  END IF;
+
+  INSERT INTO public.outbound_queue AS q (message_id, from_addr, rcpt_addrs, raw_ref, status)
+  VALUES (p_message_id, p_sender, p_recipients, p_raw, 'pending')
+  RETURNING q.id INTO v_queue_id;
+  IF v_queue_id IS NULL THEN
+    RAISE EXCEPTION 'Missing DMARC queue entry' USING ERRCODE = 'P0002';
+  END IF;
+  RETURN v_queue_id;
+END $$;
+
+-- Source: sql/reducers/ca_lockout_guard.sql
+CREATE OR REPLACE FUNCTION public.ca_lockout_guard(
+    p_state          TEXT,
+    p_scope_type     TEXT,
+    p_actions        JSONB,
+    p_exclude_users  JSONB,
+    p_exclude_groups JSONB
+) RETURNS VOID AS $$
+DECLARE
+    v_break_glass     JSONB;
+    v_reachable_count INT;
+    v_has_dangerous   BOOLEAN := FALSE;
+    v_grant           JSONB;
+BEGIN
+    -- Serialize the candidate policy tuple with every authority-side mutation.
+    -- This must precede discriminator/state/scope fast paths: even an off or
+    -- non-global policy write participates in the single lock-order contract.
+    PERFORM public.ca_reachability_fence();
+
+    -- Reject ambiguous/malformed grant discriminators before the state/scope
+    -- fast path. An off/report-only document can later be promoted, so storing
+    -- a split-brain action shape is never safe.
+    IF NOT public.ca_grant_discriminators_valid(p_actions) THEN
+        RAISE EXCEPTION 'invalid or conflicting conditional-access grant discriminator'
+            USING ERRCODE = '22023',
+                  HINT = 'use one non-empty grants[].type value, or a matching schema-v1 grants[].action value';
+    END IF;
+
+    -- Guard only fires for the worst write: on + global + block/step_up.
+    -- Supports both legacy shape {"action":"block"} and grant-array shape
+    -- {"operator":"all","grants":[{"action":"block"},...],"reason":"…"}.
+    IF p_state <> 'on' OR p_scope_type <> 'global' THEN
+        RETURN;
+    END IF;
+
+    -- Derive whether any effective action is block or step_up.
+    -- Legacy top-level "action" key (NULL when absent → COALESCE to FALSE):
+    v_has_dangerous := COALESCE((p_actions->>'action') IN ('block', 'step_up'), FALSE);
+    -- Grant-array shape: `type` is canonical; retain schema-v1 `action` reads.
+    IF NOT v_has_dangerous AND (p_actions ? 'grants') THEN
+        FOR v_grant IN SELECT * FROM jsonb_array_elements(p_actions->'grants') LOOP
+            IF COALESCE(NULLIF(v_grant->>'type', ''), v_grant->>'action')
+               IN ('block', 'step_up') THEN
+                v_has_dangerous := TRUE;
+                EXIT;
+            END IF;
+        END LOOP;
+    END IF;
+
+    IF NOT v_has_dangerous THEN
+        RETURN;
+    END IF;
+
+    SELECT COALESCE(value, '[]'::jsonb) INTO v_break_glass
+      FROM public.system_config WHERE key = 'ca_break_glass_user_ids';
+    v_break_glass := COALESCE(v_break_glass, '[]'::jsonb);
+
+    -- Count active admins that REMAIN reachable (i.e. are excluded).
+    SELECT COUNT(*) INTO v_reachable_count
+    FROM (
+        SELECT DISTINCT ara.user_id
+        FROM public.admin_role_assignments ara
+        JOIN public.users u ON u.id = ara.user_id AND u.enabled
+        WHERE ara.expires_at IS NULL
+          AND ara.eligible = FALSE
+          AND public.admin_assignment_active(ara.eligible, ara.activated_until)
+    ) admins
+    WHERE
+        -- excluded directly by user id
+        admins.user_id IN (SELECT (e)::bigint FROM jsonb_array_elements_text(p_exclude_users) e)
+        -- OR in the system break-glass set
+        OR admins.user_id IN (SELECT (e)::bigint FROM jsonb_array_elements_text(v_break_glass) e)
+        -- OR a member of an excluded USER group (two-namespace bridge)
+        OR EXISTS (
+            SELECT 1
+            FROM public.user_group_members ugm
+            WHERE ugm.user_id = admins.user_id
+              AND ugm.group_id IN (
+                  SELECT (e)::bigint FROM jsonb_array_elements_text(p_exclude_groups) e
+              )
+        );
+
+    IF v_reachable_count = 0 THEN
+        RAISE EXCEPTION 'global blocking policy would lock out all admins'
+            USING ERRCODE = 'BZ080',
+                  HINT = 'exclude a break-glass admin account (system_config.ca_break_glass_user_ids) or an admin group';
+    END IF;
+END;
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
+
+CREATE OR REPLACE FUNCTION public.ca_revalidate_active_lockout_policies()
+RETURNS VOID AS $$
+DECLARE
+    v_policy public.conditional_access_policies%ROWTYPE;
+BEGIN
+    PERFORM public.ca_reachability_fence();
+
+    FOR v_policy IN
+        SELECT *
+          FROM public.conditional_access_policies
+         WHERE state = 'on'
+           AND scope_type = 'global'
+           AND deleted_at IS NULL
+         ORDER BY id
+    LOOP
+        PERFORM public.ca_lockout_guard(
+            v_policy.state,
+            v_policy.scope_type,
+            v_policy.actions,
+            v_policy.exclude_users,
+            v_policy.exclude_groups
+        );
+    END LOOP;
+END;
+$$ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
+
 -- Source: sql/reducers/ca_policy_impact.sql
-CREATE OR REPLACE FUNCTION ca_policy_impact(
+CREATE OR REPLACE FUNCTION public.ca_policy_impact(
     p_policy_id BIGINT,
     p_window    TEXT,      -- '24h' | '7d' | '30d'
     p_list      TEXT       -- NULL → summary; 'blocked_users' → user list
@@ -21036,6 +21304,10 @@ DECLARE
     v_users             JSONB;
     v_admin_users       JSONB;
 BEGIN
+    IF NOT public.rls_caller_is_privileged() THEN
+        RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+    END IF;
+
     -- Parse window (22023 = invalid_parameter_value; no BZ code for read-only reducers)
     IF p_window = '24h' THEN
         v_interval := INTERVAL '24 hours';
@@ -21053,7 +21325,7 @@ BEGIN
     IF p_list IS NULL THEN
         -- Distinguish no-data from true-zero for the report.
         SELECT EXISTS(
-            SELECT 1 FROM ca_signin_log
+            SELECT 1 FROM public.ca_signin_log
             WHERE matched_policy_id = p_policy_id
               AND occurred_at >= v_cutoff
         ) INTO v_window_has_data;
@@ -21070,7 +21342,7 @@ BEGIN
             COUNT(DISTINCT CASE
                 WHEN would_decision = 'block'
                      AND EXISTS (
-                         SELECT 1 FROM admin_role_assignments ara
+                         SELECT 1 FROM public.admin_role_assignments ara
                          WHERE ara.user_id = l.user_id
                            AND (ara.expires_at IS NULL OR ara.expires_at > now())
                      )
@@ -21078,7 +21350,7 @@ BEGIN
             END)                                                             AS would_block_admins
         INTO v_matched, v_would_block, v_would_step_up, v_would_notify,
              v_distinct_users, v_would_block_admins
-        FROM ca_signin_log l
+        FROM public.ca_signin_log l
         WHERE matched_policy_id = p_policy_id
           AND occurred_at >= v_cutoff;
 
@@ -21104,7 +21376,7 @@ BEGIN
         -- including users outside the sample and the uncapped admin list.
         WITH blocked AS (
             SELECT DISTINCT l.user_id
-            FROM ca_signin_log l
+            FROM public.ca_signin_log l
             WHERE l.matched_policy_id = p_policy_id
               AND l.occurred_at >= v_cutoff
               AND l.would_decision = 'block'
@@ -21112,12 +21384,12 @@ BEGIN
             SELECT u.id, u.email,
                    row_number() OVER (ORDER BY b.user_id) AS sample_rank,
                    EXISTS (
-                       SELECT 1 FROM admin_role_assignments ara
+                       SELECT 1 FROM public.admin_role_assignments ara
                        WHERE ara.user_id = u.id
                          AND (ara.expires_at IS NULL OR ara.expires_at > now())
                    ) AS is_admin
             FROM blocked b
-            LEFT JOIN users u ON u.id = b.user_id AND u.id > 0
+            LEFT JOIN public.users u ON u.id = b.user_id AND u.id > 0
         )
         SELECT COUNT(*),
                jsonb_agg(jsonb_build_object(
@@ -21191,7 +21463,7 @@ END;
 $$;
 
 -- Source: sql/reducers/ca_policy_promote.sql
-CREATE OR REPLACE FUNCTION ca_policy_promote(
+CREATE OR REPLACE FUNCTION public.ca_policy_promote(
     p_policy_id BIGINT,
     p_admin_id  BIGINT
 ) RETURNS JSONB AS $$
@@ -21206,14 +21478,18 @@ DECLARE
     v_block_users       BIGINT;
     v_after             JSONB;
 BEGIN
+    IF NOT public.rls_caller_is_privileged() THEN
+        RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+    END IF;
+
     -- Universal CA lock order: reachability advisory fence before the policy
     -- row. The locked tuple below is the exact snapshot passed to the guard.
-    PERFORM ca_reachability_fence();
+    PERFORM public.ca_reachability_fence();
 
     SELECT to_jsonb(c) - 'enabled', c.state,
            c.actions, c.scope_type, c.exclude_users, c.exclude_groups
       INTO v_before, v_state, v_actions, v_scope, v_excl_u, v_excl_g
-      FROM conditional_access_policies c
+      FROM public.conditional_access_policies c
      WHERE id = p_policy_id AND deleted_at IS NULL
        AND state IN ('report_only', 'on')
      FOR UPDATE;
@@ -21235,7 +21511,7 @@ BEGIN
 
     -- Lockout guard — must run BEFORE the UPDATE so the DB row is still report_only
     -- (guard short-circuits for non-on/non-global/non-block cases — zero cost on safe flips).
-    PERFORM ca_lockout_guard(
+    PERFORM public.ca_lockout_guard(
         'on',                              -- the state we are ABOUT to write
         COALESCE(v_scope, 'global'),
         COALESCE(v_actions, '{"action":"allow"}'::jsonb),
@@ -21247,8 +21523,8 @@ BEGIN
     -- user ID must not disappear from the distinct count.
     SELECT COUNT(*), COUNT(DISTINCT l.user_id)
       INTO v_block_events, v_block_users
-      FROM ca_signin_log l
-      LEFT JOIN users u ON u.id = l.user_id AND u.id > 0
+      FROM public.ca_signin_log l
+      LEFT JOIN public.users u ON u.id = l.user_id AND u.id > 0
      WHERE l.matched_policy_id = p_policy_id
        AND l.occurred_at >= now() - INTERVAL '7 days'
        AND l.would_decision = 'block'
@@ -21258,7 +21534,7 @@ BEGIN
         RAISE EXCEPTION 'invalid blocked user identity' USING ERRCODE = '22000';
     END IF;
 
-    UPDATE conditional_access_policies AS c
+    UPDATE public.conditional_access_policies AS c
        SET state = 'on', updated_at = now()
      WHERE id = p_policy_id
        AND deleted_at IS NULL
@@ -21272,11 +21548,11 @@ BEGIN
 
     v_after := v_after || jsonb_build_object('would_block_snapshot', v_block_events);
 
-    PERFORM audit_write(p_admin_id, 'ca_policy_promote', 'conditional_access_policy',
+    PERFORM public.audit_write(p_admin_id, 'ca_policy_promote', 'conditional_access_policy',
          p_policy_id, v_before, v_after, NULL, NULL, 'core');
 
     -- F2: CA-F choke point — not a bespoke app_notify call.
-    PERFORM ca_notify_policy_change('ca_policy_promote');
+    PERFORM public.ca_notify_policy_change('ca_policy_promote');
 
     RETURN jsonb_build_object(
         'id',                p_policy_id,
@@ -21287,7 +21563,145 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
 
+-- Source: sql/reducers/ca_signin_log_append.sql
+CREATE OR REPLACE FUNCTION public.ca_signin_log_append(p_row jsonb) RETURNS void AS $$
+BEGIN
+  IF NOT public.rls_caller_is_privileged() THEN
+    RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+  END IF;
+
+  INSERT INTO public.ca_signin_log (
+    user_id, source_ip, protocol, client_type, device_fp, country,
+    matched_policy_id, decision, would_decision, report_only, correlation_id, evaluated)
+  VALUES (
+    (p_row->>'user_id')::bigint,
+    (p_row->>'source_ip')::inet,
+    p_row->>'protocol',
+    p_row->>'client_type',
+    p_row->>'device_fp',
+    p_row->>'country',
+    (p_row->>'matched_policy_id')::bigint,
+    p_row->>'decision',                              -- NOT NULL in schema; no COALESCE — let the constraint fire on bad payload
+    p_row->>'would_decision',
+    coalesce((p_row->>'report_only')::boolean, false),
+    p_row->>'correlation_id',
+    coalesce(p_row->'evaluated', '[]'::jsonb));
+END;
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
+
+-- Source: sql/reducers/ca_signin_log_prune.sql
+CREATE OR REPLACE FUNCTION public.ca_signin_log_prune(p_retain_days int) RETURNS bigint AS $$
+DECLARE
+  v_deleted bigint;
+BEGIN
+  IF NOT public.rls_caller_is_privileged() THEN
+    RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+  END IF;
+
+  IF p_retain_days IS NULL OR p_retain_days <= 0 THEN
+    RAISE EXCEPTION 'ca_signin_log_prune: p_retain_days must be a positive day count (got %)',
+      COALESCE(p_retain_days, -1)
+      USING ERRCODE = 'BZ040',
+      HINT = '{"type":"invalidArguments","param":"p_retain_days"}'::TEXT;
+  END IF;
+
+  -- Arm the txn-local flag the append-only trigger requires.
+  PERFORM set_config('ca.signin_log_prune', 'on', true);
+  DELETE FROM public.ca_signin_log
+   WHERE occurred_at < now() - make_interval(days => p_retain_days);
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  RETURN v_deleted;
+END;
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
+
+-- Source: sql/reducers/ca_coverage_report.sql
+CREATE OR REPLACE VIEW public.ca_runtime_policies
+WITH (security_barrier = true) AS
+SELECT id, name, priority, state, scope_type, scope_target,
+       exclude_users, exclude_groups, conditions, actions
+FROM public.conditional_access_policies
+WHERE deleted_at IS NULL AND state IN ('on', 'report_only')
+OFFSET 0;
+
+CREATE OR REPLACE FUNCTION public.ca_coverage_report()
+RETURNS JSONB AS $$
+DECLARE
+    v_gaps     JSONB;
+    v_shadowed JSONB;
+BEGIN
+    IF NOT public.rls_caller_is_privileged() THEN
+        RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+    END IF;
+
+    -- ── Gap check ─────────────────────────────────────────────────────────────
+    -- Live policy = state != 'off' AND deleted_at IS NULL
+    SELECT jsonb_agg(
+        jsonb_build_object(
+            'kind',     proto.kind,
+            'detail',   proto.detail,
+            'severity', proto.severity
+        ) ORDER BY proto.severity DESC, proto.detail
+    )
+    INTO v_gaps
+    FROM (VALUES
+        ('client_type', 'imap',   'danger'),
+        ('client_type', 'smtp',   'danger'),
+        ('client_type', 'web',    'warning'),
+        ('client_type', 'mobile', 'warning'),
+        ('scope',       'role',   'warning'),
+        ('scope',       'group',  'warning')
+    ) AS proto(kind, detail, severity)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM public.conditional_access_policies p
+        WHERE p.deleted_at IS NULL
+          AND p.state <> 'off'
+          AND CASE proto.kind
+                WHEN 'client_type' THEN p.conditions->>'client_type' = proto.detail
+                WHEN 'scope'       THEN p.scope_type = proto.detail
+              END
+    );
+
+    -- ── Shadow detector ───────────────────────────────────────────────────────
+    -- P is shadowed by Q when:
+    --   Q.priority < P.priority (Q fires first)
+    --   P.conditions @> Q.conditions (P conditions are a superset of Q's)
+    --   same first grant action
+    SELECT jsonb_agg(
+        jsonb_build_object(
+            'policy_id',            p.id,
+            'policy_name',          p.name,
+            'priority',             p.priority,
+            'shadowed_by_id',       q.id,
+            'shadowed_by_name',     q.name,
+            'shadowed_by_priority', q.priority,
+            'reason',               'conditions are a superset of the higher-priority policy'
+        ) ORDER BY p.priority, q.priority
+    )
+    INTO v_shadowed
+    FROM public.conditional_access_policies p
+    JOIN public.conditional_access_policies q
+      ON q.deleted_at IS NULL
+     AND q.state <> 'off'
+     AND q.priority < p.priority
+     -- P.conditions is a superset of Q.conditions → P @> Q
+     AND p.conditions @> q.conditions
+     -- same runtime-equivalent first action across canonical and schema-v1 forms
+     AND public.ca_policy_effective_action(p.actions)
+       = public.ca_policy_effective_action(q.actions)
+    WHERE p.deleted_at IS NULL
+      AND p.state <> 'off';
+
+    RETURN jsonb_build_object(
+        'gaps',     COALESCE(v_gaps,     '[]'::jsonb),
+        'shadowed', COALESCE(v_shadowed, '[]'::jsonb)
+    );
+END;
+$$ LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
+
 -- End V036 canonical reducers.
+
+DROP POLICY ca_signin_log_admin_read ON public.ca_signin_log;
+DROP POLICY ca_signin_log_app_insert ON public.ca_signin_log;
 
 -- Bind policy changes only after installing both worker helpers.
 CREATE OR REPLACE TRIGGER trg_drive_worm_policy
@@ -21793,6 +22207,18 @@ BEGIN
   END IF;
   -- End V036 outbound delivery checkpoints.
 
+  -- V036 conditional access grants. Table revocation also clears column grants.
+  REVOKE ALL ON TABLE public.conditional_access_policies, public.ca_signin_log,
+    public.ca_runtime_policies FROM PUBLIC, setjoin_app, setjoin_worker;
+  REVOKE ALL ON SEQUENCE public.conditional_access_policies_id_seq,
+    public.ca_signin_log_id_seq FROM PUBLIC, setjoin_app, setjoin_worker;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.conditional_access_policies,
+    public.ca_signin_log TO setjoin_worker;
+  GRANT SELECT, USAGE ON SEQUENCE public.conditional_access_policies_id_seq,
+    public.ca_signin_log_id_seq TO setjoin_worker;
+  GRANT SELECT ON TABLE public.ca_runtime_policies TO setjoin_app;
+  -- End V036 conditional access grants.
+
   -- V036 function matrix. Preserve INVOKER owners and caller grants
   -- independently. In particular STORE must remain app-only, while COPY
   -- is a scoped worker-owned DEFINER. Never grant all worker helpers to app.
@@ -21880,6 +22306,71 @@ BEGIN
     RAISE EXCEPTION 'V036 unexpected runtime schema privilege';
   END IF;
   -- End V036 function matrix.
+
+  -- V036 conditional access target.
+  IF NOT (
+    NOT EXISTS (
+      SELECT FROM (VALUES
+        ('public.conditional_access_policies', 'r', 'setjoin_worker'::regrole, ARRAY['DELETE','INSERT','SELECT','UPDATE']),
+        ('public.ca_signin_log', 'r', 'setjoin_worker'::regrole, ARRAY['DELETE','INSERT','SELECT','UPDATE']),
+        ('public.conditional_access_policies_id_seq', 'S', 'setjoin_worker'::regrole, ARRAY['SELECT','USAGE']),
+        ('public.ca_signin_log_id_seq', 'S', 'setjoin_worker'::regrole, ARRAY['SELECT','USAGE']),
+        ('public.ca_runtime_policies', 'v', 'setjoin_app'::regrole, ARRAY['SELECT'])
+      ) AS expected(name, kind, grantee, privileges)
+      LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(expected.name)
+      WHERE c.oid IS NULL OR c.relkind::text <> expected.kind OR c.relpersistence <> 'p'
+         OR c.relowner IS DISTINCT FROM (SELECT relowner FROM pg_catalog.pg_class
+                                          WHERE oid = pg_catalog.to_regclass('public.schema_migrations'))
+         OR (SELECT bool_and(g.grantor = c.relowner AND g.grantee = expected.grantee AND NOT g.is_grantable)
+                    AND array_agg(g.privilege_type ORDER BY g.privilege_type COLLATE "C") = expected.privileges
+               FROM pg_catalog.aclexplode(c.relacl) g WHERE g.grantee <> c.relowner) IS NOT TRUE
+         OR EXISTS (
+              SELECT FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
+               WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND g.grantee <> c.relowner
+            )
+         OR CASE WHEN c.relkind = 'S' THEN
+              pg_catalog.has_sequence_privilege('setjoin_app', c.oid, 'SELECT,USAGE,UPDATE')
+              OR pg_catalog.has_sequence_privilege('setjoin_worker', c.oid, 'UPDATE')
+            ELSE
+              pg_catalog.has_table_privilege('setjoin_app', c.oid,
+                'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+              OR pg_catalog.has_any_column_privilege('setjoin_app', c.oid, 'INSERT,UPDATE,REFERENCES')
+              OR pg_catalog.has_any_column_privilege('setjoin_app', c.oid, 'SELECT') <> (c.relkind = 'v')
+              OR pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+              OR (c.relkind = 'v' AND (
+                pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'SELECT,INSERT,UPDATE,DELETE')
+                OR pg_catalog.has_any_column_privilege('setjoin_worker', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')))
+            END
+    )
+    AND EXISTS (
+      SELECT FROM pg_catalog.pg_class c
+       WHERE c.oid = pg_catalog.to_regclass('public.ca_signin_log')
+         AND c.relrowsecurity AND c.relforcerowsecurity
+         AND NOT EXISTS (SELECT FROM pg_catalog.pg_policy WHERE polrelid = c.oid)
+         AND EXISTS (
+           SELECT FROM pg_catalog.pg_trigger t
+            WHERE t.tgrelid = c.oid AND t.tgname = 'ca_signin_log_append_only_trg'
+              AND t.tgfoid = pg_catalog.to_regprocedure('public.ca_signin_log_append_only()')
+              AND t.tgenabled = 'O' AND t.tgtype = 27 AND t.tgqual IS NULL
+              AND t.tgattr::text = '' AND t.tgnargs = 0 AND NOT t.tgisinternal
+         )
+    )
+    AND EXISTS (
+      SELECT FROM pg_catalog.pg_class v
+       WHERE v.oid = pg_catalog.to_regclass('public.ca_runtime_policies') AND v.relkind = 'v'
+         AND v.reloptions = ARRAY['security_barrier=true']
+         AND pg_catalog.pg_relation_is_updatable(v.oid, true) = 0
+         AND pg_catalog.btrim(pg_catalog.regexp_replace(
+               pg_catalog.replace(pg_catalog.replace(pg_catalog.pg_get_viewdef(v.oid, false),
+                 'public.', ''), 'conditional_access_policies.', ''), '[[:space:]]+', ' ', 'g')) =
+             'SELECT id, name, priority, state, scope_type, scope_target, exclude_users, exclude_groups,'
+             || ' conditions, actions FROM conditional_access_policies WHERE ((deleted_at IS NULL) AND'
+             || ' (state = ANY (ARRAY[''on''::text, ''report_only''::text]))) OFFSET 0;'
+    )
+  ) THEN
+    RAISE EXCEPTION 'V036 requires private conditional access history and a read-only policy projection';
+  END IF;
+  -- End V036 conditional access target.
 END;
 $v036_acl$;
 

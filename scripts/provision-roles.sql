@@ -189,8 +189,14 @@ BEGIN
     ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, false, false, NULL),
     ('public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)', true, true, true, true, false, NULL),
     ('public.office_wopi_lock_apply(uuid,text,text,text,text,integer)', true, true, true, true, false, NULL),
-    ('public.ca_policy_impact(bigint,text,text)', true, true, false, false, false, NULL),
-    ('public.ca_policy_promote(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.dmarc_report_settle(text,text,text[],text,text,text[],text)', false, true, false, false, false, NULL),
+    ('public.ca_policy_impact(bigint,text,text)', false, true, false, false, false, NULL),
+    ('public.ca_policy_promote(bigint,bigint)', false, true, false, false, false, NULL),
+    ('public.ca_signin_log_append(jsonb)', false, true, false, false, false, NULL),
+    ('public.ca_signin_log_prune(integer)', false, true, false, false, false, NULL),
+    ('public.ca_coverage_report()', false, true, false, false, false, NULL),
+    ('public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb)', false, true, false, false, false, NULL),
+    ('public.ca_revalidate_active_lockout_policies()', false, true, true, true, false, NULL),
     ('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', false, true, false, false, false, NULL),
     ('public.create_monthly_partitions(integer)', true, true, false, false, false, NULL),
     ('public.admin_reset_password(bigint,bigint,bigint,text,boolean)', true, true, true, true, false, NULL),
@@ -574,6 +580,31 @@ BEGIN
   END IF;
   -- End V036 EAS evidence.
 
+  -- V036 conditional access inputs. Reject delegation and unknown readers
+  -- before replacing the view or normalizing any runtime grants.
+  IF EXISTS (
+    SELECT FROM pg_catalog.pg_class c
+      CROSS JOIN LATERAL (
+        SELECT * FROM pg_catalog.aclexplode(c.relacl)
+        UNION ALL
+        SELECT g.* FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
+         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      ) g
+     WHERE c.oid IN (pg_catalog.to_regclass('public.conditional_access_policies'),
+                     pg_catalog.to_regclass('public.ca_signin_log'),
+                     pg_catalog.to_regclass('public.conditional_access_policies_id_seq'),
+                     pg_catalog.to_regclass('public.ca_signin_log_id_seq'),
+                     pg_catalog.to_regclass('public.ca_runtime_policies'))
+       AND (g.grantor <> c.relowner OR g.is_grantable
+            OR g.grantee NOT IN (c.relowner, 'setjoin_app'::regrole, 'setjoin_worker'::regrole)
+            OR (g.grantee <> c.relowner AND
+                CASE WHEN c.relkind = 'S' THEN g.privilege_type NOT IN ('SELECT','USAGE','UPDATE')
+                     ELSE g.privilege_type NOT IN ('SELECT','INSERT','UPDATE','DELETE') END))
+  ) THEN
+    RAISE EXCEPTION 'V036 unexpected conditional access relation privileges';
+  END IF;
+  -- End V036 conditional access inputs.
+
   -- V023 created three invokers with PostgreSQL's default PUBLIC execution.
   -- Only a pristine installer can still have that first-load ACL. The
   -- application and worker grants are repaired separately after replacement.
@@ -623,6 +654,27 @@ GRANT EXECUTE
 
 -- Keep runtime execution explicit. The exceptions below must follow this pass.
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
+
+-- A current reducer replay can create the view on a V035 catalog.
+-- Leave earlier installations without the projection on their original grants.
+DO $ca_acl$
+BEGIN
+  IF pg_catalog.to_regclass('public.ca_runtime_policies') IS NULL THEN
+    RETURN;
+  END IF;
+  -- V036 conditional access grants. Table revocation also clears column grants.
+  REVOKE ALL ON TABLE public.conditional_access_policies, public.ca_signin_log,
+    public.ca_runtime_policies FROM PUBLIC, setjoin_app, setjoin_worker;
+  REVOKE ALL ON SEQUENCE public.conditional_access_policies_id_seq,
+    public.ca_signin_log_id_seq FROM PUBLIC, setjoin_app, setjoin_worker;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.conditional_access_policies,
+    public.ca_signin_log TO setjoin_worker;
+  GRANT SELECT, USAGE ON SEQUENCE public.conditional_access_policies_id_seq,
+    public.ca_signin_log_id_seq TO setjoin_worker;
+  GRANT SELECT ON TABLE public.ca_runtime_policies TO setjoin_app;
+  -- End V036 conditional access grants.
+END;
+$ca_acl$;
 
 -- The history and evidence tables must stay protected after the blanket grants.
 DO $recovery_acl$
@@ -826,6 +878,15 @@ BEGIN
         ('public.rust_mailbox_alias_remove(bigint,bigint,bigint)'),
         ('public.rust_mailbox_ensure_primary(bigint)'),
         ('public.rust_admin_bulk_role_job_retry(bigint,bigint,text)'),
+        -- Preserve the private reducer ACLs before the V036 ledger entry.
+        ('public.dmarc_report_settle(text,text,text[],text,text,text[],text)'),
+        ('public.ca_policy_impact(bigint,text,text)'),
+        ('public.ca_policy_promote(bigint,bigint)'),
+        ('public.ca_signin_log_append(jsonb)'),
+        ('public.ca_signin_log_prune(integer)'),
+        ('public.ca_coverage_report()'),
+        ('public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb)'),
+        ('public.ca_revalidate_active_lockout_policies()'),
         ('public.rust_ca_policy_soft_delete(bigint,bigint)'),
         ('public.rust_ca_policy_restore(bigint,bigint)'),
         ('public.rust_ca_policy_restore_from_audit(bigint,bigint)'),
@@ -2446,5 +2507,70 @@ BEGIN
     RAISE EXCEPTION 'V036 unexpected runtime schema privilege';
   END IF;
   -- End V036 function matrix.
+
+  -- V036 conditional access target.
+  IF NOT (
+    NOT EXISTS (
+      SELECT FROM (VALUES
+        ('public.conditional_access_policies', 'r', 'setjoin_worker'::regrole, ARRAY['DELETE','INSERT','SELECT','UPDATE']),
+        ('public.ca_signin_log', 'r', 'setjoin_worker'::regrole, ARRAY['DELETE','INSERT','SELECT','UPDATE']),
+        ('public.conditional_access_policies_id_seq', 'S', 'setjoin_worker'::regrole, ARRAY['SELECT','USAGE']),
+        ('public.ca_signin_log_id_seq', 'S', 'setjoin_worker'::regrole, ARRAY['SELECT','USAGE']),
+        ('public.ca_runtime_policies', 'v', 'setjoin_app'::regrole, ARRAY['SELECT'])
+      ) AS expected(name, kind, grantee, privileges)
+      LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(expected.name)
+      WHERE c.oid IS NULL OR c.relkind::text <> expected.kind OR c.relpersistence <> 'p'
+         OR c.relowner IS DISTINCT FROM (SELECT relowner FROM pg_catalog.pg_class
+                                          WHERE oid = pg_catalog.to_regclass('public.schema_migrations'))
+         OR (SELECT bool_and(g.grantor = c.relowner AND g.grantee = expected.grantee AND NOT g.is_grantable)
+                    AND array_agg(g.privilege_type ORDER BY g.privilege_type COLLATE "C") = expected.privileges
+               FROM pg_catalog.aclexplode(c.relacl) g WHERE g.grantee <> c.relowner) IS NOT TRUE
+         OR EXISTS (
+              SELECT FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
+               WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND g.grantee <> c.relowner
+            )
+         OR CASE WHEN c.relkind = 'S' THEN
+              pg_catalog.has_sequence_privilege('setjoin_app', c.oid, 'SELECT,USAGE,UPDATE')
+              OR pg_catalog.has_sequence_privilege('setjoin_worker', c.oid, 'UPDATE')
+            ELSE
+              pg_catalog.has_table_privilege('setjoin_app', c.oid,
+                'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+              OR pg_catalog.has_any_column_privilege('setjoin_app', c.oid, 'INSERT,UPDATE,REFERENCES')
+              OR pg_catalog.has_any_column_privilege('setjoin_app', c.oid, 'SELECT') <> (c.relkind = 'v')
+              OR pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+              OR (c.relkind = 'v' AND (
+                pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'SELECT,INSERT,UPDATE,DELETE')
+                OR pg_catalog.has_any_column_privilege('setjoin_worker', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')))
+            END
+    )
+    AND EXISTS (
+      SELECT FROM pg_catalog.pg_class c
+       WHERE c.oid = pg_catalog.to_regclass('public.ca_signin_log')
+         AND c.relrowsecurity AND c.relforcerowsecurity
+         AND NOT EXISTS (SELECT FROM pg_catalog.pg_policy WHERE polrelid = c.oid)
+         AND EXISTS (
+           SELECT FROM pg_catalog.pg_trigger t
+            WHERE t.tgrelid = c.oid AND t.tgname = 'ca_signin_log_append_only_trg'
+              AND t.tgfoid = pg_catalog.to_regprocedure('public.ca_signin_log_append_only()')
+              AND t.tgenabled = 'O' AND t.tgtype = 27 AND t.tgqual IS NULL
+              AND t.tgattr::text = '' AND t.tgnargs = 0 AND NOT t.tgisinternal
+         )
+    )
+    AND EXISTS (
+      SELECT FROM pg_catalog.pg_class v
+       WHERE v.oid = pg_catalog.to_regclass('public.ca_runtime_policies') AND v.relkind = 'v'
+         AND v.reloptions = ARRAY['security_barrier=true']
+         AND pg_catalog.pg_relation_is_updatable(v.oid, true) = 0
+         AND pg_catalog.btrim(pg_catalog.regexp_replace(
+               pg_catalog.replace(pg_catalog.replace(pg_catalog.pg_get_viewdef(v.oid, false),
+                 'public.', ''), 'conditional_access_policies.', ''), '[[:space:]]+', ' ', 'g')) =
+             'SELECT id, name, priority, state, scope_type, scope_target, exclude_users, exclude_groups,'
+             || ' conditions, actions FROM conditional_access_policies WHERE ((deleted_at IS NULL) AND'
+             || ' (state = ANY (ARRAY[''on''::text, ''report_only''::text]))) OFFSET 0;'
+    )
+  ) THEN
+    RAISE EXCEPTION 'V036 requires private conditional access history and a read-only policy projection';
+  END IF;
+  -- End V036 conditional access target.
 END;
 $v036_acl$;
