@@ -211,8 +211,8 @@ manager GUID lookups in chunks of 100). `config`: shared `EnvConfig`, `enabled_f
 `AdRuntime`/`LdapRuntime` and `setjoin-auth`/`setjoind`). `SystemResolver` is hickory-resolver on
 `/etc/resolv.conf`; `NameServerResolver` asks one server (tests).
 
-All AD jobs use the identity source `legacy:ad` and the shared worker adapter in
-`directory_sync_workers/ldap_normalized.rs`. A bound checkpoint stores `usn` as a
+The legacy AD worker uses `legacy:ad`. Catalog jobs use the configured source
+key. Both use `directory_sync_workers/ldap_normalized.rs`. A bound checkpoint stores `usn` as a
 canonical nonnegative decimal `i64` string and `invocationId` as a canonical
 nonzero GUID (#2121). Reject malformed checkpoints before fetching entries.
 
