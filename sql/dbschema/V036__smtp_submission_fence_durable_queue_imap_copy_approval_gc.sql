@@ -115,6 +115,9 @@ BEGIN
     ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)', true, true, true, false, false, NULL),
     ('public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)', true, true, true, true, false, NULL),
     ('public.office_wopi_lock_apply(uuid,text,text,text,text,integer)', true, true, true, true, false, NULL),
+    ('public.ca_policy_impact(bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.ca_policy_promote(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', false, true, false, false, false, NULL),
     ('public.create_monthly_partitions(integer)', true, true, false, false, false, NULL),
     ('public.admin_reset_password(bigint,bigint,bigint,text,boolean)', true, true, true, true, false, NULL),
     ('public.agent_mail_draft_pending_approval(bigint,bigint,timestamptz)', true, true, true, true, false, NULL),
@@ -21011,6 +21014,275 @@ BEGIN
   END IF;
 END;
 $$;
+
+-- Source: sql/reducers/ca_policy_impact.sql
+CREATE OR REPLACE FUNCTION ca_policy_impact(
+    p_policy_id BIGINT,
+    p_window    TEXT,      -- '24h' | '7d' | '30d'
+    p_list      TEXT       -- NULL → summary; 'blocked_users' → user list
+) RETURNS JSONB AS $$
+DECLARE
+    v_interval          INTERVAL;
+    v_cutoff            TIMESTAMPTZ;
+    v_window_has_data   BOOLEAN;
+    v_matched           BIGINT;
+    v_would_block       BIGINT;
+    v_would_step_up     BIGINT;
+    v_would_notify      BIGINT;
+    v_distinct_users    BIGINT;
+    v_would_block_admins BIGINT;
+    v_cap               INT := 200;
+    v_total             BIGINT;
+    v_users             JSONB;
+    v_admin_users       JSONB;
+BEGIN
+    -- Parse window (22023 = invalid_parameter_value; no BZ code for read-only reducers)
+    IF p_window = '24h' THEN
+        v_interval := INTERVAL '24 hours';
+    ELSIF p_window = '7d' THEN
+        v_interval := INTERVAL '7 days';
+    ELSIF p_window = '30d' THEN
+        v_interval := INTERVAL '30 days';
+    ELSE
+        RAISE EXCEPTION 'unrecognised window %', p_window
+            USING ERRCODE = '22023',
+                  HINT = 'p_window must be one of: 24h, 7d, 30d';
+    END IF;
+    v_cutoff := now() - v_interval;
+
+    IF p_list IS NULL THEN
+        -- Distinguish no-data from true-zero for the report.
+        SELECT EXISTS(
+            SELECT 1 FROM ca_signin_log
+            WHERE matched_policy_id = p_policy_id
+              AND occurred_at >= v_cutoff
+        ) INTO v_window_has_data;
+
+        -- Summary path: aggregate counts
+        SELECT
+            COUNT(*)                                                         AS matched,
+            COUNT(*) FILTER (WHERE would_decision = 'block')                AS would_block,
+            COUNT(*) FILTER (WHERE would_decision = 'step_up')              AS would_step_up,
+            COUNT(*) FILTER (WHERE would_decision = 'notify')               AS would_notify,
+            COUNT(DISTINCT user_id)                                          AS distinct_users,
+            -- admins who WOULD be blocked: DISTINCT user_ids with would_block rows
+            -- that are also in unexpired admin_role_assignments
+            COUNT(DISTINCT CASE
+                WHEN would_decision = 'block'
+                     AND EXISTS (
+                         SELECT 1 FROM admin_role_assignments ara
+                         WHERE ara.user_id = l.user_id
+                           AND (ara.expires_at IS NULL OR ara.expires_at > now())
+                     )
+                THEN l.user_id
+            END)                                                             AS would_block_admins
+        INTO v_matched, v_would_block, v_would_step_up, v_would_notify,
+             v_distinct_users, v_would_block_admins
+        FROM ca_signin_log l
+        WHERE matched_policy_id = p_policy_id
+          AND occurred_at >= v_cutoff;
+
+        -- Degrade to zeros if no data (already handled by aggregate returning 0, but be explicit)
+        IF NOT v_window_has_data THEN
+            v_matched := 0; v_would_block := 0; v_would_step_up := 0;
+            v_would_notify := 0; v_distinct_users := 0; v_would_block_admins := 0;
+        END IF;
+
+        RETURN jsonb_build_object(
+            'window',             p_window,
+            'window_has_data',    v_window_has_data,
+            'matched',            v_matched,
+            'would_block',        v_would_block,
+            'would_step_up',      v_would_step_up,
+            'would_notify',       v_would_notify,
+            'distinct_users',     v_distinct_users,
+            'would_block_admins', v_would_block_admins
+        );
+
+    ELSIF p_list = 'blocked_users' THEN
+        -- Rank distinct IDs before the display cap. Every ID must resolve,
+        -- including users outside the sample and the uncapped admin list.
+        WITH blocked AS (
+            SELECT DISTINCT l.user_id
+            FROM ca_signin_log l
+            WHERE l.matched_policy_id = p_policy_id
+              AND l.occurred_at >= v_cutoff
+              AND l.would_decision = 'block'
+        ), people AS (
+            SELECT u.id, u.email,
+                   row_number() OVER (ORDER BY b.user_id) AS sample_rank,
+                   EXISTS (
+                       SELECT 1 FROM admin_role_assignments ara
+                       WHERE ara.user_id = u.id
+                         AND (ara.expires_at IS NULL OR ara.expires_at > now())
+                   ) AS is_admin
+            FROM blocked b
+            LEFT JOIN users u ON u.id = b.user_id AND u.id > 0
+        )
+        SELECT COUNT(*),
+               jsonb_agg(jsonb_build_object(
+                   'id', id, 'address', email, 'is_admin', is_admin
+               ) ORDER BY email) FILTER (WHERE sample_rank <= v_cap),
+               jsonb_agg(jsonb_build_object(
+                   'id', id, 'address', email
+               ) ORDER BY id) FILTER (WHERE is_admin)
+        INTO v_total, v_users, v_admin_users
+        FROM people
+        HAVING COUNT(*) = COUNT(id);
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'invalid blocked user identity' USING ERRCODE = '22000';
+        END IF;
+
+        RETURN jsonb_build_object(
+            'users',       COALESCE(v_users, '[]'::jsonb),
+            'shown',       LEAST(v_total, v_cap),
+            'total',       v_total,
+            'admin_users', COALESCE(v_admin_users, '[]'::jsonb)
+        );
+
+    ELSE
+        RAISE EXCEPTION 'unrecognised p_list value %', p_list
+            USING ERRCODE = '22023',
+                  HINT = 'p_list must be NULL or ''blocked_users''';
+    END IF;
+END;
+$$ LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
+
+CREATE OR REPLACE FUNCTION public.rust_ca_policy_impact_reach(
+    p_actor bigint, p_policy_id bigint, p_list_window text, p_perms text[]
+) RETURNS boolean
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    v_cutoff timestamptz;
+BEGIN
+    IF public.admin_org_wide_grant(p_actor, p_perms) THEN
+        RETURN true;
+    END IF;
+    IF public.rust_ca_policy_row_reach(p_actor, p_policy_id, p_perms) IS NOT TRUE THEN
+        RETURN false;
+    END IF;
+    IF p_list_window IS NULL THEN
+        RETURN true;
+    END IF;
+
+    -- A policy can change targets while earlier sign-ins keep its ID.
+    CASE p_list_window
+        WHEN '24h' THEN v_cutoff := now() - interval '24 hours';
+        WHEN '7d' THEN v_cutoff := now() - interval '7 days';
+        WHEN '30d' THEN v_cutoff := now() - interval '30 days';
+        ELSE RAISE EXCEPTION 'unrecognised window' USING ERRCODE = '22023';
+    END CASE;
+    RETURN NOT EXISTS (
+        SELECT 1 FROM (
+            SELECT DISTINCT l.user_id
+            FROM public.ca_signin_log l
+            WHERE l.matched_policy_id = p_policy_id
+              AND l.occurred_at >= v_cutoff
+              AND l.would_decision = 'block'
+        ) blocked
+        WHERE public.admin_can_reach_perm(p_actor, blocked.user_id, p_perms) IS NOT TRUE
+    );
+END;
+$$;
+
+-- Source: sql/reducers/ca_policy_promote.sql
+CREATE OR REPLACE FUNCTION ca_policy_promote(
+    p_policy_id BIGINT,
+    p_admin_id  BIGINT
+) RETURNS JSONB AS $$
+DECLARE
+    v_before            JSONB;
+    v_state             TEXT;
+    v_actions           JSONB;
+    v_scope             TEXT;
+    v_excl_u            JSONB;
+    v_excl_g            JSONB;
+    v_block_events      BIGINT;
+    v_block_users       BIGINT;
+    v_after             JSONB;
+BEGIN
+    -- Universal CA lock order: reachability advisory fence before the policy
+    -- row. The locked tuple below is the exact snapshot passed to the guard.
+    PERFORM ca_reachability_fence();
+
+    SELECT to_jsonb(c) - 'enabled', c.state,
+           c.actions, c.scope_type, c.exclude_users, c.exclude_groups
+      INTO v_before, v_state, v_actions, v_scope, v_excl_u, v_excl_g
+      FROM conditional_access_policies c
+     WHERE id = p_policy_id AND deleted_at IS NULL
+       AND state IN ('report_only', 'on')
+     FOR UPDATE;
+
+    IF v_before IS NULL THEN
+        RAISE EXCEPTION 'policy not found' USING ERRCODE = 'BZ081',
+            HINT = 'no live report_only or on policy with the given id';
+    END IF;
+
+    -- A retry after a successful promotion must not audit or notify twice.
+    IF v_state = 'on' THEN
+        RETURN jsonb_build_object(
+            'id',              p_policy_id,
+            'state',           'on',
+            'promoted_from',   'report_only',
+            'would_block_users', 0
+        );
+    END IF;
+
+    -- Lockout guard — must run BEFORE the UPDATE so the DB row is still report_only
+    -- (guard short-circuits for non-on/non-global/non-block cases — zero cost on safe flips).
+    PERFORM ca_lockout_guard(
+        'on',                              -- the state we are ABOUT to write
+        COALESCE(v_scope, 'global'),
+        COALESCE(v_actions, '{"action":"allow"}'::jsonb),
+        COALESCE(v_excl_u, '[]'::jsonb),
+        COALESCE(v_excl_g, '[]'::jsonb)
+    );
+
+    -- Count sign-ins and people in one snapshot. A missing or nonpositive
+    -- user ID must not disappear from the distinct count.
+    SELECT COUNT(*), COUNT(DISTINCT l.user_id)
+      INTO v_block_events, v_block_users
+      FROM ca_signin_log l
+      LEFT JOIN users u ON u.id = l.user_id AND u.id > 0
+     WHERE l.matched_policy_id = p_policy_id
+       AND l.occurred_at >= now() - INTERVAL '7 days'
+       AND l.would_decision = 'block'
+    HAVING COUNT(*) = COUNT(u.id);
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'invalid blocked user identity' USING ERRCODE = '22000';
+    END IF;
+
+    UPDATE conditional_access_policies AS c
+       SET state = 'on', updated_at = now()
+     WHERE id = p_policy_id
+       AND deleted_at IS NULL
+       AND state = 'report_only'
+    RETURNING to_jsonb(c) - 'enabled' INTO v_after;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'policy not found' USING ERRCODE = 'BZ081',
+            HINT = 'no live report_only policy with the given id';
+    END IF;
+
+    v_after := v_after || jsonb_build_object('would_block_snapshot', v_block_events);
+
+    PERFORM audit_write(p_admin_id, 'ca_policy_promote', 'conditional_access_policy',
+         p_policy_id, v_before, v_after, NULL, NULL, 'core');
+
+    -- F2: CA-F choke point — not a bespoke app_notify call.
+    PERFORM ca_notify_policy_change('ca_policy_promote');
+
+    RETURN jsonb_build_object(
+        'id',                p_policy_id,
+        'state',             'on',
+        'promoted_from',     'report_only',
+        'would_block_users', v_block_users
+    );
+END;
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
 
 -- End V036 canonical reducers.
 

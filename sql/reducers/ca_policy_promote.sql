@@ -2,9 +2,8 @@
 --
 -- Flip a report_only conditional-access policy to state=on.
 -- Guards against admin lockout via ca_lockout_guard (BZ080) BEFORE the UPDATE.
--- Captures a 7d would-block snapshot from ca_policy_impact, embeds it in
--- the audit after_state. Writes admin_audit_log in-txn, PERFORMs
--- ca_notify_policy_change (F2 choke point). Returns JSONB:
+-- The seven-day audit snapshot counts blocked sign-ins. The receipt counts
+-- distinct blocked users. The update, audit and notification commit together.
 --   {id, state:'on', promoted_from:'report_only', would_block_users}
 -- Already-on policy → no-op, returns current shape.
 -- VOLATILE.
@@ -20,8 +19,8 @@ DECLARE
     v_scope             TEXT;
     v_excl_u            JSONB;
     v_excl_g            JSONB;
-    v_impact            JSONB;
-    v_would_block       BIGINT;
+    v_block_events      BIGINT;
+    v_block_users       BIGINT;
     v_after             JSONB;
 BEGIN
     -- Universal CA lock order: reachability advisory fence before the policy
@@ -33,15 +32,15 @@ BEGIN
       INTO v_before, v_state, v_actions, v_scope, v_excl_u, v_excl_g
       FROM conditional_access_policies c
      WHERE id = p_policy_id AND deleted_at IS NULL
+       AND state IN ('report_only', 'on')
      FOR UPDATE;
 
     IF v_before IS NULL THEN
         RAISE EXCEPTION 'policy not found' USING ERRCODE = 'BZ081',
-            HINT = 'no live conditional_access_policy row with the given id';
+            HINT = 'no live report_only or on policy with the given id';
     END IF;
 
-    -- Already on: no-op — return current shape without audit/notify.
-    -- ponytail: idempotent; handler can safely retry after network blip.
+    -- A retry after a successful promotion must not audit or notify twice.
     IF v_state = 'on' THEN
         RETURN jsonb_build_object(
             'id',              p_policy_id,
@@ -61,23 +60,34 @@ BEGIN
         COALESCE(v_excl_g, '[]'::jsonb)
     );
 
-    -- 7d impact snapshot (read-only; STABLE so safe inside a write txn).
-    v_impact := ca_policy_impact(p_policy_id, '7d', NULL);
-    v_would_block := COALESCE((v_impact->>'would_block')::bigint, 0);
+    -- Count sign-ins and people in one snapshot. A missing or nonpositive
+    -- user ID must not disappear from the distinct count.
+    SELECT COUNT(*), COUNT(DISTINCT l.user_id)
+      INTO v_block_events, v_block_users
+      FROM ca_signin_log l
+      LEFT JOIN users u ON u.id = l.user_id AND u.id > 0
+     WHERE l.matched_policy_id = p_policy_id
+       AND l.occurred_at >= now() - INTERVAL '7 days'
+       AND l.would_decision = 'block'
+    HAVING COUNT(*) = COUNT(u.id);
 
-    -- ponytail: R3 TOCTOU guard — concurrent soft-delete between SELECT and UPDATE
-    -- would otherwise promote a deleted policy past the BZ081 guard above.
-    UPDATE conditional_access_policies
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'invalid blocked user identity' USING ERRCODE = '22000';
+    END IF;
+
+    UPDATE conditional_access_policies AS c
        SET state = 'on', updated_at = now()
      WHERE id = p_policy_id
        AND deleted_at IS NULL
-       AND state = 'report_only';
+       AND state = 'report_only'
+    RETURNING to_jsonb(c) - 'enabled' INTO v_after;
 
-    SELECT to_jsonb(c) - 'enabled' INTO v_after
-      FROM conditional_access_policies c WHERE id = p_policy_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'policy not found' USING ERRCODE = 'BZ081',
+            HINT = 'no live report_only policy with the given id';
+    END IF;
 
-    -- Embed the would-block count as an extra key on after_state for the audit row.
-    v_after := v_after || jsonb_build_object('would_block_snapshot', v_would_block);
+    v_after := v_after || jsonb_build_object('would_block_snapshot', v_block_events);
 
     PERFORM audit_write(p_admin_id, 'ca_policy_promote', 'conditional_access_policy',
          p_policy_id, v_before, v_after, NULL, NULL, 'core');
@@ -89,7 +99,7 @@ BEGIN
         'id',                p_policy_id,
         'state',             'on',
         'promoted_from',     'report_only',
-        'would_block_users', v_would_block
+        'would_block_users', v_block_users
     );
 END;
-$$ LANGUAGE plpgsql VOLATILE;
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
