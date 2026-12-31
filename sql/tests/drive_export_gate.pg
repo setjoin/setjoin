@@ -4,7 +4,7 @@
 -- under REAL RLS, not just superuser pgTAP — that's what proves the
 -- drive_export_approval_decide DEFINER/setjoin_worker footer is load-bearing).
 BEGIN;
-SELECT plan(25);
+SELECT plan(28);
 
 UPDATE feature_toggles SET enabled = true WHERE key IN ('feature.drive','feature.drive_compliance');
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (94100, 'dxg.test', TRUE);
@@ -88,8 +88,26 @@ SELECT drive_export_request(94101, 94121, 'download', repeat('f',64));
 SELECT id AS signed_req, floor(extract(epoch FROM expires_at))::bigint AS signed_exp
   FROM approval_requests WHERE payload->>'token_hash'=repeat('f',64)
   AND requester_user_id=94101 \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '94103', true);
+SELECT throws_ok(format('SELECT drive_export_approval_decide(%s,94102,''approve'',NULL,%s)',
+                        :signed_req, :signed_exp),
+                 '42501', 'Forbidden', 'a different member cannot supply the signed reviewer');
+SELECT set_config('app.current_user_id', '', true);
+SELECT throws_ok(format('SELECT drive_export_approval_decide(%s,94102,''deny'',NULL,%s)',
+                        :signed_req, :signed_exp),
+                 '42501', 'Forbidden', 'the app cannot decline a signed export without actor scope');
+RESET ROLE;
+SELECT ok((SELECT status='pending' AND revision=1 AND decided_by_user_id IS NULL
+             FROM approval_requests WHERE id=:signed_req AND requester_user_id=94101)
+          AND NOT EXISTS (SELECT FROM drive_export_grants WHERE approval_id=:signed_req),
+          'rejected actors leave the same signed export reviewable');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '94102', true);
 SELECT is(drive_export_approval_decide(:signed_req,94102,'approve',NULL,:signed_exp),
-          'applied', 'a live signed link authorizes export');
+          'applied', 'a live signed link with the correct app actor authorizes export');
+RESET ROLE;
+SELECT set_config('app.current_user_id', '94101', true);
 SELECT is((SELECT count(*) FROM drive_export_grants WHERE approval_id=:signed_req AND grantee=94101),
           1::bigint, 'the signed approval mints one grant for the requester');
 
