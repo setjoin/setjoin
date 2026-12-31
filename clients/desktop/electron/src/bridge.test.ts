@@ -197,6 +197,19 @@ describe("bridge contract", () => {
     }
   });
 
+  it("routes selection reads through the scoped handoff and leaves polls unauthenticated", async () => {
+    const { calls, invoke } = recordingInvoke();
+    const mirror = buildBridge(invoke).driveMirror;
+    await mirror.status();
+    await mirror.refreshToken("startup", "2099-01-01T00:00:00Z");
+    await mirror.status({ token: "fresh", expiresAt: "2099-01-01T00:00:00Z" });
+    expect(calls).toEqual([
+      { channel: "drive_mirror_status", args: [] },
+      { channel: "drive_mirror_refresh_token", args: ["startup", "2099-01-01T00:00:00Z", false] },
+      { channel: "drive_mirror_refresh_token", args: ["fresh", "2099-01-01T00:00:00Z", true] },
+    ]);
+  });
+
   it("driveMirror carries its own sub-shape version (DRIVE_MIRROR_VERSION)", () => {
     const b = buildBridge(async () => undefined);
     expect(b.driveMirror.version).toBe(3);

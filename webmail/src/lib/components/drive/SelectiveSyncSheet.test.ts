@@ -14,6 +14,7 @@ const bridge = await vi.hoisted(async () => {
 		get status() { return status.current; },
 		set status(value: DriveMirrorStatus) { status.current = value; },
 		configure: vi.fn(),
+		configured: new Map<number, string[]>(),
 		openRoot: vi.fn(),
 		resync: vi.fn(),
 		setPaused: vi.fn(),
@@ -21,12 +22,32 @@ const bridge = await vi.hoisted(async () => {
 });
 
 vi.mock('$lib/drive/api', () => apiMocks);
-vi.mock('$lib/drive/mirrorBridge.svelte', () => ({ mirrorBridge: bridge }));
+vi.mock('$lib/drive/mirrorBridge.svelte', () => {
+	const { configured } = bridge;
+	return { mirrorBridge: {
+		...bridge,
+		get status() { return bridge.status; },
+		async readSelection() {
+			return {
+				...bridge.status, selectionRevision: 0,
+				perSpace: bridge.status.perSpace.map(row => ({ ...row, excludes: configured.get(row.spaceId) ?? [] })),
+			};
+		},
+		async configure(spaces: Array<{ spaceId: number; excludes: string[] }>) {
+			await bridge.configure(spaces);
+			configured.clear();
+			for (const space of spaces) configured.set(space.spaceId, [...space.excludes]);
+		},
+	} };
+});
+
+const regular = { classification: 'regular', aclMode: 'acl' };
 
 describe('SelectiveSyncSheet behavior', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		apiMocks.listSpaces.mockResolvedValue([{ id: 1, name: 'Team files' }, { id: 2, name: 'Archive' }]);
+		bridge.configured.clear();
+		apiMocks.listSpaces.mockResolvedValue([{ id: 1, name: 'Team files', ...regular }, { id: 2, name: 'Archive', ...regular }]);
 		apiMocks.tree.mockResolvedValue([{ name: 'Design', kind: 'folder' }, { name: 'readme.txt', kind: 'file' }]);
 		bridge.configure.mockResolvedValue(undefined);
 		bridge.openRoot.mockResolvedValue(undefined);
@@ -329,7 +350,7 @@ describe('SelectiveSyncSheet behavior', () => {
 		await fireEvent.click(retry);
 		expect(apiMocks.listSpaces).toHaveBeenCalledTimes(3);
 		expect(screen.queryByRole('checkbox')).toBeNull();
-		next.resolve([{ id: 1, name: 'Updated space' }]);
+		next.resolve([{ id: 1, name: 'Updated space', ...regular }]);
 		expect(await screen.findByRole('checkbox', { name: 'Renewed' })).toBeChecked();
 		expect(screen.getByRole('checkbox', { name: 'Updated space' })).toBeChecked();
 		expect(screen.queryByRole('alert')).toBeNull();
@@ -387,7 +408,7 @@ describe('SelectiveSyncSheet behavior', () => {
 			expect(screen.getByRole('alert')).toHaveTextContent('Could not load Drive spaces and folders');
 		} else {
 			expect(screen.queryByRole('checkbox')).toBeNull();
-			next.resolve([{ id: 1, name: 'Current' }]);
+			next.resolve([{ id: 1, name: 'Current', ...regular }]);
 			await screen.findByRole('checkbox', { name: 'Current' });
 			expect(screen.queryByRole('alert')).toBeNull();
 		}
@@ -482,7 +503,7 @@ describe('SelectiveSyncSheet behavior', () => {
 	});
 
 	it('requires explicit residual-copy acceptance before configuring an ACL-mode folder mirror', async () => {
-		apiMocks.listSpaces.mockResolvedValue([{ id: 1, name: 'Restricted', aclMode: 'acl', aclEpoch: 3 }]);
+		apiMocks.listSpaces.mockResolvedValue([{ id: 1, name: 'Restricted', ...regular, aclEpoch: 3 }]);
 		bridge.status.perSpace = [{
 			spaceId: 1,
 			name: 'Restricted',

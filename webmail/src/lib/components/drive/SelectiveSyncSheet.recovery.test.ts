@@ -14,17 +14,20 @@ vi.mock('$lib/native', async () => {
 		getNative: () => ({ driveMirror: { version: DRIVE_MIRROR_VERSION, ...native } }),
 	};
 });
+vi.mock('$lib/http', () => ({
+	typedFetch: async () => ({ token: 'fresh', expiresAt: '2099-01-01T00:00:00Z' }),
+}));
 vi.mock('$lib/drive/api', () => ({
-	listSpaces: async () => [{ id: 1, name: 'Team files' }],
+	listSpaces: async () => [{ id: 1, name: 'Team files', classification: 'regular', aclMode: 'acl' }],
 	tree,
 }));
 
 function paused(state: 'idle' | 'auth-expired'): DriveMirrorStatus {
 	return {
-		paused: true, running: false, issues: [],
+		paused: true, running: false, issues: [], selectionRevision: 1, selectionCount: 1,
 		perSpace: [{
 			spaceId: 1, name: 'Team files', state, pendingUploads: 0, lastSyncMs: 1,
-			issues: 0, aclMode: 'acl', unmanagedAclRiskAccepted: true,
+			issues: 0, aclMode: 'acl', unmanagedAclRiskAccepted: true, excludes: [],
 		}],
 	};
 }
@@ -40,7 +43,6 @@ it('can re-check a paused mirror after handoff while its last reported state is 
 	tree.mockResolvedValueOnce([{ name: 'Design', kind: 'folder' }])
 		.mockResolvedValueOnce([{ name: 'New folder', kind: 'folder' }]);
 	try {
-		await mirrorBridge.refresh();
 		render(SelectiveSyncSheet, { open: true, onClose: vi.fn() });
 		await fireEvent.click(await screen.findByRole('button', { name: 'Re-check all files' }));
 		await waitFor(() => expect(renew).toHaveBeenCalledOnce());

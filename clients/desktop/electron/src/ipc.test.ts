@@ -120,6 +120,32 @@ describe('registerHandler (the single origin-gated wrapper)', () => {
 		expect(handler).not.toHaveBeenCalled();
 	});
 
+	it('requires an explicit selection flag on the existing token handoff', async () => {
+		const handler = vi.fn();
+		registerHandler('drive_mirror_refresh_token', handler);
+		const refresh = handlers.get('drive_mirror_refresh_token')!;
+		const expiry = '2099-01-01T00:00:00Z';
+		await refresh(current, 'fresh', expiry, true);
+		await refresh(current, 'startup', expiry, false);
+		for (const invalid of ['true', 1, null, undefined]) {
+			await expect(refresh(current, 'fresh', expiry, invalid)).rejects.toThrow(/invalid arguments/);
+		}
+		expect(handler).toHaveBeenCalledTimes(2);
+	});
+
+	it('admits an optional nonnegative selection revision only on configuration', async () => {
+		const handler = vi.fn();
+		registerHandler('drive_mirror_configure', handler);
+		const configure = handlers.get('drive_mirror_configure')!;
+		const cfg = { serverOrigin: 'https://example.org', spaces: [] };
+		await configure(current, cfg);
+		await configure(current, { ...cfg, expectedRevision: 0 });
+		for (const expectedRevision of [-1, '0', null, 1.5]) {
+			await expect(configure(current, { ...cfg, expectedRevision })).rejects.toThrow(/invalid arguments/);
+		}
+		expect(handler).toHaveBeenCalledTimes(2);
+	});
+
 	it('throws on a duplicate channel (no silent second registration)', () => {
 		registerHandler('vault_open', () => 1);
 		expect(() => registerHandler('vault_open', () => 2)).toThrow(/duplicate IPC channel/);

@@ -10,6 +10,7 @@ import { ROOT_MARKER_FILE_NAME } from '../../../../../webmail/src/lib/drive/sync
 import type { NativeBinding } from '../native.js';
 import { MirrorService, TRAY_STRINGS, makeDriveMirrorHandlers, normalizeLocale } from './service.js';
 import { createLocalOfficeLauncher } from '../office/local.js';
+import { buildBridge } from '../bridge.js';
 import { WindowsRoots } from './windowsRoot.js';
 import { FolderMirror } from './mirror.js';
 import { FakeDriveServer } from './testing/fakeDriveServer.js';
@@ -36,7 +37,7 @@ function fakeFetch(spaces: Array<{
 	classification?: string;
 	role?: string;
 	changeSeq?: number;
-	aclMode?: 'acl';
+	aclMode?: 'acl' | 'legacy' | 'shadow';
 }>): FetchLike {
 	return async (input, init) => {
 		const url = new URL(input);
@@ -248,6 +249,563 @@ describe('MirrorService', () => {
 			await expect(svc.addWindowsRoot(origin, token, new Date(0).toISOString(), 2)).rejects.toThrow('Invalid Drive bearer');
 			expect(onTokenChange).toHaveBeenCalledExactlyOnceWith(origin, token);
 			expect((await svc.status()).perSpace).toEqual([]);
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('refuses a legacy first write before another account can inherit its folder names', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const other = { token: fakeJwt(12), expiresAt: '2099-01-01T00:00:00Z' };
+		const native = fakeNative();
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, fetchFn: fakeFetch([{ id: 1, name: 'Shared' }]),
+			deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		const handlers = makeDriveMirrorHandlers(svc);
+		const mirror = buildBridge(async (channel, ...args) => handlers[channel](...args)).driveMirror;
+		try {
+			await mirror.setPaused(true);
+			const legacy = { spaceId: 1, excludes: ['First account only'], acceptUnmanagedAclRisk: false };
+			const accepted = await mirror.configure({ serverOrigin, spaces: [legacy] }).then(() => true, () => false);
+			const next = await mirror.status(other);
+			expect(JSON.stringify(next)).not.toContain('First account only');
+			expect(next).toMatchObject({ selectionRevision: 0, selectionCount: 0, perSpace: [] });
+			expect(accepted).toBe(false);
+			expect(native.dbOpen).not.toHaveBeenCalled();
+			await mirror.configure({ serverOrigin, expectedRevision: 0, spaces: [{ ...legacy, excludes: ['Mine'] }] });
+			expect(await mirror.status(other)).toMatchObject({ perSpace: [{ excludes: ['Mine'] }] });
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('requires a revision to replace or clear named folders after blank legacy setup', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, fetchFn: fakeFetch([{ id: 1, name: 'Shared' }]),
+			deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		const handlers = makeDriveMirrorHandlers(svc);
+		const mirror = buildBridge(async (channel, ...args) => handlers[channel](...args)).driveMirror;
+		try {
+			await mirror.setPaused(true);
+			const blank = { spaceId: 1, excludes: [], acceptUnmanagedAclRisk: false };
+			const named = { ...blank, excludes: ['Saved'] };
+			await mirror.configure({ serverOrigin, spaces: [blank] });
+			expect(await mirror.status(auth)).toMatchObject({ selectionRevision: 1, perSpace: [{ excludes: [] }] });
+			await expect(mirror.configure({ serverOrigin, spaces: [named] })).rejects.toThrow();
+			await mirror.configure({ serverOrigin, expectedRevision: 1, spaces: [named] });
+			await expect(mirror.configure({ serverOrigin, spaces: [blank] })).rejects.toThrow();
+			await expect(mirror.configure({ serverOrigin, spaces: [] })).rejects.toThrow();
+			expect(await mirror.status(auth)).toMatchObject({ selectionRevision: 2, perSpace: [{ excludes: ['Saved'] }] });
+			await mirror.configure({ serverOrigin, expectedRevision: 2, spaces: [blank] });
+			expect(await mirror.status(auth)).toMatchObject({ selectionRevision: 3, perSpace: [{ excludes: [] }] });
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('accepts successive edits after ordinary token handoffs and reordered membership', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const members = [{ id: 1, name: 'Team' }, { id: 2, name: 'Archive' }];
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, fetchFn: fakeFetch(members),
+			deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		const handlers = makeDriveMirrorHandlers(svc);
+		const mirror = buildBridge(async (channel, ...args) => handlers[channel](...args)).driveMirror;
+		try {
+			await mirror.setPaused(true);
+			expect(await mirror.status(auth)).toMatchObject({ selectionRevision: 0, perSpace: [] });
+			const team = { spaceId: 1, excludes: [], acceptUnmanagedAclRisk: false };
+			await mirror.configure({ serverOrigin, expectedRevision: 0, spaces: [team] });
+			await mirror.refreshToken(auth.token, auth.expiresAt);
+			expect(await mirror.status()).not.toHaveProperty('selectionRevision');
+			await expect(mirror.configure({ serverOrigin, expectedRevision: 0, spaces: [] })).rejects.toThrow();
+
+			const named = { ...team, excludes: ['Design'] };
+			await mirror.configure({ serverOrigin, expectedRevision: 1, spaces: [named] });
+			members.reverse();
+			await mirror.refreshToken(auth.token, auth.expiresAt);
+			expect(JSON.stringify(await mirror.status())).not.toContain('Design');
+			await expect(mirror.configure({
+				serverOrigin, expectedRevision: 2, spaces: [{ ...team, spaceId: 3 }],
+			})).rejects.toThrow();
+			const archive = { spaceId: 2, excludes: ['Invoices'], acceptUnmanagedAclRisk: false };
+			await mirror.configure({ serverOrigin, expectedRevision: 2, spaces: [named, archive] });
+			await mirror.refreshToken(auth.token, auth.expiresAt);
+			await mirror.status();
+			await expect(mirror.configure({ serverOrigin, expectedRevision: 1, spaces: [team] })).rejects.toThrow();
+			expect(await mirror.status(auth)).toMatchObject({
+				selectionRevision: 3, selectionCount: 2,
+				perSpace: [{ spaceId: 1, excludes: ['Design'] }, { spaceId: 2, excludes: ['Invoices'] }],
+			});
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('filters issue paths by current membership on the selection and the following poll', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const team = { id: 1, name: 'Team' };
+		const archive = { id: 2, name: 'Archive' };
+		const fetchFn = vi.fn(fakeFetch([team, archive]));
+		const native = sqliteBackedNative(path.join(userDataDir, 'issues.sqlite'));
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, fetchFn, deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		const handlers = makeDriveMirrorHandlers(svc);
+		const mirror = buildBridge(async (channel, ...args) => handlers[channel](...args)).driveMirror;
+		try {
+			await mirror.setPaused(true);
+			await mirror.configure({
+				serverOrigin, spaces: [1, 2].map(spaceId => ({ spaceId, excludes: [], acceptUnmanagedAclRisk: true })),
+			});
+			await mirror.refreshToken(auth.token, auth.expiresAt);
+			expect(svc.activeRoots()).toHaveLength(2);
+			const index = testMirrorIndex(native);
+			const hidden = { code: 'locked-file' as const, relPath: 'Denied/memo.txt', detail: 'Denied detail', atMs: 1 };
+			const visible = { code: 'quota' as const, relPath: 'Allowed/invoice.txt', detail: 'Allowed detail', atMs: 2 };
+			await index.addIssue({ spaceId: 1, ...hidden });
+			await index.addIssue({ spaceId: 2, ...visible });
+			expect(await mirror.status()).toMatchObject({ issues: [hidden, visible] });
+
+			fetchFn.mockClear().mockImplementation(fakeFetch([archive]));
+			const limited = await mirror.status(auth);
+			const poll = await mirror.status();
+			expect(limited).toMatchObject({ perSpace: [
+				{ spaceId: 1, selectionUnavailable: true, issues: 0 }, { spaceId: 2, excludes: [], issues: 1 },
+			] });
+			for (const status of [limited, poll]) {
+				expect(status).toMatchObject({ issues: [visible] });
+				expect(JSON.stringify(status)).not.toContain('Denied');
+			}
+			expect(fetchFn.mock.calls.map(([input]) => new URL(input).pathname)).toEqual(['/api/drive/spaces']);
+			fetchFn.mockResolvedValueOnce(jsonResponse({}, 403));
+			expect(await mirror.status(auth)).toMatchObject({ issues: [] });
+			expect(await mirror.status()).toMatchObject({ issues: [] });
+			fetchFn.mockImplementation(fakeFetch([team, archive]));
+			expect(await mirror.status(auth)).toMatchObject({ issues: [hidden, visible] });
+			fetchFn.mockImplementation(fakeFetch([
+				{ ...team, aclMode: 'legacy' }, archive, { id: 3, name: 'Personal', aclMode: 'shadow' },
+			]));
+			expect(await mirror.status(auth)).toMatchObject({
+				selectionCount: 2, issues: [visible],
+				perSpace: expect.arrayContaining([
+					expect.objectContaining({ spaceId: 1, selectionUnavailable: true, issues: 0 }),
+					expect.objectContaining({ spaceId: 2, excludes: [], issues: 1 }),
+				]),
+			});
+			expect(await mirror.status()).toMatchObject({ issues: [visible] });
+			await expect(mirror.status({ ...auth, token: fakeJwt(12) })).rejects.toThrow('account');
+			expect(await mirror.status()).toMatchObject({ issues: [] });
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
+	});
+
+	it('binds the first selection read before origin setup without binding startup polling', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const other = { ...auth, token: fakeJwt(12) };
+		const onTokenChange = vi.fn();
+		const fetchFn = vi.fn(fakeFetch([{ id: 1, name: 'Shared' }]));
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, onTokenChange, fetchFn,
+			deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		const handlers = makeDriveMirrorHandlers(svc);
+		const mirror = buildBridge(async (channel, ...args) => handlers[channel](...args)).driveMirror;
+		try {
+			await svc.setPaused(true);
+			await mirror.refreshToken(other.token, other.expiresAt);
+			expect(await mirror.status(auth)).toMatchObject({ selectionRevision: 0, selectionCount: 0 });
+			expect(onTokenChange).not.toHaveBeenCalled();
+			await mirror.configure({
+				serverOrigin, expectedRevision: 0,
+				spaces: [{ spaceId: 1, excludes: ['Owner only'], acceptUnmanagedAclRisk: false }],
+			});
+			expect(fetchFn).not.toHaveBeenCalled();
+			await expect(mirror.status(other)).rejects.toThrow('account');
+			expect(await mirror.status()).not.toHaveProperty('selectionRevision');
+			expect(await mirror.status(auth)).toMatchObject({
+				selectionRevision: 1, perSpace: [{ excludes: ['Owner only'], unmanagedAclRiskAccepted: false }],
+			});
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('refuses invalid first selection reads without reserving the owner or issuing a revision', async () => {
+		const expiresAt = '2099-01-01T00:00:00Z';
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, fetchFn: fakeFetch([]),
+			deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await expect(svc.status({ token: fakeJwt(12), expiresAt: new Date(0).toISOString() })).rejects.toThrow('bearer');
+			await expect(svc.status({ token: fakeJwt(0), expiresAt })).rejects.toThrow('account');
+			await expect(svc.status({ token: 'opaque', expiresAt })).rejects.toThrow('account');
+			await expect(svc.configure({ serverOrigin: 'https://drive.example.test', expectedRevision: 0, spaces: [] }))
+				.rejects.toThrow();
+			expect(await svc.status({ token: fakeJwt(11), expiresAt })).toMatchObject({ selectionRevision: 0 });
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it.each(['secure', 'gxp', 'absent', 'detached', 'legacy', 'shadow'])('protects a %s selection while another space is edited', async kind => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const team = { id: 1, name: 'Team' };
+		const archive = { id: 2, name: 'Archive' };
+		const fetchFn = vi.fn(fakeFetch([team, archive]));
+		const native = sqliteBackedNative();
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, fetchFn,
+			deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.setPaused(true);
+			const privateSpace = { spaceId: 1, excludes: ['Private/drafts'], acceptUnmanagedAclRisk: kind === 'detached' };
+			const other = { spaceId: 2, excludes: ['Invoices'], acceptUnmanagedAclRisk: false };
+			const { selectionRevision } = await svc.status(auth);
+			await svc.configure({ serverOrigin, expectedRevision: selectionRevision, spaces: [privateSpace, other] });
+			const initial = await svc.status(auth);
+			expect(initial.perSpace.find(row => row.spaceId === 1)?.excludes).toEqual(['Private/drafts']);
+			if (kind === 'absent' || kind === 'detached') {
+				fetchFn.mockImplementation(fakeFetch([archive]));
+			} else if (kind === 'legacy' || kind === 'shadow') {
+				fetchFn.mockImplementation(fakeFetch([{ ...team, aclMode: kind }, archive]));
+			} else {
+				fetchFn.mockImplementation(fakeFetch([{ ...team, classification: kind }, archive]));
+			}
+			if (kind === 'detached') {
+				expect(svc.activeRoot(1)).toBeDefined();
+				expect(await svc.notifyScopeRevoked({ scopeKind: 'space', scopeId: '1' })).toBe(true);
+				await svc.flushSyncCoordinator();
+				expect(svc.activeRoot(1)).toBeUndefined();
+			} else {
+				await svc.refreshToken(auth.token, auth.expiresAt);
+			}
+			await expect(svc.configure({
+				serverOrigin, expectedRevision: initial.selectionRevision, spaces: [other],
+			})).rejects.toThrow();
+			const limited = await svc.status(auth);
+			expect(limited.selectionRevision).toBeDefined();
+			expect(limited.selectionCount).toBe(2);
+			expect(limited.perSpace.find(row => row.spaceId === 1)).toMatchObject({
+				state: 'policy-blocked', selectionUnavailable: true, unmanagedAclRiskAccepted: false,
+			});
+			expect(JSON.stringify(limited)).not.toContain('Private/drafts');
+			expect(limited.perSpace.find(row => row.spaceId === 2)?.excludes).toEqual(['Invoices']);
+			await expect(svc.configure({ serverOrigin, expectedRevision: initial.selectionRevision, spaces: [] })).rejects.toThrow();
+			await expect(svc.configure({
+				serverOrigin, expectedRevision: limited.selectionRevision,
+				spaces: [{ ...privateSpace, excludes: [], acceptUnmanagedAclRisk: true }],
+			})).rejects.toThrow();
+			await svc.configure({ serverOrigin, expectedRevision: limited.selectionRevision, spaces: [{ ...other, excludes: [] }] });
+			fetchFn.mockImplementation(fakeFetch([team, archive]));
+			const restored = await svc.status(auth);
+			expect(restored.perSpace.find(row => row.spaceId === 1)).toMatchObject({
+				excludes: ['Private/drafts'], unmanagedAclRiskAccepted: false,
+			});
+			expect(restored.perSpace.find(row => row.spaceId === 2)?.excludes).toEqual([]);
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
+	});
+
+	it.each(['changed', 'unavailable'])('keeps the active sibling when membership is %s during replacement', async kind => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const team = { id: 1, name: 'Team' };
+		const archive = { id: 2, name: 'Archive' };
+		const next = { id: 3, name: 'Next' };
+		const fetchFn = vi.fn(fakeFetchWithLocks([team, archive, next], { locks: [] }, []));
+		const native = sqliteBackedNative();
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, fetchFn, deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.setPaused(true);
+			const { selectionRevision } = await svc.status(auth);
+			await svc.configure({ serverOrigin, expectedRevision: selectionRevision, spaces: [
+				{ spaceId: 1, excludes: ['Private'], acceptUnmanagedAclRisk: false },
+				{ spaceId: 2, excludes: ['Invoices'], acceptUnmanagedAclRisk: true },
+			] });
+			const initial = await svc.status(auth);
+			const root = rootOf(svc, 2);
+			fetchFn.mockClear();
+			if (kind === 'changed') fetchFn.mockImplementation(fakeFetch([archive, next]));
+			else fetchFn.mockResolvedValueOnce(jsonResponse({}, 403));
+			await expect(svc.configure({
+				serverOrigin, expectedRevision: initial.selectionRevision,
+				spaces: [{ spaceId: 3, excludes: [], acceptUnmanagedAclRisk: true }],
+			})).rejects.toThrow();
+			expect(svc.activeRoots()).toEqual([root]);
+			expect(svc.activeRoot(3)).toBeUndefined();
+			expect(fetchFn.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/api/drive/spaces']);
+			if (kind === 'unavailable') {
+				const waiting = (await svc.status()).perSpace.find(row => row.spaceId === 2);
+				expect(waiting?.state).toBe('auth-expired');
+				expect(waiting?.aclMode).toBeUndefined();
+				await svc.resync(2);
+				expect(fetchFn).toHaveBeenCalledTimes(1);
+				await svc.refreshToken(auth.token, auth.expiresAt);
+				await svc.resync(2);
+				const checks = fetchFn.mock.calls.map(([url]) => new URL(url))
+					.filter(url => url.pathname === '/api/drive/access-invalidations');
+				expect(checks.map(url => url.searchParams.get('space'))).toEqual(['2']);
+				expect((await svc.status()).perSpace.find(row => row.spaceId === 2)).toMatchObject({
+					state: 'idle', aclMode: 'acl',
+				});
+			}
+			const current = await svc.status(auth);
+			expect(current.selectionCount).toBe(2);
+			expect(current.perSpace.find(row => row.spaceId === 2)).toMatchObject({
+				excludes: ['Invoices'], unmanagedAclRiskAccepted: true,
+			});
+			if (kind === 'changed') expect(JSON.stringify(current)).not.toContain('Private');
+			fetchFn.mockImplementation(fakeFetch([team, archive, next]));
+			const restored = await svc.status(auth);
+			expect(restored.perSpace.find(row => row.spaceId === 1)?.excludes).toEqual(['Private']);
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
+	});
+
+	it('refuses stale removal after an incomplete or corrupt membership handoff', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const team = { id: 1, name: 'Team', classification: 'regular', role: 'editor', changeSeq: 0, aclEpoch: 0 };
+		const fetchFn = vi.fn(fakeFetch([team]));
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, fetchFn, deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.setPaused(true);
+			const { selectionRevision } = await svc.status(auth);
+			const selected = { spaceId: 1, excludes: ['Design'], acceptUnmanagedAclRisk: false };
+			await svc.configure({ serverOrigin, expectedRevision: selectionRevision, spaces: [selected] });
+			const row = { ...team, aclMode: 'acl' };
+			for (const response of [
+				jsonResponse([row], 206), jsonResponse({}, 403), jsonResponse([row, row]),
+				jsonResponse([row, { ...team, id: 2, aclMode: 'unknown' }]), jsonResponse([row, { id: 2 }]),
+			]) {
+				const current = await svc.status(auth);
+				expect(current.perSpace[0].excludes).toEqual(['Design']);
+				fetchFn.mockResolvedValueOnce(response);
+				await svc.refreshToken(auth.token, auth.expiresAt);
+				await expect(svc.configure({
+					serverOrigin, expectedRevision: current.selectionRevision, spaces: [],
+				})).rejects.toThrow();
+			}
+			expect((await svc.status(auth)).perSpace[0].excludes).toEqual(['Design']);
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('revalidates paused settings after expiry without starting a sync pass', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const respond = fakeFetch([{ id: 1, name: 'Team' }]);
+		const passes = vi.fn();
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, deviceLabel: 'd', locale: 'en', openPath: () => {},
+			fetchFn: async (input, init) => {
+				if (new URL(input).pathname.endsWith('/access-invalidations')) {
+					passes();
+					return jsonResponse({}, 401);
+				}
+				return respond(input, init);
+			},
+		});
+		try {
+			await svc.setPaused(true);
+			const { selectionRevision } = await svc.status(auth);
+			await svc.configure({ serverOrigin, expectedRevision: selectionRevision, spaces: [{ spaceId: 1, excludes: ['Design'], acceptUnmanagedAclRisk: true }] });
+			await svc.refreshToken(auth.token, auth.expiresAt);
+			await svc.resync(1);
+			expect((await svc.status()).perSpace[0].state).toBe('auth-expired');
+			expect(await svc.status(auth)).toMatchObject({
+				paused: true, selectionRevision: 1, selectionCount: 1,
+				perSpace: [{ state: 'auth-expired', excludes: ['Design'] }],
+			});
+			expect(passes).toHaveBeenCalledOnce();
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it.each(['absent', 'absent-on-retry', 'late-pass'])(
+		'keeps a rejected edit fenced until membership is known (%s)', async kind => {
+			const serverOrigin = 'https://drive.example.test';
+			const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+			const member = { id: 2, name: 'Archive' };
+			const respond = fakeFetchWithLocks([member], { locks: [] }, []);
+			const fetchFn = vi.fn(respond);
+			const native = sqliteBackedNative();
+			const svc = new MirrorService({
+				native, userDataDir, mirrorBase, fetchFn, deviceLabel: 'd', locale: 'en', openPath: () => {},
+			});
+			const entered = deferred<void>();
+			const finish = deferred<Response>();
+			try {
+				await svc.setPaused(true);
+				const read = await svc.status(auth);
+				await svc.configure({ serverOrigin, expectedRevision: read.selectionRevision, spaces: [
+					{ spaceId: 2, excludes: ['Invoices'], acceptUnmanagedAclRisk: true },
+				] });
+				const { selectionRevision } = await svc.status(auth);
+				let running: Promise<void> | undefined;
+				if (kind === 'late-pass') {
+					fetchFn.mockImplementation(async (url, init) => {
+						if (new URL(url).pathname.endsWith('/locks')) {
+							entered.resolve();
+							return finish.promise;
+						}
+						return respond(url, init);
+					});
+					running = svc.resync(2);
+					await entered.promise;
+				}
+
+				if (kind === 'absent') fetchFn.mockImplementation(fakeFetch([]));
+				else fetchFn.mockResolvedValueOnce(jsonResponse({}, 403));
+				await expect(svc.configure({ serverOrigin, expectedRevision: selectionRevision, spaces: [] })).rejects.toThrow();
+				if (kind === 'absent-on-retry') {
+					expect((await svc.status()).perSpace[0].state).toBe('auth-expired');
+					fetchFn.mockImplementation(fakeFetch([]));
+					await svc.refreshToken(auth.token, auth.expiresAt);
+				}
+				if (running) {
+					finish.resolve(jsonResponse({ locks: [] }));
+					await running;
+				}
+
+				fetchFn.mockClear();
+				const expected = kind === 'late-pass' ? 'auth-expired' : 'policy-blocked';
+				for (let poll = 0; poll < 2; poll++) {
+					const status = await svc.status();
+					expect(status.perSpace).toMatchObject([{ spaceId: 2, state: expected }]);
+					expect(JSON.stringify(status)).not.toContain('Invoices');
+					await svc.resync(2);
+				}
+				expect(fetchFn).not.toHaveBeenCalled();
+				fetchFn.mockImplementation(respond);
+				await svc.refreshToken(auth.token, auth.expiresAt);
+				await svc.resync(2);
+				expect((await svc.status()).perSpace[0]).toMatchObject({ state: 'idle', aclMode: 'acl' });
+				expect((await svc.status(auth)).perSpace[0].excludes).toEqual(['Invoices']);
+			} finally {
+				finish.resolve(jsonResponse({ locks: [] }));
+				await svc.stop();
+				native.db.close();
+			}
+		},
+	);
+
+	it('returns only confirmed folder exclusions on authenticated status and rejects stale replacements', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const native = fakeNative();
+		const fetchFn = vi.fn(fakeFetch([{ id: 1, name: 'Team' }, { id: 2, name: 'Archive' }]));
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, fetchFn, deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.setPaused(true);
+			const original = ['Design', 'Hidden/drafts'];
+			const team = { spaceId: 1, excludes: [...original], acceptUnmanagedAclRisk: true };
+			const archive = { spaceId: 2, excludes: [], acceptUnmanagedAclRisk: true };
+			const { selectionRevision } = await svc.status(auth);
+			await svc.configure({ serverOrigin, expectedRevision: selectionRevision, spaces: [team, archive] });
+			team.excludes.length = 0;
+			await svc.refreshToken(auth.token, auth.expiresAt);
+			const first = await svc.status(auth);
+			expect(first.perSpace[0]).toMatchObject({ spaceId: 1, excludes: original, unmanagedAclRiskAccepted: true });
+			expect(first.perSpace[1]).toMatchObject({ spaceId: 2, excludes: [] });
+			expect(first.selectionRevision).toBe(1);
+			first.perSpace[0].excludes?.pop();
+			expect((await svc.status()).perSpace[0]).not.toHaveProperty('excludes');
+			const status = await makeDriveMirrorHandlers(svc).drive_mirror_refresh_token(auth.token, auth.expiresAt, true);
+			expect(status).toMatchObject({ selectionRevision: 1, perSpace: [{ excludes: original }, { excludes: [] }] });
+			await expect(svc.configure({ serverOrigin, spaces: [team], expectedRevision: 0 })).rejects.toThrow();
+			expect((await svc.status(auth)).perSpace[0].excludes).toEqual(original);
+			await svc.configure({ serverOrigin, spaces: [team], expectedRevision: 1 });
+			expect(await svc.status(auth)).toMatchObject({ selectionRevision: 2, perSpace: [{ excludes: [] }] });
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('withholds exclusion names on invalid membership, expiry, vault lock and account change', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const native = fakeNative();
+		const fetchFn = vi.fn(fakeFetch([{ id: 1, name: 'Team' }]));
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, fetchFn, deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.setPaused(true);
+			const { selectionRevision } = await svc.status(auth);
+			await svc.configure({ serverOrigin, expectedRevision: selectionRevision, spaces: [{ spaceId: 1, excludes: ['Private'], acceptUnmanagedAclRisk: true }] });
+			expect((await svc.status(auth)).perSpace[0].excludes).toEqual(['Private']);
+			for (const response of [jsonResponse([], 403), jsonResponse([]), jsonResponse([{ id: 1 }])]) {
+				fetchFn.mockResolvedValueOnce(response);
+				expect((await svc.status(auth)).perSpace[0]).not.toHaveProperty('excludes');
+			}
+			vi.spyOn(native, 'vaultIsUnlocked').mockReturnValueOnce(false);
+			expect((await svc.status(auth)).perSpace[0]).not.toHaveProperty('excludes');
+			vi.mocked(native.dbOpen).mockImplementationOnce(() => { throw new Error('vault locked'); });
+			expect((await svc.status(auth)).perSpace[0]).not.toHaveProperty('excludes');
+			await expect(svc.status({ ...auth, expiresAt: new Date(0).toISOString() })).rejects.toThrow('bearer');
+			await expect(svc.status({ ...auth, token: fakeJwt(12) })).rejects.toThrow('account');
+			expect((await svc.status()).perSpace[0]).not.toHaveProperty('excludes');
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('retains confirmed exclusions after failed root selection and inactive Windows re-selection', async () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const roots = new WindowsRoots(userDataDir, {
+			choose: async () => undefined, review: async () => true, failed: async () => {},
+		});
+		const observed: string[][] = [];
+		const select = vi.spyOn(roots, 'select').mockImplementation(async input => {
+			observed.push([...input.excludes()]);
+			return null;
+		});
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, windowsRoots: roots,
+			fetchFn: fakeFetch([{ id: 1, name: 'Team' }]), deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.setPaused(true);
+			const { selectionRevision } = await svc.status(auth);
+			await svc.configure({ serverOrigin, expectedRevision: selectionRevision, spaces: [{ spaceId: 1, excludes: ['Hidden'], acceptUnmanagedAclRisk: true }] });
+			await svc.refreshToken(auth.token, auth.expiresAt);
+			select.mockRejectedValueOnce(new Error('Root unavailable'));
+			await expect(svc.addWindowsRoot(serverOrigin, auth.token, auth.expiresAt, 1)).rejects.toThrow('Root unavailable');
+			await svc.addWindowsRoot(serverOrigin, auth.token, auth.expiresAt, 1);
+			expect(observed).toEqual([['Hidden'], ['Hidden']]);
+			const confirmed = await svc.status(auth);
+			expect(confirmed.selectionRevision).toBe(2);
+			expect(confirmed.perSpace[0]).toMatchObject({
+				state: 'policy-blocked', unmanagedAclRiskAccepted: false,
+			});
 		} finally {
 			await svc.stop();
 		}
@@ -1365,8 +1923,10 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 				},
 				deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
 			});
-			await service.configure({ serverOrigin, spaces: [{ spaceId: 1, excludes, acceptUnmanagedAclRisk: true }] });
-			await service.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+			const auth = { token: fakeJwt(1), expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
+			const expectedRevision = excludes.length ? (await service.status(auth)).selectionRevision : undefined;
+			await service.configure({ serverOrigin, expectedRevision, spaces: [{ spaceId: 1, excludes, acceptUnmanagedAclRisk: true }] });
+			await service.refreshToken(auth.token, auth.expiresAt);
 			await service.flushSyncCoordinator();
 			expect(rootOf(service)).toBe(mirrorBase);
 		}
@@ -1626,11 +2186,16 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
 		});
 		let svc = start();
-		const deselect = () => svc.configure({ serverOrigin: 'https://drive.example.test', spaces: [] });
+		const auth = { token: fakeJwt(1), expiresAt: new Date(Date.now() + 3600000).toISOString() };
+		const revision = async () => scenario === 'folder re-inclusion' || scenario === 'reselection'
+			? (await svc.status(auth)).selectionRevision : undefined;
+		const deselect = async () => svc.configure({
+			serverOrigin: 'https://drive.example.test', expectedRevision: await revision(), spaces: [],
+		});
 		const configure = async (excludes: string[]) => {
-			await svc.configure({ serverOrigin: 'https://drive.example.test',
+			await svc.configure({ serverOrigin: 'https://drive.example.test', expectedRevision: await revision(),
 				spaces: [{ spaceId: 1, excludes, acceptUnmanagedAclRisk: true }] });
-			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3600000).toISOString());
+			await svc.refreshToken(auth.token, auth.expiresAt);
 			await svc.flushSyncCoordinator();
 		};
 		const target = path.join(mirrorBase, 'docs', 'memo.txt');
