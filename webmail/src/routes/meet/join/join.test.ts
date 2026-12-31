@@ -6,16 +6,19 @@
 // livekit-client fake (this page reaches real MeetRoom.connect, so the SFU
 // test seam applies here too — the plan's "SFU is NOT run in unit tests").
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, within } from '@testing-library/svelte/svelte5';
 import { tick as flushUI } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { Room } from 'livekit-client';
+import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { t } from '$lib/i18n';
 import { MeetError } from '$lib/meet/api';
 import { PreJoinRoom } from '$lib/meet/room.svelte';
 import GuestJoinPage from './[slug]/+page.svelte';
-import { authenticated, authInitializing } from '$lib/stores/auth';
+import GuestJoinLayoutFixture from './GuestJoinLayoutFixture.svelte';
+import { authenticated, authInitializing, authResolution } from '$lib/stores/auth';
+import { get } from 'svelte/store';
 
 const guestJoinRequest = vi.fn();
 const guestPoll = vi.fn();
@@ -28,8 +31,7 @@ vi.mock('$lib/meet/api', async () => {
 	};
 });
 
-const gotoMock = vi.fn();
-vi.mock('$app/navigation', () => ({ goto: (...a: unknown[]) => gotoMock(...a) }));
+const gotoMock = vi.mocked(goto);
 
 const pickVideoCodec = vi.fn(async () => 'vp8' as const);
 vi.mock('$lib/meet/codecProbe', () => ({ pickVideoCodec: () => pickVideoCodec() }));
@@ -164,12 +166,40 @@ afterEach(() => {
 	localStorage.removeItem('meet.devicePrefs');
 	vi.clearAllMocks();
 	vi.unstubAllGlobals();
+	page.url.pathname = '/inbox';
 	(page as unknown as { params: Record<string, string> }).params = {};
 	authenticated.set(false);
 	authInitializing.set(true);
 });
 
 describe('/meet/join/[slug] (guest lobby page)', () => {
+	// meet-live-ui.spec.ts d1 opens a guest link in a fresh browser context.
+	it('opens the cold public lobby for a guest after one anonymous session check', async () => {
+		page.url.pathname = '/meet/join/meet-slug-1';
+		authInitializing.set(true);
+		const session = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn<typeof fetch>().mockReturnValue(session.promise);
+		vi.stubGlobal('fetch', fetchMock);
+
+		render(GuestJoinLayoutFixture);
+		const lobby = within(screen.getByRole('main'));
+		expect(lobby.getByRole('heading', { name: 'Join meeting' })).toBeVisible();
+		expect(lobby.getByRole('status')).toHaveTextContent(t('common.loading'));
+		expect(lobby.queryByLabelText('Your name')).toBeNull();
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+			'/auth/me', expect.objectContaining({ method: 'GET' }),
+		));
+		expect(gotoMock).not.toHaveBeenCalled();
+		expect(guestJoinRequest).not.toHaveBeenCalled();
+
+		session.resolve(new Response(null, { status: 401 }));
+		expect(await lobby.findByLabelText('Your name')).toBeEnabled();
+		expect(get(authResolution)).toMatchObject({ state: 'anonymous', status: 401 });
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(gotoMock).not.toHaveBeenCalled();
+		expect(guestJoinRequest).not.toHaveBeenCalled();
+	});
+
 	it.each([true, false])('waits for authentication before choosing the join flow (signed in: %s)', async (signedIn) => {
 		authInitializing.set(true);
 		render(GuestJoinPage);
