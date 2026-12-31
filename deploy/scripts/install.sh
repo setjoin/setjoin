@@ -1653,6 +1653,9 @@ SETJOIN_ADMIN_EMAIL=$ADMIN_EMAIL
 ENV
 chmod 600 "$CONFIG_ENV"
 
+if [ -e "$target" ] || [ -L "$target" ]; then
+  render_backup_trust_pins "$target" >> "$CONFIG_ENV" || die "invalid backup trust settings"
+fi
 printf '%s\n' "$_TLS_PRESERVED" >> "$CONFIG_ENV"
 configure_tls_front "$CONFIG_ENV" || die "failed to transfer native TLS ownership"
 configure_smtp_front "$CONFIG_ENV" || die "failed to transfer native SMTP ownership"

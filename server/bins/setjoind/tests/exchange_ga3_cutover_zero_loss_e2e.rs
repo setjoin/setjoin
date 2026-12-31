@@ -346,10 +346,8 @@ fn sign(checkpoint: &CutoverCheckpoint) -> (CutoverOwners, CutoverReceipt) {
     let owner = |id| {
         let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
-        let approver = Approver {
-            actor: ActorId::new(id).unwrap(),
-            public_key: key.public_key().as_ref().try_into().unwrap(),
-        };
+        let approver =
+            Approver::ed25519(ActorId::new(id).unwrap(), key.public_key().as_ref()).unwrap();
         (approver, key)
     };
     let (customer_acceptance, customer) = owner(1);
@@ -358,10 +356,11 @@ fn sign(checkpoint: &CutoverCheckpoint) -> (CutoverOwners, CutoverReceipt) {
         customer_acceptance,
         product_release,
     };
-    let digest = checkpoint.signing_digest(&owners).unwrap();
+    let digest = checkpoint.signing_digest(&owners, None).unwrap();
     let receipt = CutoverReceipt {
-        customer_signature: customer.sign(&digest).as_ref().try_into().unwrap(),
-        release_signature: release.sign(&digest).as_ref().try_into().unwrap(),
+        signing_algorithm: None,
+        customer_signature: customer.sign(&digest).as_ref().to_vec(),
+        release_signature: release.sign(&digest).as_ref().to_vec(),
     };
     (owners, receipt)
 }

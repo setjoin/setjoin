@@ -128,10 +128,8 @@ fn prepare() -> (MailboxFence, Approval) {
     let signer = |id| {
         let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
-        let owner = Approver {
-            actor: ActorId::new(id).unwrap(),
-            public_key: key.public_key().as_ref().try_into().unwrap(),
-        };
+        let owner =
+            Approver::ed25519(ActorId::new(id).unwrap(), key.public_key().as_ref()).unwrap();
         (owner, key)
     };
     let (customer_acceptance, customer) = signer(51);
@@ -140,10 +138,11 @@ fn prepare() -> (MailboxFence, Approval) {
         customer_acceptance,
         product_release,
     };
-    let digest = checkpoint.signing_digest(&owners).unwrap();
+    let digest = checkpoint.signing_digest(&owners, None).unwrap();
     let receipt = CutoverReceipt {
-        customer_signature: customer.sign(&digest).as_ref().try_into().unwrap(),
-        release_signature: release.sign(&digest).as_ref().try_into().unwrap(),
+        signing_algorithm: None,
+        customer_signature: customer.sign(&digest).as_ref().to_vec(),
+        release_signature: release.sign(&digest).as_ref().to_vec(),
     };
     (
         fence,
@@ -403,8 +402,9 @@ fn matching_inventories_cannot_substitute_for_the_signed_trace_or_pinned_journal
     evidence.attempts = TRACE;
 
     let invalid = CutoverReceipt {
-        customer_signature: approval.receipt.customer_signature,
-        release_signature: [0; 64],
+        signing_algorithm: None,
+        customer_signature: approval.receipt.customer_signature.clone(),
+        release_signature: vec![0; 64],
     };
     evidence.signed.receipt = &invalid;
     assert_eq!(

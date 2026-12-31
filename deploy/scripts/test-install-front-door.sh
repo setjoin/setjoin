@@ -103,15 +103,42 @@ SM2_PRIVATE_KEY_FILE=/etc/setjoin/keys/sm2.pem
 BACKUP_ACCESS_KEY=backup-access
 BACKUP_BUCKET=backup-bucket
 BACKUP_SECRET_KEY=backup-key
+BACKUP_SIGNING_KEY=must-not-leak
+BACKUP_ALLOW_UNSIGNED_LEGACY=true
 SETJOIN_SETUP_TOKEN=setup-key
 WEBAUTHN_RP_ID=mail.test
 LIVEKIT_API_SECRET=must-not-leak
 DB_DIRECT_OWNER_DSN=must-not-leak
 DB_BACKUP_DSN=must-not-leak
 ENV
+# Backup DOX requires independent, unpadded pins. Exercise both widths in
+# the installer's private candidate before it replaces the operator file.
+ed_pin='11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo'
+ml_pin=$(python3 -c 'import base64; print(base64.b64encode(b"\xfb\xff" * 976).decode().rstrip("="))')
+printf 'BACKUP_TRUSTED_PUBLIC_KEY="%s"\nBACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY=%s\n' "$ml_pin" "$ed_pin" >>"$tmp/config.env"
+(
+  target="$tmp/config.env"
+  CONFIG_ENV="$tmp/reinstall.env"
+  _TLS_PRESERVED=''
+  die() { fail "$@"; }
+  sed -n '/^chmod 600 "\$CONFIG_ENV"$/,/^configure_tls_front /{ /^configure_tls_front /!p; }' "$INSTALL" >"$tmp/reinstall-step"
+  for pass in first second; do
+    : >"$CONFIG_ENV"
+    # shellcheck source=install.sh
+    source "$tmp/reinstall-step"
+    [ "$(config_env_value "$CONFIG_ENV" BACKUP_TRUSTED_PUBLIC_KEY)" = "$ml_pin" ] || fail "$pass reinstall changed restore pin"
+    [ "$(config_env_value "$CONFIG_ENV" BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY)" = "$ed_pin" ] || fail "$pass reinstall changed previous pin"
+    if grep -Eq '^BACKUP_(SIGNING_KEY|ALLOW_UNSIGNED_LEGACY)=' "$CONFIG_ENV"; then fail "unsafe backup setting preserved"; fi
+    target="$tmp/prior.env"
+    cp "$CONFIG_ENV" "$target"
+  done
+)
 printf '%s\n' DB_OWNER_DSN=must-not-leak DB_WORKER_DSN=postgres://worker@example/db >"$tmp/credentials"
 grep '^APPROVAL_LINK_SECRET=' "$tmp/link.env" >>"$tmp/config.env"
 render_setjoind_auth_env "$tmp/private" "$tmp/config.env" "$tmp/credentials"
+[ "$(config_env_value "$tmp/private" BACKUP_TRUSTED_PUBLIC_KEY)" = "$ml_pin" ] || fail "restore pin projection"
+[ "$(config_env_value "$tmp/private" BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY)" = "$ed_pin" ] || fail "previous pin projection"
+if grep -q '^BACKUP_ALLOW_UNSIGNED_LEGACY=' "$tmp/private"; then fail "legacy unsigned override projected"; fi
 grep -Fxf <(grep '^APPROVAL_LINK_SECRET=' "$tmp/link.env") "$tmp/private" >/dev/null || fail "approval key projection"
 for key in DB_ENCRYPTION_KEY AUDIT_HMAC_KEY JWT_SECRET JWT_MAIL_ATTACHMENT_SECRET JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET METRICS_TOKEN SM2_PRIVATE_KEY_FILE BACKUP_ACCESS_KEY BACKUP_BUCKET BACKUP_SECRET_KEY SETJOIN_SETUP_TOKEN WEBAUTHN_RP_ID DB_WORKER_DSN; do
   grep -q "^$key=" "$tmp/private" || fail "missing private setting $key"
@@ -199,6 +226,13 @@ for key in DNSSEC_ENABLED AD_SYNC_ENABLED KERBEROS_ENABLED; do
   require_text "$key projected" "$key=false" "$gw_env"
 done
 if grep -Eq 'metrics-key|mail-key|rotation-key|auth secret|must-not-leak|^BACKUP_' "$gw_env"; then fail "private settings in public projection"; fi
+render_federation_env "$tmp/federation.env" "$tmp/config.env" "$tmp/credentials"
+render_smtp_env "$tmp/smtp.env" "$tmp/config.env" "$tmp/credentials"
+render_storage_env "$tmp/storage.env" "$tmp/config.env"
+render_tls_front_env "$tmp/tls.env" "$tmp/config.env"
+for projection in "$gw_env" "$tmp/federation.env" "$tmp/smtp.env" "$tmp/storage.env" "$tmp/tls.env"; do
+  if grep -Fq -e 'BACKUP_' -e "$ml_pin" -e "$ed_pin" "$projection"; then fail "backup data in $projection"; fi
+done
 for bad in 10.0.0.5:8443 localhost:8443 '[::2]:8443' 127.0.0.1:0 127.0.0.1:65536 127.0.0.1:1x; do
   if INSTALL_DIR="$FX/opt" SETJOIND_ENV="$gw_env" SETJOIND_AUTH_ENV="$tmp/private" CONFIG_ENV="$tmp/config.env" \
     GATEWAY_LISTEN="$bad" render_setjoind_unit "$ROOT/deploy/setjoind.service.template" "$tmp/bad.service" 2>/dev/null; then

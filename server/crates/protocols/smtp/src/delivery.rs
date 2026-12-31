@@ -8,6 +8,9 @@ use crate::write_fence::{
 };
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
+use setjoin_config_secret::artifact_signing::{
+    deserialize_signing_algorithm, PublicKey, SigningAlgorithm,
+};
 use setjoin_contracts::ids::ActorId;
 use setjoin_mime as mime;
 use setjoin_pg::{Type, WorkerPool, WorkerSkipGuc, WorkerTx};
@@ -18,13 +21,32 @@ use std::sync::Arc;
 /// Resolve the authorized customer and release signers, in role order,
 /// from an independent local snapshot. Never fetch keys from the receipt.
 pub trait EwsApproverKeys: Send + Sync {
+    /// Legacy Ed25519 resolver. New resolvers can implement trusted_keys directly.
     fn approvers(
+        &self,
+        _tenant: i64,
+        _mailbox: i64,
+        _run: i64,
+        _holder: i64,
+    ) -> Option<[(ActorId, [u8; 32]); 2]> {
+        None
+    }
+
+    fn trusted_keys(
         &self,
         tenant: i64,
         mailbox: i64,
         run: i64,
         holder: i64,
-    ) -> Option<[(ActorId, [u8; 32]); 2]>;
+    ) -> Option<[(ActorId, PublicKey); 2]> {
+        let [customer, release] = self.approvers(tenant, mailbox, run, holder)?;
+        let pin = |(actor, bytes): (ActorId, [u8; 32])| {
+            PublicKey::new(SigningAlgorithm::Ed25519, &bytes)
+                .ok()
+                .map(|key| (actor, key))
+        };
+        Some([pin(customer)?, pin(release)?])
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -45,17 +67,16 @@ struct Signature {
 impl Signature {
     fn verify_key(
         self,
-        (actor, public_key): (ActorId, [u8; 32]),
-    ) -> Result<(Approver, [u8; 64]), Failure> {
+        (actor, public_key): (ActorId, PublicKey),
+    ) -> Result<(Approver, Vec<u8>), Failure> {
+        let owner = Approver { actor, public_key };
         if self.actor != actor.get()
-            || self.key_sha256 != <[u8; 32]>::from(Sha256::digest(public_key))
+            || self.key_sha256 != owner.key_sha256()
+            || self.signature.len() != owner.public_key.algorithm().signature_len()
         {
             return Err(Failure::Fence);
         }
-        Ok((
-            Approver { actor, public_key },
-            self.signature.try_into().map_err(|_| Failure::Fence)?,
-        ))
+        Ok((owner, self.signature))
     }
 }
 #[derive(serde::Deserialize)]
@@ -72,6 +93,8 @@ struct Policy {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignedEvidence {
+    #[serde(default, deserialize_with = "deserialize_signing_algorithm")]
+    signing_algorithm: Option<SigningAlgorithm>,
     checkpoint: Policy,
     customer: Signature,
     release: Signature,
@@ -112,8 +135,13 @@ fn restore(
     {
         return Err(Failure::Fence);
     }
+    // Two ML-DSA-65 signatures need at most four JSON bytes per octet.
+    // The fixed-size digests, policy and all 15 protocol/write pairs fit in 4 KiB.
+    if evidence.len() > 2 * 4 * SigningAlgorithm::MlDsa65.signature_len() + 4096 {
+        return Err(Failure::Fence);
+    }
     let [customer, release] = keys
-        .approvers(
+        .trusted_keys(
             scope.tenant_id,
             scope.mailbox_id,
             scope.run_id,
@@ -132,6 +160,7 @@ fn restore(
         product_release,
     };
     let receipt = CutoverReceipt {
+        signing_algorithm: signed.signing_algorithm,
         customer_signature,
         release_signature,
     };
@@ -170,6 +199,9 @@ fn restore(
         receipt: &receipt,
         evidence_sha256: signed.evidence_sha256,
     };
+    if evidence != signed.envelope().map_err(|_| Failure::Fence)? {
+        return Err(Failure::Fence);
+    }
     let fence = MailboxFence::restore(saved.checkpoint, expected, Some(signed), records)
         .map_err(|_| Failure::Fence)?;
     Ok(LockedFence {
@@ -2448,6 +2480,148 @@ mod tests {
     }
 
     #[test]
+    fn smtp_restores_only_original_tagged_evidence_with_live_role_pins() {
+        use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
+        use setjoin_config_secret::artifact_signing::SigningKey;
+        struct Keys([(ActorId, PublicKey); 2]);
+        impl EwsApproverKeys for Keys {
+            fn trusted_keys(
+                &self,
+                tenant: i64,
+                mailbox: i64,
+                run: i64,
+                holder: i64,
+            ) -> Option<[(ActorId, PublicKey); 2]> {
+                ((tenant, mailbox, run, holder) == (1, 71, 11, 7)).then(|| self.0.clone())
+            }
+        }
+        for algorithm in [SigningAlgorithm::Ed25519, SigningAlgorithm::MlDsa65] {
+            let signer = |id: u8| {
+                let key = match algorithm {
+                    SigningAlgorithm::Ed25519 => SigningKey::from_ed25519_seed(&[id; 32]).unwrap(),
+                    SigningAlgorithm::MlDsa65 => {
+                        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[id; 32]).unwrap();
+                        SigningKey::from_pkcs8(algorithm, pair.to_pkcs8v1().unwrap().as_ref())
+                            .unwrap()
+                    }
+                };
+                let actor = ActorId::new(i64::from(id)).unwrap();
+                (
+                    Approver {
+                        actor,
+                        public_key: key.public_key(),
+                    },
+                    key,
+                )
+            };
+            let (customer_acceptance, customer) = signer(1);
+            let (product_release, release) = signer(2);
+            let mut keys = Keys([
+                (customer_acceptance.actor, customer.public_key()),
+                (product_release.actor, release.public_key()),
+            ]);
+            let owners = CutoverOwners {
+                customer_acceptance,
+                product_release,
+            };
+            let scope = FenceScope {
+                tenant_id: 1,
+                mailbox_id: 71,
+                run_id: 11,
+                holder_id: 7,
+            };
+            let mut fence = MailboxFence::new(scope, 1, 7).unwrap();
+            fence.freeze_source(fence.version().unwrap(), 100).unwrap();
+            let checkpoint = CutoverCheckpoint {
+                run_id: 11,
+                authority_epoch: 8,
+                evidence_sha256: fence.bind_evidence([9; 32]).unwrap(),
+                cutover_at: 101,
+                rollback_until: 200,
+                max_writes: 3,
+                reversible_writes: [(Protocol::Smtp, WriteKind::Create)].into(),
+            };
+            let receipt = CutoverReceipt {
+                signing_algorithm: Some(algorithm),
+                customer_signature: checkpoint.sign_approval(&owners, &customer).unwrap(),
+                release_signature: checkpoint.sign_approval(&owners, &release).unwrap(),
+            };
+            let signed = SignedCutover {
+                checkpoint: &checkpoint,
+                owners: &owners,
+                receipt: &receipt,
+                evidence_sha256: [9; 32],
+            };
+            fence
+                .cutover(fence.version().unwrap(), signed, 101)
+                .unwrap();
+            let envelope = signed.envelope().unwrap();
+            let version = fence.version().unwrap();
+            let saved = || StoredFence {
+                checkpoint: fence.checkpoint(),
+                version,
+                properties: [3; 32],
+            };
+            let check =
+                |bytes: &[u8], pins: &Keys| restore(saved(), version, bytes, pins, &[], 102);
+            assert_eq!(
+                check(&envelope, &keys)
+                    .unwrap()
+                    .submission_version()
+                    .unwrap(),
+                version
+            );
+            let parsed: Value = serde_json::from_slice(&envelope).unwrap();
+            assert_eq!(parsed["signing_algorithm"], algorithm.as_str());
+            let mut stripped = parsed.clone();
+            stripped
+                .as_object_mut()
+                .unwrap()
+                .remove("signing_algorithm");
+            let mut truncated = parsed.clone();
+            truncated["customer"]["signature"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            let mut damaged = parsed.clone();
+            damaged["release"]["signature"][0] = json!(receipt.release_signature[0] ^ 1);
+            let mut reordered = parsed.clone();
+            reordered["customer"] = parsed["release"].clone();
+            reordered["release"] = parsed["customer"].clone();
+            for bad in [stripped, truncated, damaged, reordered] {
+                assert!(matches!(
+                    check(&serde_json::to_vec(&bad).unwrap(), &keys),
+                    Err(Failure::Fence)
+                ));
+            }
+            for tag in [
+                Value::Null,
+                json!("unknown"),
+                json!("ed25519"),
+                json!("ml-dsa-65"),
+            ] {
+                if tag != parsed["signing_algorithm"] {
+                    let mut bad = parsed.clone();
+                    bad["signing_algorithm"] = tag;
+                    assert!(matches!(
+                        check(&serde_json::to_vec(&bad).unwrap(), &keys),
+                        Err(Failure::Fence)
+                    ));
+                }
+            }
+            let mut duplicate = br#"{"signing_algorithm":"ed25519","#.to_vec();
+            duplicate.extend_from_slice(&envelope[1..]);
+            let mut rewritten = envelope.clone();
+            rewritten.push(b' ');
+            for bad in [duplicate, rewritten, vec![b' '; 32768]] {
+                assert!(matches!(check(&bad, &keys), Err(Failure::Fence)));
+            }
+            keys.0[1].1 = signer(3).1.public_key();
+            assert!(matches!(check(&envelope, &keys), Err(Failure::Fence)));
+        }
+    }
+
+    #[test]
     fn signed_replay_requires_independent_keys_and_current_head() {
         use ring::signature::{Ed25519KeyPair, KeyPair};
         struct Keys([(ActorId, [u8; 32]); 2]);
@@ -2465,8 +2639,10 @@ mod tests {
         let signer = |n: u8| {
             let key = Ed25519KeyPair::from_seed_unchecked(&[n; 32]).unwrap();
             let actor = ActorId::new(i64::from(n)).unwrap();
-            let public_key = key.public_key().as_ref().try_into().unwrap();
-            (Approver { actor, public_key }, key)
+            (
+                Approver::ed25519(actor, key.public_key().as_ref()).unwrap(),
+                key,
+            )
         };
         let (customer_acceptance, a) = signer(1);
         let (product_release, b) = signer(2);
@@ -2475,7 +2651,8 @@ mod tests {
             product_release,
         };
         let mut keys = Keys(
-            [customer_acceptance, product_release].map(|owner| (owner.actor, owner.public_key)),
+            [&owners.customer_acceptance, &owners.product_release]
+                .map(|owner| (owner.actor, owner.public_key.as_bytes().try_into().unwrap())),
         );
         let scope = FenceScope {
             tenant_id: 1,
@@ -2494,10 +2671,11 @@ mod tests {
             max_writes: 3,
             reversible_writes: BTreeSet::from([(Protocol::Smtp, WriteKind::Create)]),
         };
-        let digest = checkpoint.signing_digest(&owners).unwrap();
+        let digest = checkpoint.signing_digest(&owners, None).unwrap();
         let receipt = CutoverReceipt {
-            customer_signature: a.sign(&digest).as_ref().try_into().unwrap(),
-            release_signature: b.sign(&digest).as_ref().try_into().unwrap(),
+            signing_algorithm: None,
+            customer_signature: a.sign(&digest).as_ref().to_vec(),
+            release_signature: b.sign(&digest).as_ref().to_vec(),
         };
         let signed = SignedCutover {
             checkpoint: &checkpoint,
@@ -2510,11 +2688,12 @@ mod tests {
             .unwrap();
         let envelope = serde_json::to_vec(&json!({
             "checkpoint":checkpoint,"evidence_sha256":signed.evidence_sha256,
-            "customer":{"actor":1,"key_sha256":Sha256::digest(customer_acceptance.public_key).to_vec(),
+            "customer":{"actor":1,"key_sha256":Sha256::digest(owners.customer_acceptance.public_key.as_bytes()).to_vec(),
                         "signature":receipt.customer_signature.as_slice()},
-            "release":{"actor":2,"key_sha256":Sha256::digest(product_release.public_key).to_vec(),
+            "release":{"actor":2,"key_sha256":Sha256::digest(owners.product_release.public_key.as_bytes()).to_vec(),
                        "signature":receipt.release_signature.as_slice()}
         })).unwrap();
+        assert_eq!(signed.envelope().unwrap(), envelope);
         let old = fence.version().unwrap();
         let anchor = StoredFence {
             checkpoint: fence.checkpoint(),

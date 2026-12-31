@@ -221,21 +221,6 @@ impl StoredFence {
     }
 }
 
-// Only references to independently trusted keys travel with signatures.
-fn signed_envelope(signed: SignedCutover<'_>) -> Result<Vec<u8>, Error> {
-    use sha2::{Digest, Sha256};
-    let owner = |a: setjoin_mailboxes::write_fence::Approver, signature: &[u8]| {
-        let key_sha256: Sha256Digest = Sha256::digest(a.public_key).into();
-        serde_json::json!({"actor":a.actor.get(),"key_sha256":key_sha256,"signature":signature})
-    };
-    serde_json::to_vec(&serde_json::json!({
-        "checkpoint":signed.checkpoint,"evidence_sha256":signed.evidence_sha256,
-        "customer":owner(signed.owners.customer_acceptance,&signed.receipt.customer_signature),
-        "release":owner(signed.owners.product_release,&signed.receipt.release_signature)
-    }))
-    .map_err(|_| Error::Storage)
-}
-
 async fn protected_head(
     tx: &mut WorkerTx,
     scope: FenceScope,
@@ -529,12 +514,7 @@ pub struct MailboxTarget<'a> {
 impl MailboxTarget<'_> {
     fn check_envelope(&self, stored: Option<&[u8]>) -> Result<(), Error> {
         let stored = stored.ok_or(FenceError::InvalidCheckpoint)?;
-        let supplied = signed_envelope(self.signed)?;
-        if setjoin_contracts::json::parse_json::<serde_json::Value>(stored)
-            .map_err(|_| Error::Storage)?
-            != setjoin_contracts::json::parse_json::<serde_json::Value>(&supplied)
-                .map_err(|_| Error::Storage)?
-        {
+        if stored != self.signed.envelope()? {
             return Err(FenceError::InvalidCheckpoint.into());
         }
         Ok(())
@@ -911,11 +891,8 @@ impl PublishedApproval {
     fn capture(signed: SignedCutover<'_>) -> Self {
         Self {
             checkpoint: signed.checkpoint.clone(),
-            owners: *signed.owners,
-            receipt: CutoverReceipt {
-                customer_signature: signed.receipt.customer_signature,
-                release_signature: signed.receipt.release_signature,
-            },
+            owners: signed.owners.clone(),
+            receipt: signed.receipt.clone(),
             evidence_sha256: signed.evidence_sha256,
         }
     }
@@ -1222,7 +1199,7 @@ impl FrozenMigration<'_> {
             check_target(tx, &self.properties).await?;
             fence.cutover(self.version, signed, now)?;
             let next = StoredFence::capture(&fence, saved.properties)?;
-            next.save(tx, Some(self.version), Some(signed_envelope(signed)?))
+            next.save(tx, Some(self.version), Some(signed.envelope()?))
                 .await?;
             Ok(next.version)
         })
@@ -1409,12 +1386,7 @@ mod tests {
     fn signer(id: u8) -> Result<(Approver, Ed25519KeyPair), Error> {
         let key = Ed25519KeyPair::from_seed_unchecked(&[id; 32]).map_err(|_| Error::Storage)?;
         let actor = ActorId::new(id.into()).map_err(|_| Error::Storage)?;
-        let public_key = key
-            .public_key()
-            .as_ref()
-            .try_into()
-            .map_err(|_| Error::Storage)?;
-        Ok((Approver { actor, public_key }, key))
+        Ok((Approver::ed25519(actor, key.public_key().as_ref())?, key))
     }
 
     fn approval(
@@ -1436,20 +1408,57 @@ mod tests {
             customer_acceptance,
             product_release,
         };
-        let digest = checkpoint.signing_digest(&owners)?;
+        let digest = checkpoint.signing_digest(&owners, None)?;
         let receipt = CutoverReceipt {
-            customer_signature: customer
-                .sign(&digest)
-                .as_ref()
-                .try_into()
-                .map_err(|_| Error::Storage)?,
-            release_signature: release
-                .sign(&digest)
-                .as_ref()
-                .try_into()
-                .map_err(|_| Error::Storage)?,
+            signing_algorithm: None,
+            customer_signature: customer.sign(&digest).as_ref().to_vec(),
+            release_signature: release.sign(&digest).as_ref().to_vec(),
         };
         Ok((checkpoint, owners, receipt))
+    }
+
+    #[test]
+    fn tagged_approval_survives_publication_without_reissuing_signatures() -> Result<(), Error> {
+        use setjoin_config_secret::artifact_signing::{SigningAlgorithm, SigningKey};
+        let mut fence = MailboxFence::new(SCOPE, 22, 7)?;
+        fence.freeze_source(fence.version()?, 100)?;
+        let (checkpoint, owners, legacy) = approval(&fence, [3; 32])?;
+        let sign = |id| {
+            let key = SigningKey::from_ed25519_seed(&[id; 32]).map_err(|_| Error::Storage)?;
+            checkpoint
+                .sign_approval(&owners, &key)
+                .map_err(Error::Fence)
+        };
+        let receipt = CutoverReceipt {
+            signing_algorithm: Some(SigningAlgorithm::Ed25519),
+            customer_signature: sign(1)?,
+            release_signature: sign(2)?,
+        };
+        let signed = SignedCutover {
+            checkpoint: &checkpoint,
+            owners: &owners,
+            receipt: &receipt,
+            evidence_sha256: [3; 32],
+        };
+        fence.cutover(fence.version()?, signed, 101)?;
+        let persisted_bytes = signed.envelope()?;
+        let retained = PublishedApproval::capture(signed);
+        let target = MailboxTarget {
+            scope: SCOPE,
+            expected: fence.version()?,
+            signed: retained.signed(),
+            records: &[],
+        };
+        published(&target, &fence, &persisted_bytes)?;
+        let alternate = SignedCutover {
+            receipt: &legacy,
+            ..signed
+        };
+        assert_eq!(
+            target.check_envelope(Some(&alternate.envelope()?)),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
+        Ok(())
     }
 
     #[test]
@@ -1773,10 +1782,7 @@ mod tests {
         };
         fence.cutover(fence.version()?, signed, 101)?;
         let retained = PublishedApproval::capture(signed);
-        assert_eq!(
-            signed_envelope(retained.signed())?,
-            signed_envelope(signed)?
-        );
+        assert_eq!(retained.signed().envelope()?, signed.envelope()?);
         Ok((fence, source_frozen, retained))
     }
 
@@ -1791,7 +1797,7 @@ mod tests {
         };
         let (mut fence, _, retained) = sign_and_crash(&evidence)?;
         let signed = retained.signed();
-        let envelope = signed_envelope(signed)?;
+        let envelope = signed.envelope()?;
         let initial = fence.version()?;
         for count in 0..=1 {
             if count == 1 {
@@ -1873,7 +1879,7 @@ mod tests {
         };
         let (mut fence, _, retained) = sign_and_crash(&evidence)?;
         let signed = retained.signed();
-        let envelope = signed_envelope(signed)?;
+        let envelope = signed.envelope()?;
         let first = fence.append(fence.version()?, arrival())?;
         let previous = fence.records().to_vec();
         let resumed = MailboxTarget {
@@ -1970,7 +1976,7 @@ mod tests {
             signed,
             records: &[],
         };
-        let envelope = signed_envelope(signed)?;
+        let envelope = signed.envelope()?;
         assert_eq!(
             proof.check_envelope(None),
             Err(Error::Fence(FenceError::InvalidCheckpoint))
@@ -1987,6 +1993,12 @@ mod tests {
             .restore_locked(&source_frozen, &[]),
             Err(Error::Fence(FenceError::InvalidCheckpoint))
         ));
+        let mut rewritten = envelope.clone();
+        rewritten.push(b' ');
+        assert_eq!(
+            proof.check_envelope(Some(&rewritten)),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
         let mut altered = PublishedApproval::capture(signed);
         altered.receipt.customer_signature[0] ^= 1;
         let bad = MailboxTarget {
@@ -1998,7 +2010,7 @@ mod tests {
             Err(Error::Fence(FenceError::InvalidCheckpoint))
         );
         assert_eq!(
-            published(&bad, &fence, &signed_envelope(bad.signed)?),
+            published(&bad, &fence, &bad.signed.envelope()?),
             Err(Error::Fence(FenceError::InvalidSignature))
         );
         let mut changed_policy = persisted(&fence)?;
@@ -2064,7 +2076,7 @@ mod tests {
             signed,
             records: &records,
         };
-        let envelope = signed_envelope(signed)?;
+        let envelope = signed.envelope()?;
         check_signed_snapshot(&engine, &properties(), &evidence, signed)?;
         published(&proof, &fence, &envelope)?;
         let key = engine.current();

@@ -64,10 +64,7 @@ const COPY: Attempt<'static> = Attempt {
 fn signer(id: i64) -> (Approver, Ed25519KeyPair) {
     let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
-    let owner = Approver {
-        actor: ActorId::new(id).unwrap(),
-        public_key: key.public_key().as_ref().try_into().unwrap(),
-    };
+    let owner = Approver::ed25519(ActorId::new(id).unwrap(), key.public_key().as_ref()).unwrap();
     (owner, key)
 }
 
@@ -101,10 +98,11 @@ impl Cutover {
             customer_acceptance,
             product_release,
         };
-        let digest = checkpoint.signing_digest(&owners).unwrap();
+        let digest = checkpoint.signing_digest(&owners, None).unwrap();
         let receipt = CutoverReceipt {
-            customer_signature: customer.sign(&digest).as_ref().try_into().unwrap(),
-            release_signature: release.sign(&digest).as_ref().try_into().unwrap(),
+            signing_algorithm: None,
+            customer_signature: customer.sign(&digest).as_ref().to_vec(),
+            release_signature: release.sign(&digest).as_ref().to_vec(),
         };
         let signed = SignedCutover {
             checkpoint: &checkpoint,
@@ -141,6 +139,143 @@ impl Cutover {
         };
         verify(self.fence.version().unwrap(), &evidence, None)
     }
+}
+
+#[test]
+fn ml_dsa_cutover_requires_both_pinned_roles_and_original_proof_on_restart() {
+    use aws_lc_rs::signature::{PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING};
+    use setjoin_config_secret::artifact_signing::{SigningAlgorithm, SigningKey};
+    use setjoin_mailboxes::write_fence::FenceError;
+    use sha2::{Digest as _, Sha256};
+
+    let algorithm = SigningAlgorithm::MlDsa65;
+    let key = |id| {
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[id; 32]).unwrap();
+        SigningKey::from_pkcs8(algorithm, pair.to_pkcs8v1().unwrap().as_ref()).unwrap()
+    };
+    let customer = key(1);
+    let release = key(2);
+    let mut migration = Cutover::new();
+    let mut fence = MailboxFence::new(SCOPE, 1, 1).unwrap();
+    fence.freeze_source(fence.version().unwrap(), 90).unwrap();
+    let frozen = fence.version().unwrap();
+    let cp = &migration.checkpoint;
+    let legacy_owners = migration.owners.clone();
+    let mut owners = legacy_owners.clone();
+    owners.customer_acceptance.public_key = customer.public_key();
+    assert_eq!(
+        cp.sign_approval(&owners, &customer),
+        Err(FenceError::InvalidSignature)
+    );
+    owners.product_release.public_key = release.public_key();
+    assert_eq!(
+        cp.signing_digest(&owners, None),
+        Err(FenceError::InvalidSignature)
+    );
+    let receipt = CutoverReceipt {
+        signing_algorithm: Some(algorithm),
+        customer_signature: cp.sign_approval(&owners, &customer).unwrap(),
+        release_signature: cp.sign_approval(&owners, &release).unwrap(),
+    };
+    // Independent v2 wire oracle. Both roles sign the literal tag, checkpoint
+    // and ordered actor/key pairs. The journal pins the original signatures.
+    let fingerprint = |key: &SigningKey| {
+        serde_json::to_string(&Sha256::digest(key.public_key().as_bytes()).to_vec()).unwrap()
+    };
+    let bytes = format!(
+        r#"{{"signing_algorithm":"ml-dsa-65","checkpoint":{},"customer":[5,{}],"release":[6,{}]}}"#,
+        serde_json::to_string(cp).unwrap(),
+        fingerprint(&customer),
+        fingerprint(&release),
+    );
+    let subject: Sha256Digest = Sha256::new()
+        .chain_update(b"setjoin.exchange.cutover/v2\0")
+        .chain_update(bytes)
+        .finalize()
+        .into();
+    UnparsedPublicKey::new(&ML_DSA_65, customer.public_key().as_bytes())
+        .verify(&subject, &receipt.customer_signature)
+        .unwrap();
+    let signed = SignedCutover {
+        checkpoint: cp,
+        owners: &owners,
+        receipt: &receipt,
+        evidence_sha256: migration.evidence_sha256,
+    };
+    let mut wrong_key = owners.clone();
+    wrong_key.customer_acceptance.public_key = key(3).public_key();
+    let mut truncated = receipt.clone();
+    truncated.release_signature.pop();
+    let mut damaged = receipt.clone();
+    damaged.customer_signature[0] ^= 1;
+    let mut mismatched = receipt.clone();
+    mismatched.signing_algorithm = Some(SigningAlgorithm::Ed25519);
+    let mut changed = cp.clone();
+    changed.rollback_until += 1;
+    for bad in [
+        SignedCutover {
+            owners: &wrong_key,
+            ..signed
+        },
+        SignedCutover {
+            owners: &legacy_owners,
+            ..signed
+        },
+        SignedCutover {
+            receipt: &truncated,
+            ..signed
+        },
+        SignedCutover {
+            receipt: &damaged,
+            ..signed
+        },
+        SignedCutover {
+            receipt: &mismatched,
+            ..signed
+        },
+        SignedCutover {
+            checkpoint: &changed,
+            ..signed
+        },
+    ] {
+        assert_eq!(
+            fence.cutover(frozen, bad, 100),
+            Err(FenceError::InvalidSignature)
+        );
+        assert_eq!(fence.version().unwrap(), frozen);
+        assert_eq!(fence.checkpoint().head, None);
+    }
+    let anchor: Sha256Digest = Sha256::new()
+        .chain_update(b"setjoin.exchange.cutover-receipt/v2\0")
+        .chain_update(
+            serde_json::to_vec(&serde_json::json!([
+                subject,
+                receipt.customer_signature,
+                receipt.release_signature
+            ]))
+            .unwrap(),
+        )
+        .finalize()
+        .into();
+    assert_eq!(fence.cutover(frozen, signed, 100).unwrap().sha256, anchor);
+    let current = fence.version().unwrap();
+    let saved = fence.checkpoint();
+    assert!(matches!(
+        MailboxFence::restore(
+            saved,
+            current,
+            Some(SignedCutover {
+                receipt: &damaged,
+                ..signed
+            }),
+            &[]
+        ),
+        Err(FenceError::InvalidSignature)
+    ));
+    migration.fence = MailboxFence::restore(saved, current, Some(signed), &[]).unwrap();
+    migration.owners = owners;
+    migration.receipt = receipt;
+    assert_eq!(migration.check(SOURCE, SOURCE).unwrap().pre_cutover, 2);
 }
 
 #[test]

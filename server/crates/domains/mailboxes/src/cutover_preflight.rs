@@ -183,10 +183,9 @@ mod tests {
             };
             let owner = |id: u8| {
                 let key = Ed25519KeyPair::from_seed_unchecked(&[id; 32]).unwrap();
-                let approver = Approver {
-                    actor: ActorId::new(id.into()).unwrap(),
-                    public_key: key.public_key().as_ref().try_into().unwrap(),
-                };
+                let approver =
+                    Approver::ed25519(ActorId::new(id.into()).unwrap(), key.public_key().as_ref())
+                        .unwrap();
                 (approver, key)
             };
             let (customer_acceptance, customer) = owner(1);
@@ -195,13 +194,14 @@ mod tests {
                 customer_acceptance,
                 product_release,
             };
-            let digest = checkpoint.signing_digest(&owners).unwrap();
+            let digest = checkpoint.signing_digest(&owners, None).unwrap();
             Self {
                 checkpoint,
                 owners,
                 receipt: CutoverReceipt {
-                    customer_signature: customer.sign(&digest).as_ref().try_into().unwrap(),
-                    release_signature: release.sign(&digest).as_ref().try_into().unwrap(),
+                    signing_algorithm: None,
+                    customer_signature: customer.sign(&digest).as_ref().to_vec(),
+                    release_signature: release.sign(&digest).as_ref().to_vec(),
                 },
                 reconciliation: reconcile(&[], &[], &[]),
             }
@@ -330,11 +330,11 @@ mod tests {
         input.receipt = None;
         blocked(input, Blocker::MissingReceipt);
 
-        let owners = evidence.owners;
+        let owners = evidence.owners.clone();
         evidence.owners.product_release.actor = owners.customer_acceptance.actor;
         blocked(evidence.input(), Blocker::DuplicateApprover);
-        evidence.owners = owners;
-        evidence.owners.product_release.public_key = owners.customer_acceptance.public_key;
+        evidence.owners = owners.clone();
+        evidence.owners.product_release.public_key = owners.customer_acceptance.public_key.clone();
         blocked(evidence.input(), Blocker::DuplicateApprover);
         evidence.owners = owners;
 

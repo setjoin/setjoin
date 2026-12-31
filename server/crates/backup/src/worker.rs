@@ -1,15 +1,28 @@
 //! Backup engine with a direct publisher session, CAS claims and manifest-last commit.
 mod publisher;
+#[cfg(test)]
+mod signing_tests;
 
-use crate::{digest, json, store::Store};
+use crate::{
+    digest, json,
+    restore::{parse_pin, BlobManifest, Index},
+    store::Store,
+};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use publisher::{DirectDsn, Publisher, Session};
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use setjoin_config_secret::artifact_signing::{
+    PublicKey, SigningAlgorithm, SigningKey, MAX_PKCS8_LEN,
+};
 use setjoin_pg::{workers::DirectListener, Type, WorkerPool, WorkerTx};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    io::Read,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
 };
+use zeroize::Zeroizing;
+
 #[derive(serde::Serialize)]
 struct ConfigEntry {
     value: String,
@@ -21,37 +34,13 @@ struct Blob {
     minio_ref: String,
     size: i64,
 }
-#[derive(serde::Serialize)]
-struct Manifest {
-    timestamp: String,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    hashes: Vec<String>,
-    count: usize,
-    total_size: i64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    primary_keys: BTreeMap<String, String>,
-}
-#[derive(serde::Serialize)]
-struct Index {
-    schema_version: i32,
-    timestamp: String,
-    config_size_bytes: usize,
-    config_sha256: String,
-    blob_manifest: Manifest,
-    blob_count: usize,
-    blob_total_size_bytes: i64,
-    signing_key_id: String,
-    signing_public_key: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    signature: String,
-}
 pub struct Engine {
     pool: WorkerPool,
     direct: DirectDsn,
     primary: Store,
     backup: Store,
-    signer: Ed25519KeyPair,
+    signer: SigningKey,
+    index_pins: Vec<PublicKey>,
     replica: Option<Store>,
     replica_publication: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -113,14 +102,108 @@ fn check_metadata_sizes(config: usize, signed_index: usize) -> Result<(), String
     Ok(())
 }
 
-fn parse_signing_seed(raw: &str) -> Option<Vec<u8>> {
+fn parse_signing_seed(raw: &str) -> Option<Zeroizing<[u8; 32]>> {
     if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    (0..64)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).ok())
-        .collect()
+    let mut seed = Zeroizing::new([0; 32]);
+    for (i, byte) in seed.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(seed)
+}
+
+fn load_signer(path: &Path) -> Result<SigningKey, String> {
+    const PRIVATE: &str = "backup signing key must be a regular non-symlink 0600 file";
+    const INVALID: &str = "expected a 32-byte hex Ed25519 seed or a PKCS#8 DER signing key";
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| PRIVATE)?;
+    let meta = file.metadata().map_err(|_| PRIVATE)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(PRIVATE.into());
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_PKCS8_LEN + 1));
+    file.take((MAX_PKCS8_LEN + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| INVALID)?;
+    if raw.len() > MAX_PKCS8_LEN {
+        return Err(INVALID.into());
+    }
+    if let Some(seed) = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|text| parse_signing_seed(text.trim()))
+    {
+        return SigningKey::from_ed25519_seed(seed.as_slice()).map_err(|_| INVALID.into());
+    }
+    SigningKey::from_pkcs8_der(&raw).map_err(|_| INVALID.into())
+}
+
+fn index_pins(signer: &SigningKey, previous: Option<&str>) -> Result<Vec<PublicKey>, String> {
+    let mut pins = vec![signer.public_key()];
+    if let Some(pin) = previous {
+        pins.push(parse_pin(pin)?);
+    }
+    Ok(pins)
+}
+
+type Publication = [(String, Vec<u8>, &'static str); 5];
+
+fn prepare_publication(
+    manifest: BlobManifest,
+    config: Vec<u8>,
+    signer: &SigningKey,
+) -> Result<Publication, String> {
+    let (schema_version, signing_algorithm) = match signer.algorithm() {
+        SigningAlgorithm::Ed25519 => (1, None),
+        SigningAlgorithm::MlDsa65 => (2, Some(SigningAlgorithm::MlDsa65)),
+    };
+    let public = signer.public_key();
+    let mut index = Index {
+        schema_version,
+        timestamp: manifest.timestamp.clone(),
+        config_size_bytes: config.len() as i64,
+        config_sha256: digest(&config),
+        blob_count: manifest.count,
+        blob_total_size_bytes: manifest.total_size,
+        blob_manifest: manifest,
+        signing_algorithm,
+        signing_key_id: digest(public.as_bytes()),
+        signing_public_key: STANDARD_NO_PAD.encode(public.as_bytes()),
+        signature: String::new(),
+    };
+    let signature = signer
+        .sign(json(&index).as_bytes())
+        .map_err(|_| "backup manifest signing failed")?;
+    index.signature = STANDARD_NO_PAD.encode(signature);
+    let signed_index = json(&index).into_bytes();
+    check_metadata_sizes(config.len(), signed_index.len())?;
+    let stamp = &index.timestamp;
+    Ok([
+        (
+            format!("manifests/incr-{stamp}.json"),
+            json(&index.blob_manifest).into_bytes(),
+            "write blob manifest",
+        ),
+        (
+            format!("config-{stamp}.json"),
+            config.clone(),
+            "write config",
+        ),
+        ("config.json".into(), config, "write latest config"),
+        (
+            format!("backup-manifest-{stamp}.json"),
+            signed_index.clone(),
+            "write index",
+        ),
+        (
+            "backup-manifest.json".into(),
+            signed_index,
+            "write latest index",
+        ),
+    ])
 }
 
 fn env(k: &str) -> String {
@@ -144,26 +227,21 @@ impl Engine {
         if env("RUST_BACKUP_ENGINE_ENABLED") == "false" {
             return Ok(None);
         }
-        let signer = (|| {
-            use std::os::unix::fs::PermissionsExt;
+        let signing = (|| {
             let path = env("BACKUP_SIGNING_KEY_FILE");
             if path.trim().is_empty() {
                 return Err(
                     "BACKUP_SIGNING_KEY_FILE is required when backups are enabled".to_owned(),
                 );
             }
-            let m = std::fs::symlink_metadata(&path)
-                .map_err(|_| "backup signing key must be a regular non-symlink 0600 file")?;
-            if !m.is_file() || m.permissions().mode() & 0o077 != 0 {
-                return Err("backup signing key must be a regular non-symlink 0600 file".into());
-            }
-            let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let seed = parse_signing_seed(raw.trim())
-                .ok_or("backup signing key must contain one 32-byte hex Ed25519 seed")?;
-            Ed25519KeyPair::from_seed_unchecked(&seed)
-                .map_err(|_| "backup signing key must contain one 32-byte hex Ed25519 seed".into())
+            let signer = load_signer(Path::new(&path))?;
+            let previous = std::env::var_os("BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY")
+                .map(|pin| pin.into_string().map_err(|_| "invalid previous backup pin"))
+                .transpose()?;
+            let pins = index_pins(&signer, previous.as_deref())?;
+            Ok((signer, pins))
         })();
-        let signer = match signer {
+        let (signer, index_pins) = match signing {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("backup signing key invalid — backups disabled: {e}");
@@ -238,6 +316,7 @@ impl Engine {
             primary,
             backup,
             signer,
+            index_pins,
             replica,
             replica_publication: Default::default(),
         }))
@@ -465,11 +544,9 @@ impl Engine {
                 && verify(&self.backup, blob).await.is_ok()
             {
                 if prev_manifest.is_none() {
-                    let previous = crate::restore::download_previous_manifest(
-                        &self.backup,
-                        self.signer.public_key().as_ref(),
-                    )
-                    .await;
+                    let previous =
+                        crate::restore::download_previous_manifest(&self.backup, &self.index_pins)
+                            .await;
                     prev_manifest = Some(match previous {
                         Ok(Some(index)) => {
                             let manifest = index.blob_manifest;
@@ -598,55 +675,20 @@ impl Engine {
             .to_zoned(jiff::tz::TimeZone::UTC)
             .strftime("%Y%m%dT%H%M%SZ")
             .to_string();
-        let manifest = Manifest {
+        let manifest = BlobManifest {
             timestamp: stamp.clone(),
-            kind: "incr",
+            kind: "incr".into(),
             hashes: blobs.iter().map(|b| b.hash.clone()).collect(),
-            count: blobs.len(),
+            count: blobs.len() as i64,
             total_size: blobs.iter().map(|b| b.size).sum(),
             primary_keys,
         };
-        let mut index = Index {
-            schema_version: 1,
-            timestamp: stamp.clone(),
-            config_size_bytes: config.len(),
-            config_sha256: digest(&config),
-            blob_count: manifest.count,
-            blob_total_size_bytes: manifest.total_size,
-            blob_manifest: manifest,
-            signing_key_id: digest(self.signer.public_key().as_ref()),
-            signing_public_key: STANDARD_NO_PAD.encode(self.signer.public_key().as_ref()),
-            signature: String::new(),
+        let size = config.len() as i64;
+        let total = manifest.total_size;
+        let writes = match prepare_publication(manifest, config, &self.signer) {
+            Ok(writes) => writes,
+            Err(e) => return self.fail(publisher, id, vec![e], counts).await,
         };
-        index.signature =
-            STANDARD_NO_PAD.encode(self.signer.sign(json(&index).as_bytes()).as_ref());
-        let signed_index = json(&index).into_bytes();
-        if let Err(e) = check_metadata_sizes(config.len(), signed_index.len()) {
-            return self.fail(publisher, id, vec![e], counts).await;
-        }
-        let writes = [
-            (
-                format!("manifests/incr-{stamp}.json"),
-                json(&index.blob_manifest).into_bytes(),
-                "write blob manifest",
-            ),
-            (
-                format!("config-{stamp}.json"),
-                config.clone(),
-                "write config",
-            ),
-            ("config.json".into(), config.clone(), "write latest config"),
-            (
-                format!("backup-manifest-{stamp}.json"),
-                signed_index.clone(),
-                "write index",
-            ),
-            (
-                "backup-manifest.json".into(),
-                signed_index,
-                "write latest index",
-            ),
-        ];
         // A later run may replace the latest pointers before the replica reads them.
         let mut replica_objects = Vec::new();
         for (key, data, context) in writes {
@@ -661,8 +703,6 @@ impl Engine {
             }
         }
         let count = counts.0;
-        let size = config.len() as i64;
-        let total = index.blob_total_size_bytes;
         match self.begin_publisher_write(publisher).await {
             Ok(mut tx) => {
                 let res = tx
@@ -1086,7 +1126,10 @@ mod tests {
     #[test]
     fn signing_seed_rejects_signed_byte_pairs() {
         let mut raw = "aB".repeat(32);
-        assert_eq!(super::parse_signing_seed(&raw), Some(vec![0xab; 32]));
+        assert_eq!(
+            super::parse_signing_seed(&raw).as_deref(),
+            Some(&[0xab; 32])
+        );
         raw.replace_range(30..32, "+1");
         assert!(super::parse_signing_seed(&raw).is_none());
     }
@@ -1348,7 +1391,6 @@ mod tests {
     async fn engine_retention_fail_and_process_fail_closed() -> Result<(), String> {
         use super::Engine;
         use crate::store::Store;
-        use ring::signature::Ed25519KeyPair;
         use setjoin_pg::{Timeouts, WorkerPool};
 
         let fast = WorkerPool::from_dsn_with(
@@ -1365,14 +1407,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let store = Store::driver("posix", "", "", tmp.to_str().unwrap(), "", "").unwrap();
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let signer = super::SigningKey::from_ed25519_seed(&[1; 32]).unwrap();
         let engine = Engine {
             pool: fast,
             direct: DirectDsn::new("host=direct", "host=worker")?,
             primary: store.clone(),
             backup: store,
+            index_pins: super::index_pins(&signer, None)?,
             signer,
             replica: None,
             replica_publication: Default::default(),

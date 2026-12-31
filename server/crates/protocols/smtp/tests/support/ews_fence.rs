@@ -30,14 +30,14 @@ pub(super) enum Proof {
 fn signer(seed: u8) -> (Approver, Ed25519KeyPair) {
     let key = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
     let actor = ActorId::new(i64::from(seed)).unwrap();
-    let public_key = key.public_key().as_ref().try_into().unwrap();
-    (Approver { actor, public_key }, key)
+    let approver = Approver::ed25519(actor, key.public_key().as_ref()).unwrap();
+    (approver, key)
 }
 
 pub(super) fn approvers() -> [(ActorId, [u8; 32]); 2] {
     [31, 57].map(|seed| {
         let (owner, _) = signer(seed);
-        (owner.actor, owner.public_key)
+        (owner.actor, owner.public_key.as_bytes().try_into().unwrap())
     })
 }
 
@@ -99,10 +99,11 @@ pub(super) async fn protect(db: &Client, mailbox: i64, proof: Proof, capacity: u
         max_writes: capacity,
         reversible_writes: [(protocol, WriteKind::Create)].into(),
     };
-    let digest = checkpoint.signing_digest(&owners).unwrap();
+    let digest = checkpoint.signing_digest(&owners, None).unwrap();
     let mut receipt = CutoverReceipt {
-        customer_signature: a.sign(&digest).as_ref().try_into().unwrap(),
-        release_signature: b.sign(&digest).as_ref().try_into().unwrap(),
+        signing_algorithm: None,
+        customer_signature: a.sign(&digest).as_ref().to_vec(),
+        release_signature: b.sign(&digest).as_ref().to_vec(),
     };
     let signed = SignedCutover {
         checkpoint: &checkpoint,
@@ -125,9 +126,9 @@ pub(super) async fn protect(db: &Client, mailbox: i64, proof: Proof, capacity: u
     }
     let signed_bytes = serde_json::to_vec(&json!({
         "checkpoint":checkpoint,"evidence_sha256":evidence,
-        "customer":{"actor":31,"key_sha256":Sha256::digest(customer_acceptance.public_key).to_vec(),
+        "customer":{"actor":31,"key_sha256":Sha256::digest(owners.customer_acceptance.public_key.as_bytes()).to_vec(),
                     "signature":receipt.customer_signature.as_slice()},
-        "release":{"actor":57,"key_sha256":Sha256::digest(product_release.public_key).to_vec(),
+        "release":{"actor":57,"key_sha256":Sha256::digest(owners.product_release.public_key.as_bytes()).to_vec(),
                    "signature":receipt.release_signature.as_slice()}
     }))
     .unwrap();

@@ -3,7 +3,7 @@
 //! with the feature toggle off. It has no authority over mailbox items.
 use crate::blob_store::{ObjectStore, S3Store};
 use serde::{Deserialize, Serialize};
-use setjoin_mailboxes::exchange_artifact::{ReceiptSigner, ReceiptSubject};
+use setjoin_mailboxes::exchange_artifact::{ReceiptSigner, ReceiptSubject, SignedReceipt};
 use setjoin_pg::{Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc, time::Duration};
@@ -25,6 +25,51 @@ struct Subject<'a> {
     scope: &'a str,
     artifacts: &'a [Artifact],
 }
+
+impl Subject<'_> {
+    async fn remove(
+        &self,
+        signer: &ReceiptSigner,
+        store: &dyn ObjectStore,
+        installation: &str,
+        tenant: i64,
+    ) -> Option<(String, SignedReceipt)> {
+        let raw = serde_json::to_vec(self).ok()?;
+        let sha = format!("{:x}", Sha256::digest(&raw));
+        let now = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let Ok(receipt) = signer.sign(
+            ReceiptSubject {
+                kind: "deletion",
+                sha256: &sha,
+                installation,
+                tenant,
+                project: self.project_id,
+                disposition: "backup_expiry_pending",
+            },
+            &now,
+        ) else {
+            eprintln!(
+                "exchange deletion: receipt signing failed request={}",
+                self.request_id
+            );
+            return None;
+        };
+        for artifact in self.artifacts {
+            if store.remove(&artifact.object_key).await.is_err() {
+                eprintln!(
+                    "exchange deletion: object removal failed request={} artifact={}",
+                    self.request_id, artifact.id
+                );
+                return None;
+            }
+        }
+        Some((sha, receipt))
+    }
+}
+
 pub struct DeletionWorker<S = S3Store> {
     pool: WorkerPool,
     store: Arc<S>,
@@ -77,49 +122,19 @@ impl<S: ObjectStore> DeletionWorker<S> {
                 eprintln!("exchange deletion: invalid work row");
                 continue;
             };
-            let mut failed = false;
-            for artifact in &artifacts {
-                if self.store.remove(&artifact.object_key).await.is_err() {
-                    eprintln!(
-                        "exchange deletion: object removal failed request={request} artifact={}",
-                        artifact.id
-                    );
-                    failed = true;
-                    break;
-                }
-            }
-            if failed {
-                continue;
-            }
             let subject = Subject {
                 request_id: request,
                 project_id: project,
                 scope: &scope,
                 artifacts: &artifacts,
             };
-            let Ok(raw) = serde_json::to_string(&subject) else {
+            let Some((sha, receipt)) = subject
+                .remove(&self.signer, self.store.as_ref(), &installation, domain)
+                .await
+            else {
                 continue;
             };
-            let sha = format!("{:x}", Sha256::digest(raw.as_bytes()));
-            let now = jiff::Timestamp::now()
-                .to_zoned(jiff::tz::TimeZone::UTC)
-                .strftime("%Y-%m-%dT%H:%M:%SZ")
-                .to_string();
-            let Ok(receipt) = self.signer.sign(
-                ReceiptSubject {
-                    kind: "deletion",
-                    sha256: &sha,
-                    installation: &installation,
-                    tenant: domain,
-                    project,
-                    disposition: "backup_expiry_pending",
-                },
-                &now,
-            ) else {
-                eprintln!("exchange deletion: receipt signing failed request={request}");
-                continue;
-            };
-            let algorithm = "ed25519";
+            let algorithm = receipt.algorithm.as_str();
             match self.pool.begin_read_write().await {
                 Ok(mut tx) => {
                     let res = tx
@@ -661,6 +676,82 @@ mod mailbox_tests {
 mod tests {
     use super::*;
     use ring::signature::Ed25519KeyPair;
+
+    struct Store {
+        attempts: std::sync::Mutex<Vec<String>>,
+        fail_at: usize,
+    }
+
+    impl ObjectStore for Store {
+        fn remove<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async move {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push(key.to_owned());
+                if attempts.len() == self.fail_at {
+                    return Err("removal failed".into());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_signs_before_removal_and_withholds_evidence_until_retry_succeeds() {
+        use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
+        use setjoin_config_secret::artifact_signing::{PublicKey, SigningAlgorithm};
+        use setjoin_mailboxes::exchange_artifact::verify_receipt;
+
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32]).unwrap();
+        let signer = ReceiptSigner::from_pkcs8(key.to_pkcs8v1().unwrap().as_ref(), "k1").unwrap();
+        let store = Store {
+            attempts: Default::default(),
+            fail_at: 2,
+        };
+        let artifacts = [(7, "one"), (8, "two")].map(|(id, name)| Artifact {
+            id,
+            run_id: 6,
+            object_key: name.into(),
+            sha256: "a".repeat(64),
+        });
+        let request = Subject {
+            request_id: 3,
+            project_id: 5,
+            scope: "run",
+            artifacts: &artifacts,
+        };
+
+        assert!(request.remove(&signer, &store, "", 4).await.is_none());
+        assert!(store.attempts.lock().unwrap().is_empty());
+        assert!(request.remove(&signer, &store, "test", 4).await.is_none());
+        assert_eq!(*store.attempts.lock().unwrap(), ["one", "two"]);
+        let (sha, receipt) = request.remove(&signer, &store, "test", 4).await.unwrap();
+        assert_eq!(
+            *store.attempts.lock().unwrap(),
+            ["one", "two", "one", "two"]
+        );
+        let digest = "a".repeat(64);
+        let expected = format!(
+            r#"{{"requestId":3,"projectId":5,"scope":"run","artifacts":[{{"id":7,"runId":6,"objectKey":"one","sha256":"{digest}"}},{{"id":8,"runId":6,"objectKey":"two","sha256":"{digest}"}}]}}"#
+        );
+        assert_eq!(sha, format!("{:x}", Sha256::digest(expected.as_bytes())));
+        assert_eq!(receipt.algorithm, SigningAlgorithm::MlDsa65);
+        assert_eq!(receipt.signature.len(), 3309);
+        let pin = PublicKey::new(SigningAlgorithm::MlDsa65, key.public_key().as_ref()).unwrap();
+        let subject = ReceiptSubject {
+            kind: "deletion",
+            sha256: &sha,
+            installation: "test",
+            tenant: 4,
+            project: 5,
+            disposition: "backup_expiry_pending",
+        };
+        let raw: serde_json::Value = serde_json::from_str(&receipt.bytes).unwrap();
+        let issued = raw["claims"]["issuedAt"].as_str().unwrap();
+        verify_receipt(receipt.bytes.as_bytes(), &pin, "k1", subject, issued).unwrap();
+    }
 
     #[tokio::test]
     async fn deletion_worker_tick_fails_closed_on_unreachable_pool() -> Result<(), String> {

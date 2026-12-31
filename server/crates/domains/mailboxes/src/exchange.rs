@@ -495,7 +495,7 @@ pub async fn publish(
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
     let key_id = "db-encryption-key:v1";
-    let algorithm = "ed25519";
+    let algorithm = receipt.algorithm.as_str();
     let env = envelope(
         proof.actor(),
         proof.generation(),

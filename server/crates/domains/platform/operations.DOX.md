@@ -76,12 +76,30 @@ for a scoped grant, otherwise 0). Count only devices within reach through
 `admin_can_reach_perm` and `SYSTEM_CONSOLE`. Use `suite_misc` group
 `secfix6::update_devices_are_confined_to_the_callers_reach`.
 
+## Jurisdiction pack manifests
+
+[Manifest verification](src/jurisdiction_pack_manifest.rs) resolves a trusted
+key for the requested jurisdiction independently of the payload. Untagged
+Ed25519 keeps the `setjoin.jurisdiction-pack.v1` header. A tagged manifest
+uses `setjoin.jurisdiction-pack.v2`, then `signing_algorithm=ed25519` or
+`signing_algorithm=ml-dsa-65` on the next line. Preserve the existing field
+order and the final LF. The verifier checks the manifest, trusted algorithm,
+bundle digest, time bounds and version before installation. Run the
+`jurisdiction_pack_sidecar_e2e` and `sidecar_jurisdiction_e2e` tests.
+
 ## Airgap updates (#455)
 
 `airgap::Store` owns the local `/var/lib/setjoin/updates` index. Startup reads the trimmed
 `OFFLINE_UPDATE_TRUST_ROOTS` path (default `/etc/setjoin/offline-update-roots.json`), using
-`src/airgap/offline.rs` for detached Ed25519 verification of Go-compatible
-canonical target bytes. Only production `offline-update` roots are accepted.
+`src/airgap/offline.rs` for detached verification of Go-compatible canonical
+target bytes. Only production `offline-update` roots are accepted. A schema 1
+root document binds each ID to an algorithm and an independent public key.
+Untagged target schema 1 uses Ed25519. Its signatures and existing Ed25519
+roots retain Go RawStdEncoding handling of CR/LF and unused bits. Schema 2
+targets sign `signing_algorithm` immediately before the empty signature
+slot. Use `ed25519` or `ml-dsa-65`, matching the root. Tagged signatures and
+ML-DSA-65 roots require canonical unpadded standard base64. Install readers
+and matching roots before publishing schema 2. Keep old IDs during rotation.
 Server package roots have no role here. Missing roots
 leave an empty readable store; malformed roots disable the store. Sidecars enter the
 servable map only after signed metadata matches every persisted target field. Authenticated

@@ -5598,19 +5598,23 @@ dependencies = [
 name = "setjoin-backup"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "jiff",
+ "libc",
  "proptest",
  "reqwest",
  "ring",
  "serde",
  "serde_json",
+ "setjoin-config-secret",
  "setjoin-pg",
  "setjoin-tls",
  "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -5782,7 +5786,9 @@ name = "setjoin-config-secret"
 version = "0.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "aws-lc-rs",
  "base64 0.22.1",
+ "pkcs8",
  "ring",
  "serde",
  "serde_json",
@@ -5938,6 +5944,7 @@ name = "setjoin-http-adapters"
 version = "0.0.0"
 dependencies = [
  "async_zip",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "flate2",
@@ -6199,12 +6206,14 @@ name = "setjoin-mailboxes"
 version = "0.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "aws-lc-rs",
  "base64 0.22.1",
  "flate2",
  "ring",
  "serde",
  "serde_json",
  "setjoin-authz",
+ "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-http-wire",
@@ -6237,6 +6246,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "setjoin-backup",
+ "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-mime",
  "setjoin-pg",
@@ -6371,6 +6381,7 @@ version = "0.0.0"
 name = "setjoin-platform"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "futures-util",
@@ -6508,6 +6519,7 @@ dependencies = [
 name = "setjoin-smtp"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "flate2",
  "futures-util",
@@ -6536,6 +6548,7 @@ dependencies = [
  "setjoin-authz",
  "setjoin-calendar-format",
  "setjoin-certificates",
+ "setjoin-config-secret",
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-mime",

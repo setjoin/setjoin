@@ -33,7 +33,7 @@ setjoin-authz = { path = "../authz" }
 setjoin-backup = { path = "../backup" }
 setjoin-calendar = { path = "../domains/calendar" }
 setjoin-conditional-access = { path = "../domains/conditional-access" }
-setjoin-config-secret = { path = "../config-secret" }
+setjoin-config-secret = { path = "../config-secret", features = ["artifact-signing"] }
 setjoin-contracts = { path = "../contracts" }
 setjoin-db = { path = "../db" }
 setjoin-devices = { path = "../domains/devices" }

@@ -63,6 +63,19 @@ PID 1 passes only the projections below to the service.
 | `smtp.env` | Mail policies, derived link-protection keys, TLS paths and credential tiers needed for SMTP |
 | `tls.env` | Hostname and static certificate paths |
 
+For signed backups, keep `BACKUP_TRUSTED_PUBLIC_KEY` and, during rotation,
+`BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY` in the operator's regular `config.env`.
+Reinstall and refresh copy these optional public pins to `setjoind-auth.env`
+only. Empty values and all-zero keys are invalid. Remove a retired setting from the operator
+file, refresh, then restart the service. Use canonical unpadded standard
+base64 for the 32-byte Ed25519 or 1952-byte ML-DSA-65 public key. Malformed
+pins fail rendering before publication. The signing key stays in its own
+mode 0600 file. The installer never projects an unsigned-restore override.
+See [backup signing and rotation](../server/crates/backup/DOX.md#manifest-signing-and-key-rotation).
+Run `bash deploy/scripts/test-install-front-door.sh` and
+`bash deploy/scripts/test-livekit-render.sh` for repeat installation,
+private projection, retirement and failure cases.
+
 `CONFIG_PATH` names the private nonempty auth projection. The restricted
 service must be able to stat it, including traversal of its parents. The
 service manager reads the values. Never pass `db-credentials.env`, owner

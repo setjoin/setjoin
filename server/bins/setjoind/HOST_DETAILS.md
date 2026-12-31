@@ -507,7 +507,13 @@ use `suite_serial_mailsec_jmap` and the startup cases in `suite_misc`.
 `exchange-assessment-deletion` requires explicit selection in `RUST_WORKERS_ON`,
 the worker credential, S3 and the Exchange evidence signing key configured by
 `CONTINUITY_SIGNING_KEY_FILE` and `CONTINUITY_SIGNING_KEY_ID`. Keep these
-settings for Exchange even after retiring client-assisted mail ingestion.
+settings for Exchange even after retiring client-assisted mail ingestion. The
+file is a clean absolute path to an unencrypted PKCS#8 PEM with LF line
+endings. Use the installer's `root:setjoin` mode 0640. Specify the independent
+key ID with the file in the service environment. An ID starts with an ASCII
+letter or digit and is at most 64 characters including `_`, `-`, `.` or `:`.
+Provision the verification key and migrate to V036 before selecting
+ML-DSA-65. Existing Ed25519 signers retain their receipt format.
 
 ## Catch-all mux and SPA (#416)
 

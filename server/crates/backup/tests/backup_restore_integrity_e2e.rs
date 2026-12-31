@@ -112,7 +112,13 @@ fn dump_rejects_substitution_truncation_and_rewritten_checksum() -> Result<(), S
 }
 
 fn signed_index(primary_key: &str) -> Index {
-    let mut index = Index {
+    let mut index = inventory(primary_key);
+    sign(&mut index);
+    index
+}
+
+fn inventory(primary_key: &str) -> Index {
+    Index {
         schema_version: 1,
         blob_count: 1,
         blob_total_size_bytes: 3,
@@ -125,9 +131,7 @@ fn signed_index(primary_key: &str) -> Index {
             ..Default::default()
         },
         ..Default::default()
-    };
-    sign(&mut index);
-    index
+    }
 }
 
 fn fixture_signer() -> Ed25519KeyPair {
@@ -136,7 +140,11 @@ fn fixture_signer() -> Ed25519KeyPair {
 
 // Exercise the public restore policy without changing the environment of parallel tests.
 fn ran_with_fixture_pin(name: &str) -> bool {
-    let pin = STANDARD_NO_PAD.encode(fixture_signer().public_key().as_ref());
+    ran_with_pin(name, fixture_signer().public_key().as_ref())
+}
+
+fn ran_with_pin(name: &str, public: &[u8]) -> bool {
+    let pin = STANDARD_NO_PAD.encode(public);
     if std::env::var("BACKUP_TRUSTED_PUBLIC_KEY").as_deref() == Ok(pin.as_str())
         && std::env::var_os("BACKUP_ALLOW_UNSIGNED_LEGACY").is_none()
     {
@@ -166,6 +174,71 @@ fn sign_with(index: &mut Index, signer: &Ed25519KeyPair) {
     index.signing_key_id = digest(public);
     index.signature.clear();
     index.signature = STANDARD_NO_PAD.encode(signer.sign(json(index).as_bytes()));
+}
+
+#[tokio::test]
+async fn ml_dsa_restore_rechecks_the_pin_and_signed_layout_before_copy() -> Result<(), String> {
+    use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
+    use setjoin_config_secret::artifact_signing::SigningAlgorithm;
+
+    let signer = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[17; 32]).unwrap();
+    let public = signer.public_key().as_ref();
+    if ran_with_pin(
+        "ml_dsa_restore_rechecks_the_pin_and_signed_layout_before_copy",
+        public,
+    ) {
+        return Ok(());
+    }
+    let workspace = Workspace::new();
+    let backup = workspace.store("backup")?;
+    let primary = workspace.store("primary")?;
+    let latest = "backup-manifest.json";
+    backup.put(&format!("blobs/{HASH}"), DATA.to_vec()).await?;
+    let mut index = inventory(HASH);
+    index.schema_version = 2;
+    index.signing_algorithm = Some(SigningAlgorithm::MlDsa65);
+    index.signing_public_key = STANDARD_NO_PAD.encode(public);
+    index.signing_key_id = digest(public);
+    let mut signature = [0; 3309];
+    assert_eq!(
+        signer
+            .sign(json(&index).as_bytes(), &mut signature)
+            .unwrap(),
+        3309
+    );
+    index.signature = STANDARD_NO_PAD.encode(signature);
+    let raw = json(&index);
+    for replacement in [
+        "",
+        r#""signing_algorithm":null,"#,
+        r#""signing_algorithm":"ml-dsa-44","#,
+        r#""signing_algorithm":"ed25519","#,
+        r#""signing_algorithm":"ml-dsa-65","signing_algorithm":"ml-dsa-65","#,
+        r#""signing_algorithm":"ml-dsa-65","signingAlgorithm":"ed25519","#,
+    ] {
+        let changed = raw.replace(r#""signing_algorithm":"ml-dsa-65","#, replacement);
+        backup.put(latest, changed.into_bytes()).await?;
+        assert!(download_manifest(&backup).await.is_err());
+    }
+    backup.put(latest, raw.into_bytes()).await?;
+    let verified = download_manifest(&backup).await?;
+    let mut changed = verified.clone();
+    changed.blob_manifest.primary_keys.clear();
+    for invalid in [changed, signed_index(HASH)] {
+        let (count, errors) = restore_from_manifest(&primary, &backup, &invalid).await;
+        assert_eq!(count, 0);
+        assert_eq!(errors.len(), 1);
+        assert!(primary.head(HASH).await.is_err());
+        assert!(primary.head(&format!("blobs/{HASH}")).await.is_err());
+    }
+    for expected in [1, 0] {
+        assert_eq!(
+            restore_from_manifest(&primary, &backup, &verified).await,
+            (expected, vec![])
+        );
+        assert_eq!(primary.get(HASH, 3).await?, DATA);
+    }
+    Ok(())
 }
 
 #[tokio::test]

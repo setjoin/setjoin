@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "artifact-signing")]
+pub mod artifact_signing;
 pub mod bank_journal_secret_policy;
 mod envelope;
 pub mod pdf_envelope;

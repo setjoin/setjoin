@@ -1,4 +1,4 @@
-# Configuration secrets and PdfSet envelopes
+# Configuration secrets, PdfSet envelopes and artifact signatures
 
 Foundation crate `setjoin-config-secret`, no database, HTTP or domain dependency.
 The EK01 codec (#379) seals and opens `system_config` values for directory synchronization,
@@ -104,6 +104,34 @@ the expected key ID, authenticates both layers and verifies length and digest
 before returning `Zeroizing<Vec<u8>>`. The module zeroizes raw DEK and
 plaintext scratch on drop. Callers own the input plaintext and KEK buffers.
 
+## Artifact signatures
+
+Enable `artifact-signing` to use [artifact_signing](src/artifact_signing.rs).
+The format owner supplies the exact message bytes and the trusted key for the
+artifact's purpose and signer. Never use a key embedded in an artifact as a
+trust pin. Check the algorithm against the pin before verification. Keep the
+old verification keys available for historical artifacts.
+
+| Signed tag | Raw public key bytes | Signature bytes | Provider |
+| --- | ---: | ---: | --- |
+| `ed25519` | 32 | 64 | ring |
+| `ml-dsa-65` | 1952 | 3309 | AWS-LC |
+
+Use `SigningKey::from_pkcs8_der` for a single unencrypted DER document up to
+8,192 bytes. The algorithm identifier selects Ed25519 PKCS#8 v1 or v2, or
+ML-DSA-65 PKCS#8 v1 without attributes. Use `SigningKey::from_pkcs8` to
+require a specific algorithm. Only `from_ed25519_seed` accepts a raw 32-byte
+seed. Callers bound file reads and zeroize source and decoded secret buffers.
+The helper borrows those bytes and retains the library key pair.
+
+For optional `signing_algorithm` fields, use `Option<SigningAlgorithm>` with
+`#[serde(default, deserialize_with = "deserialize_signing_algorithm", skip_serializing_if = "Option::is_none")]`.
+Deserialize the original document so duplicate fields fail. Only an absent
+field permits the historical Ed25519 bytes. Reject a missing tag on a newer
+version. Include the literal tag in the new signed bytes. Signing failures
+must stop publication. Verification checks the signature against one pin
+without trying a second algorithm.
+
 ## Verification
 
 Run `cargo test --locked -p setjoin-config-secret`. Tests cover the binary header,
@@ -118,3 +146,8 @@ PdfSet tests cover signed bytes, fresh keys and nonces, key lookup, tenant
 and document binding, every truncation and single-byte mutation position,
 identifier and size limits, and an independently encoded frame with valid
 tags and an incorrect digest.
+
+Run `cargo test --locked -p setjoin-config-secret --features artifact-signing`
+for the RFC 8032 section 7.1 Ed25519 vector, ring and AWS-LC interoperability,
+FIPS 204 ML-DSA-65 widths, PKCS#8 reloads, wrong pins, tampering, invalid
+tags and malformed key documents.

@@ -3,6 +3,9 @@
 use crate::{digest, store::Store, Object};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
+use setjoin_config_secret::artifact_signing::{
+    deserialize_signing_algorithm, PublicKey, SigningAlgorithm,
+};
 use setjoin_pg::{Type, WorkerPool};
 use std::collections::{BTreeMap, HashSet};
 
@@ -56,6 +59,7 @@ pub(crate) fn unique_primary_keys<'de, D: serde::Deserializer<'de>>(
 
 /// Go's `backup.BackupManifest`; field order is the canonical-JSON order the signature covers.
 #[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Index {
     #[serde(default)]
     pub schema_version: i64,
@@ -69,6 +73,12 @@ pub struct Index {
     pub blob_manifest: BlobManifest,
     pub blob_count: i64,
     pub blob_total_size_bytes: i64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_signing_algorithm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signing_algorithm: Option<SigningAlgorithm>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signing_key_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -95,6 +105,7 @@ impl ManifestTrust {
     fn verify(&self, index: &Index) -> Result<(), String> {
         if self.allow_unsigned_legacy
             && index.schema_version == 0
+            && index.signing_algorithm.is_none()
             && index.signature.is_empty()
             && index.signing_public_key.is_empty()
             && index.signing_key_id.is_empty()
@@ -105,45 +116,75 @@ impl ManifestTrust {
             .public_key
             .as_deref()
             .ok_or("BACKUP_TRUSTED_PUBLIC_KEY is required for backup verification")?;
-        let trusted = STANDARD_NO_PAD
-            .decode(pin)
-            .map_err(|_| "BACKUP_TRUSTED_PUBLIC_KEY must be unpadded standard base64")?;
-        verify_with_trusted_key(index, &trusted)
+        verify_signed(index, &parse_pin(pin)?)
     }
 }
 
-/// BACKUP_TRUSTED_PUBLIC_KEY pins the Ed25519 public key in unpadded standard base64.
+/// BACKUP_TRUSTED_PUBLIC_KEY pins a raw public key in unpadded standard base64.
 /// Only BACKUP_ALLOW_UNSIGNED_LEGACY=true admits entirely unsigned v0 inventories.
 pub fn verify_embedded(index: &Index) -> Result<(), String> {
     ManifestTrust::from_env().verify(index)
 }
 
-/// Verify a signed v1 manifest against raw Ed25519 public key bytes supplied independently.
+const PIN_ALGORITHMS: [SigningAlgorithm; 2] =
+    [SigningAlgorithm::Ed25519, SigningAlgorithm::MlDsa65];
+
+pub(crate) fn parse_pin(pin: &str) -> Result<PublicKey, String> {
+    if !PIN_ALGORITHMS
+        .iter()
+        .any(|a| base64::encoded_len(a.public_key_len(), false) == Some(pin.len()))
+    {
+        return Err("invalid backup public key length".into());
+    }
+    let raw = STANDARD_NO_PAD
+        .decode(pin)
+        .map_err(|_| "backup public key must be unpadded standard base64")?;
+    trusted_key(&raw)
+}
+
+fn trusted_key(raw: &[u8]) -> Result<PublicKey, String> {
+    let algorithm = PIN_ALGORITHMS
+        .into_iter()
+        .find(|a| a.public_key_len() == raw.len())
+        .ok_or("invalid backup public key length")?;
+    PublicKey::new(algorithm, raw).map_err(|_| "invalid backup public key".into())
+}
+
+/// Verify a signed manifest against independently supplied raw public key bytes.
 pub fn verify_with_trusted_key(index: &Index, trusted_public_key: &[u8]) -> Result<(), String> {
-    if index.schema_version != 1
-        || index.signature.is_empty()
+    verify_signed(index, &trusted_key(trusted_public_key)?)
+}
+
+fn verify_signed(index: &Index, trusted: &PublicKey) -> Result<(), String> {
+    if index.signature.is_empty()
         || index.signing_public_key.is_empty()
         || index.signing_key_id.is_empty()
     {
         return Err("backup manifest signature metadata is incomplete".into());
     }
-    if trusted_public_key.len() != 32 {
-        return Err("trusted backup public key must be 32 bytes".into());
+    let algorithm = match (index.schema_version, index.signing_algorithm) {
+        (1, None) => SigningAlgorithm::Ed25519,
+        (2, Some(algorithm)) => algorithm,
+        _ => return Err("invalid backup manifest signature version".into()),
+    };
+    if algorithm != trusted.algorithm() {
+        return Err("backup manifest signing algorithm does not match the trusted key".into());
     }
-    if index.signing_public_key != STANDARD_NO_PAD.encode(trusted_public_key) {
+    if index.signing_public_key != STANDARD_NO_PAD.encode(trusted.as_bytes()) {
         return Err("backup manifest public key does not match the trusted key".into());
     }
-    if index.signing_key_id != digest(trusted_public_key) {
+    if index.signing_key_id != digest(trusted.as_bytes()) {
         return Err("backup manifest signing key ID mismatch".into());
+    }
+    if base64::encoded_len(algorithm.signature_len(), false) != Some(index.signature.len()) {
+        return Err("backup manifest signature encoding is invalid".into());
     }
     let signature = STANDARD_NO_PAD
         .decode(&index.signature)
-        .ok()
-        .filter(|s| s.len() == 64)
-        .ok_or("backup manifest signature encoding is invalid")?;
+        .map_err(|_| "backup manifest signature encoding is invalid")?;
     let mut unsigned = index.clone();
     unsigned.signature.clear();
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, trusted_public_key)
+    trusted
         .verify(crate::json(&unsigned).as_bytes(), &signature)
         .map_err(|_| "backup manifest signature verification failed".to_string())
 }
@@ -161,7 +202,7 @@ pub async fn download_manifest(backup: &Store) -> Result<Index, String> {
 /// the worker to infer their layout without a signed previous manifest.
 pub(crate) async fn download_previous_manifest(
     backup: &Store,
-    trusted_public_key: &[u8],
+    pins: &[PublicKey],
 ) -> Result<Option<Index>, String> {
     let data = match backup.get("backup-manifest.json", MAX_METADATA_BYTES).await {
         Ok(data) => data,
@@ -169,7 +210,11 @@ pub(crate) async fn download_previous_manifest(
         Err(e) => return Err(format!("download backup-manifest.json: {e}")),
     };
     parse_manifest(&data, |index| {
-        verify_with_trusted_key(index, trusted_public_key)
+        let trusted = pins
+            .iter()
+            .find(|key| digest(key.as_bytes()) == index.signing_key_id)
+            .ok_or("backup manifest signing key ID does not match the trusted key")?;
+        verify_signed(index, trusted)
     })
     .map(Some)
 }
@@ -572,7 +617,7 @@ mod tests {
     async fn previous_manifest_uses_worker_key_and_only_allows_absence() -> Result<(), String> {
         let (_dir, backup, _) = crate::recovery::tests::verified_fixture().await;
         let signer = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
-        let public = signer.public_key().as_ref();
+        let public = &[trusted_key(signer.public_key().as_ref())?];
         let key = "backup-manifest.json";
         assert!(download_previous_manifest(&backup, public).await?.is_none());
         assert!(manifest_missing(
@@ -647,6 +692,31 @@ mod tests {
     }
 
     #[test]
+    fn only_v1_accepts_an_omitted_algorithm_and_v2_authenticates_the_tag() -> Result<(), String> {
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+        let public = signer.public_key().as_ref();
+        let mut index = Index::default();
+        sign(&mut index, &signer);
+        index.signing_algorithm = Some(SigningAlgorithm::Ed25519);
+        assert!(verify_with_trusted_key(&index, public).is_err());
+        index.schema_version = 2;
+        assert!(verify_with_trusted_key(&index, public).is_err());
+        index.signature.clear();
+        index.signature = STANDARD_NO_PAD.encode(signer.sign(crate::json(&index).as_bytes()));
+        verify_with_trusted_key(&index, public)?;
+        let mut malformed = index.clone();
+        malformed.signature.push('=');
+        assert!(verify_with_trusted_key(&malformed, public).is_err());
+        malformed.signature = "!".repeat(index.signature.len());
+        assert!(verify_with_trusted_key(&malformed, public).is_err());
+        index.signing_algorithm = None;
+        assert!(verify_with_trusted_key(&index, public).is_err());
+        index.schema_version = 1;
+        assert!(verify_with_trusted_key(&index, public).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn unsigned_v0_requires_explicit_opt_in_and_empty_signing_fields() -> Result<(), String> {
         let mut index = Index {
             schema_version: 0,
@@ -660,6 +730,9 @@ mod tests {
         assert!(trust.verify(&index).is_err());
         trust.allow_unsigned_legacy = true;
         trust.verify(&index)?;
+        index.signing_algorithm = Some(SigningAlgorithm::Ed25519);
+        assert!(trust.verify(&index).is_err());
+        index.signing_algorithm = None;
         index.signing_key_id = digest(b"partial");
         assert!(trust.verify(&index).is_err());
         index.signing_key_id.clear();

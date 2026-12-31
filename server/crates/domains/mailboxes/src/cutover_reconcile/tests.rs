@@ -99,10 +99,8 @@ impl Fixture {
         let owner = |id| {
             let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
             let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
-            let approver = Approver {
-                actor: ActorId::new(id).unwrap(),
-                public_key: key.public_key().as_ref().try_into().unwrap(),
-            };
+            let approver =
+                Approver::ed25519(ActorId::new(id).unwrap(), key.public_key().as_ref()).unwrap();
             (approver, key)
         };
         let (customer_acceptance, customer) = owner(1);
@@ -111,10 +109,11 @@ impl Fixture {
             customer_acceptance,
             product_release,
         };
-        let subject = approval.signing_digest(&owners).unwrap();
+        let subject = approval.signing_digest(&owners, None).unwrap();
         let receipt = CutoverReceipt {
-            customer_signature: customer.sign(&subject).as_ref().try_into().unwrap(),
-            release_signature: release.sign(&subject).as_ref().try_into().unwrap(),
+            signing_algorithm: None,
+            customer_signature: customer.sign(&subject).as_ref().to_vec(),
+            release_signature: release.sign(&subject).as_ref().to_vec(),
         };
         let signed = SignedCutover {
             checkpoint: &approval,
@@ -748,8 +747,9 @@ fn rollback_cannot_bypass_the_signed_source_or_terminal_checkpoint() {
     assert_eq!(check(&evidence), Err(Error::IncompleteTrace));
     evidence.attempts = CLEAN;
     let invalid = CutoverReceipt {
-        customer_signature: [0; 64],
-        release_signature: fixture.receipt.release_signature,
+        signing_algorithm: None,
+        customer_signature: vec![0; 64],
+        release_signature: fixture.receipt.release_signature.clone(),
     };
     evidence.signed.receipt = &invalid;
     assert_eq!(

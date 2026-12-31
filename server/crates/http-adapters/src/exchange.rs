@@ -850,10 +850,9 @@ async fn bundle(
     }
 }
 
-/// Same continuity file contract as recovery's verifier, retaining the signer.
+/// Read one continuity PKCS#8 key for both publication and deletion receipts.
 pub fn signer_from_env(
 ) -> Result<Option<Arc<setjoin_mailboxes::exchange_artifact::ReceiptSigner>>, String> {
-    use base64::Engine;
     let Some(path) = std::env::var_os("CONTINUITY_SIGNING_KEY_FILE") else {
         return Ok(None);
     };
@@ -868,24 +867,42 @@ pub fn signer_from_env(
     {
         return Err("continuity key must be a clean absolute path".into());
     }
-    let pem = zeroize::Zeroizing::new(
-        std::fs::read_to_string(path).map_err(|e| format!("continuity key: {e}"))?,
-    );
-    let encoded = pem
-        .strip_prefix("-----BEGIN PRIVATE KEY-----\n")
-        .and_then(|p| p.strip_suffix("-----END PRIVATE KEY-----\n"))
-        .ok_or("continuity key must be one PKCS#8 PEM block")?;
-    let der = zeroize::Zeroizing::new(
-        base64::engine::general_purpose::STANDARD
-            .decode(encoded.split_whitespace().collect::<String>())
-            .map_err(|_| "invalid continuity key")?,
-    );
+    let file = std::fs::File::open(path).map_err(|e| format!("continuity key: {e}"))?;
     let id = std::env::var("CONTINUITY_SIGNING_KEY_ID").unwrap_or_default();
-    Ok(Some(Arc::new(
-        setjoin_mailboxes::exchange_artifact::ReceiptSigner::from_pkcs8(&der, &id)
-            .map_err(|_| "invalid continuity Ed25519 key or ID")?,
-    )))
+    read_signer(file, &id).map(|key| Some(Arc::new(key)))
 }
+
+fn read_signer(
+    reader: impl std::io::Read,
+    id: &str,
+) -> Result<setjoin_mailboxes::exchange_artifact::ReceiptSigner, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use setjoin_config_secret::artifact_signing::MAX_PKCS8_LEN;
+    use setjoin_mailboxes::exchange_artifact::ReceiptSigner;
+    use std::io::Read;
+    use zeroize::Zeroizing;
+
+    const MAX_PEM_LEN: usize = MAX_PKCS8_LEN * 2;
+    let mut pem = Zeroizing::new(Vec::with_capacity(MAX_PEM_LEN + 1));
+    reader
+        .take((MAX_PEM_LEN + 1) as u64)
+        .read_to_end(&mut pem)
+        .map_err(|_| "cannot read continuity key")?;
+    let encoded = pem
+        .strip_prefix(b"-----BEGIN PRIVATE KEY-----\n")
+        .and_then(|p| p.strip_suffix(b"-----END PRIVATE KEY-----\n"))
+        .filter(|_| pem.len() <= MAX_PEM_LEN)
+        .ok_or("continuity key must be one bounded PKCS#8 PEM block")?;
+    let mut body = Zeroizing::new(Vec::with_capacity(encoded.len()));
+    body.extend(encoded.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+    let mut der = Zeroizing::new(vec![0u8; MAX_PKCS8_LEN]);
+    let len = STANDARD
+        .decode_slice(body.as_slice(), der.as_mut_slice())
+        .map_err(|_| "invalid continuity key")?;
+    ReceiptSigner::from_pkcs8(&der[..len], id)
+        .map_err(|_| "invalid continuity signing key or ID".into())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish(
     mut r: Request<Body>,
@@ -1021,6 +1038,46 @@ async fn publish(
             let _ = store.remove(&key).await;
             refusal(&error, &path, c, id, &lang)
         }
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::read_signer;
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use setjoin_config_secret::artifact_signing::{PublicKey, SigningAlgorithm, MAX_PKCS8_LEN};
+    use setjoin_mailboxes::exchange_artifact::{verify_receipt, ReceiptSubject};
+
+    #[test]
+    fn continuity_pem_selects_ml_publication_without_an_algorithm_override() {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[3; 32]).unwrap();
+        let encoded = STANDARD.encode(key.to_pkcs8v1().unwrap().as_ref());
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{encoded}\n-----END PRIVATE KEY-----\n");
+        let signer = read_signer(pem.as_bytes(), "k2").unwrap();
+        let digest = "1".repeat(64);
+        let subject = ReceiptSubject {
+            kind: "publication",
+            sha256: &digest,
+            installation: "test",
+            tenant: 4,
+            project: 5,
+            disposition: "published_evidence_snapshot",
+        };
+        let issued = "2026-12-31T01:02:03Z";
+        let signed = signer.sign(subject, issued).unwrap();
+        assert_eq!(signed.algorithm, SigningAlgorithm::MlDsa65);
+        assert_eq!(signed.key_id, "k2");
+        let pin = PublicKey::new(SigningAlgorithm::MlDsa65, key.public_key().as_ref()).unwrap();
+        verify_receipt(signed.bytes.as_bytes(), &pin, "k2", subject, issued).unwrap();
+        assert!(read_signer(pem.repeat(2).as_bytes(), "k2").is_err());
+        assert!(read_signer(pem.as_bytes(), "").is_err());
+        assert!(read_signer(pem.replace(&encoded, "!").as_bytes(), "k2").is_err());
+        let padded = pem.replace(
+            &encoded,
+            &format!("{}{encoded}", " ".repeat(MAX_PKCS8_LEN * 2)),
+        );
+        assert!(read_signer(padded.as_bytes(), "k2").is_err());
     }
 }
 

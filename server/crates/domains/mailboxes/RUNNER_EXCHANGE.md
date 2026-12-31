@@ -116,10 +116,28 @@ replay query and existing `exchange_assessment_artifact_commit` /
 A known rollback removes the new object. An unknown commit retains it. Uploads
 are bounded at 64 MiB. The caller's SHA-256 must match. Replay bypasses body
 consumption and storage. Publication signs the snapshot digest
-with the continuity Ed25519 key before encrypting a receipt artifact.
-`src/exchange_artifact.rs` preserves the EK01 envelope and ordered receipt JSON.
-Ring supplies AES-GCM, HKDF, Ed25519 and randomness. RustCrypto supplies SM4-GCM.
+with the continuity key before encrypting a receipt artifact.
+`src/exchange_artifact.rs` preserves the EK01 envelope and its associated
+data. Ring supplies AES-GCM, HKDF and randomness. RustCrypto supplies SM4-GCM.
 Hybrid uses AES. Master key input is the configured ASCII bytes.
+
+The [artifact signer](../../config-secret/DOX.md#artifact-signatures) reads
+a PKCS#8 key. Ed25519 keeps the untagged `setjoin.exchange.receipt/v1`
+claims. ML-DSA-65 signs `setjoin.exchange.receipt/v2` with a
+`signing_algorithm` claim. The outer algorithm, signer ID and independently
+trusted key must agree with the signed claims. V036 keeps stored Ed25519
+and SM2 receipts and accepts the 3309-byte ML-DSA-65 signature only for
+the matching v2 shape. Deploy verified readers and V036 before enabling
+a new signer. Keep old verification keys available through recovery.
+
+For [cutover bundles](src/cutover_receipt.rs), both independent owners sign
+one canonical claims object. Ed25519 retains the v1 `algorithm` field.
+ML-DSA-65 uses v2 `signing_algorithm`. The bundle limits are 16,384 and
+18,126 bytes respectively. For the [write fence](src/write_fence.rs), a
+tagged checkpoint binds both owner IDs and both public key digests into
+the v2 signing digest. Each role must have a distinct actor and key and
+both keys must use the declared algorithm. The EWS worker and SMTP reader
+replay the stored envelope using the same trusted owners and journal head.
 
 Gateway `src/exchange_deletion.rs` runs already-authorized deletion work globally
 on `DB_WORKER_DSN`, including when the feature is off. Select it with
