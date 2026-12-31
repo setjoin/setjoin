@@ -111,8 +111,40 @@ describe('CA state helpers', () => {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-/** Build a minimal promote preview payload. */
-function makePreview(overrides: Record<string, unknown> = {}) {
+// ca_policy_impact.sql caps the sample at 200. Preview::fields in policies.rs
+// sends is_admin only on that sample, never on the uncapped admin list.
+type PreviewIdentity = { id: number; address: string };
+
+function nonAdminSample(length: number) {
+	return Array.from({ length }, (_, index) => ({
+		id: 100 + index,
+		address: `user${100 + index}@corp.test`,
+		is_admin: false,
+	}));
+}
+
+function makePreview(impact?: {
+	would_block_users: number;
+	would_block_admins: number;
+	self_locked_out?: boolean;
+	blocked_users: (PreviewIdentity & { is_admin: boolean })[];
+	admin_users: PreviewIdentity[];
+	shown: number;
+	total: number;
+}) {
+	if (impact) {
+		return {
+			type: 'about:blank',
+			title: 'Conflict',
+			status: 409,
+			detail: 'policy would block users',
+			instance: '',
+			code: 'policy_impact',
+			window: '7d',
+			self_locked_out: false,
+			...impact,
+		};
+	}
 	return {
 		would_block_users: 0,
 		would_block_admins: 0,
@@ -122,7 +154,6 @@ function makePreview(overrides: Record<string, unknown> = {}) {
 		shown: 0,
 		total: 0,
 		window: '7d',
-		...overrides,
 	};
 }
 
@@ -197,7 +228,7 @@ describe('PromoteDialog', () => {
 
 	// (a) Safe arc: would_block===0 → one-click primary, NO type-to-confirm
 	it('(a) would_block===0: renders calm arc with NO type-to-confirm, safe primary button enabled', async () => {
-		stubPromote(makePreview({ would_block_users: 0, would_block_admins: 0 }));
+		stubPromote(makePreview());
 		render(PromoteDialog, {
 			open: true,
 			policyId: 1,
@@ -220,7 +251,14 @@ describe('PromoteDialog', () => {
 
 	// (b) Caution arc: would_block>0, admins===0 → ack checkbox gates confirm
 	it('(b) would_block>0, admins===0: confirm gated behind ack checkbox only', async () => {
-		stubPromote(makePreview({ would_block_users: 42, would_block_admins: 0 }));
+		stubPromote(makePreview({
+			would_block_users: 42,
+			would_block_admins: 0,
+			admin_users: [],
+			blocked_users: nonAdminSample(42),
+			shown: 42,
+			total: 42,
+		}));
 		render(PromoteDialog, {
 			open: true,
 			policyId: 1,
@@ -248,19 +286,20 @@ describe('PromoteDialog', () => {
 
 	// (c) Danger arc: would_block_admins>0 → danger frame, type-to-confirm, break-glass link
 	it('(c) would_block_admins>0: danger frame, pins admins, type-to-confirm required, break-glass link visible', async () => {
+		const admins = [
+			{ id: 10, address: 'admin@corp.test' },
+			{ id: 11, address: 'root@corp.test' },
+		];
 		const preview = makePreview({
 			would_block_users: 5,
 			would_block_admins: 2,
-			admin_users: [
-				{ id: 10, address: 'admin@corp.test', is_admin: true },
-				{ id: 11, address: 'root@corp.test', is_admin: true },
-			],
+			admin_users: admins,
 			blocked_users: [
-				{ id: 10, address: 'admin@corp.test', is_admin: true },
-				{ id: 12, address: 'user@corp.test', is_admin: false },
+				...admins.map((admin) => ({ ...admin, is_admin: true })),
+				...nonAdminSample(3),
 			],
-			shown: 2,
-			total: 2,
+			shown: 5,
+			total: 5,
 		});
 		stubPromote(preview);
 		render(PromoteDialog, {
@@ -306,12 +345,15 @@ describe('PromoteDialog', () => {
 
 	// (d) self_locked_out: "including you" line appears
 	it('(d) self_locked_out=true shows the "including you" line', async () => {
+		const actor = { id: 99, address: 'you@corp.test' };
 		const preview = makePreview({
 			would_block_users: 3,
 			would_block_admins: 1,
 			self_locked_out: true,
-			admin_users: [{ id: 99, address: 'you@corp.test', is_admin: true }],
-			blocked_users: [{ id: 99, address: 'you@corp.test', is_admin: true }],
+			admin_users: [actor],
+			blocked_users: [...nonAdminSample(2), { ...actor, is_admin: true }],
+			shown: 3,
+			total: 3,
 		});
 		stubPromote(preview);
 		render(PromoteDialog, {
@@ -385,7 +427,8 @@ describe('PromoteDialog', () => {
 		const preview = makePreview({
 			would_block_users: 210,
 			would_block_admins: 0,
-			blocked_users: Array.from({ length: 5 }, (_, i) => ({ id: i, address: `user${i}@t.com`, is_admin: false })),
+			admin_users: [],
+			blocked_users: nonAdminSample(200),
 			shown: 200,
 			total: 210,
 		});
@@ -430,7 +473,7 @@ describe('PromoteDialog', () => {
 
 	// (i) Keyboard: initial focus on Cancel (safe secondary); Escape cancels
 	it('(i) Cancel button is in the footer (safe secondary); Escape cancels', async () => {
-		stubPromote(makePreview({ would_block_users: 0, would_block_admins: 0 }));
+		stubPromote(makePreview());
 		const onClose = vi.fn();
 		render(PromoteDialog, {
 			open: true,
@@ -469,11 +512,21 @@ describe('PromoteDialog', () => {
 	// (k) Edge cases: 47-char name truncated in list, formatNumber for counts
 	it('(k) counts render via formatNumber (locale-grouped), confirm requires full policy name', async () => {
 		const longName = 'A'.repeat(47);
+		const admins = [
+			{ id: 1, address: 'a@corp.test' },
+			{ id: 2, address: 'b@corp.test' },
+			{ id: 3, address: 'c@corp.test' },
+		];
 		const preview = makePreview({
 			would_block_users: 1204,
 			would_block_admins: 3,
-			admin_users: [{ id: 1, address: 'a@b.com', is_admin: true }],
-			blocked_users: [{ id: 1, address: 'a@b.com', is_admin: true }],
+			admin_users: admins,
+			blocked_users: [
+				...admins.map((admin) => ({ ...admin, is_admin: true })),
+				...nonAdminSample(197),
+			],
+			shown: 200,
+			total: 1204,
 		});
 		stubPromote(preview);
 		render(PromoteDialog, {
@@ -511,8 +564,9 @@ describe('PromoteDialog', () => {
 		const preview = makePreview({
 			would_block_users: 2,
 			would_block_admins: 0,
-			blocked_users: [{ id: 5, address: 'u@corp.test', is_admin: false }],
-			shown: 1,
+			admin_users: [],
+			blocked_users: nonAdminSample(2),
+			shown: 2,
 			total: 2,
 		});
 		const fetchMock = vi.fn((_: string | URL, opts?: RequestInit) => {
@@ -556,8 +610,16 @@ describe('PromoteDialog', () => {
 	// keeps confirm DISABLED — never a permissive-default safe arc.
 	it('(q) valid structured 409 preview renders; httputil-shaped 409 body blocks the confirm arc', async () => {
 		// Valid arm: caution arc with ack + counts renders from the 409 body.
+		const preview = makePreview({
+			would_block_users: 7,
+			would_block_admins: 0,
+			admin_users: [],
+			blocked_users: nonAdminSample(7),
+			shown: 7,
+			total: 7,
+		});
 		vi.stubGlobal('fetch', vi.fn(() =>
-			Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve(makePreview({ would_block_users: 7 })) })
+			Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve(preview) })
 		));
 		const { unmount } = render(PromoteDialog, {
 			open: true,

@@ -45,6 +45,71 @@ describe('PromoteDialog CSV export', () => {
 		download.mockReset();
 	});
 
+	// server/bins/setjoind/tests/common/problem_bytes.rs requires two fields on admin rows.
+	// ca_policy_impact.sql caps the blocked sample at 200 and returns all admins separately.
+	const sampledAdmin = { id: 1, address: 'admin@example.test' };
+	const operator = { id: 201, address: 'operator@example.test' };
+	const members = Array.from({ length: 199 }, (_, i) => ({
+		id: i + 2, address: `user${String(i + 2).padStart(3, '0')}@example.test`, is_admin: false
+	}));
+	const conflict = {
+		type: 'about:blank', title: 'Conflict', status: 409, instance: '',
+		detail: 'policy would block users', code: 'policy_impact',
+		window: '7d', would_block_users: 202, would_block_admins: 2, self_locked_out: true,
+		shown: 200, total: 202, blocked_users: [{ ...sampledAdmin, is_admin: true }, ...members],
+		admin_users: [sampledAdmin, operator]
+	};
+
+	it('warns about an off-sample admin and exports each admin once for a policy_impact 409', async () => {
+		const callbacks = props();
+		render(PromoteDialog, { props: callbacks });
+		checkImpact(conflict);
+		await screen.findByTestId('promote-danger-admins');
+		expect(screen.getByTestId('promote-self-locked').textContent).toContain(operator.address);
+		expect(screen.getAllByTestId('promote-admin-user')).toHaveLength(2);
+		expect(screen.getAllByTestId('promote-blocked-user')).toHaveLength(199);
+		screen.getByTestId('promote-csv').click();
+		expect(download).toHaveBeenCalledTimes(1);
+		expect(await csvText(download.mock.calls[0][0])).toBe(
+			'id,address,is_admin\r\n1,"admin@example.test",true\r\n201,"operator@example.test",true\r\n' +
+			members.map(({ id, address }) => `${id},"${address}",false\r\n`).join('')
+		);
+		screen.getByRole('checkbox').click();
+		await tick();
+		const confirm = screen.getByTestId('promote-confirm-btn') as HTMLButtonElement;
+		expect(confirm.disabled).toBe(true);
+		confirm.click();
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(request).toHaveBeenCalledWith('/admin/conditional-access/policies/8/promote',
+			expect.objectContaining({ body: JSON.stringify({ confirm: false }) }));
+		expect(callbacks.onEnforced).not.toHaveBeenCalled();
+	});
+
+	it.each<[string, Record<string, unknown>]>([
+		['false admin flag', { admin_users: [sampledAdmin, { ...operator, is_admin: false }] }],
+		['null admin flag', { admin_users: [sampledAdmin, { ...operator, is_admin: null }] }],
+		['string admin flag', { admin_users: [sampledAdmin, { ...operator, is_admin: 'true' }] }],
+		['invalid admin ID', { admin_users: [sampledAdmin, { ...operator, id: 0 }] }],
+		['blank admin address', { admin_users: [sampledAdmin, { ...operator, address: ' ' }] }],
+		['duplicate admin', { admin_users: [sampledAdmin, sampledAdmin] }],
+		['missing sample flag', { blocked_users: [sampledAdmin, ...members] }],
+		['contradictory sample flag', { blocked_users: [{ ...sampledAdmin, is_admin: false }, ...members] }],
+		['missing admin count', { would_block_admins: undefined }],
+		['wrong admin count', { would_block_admins: 1 }],
+		['more blocked events than distinct users', { would_block_users: 203 }]
+	])('blocks export and promotion for %s', async (_reason, fields) => {
+		const callbacks = props();
+		render(PromoteDialog, { props: callbacks });
+		checkImpact({ ...conflict, ...fields });
+		await screen.findByTestId('promote-impact-error');
+		expect(screen.queryByTestId('promote-csv')).toBeNull();
+		const confirm = screen.getByTestId('promote-confirm-btn') as HTMLButtonElement;
+		expect(confirm.disabled).toBe(true);
+		confirm.click();
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(callbacks.onEnforced).not.toHaveBeenCalled();
+	});
+
 	it('downloads the displayed rows once, admins first, without promoting or fetching again', async () => {
 		const callbacks = props();
 		render(PromoteDialog, { props: callbacks });
