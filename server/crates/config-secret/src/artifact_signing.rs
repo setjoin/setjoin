@@ -549,12 +549,15 @@ mod tests {
             SigningKey::from_pkcs8_der(ml44.as_ref()).unwrap_err(),
             SigningError::InvalidSigningKey
         );
+        assert_eq!(&ml.as_ref()[2..5], &[2, 1, 0]);
+        let mut version_two = Zeroizing::new(ml.as_ref().to_vec());
+        version_two[4] = 1;
         let mut unsupported = Zeroizing::new(ml.as_ref().to_vec());
         unsupported[4] = 2;
         let mut extra_field = Zeroizing::new(ml.as_ref().to_vec());
         extra_field[1] += 2;
         extra_field.extend_from_slice(&[0x05, 0x00]);
-        for invalid in [unsupported, extra_field] {
+        for invalid in [version_two, unsupported, extra_field] {
             assert_eq!(
                 SigningKey::from_pkcs8_der(&invalid).unwrap_err(),
                 SigningError::InvalidSigningKey

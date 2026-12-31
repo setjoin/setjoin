@@ -163,6 +163,38 @@ mod tests {
     }
 
     #[test]
+    fn ml_root_requires_exact_nonzero_canonical_public_bytes() {
+        use aws_lc_rs::signature::{self as aws, KeyPair};
+
+        let pair = aws::PqdsaKeyPair::from_seed(&aws::ML_DSA_65_SIGNING, &[29; 32]).unwrap();
+        let public = pair.public_key().as_ref();
+        assert_eq!(public.len(), 1952);
+        let valid = STANDARD_NO_PAD.encode(public);
+        let accepts = |pin: &str| {
+            let document = serde_json::json!({"schema_version":1,"purpose":"offline-update","keys":[{
+                "id":"ml-client","algorithm":"ml-dsa-65","public_key":pin
+            }]});
+            TrustStore::parse_roots(document.to_string().as_bytes()).is_ok()
+        };
+        assert!(accepts(&valid));
+        let mut trailing = valid.clone();
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let last = trailing.pop().unwrap() as u8;
+        let index = alphabet.iter().position(|&c| c == last).unwrap();
+        trailing.push(alphabet[index | 1] as char);
+        assert_ne!(trailing, valid);
+        for bad in [
+            trailing,
+            format!("{}\r\n{}", &valid[..76], &valid[76..]),
+            format!("{valid}="),
+            STANDARD_NO_PAD.encode([0; 1952]),
+            STANDARD_NO_PAD.encode(&public[..1951]),
+        ] {
+            assert!(!accepts(&bad));
+        }
+    }
+
+    #[test]
     fn signed_go_bytes_and_offline_roots_only() {
         assert_eq!(
             marshal_go(&"<>&\u{2028}\u{2029}").unwrap(),
