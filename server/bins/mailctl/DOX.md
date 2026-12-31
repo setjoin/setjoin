@@ -197,8 +197,9 @@ signatures, APNs HTTP/2 client certificates, connection reuse and RFC 8291
 Web Push authentication and decryption. Join peer handlers before checking
 errors and captured requests. The dev-only `test-loopback` feature routes
 APNs and Web Push to those peers. Ordinary builds ignore both fixture
-environment variables. Keep the no-override URL refusal, empty VAPID public
-key parameter and existing `mailto:` prefix behavior covered.
+environment variables. Verify that Web Push advertises the signing public key and adds `mailto:`
+exactly once for a bare contact address. Test refusal of a URL override
+without the loopback feature.
 
 ## Office copy inspection (#992)
 
