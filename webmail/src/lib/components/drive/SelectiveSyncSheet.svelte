@@ -1,11 +1,10 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy } from 'svelte';
 	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 	import * as api from '$lib/drive/api';
 	import { mirrorBridge } from '$lib/drive/mirrorBridge.svelte';
-	import { mailLoginSignal } from '$lib/offline/mailLogin';
+	import { mailLoginGeneration, mailLoginSignal } from '$lib/offline/mailLogin';
 	import { Dialog, Button, Checkbox, EmptyState, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { locale, t } from '$lib/i18n';
@@ -52,9 +51,7 @@
 	let loading = $state(false);
 	let failedLoad = $state.raw<AbortSignal | null>(null);
 	let saving = $state.raw<Promise<void> | null>(null);
-	// Mirror v3 omits exclusions from status. Keep the last confirmed write
-	// across openings of this sheet, scoped to the login that made it.
-	let confirmed: { login: AbortSignal; excludes: SvelteMap<number, string[]> } | undefined;
+	let selectionRevision: number | undefined;
 
 	/** kebab-case -> camelCase, matching every SyncIssue code / mirror status
 	 *  state to its `drive.sync.{issues,status}.<key>` i18n suffix. */
@@ -62,17 +59,12 @@
 		return s.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
 	}
 
-	let previousOpen: boolean | undefined;
-	let sheet: AbortController | undefined;
-	onDestroy(() => sheet?.abort());
+	const visibleLogin = $derived(open ? $mailLoginGeneration : null);
 	$effect(() => {
-		if (previousOpen === open) return;
-		previousOpen = open;
-		sheet?.abort();
-		if (open) {
-			sheet = new AbortController();
-			void loadSpaces(sheet.signal);
-		}
+		if (visibleLogin === null) return;
+		const sheet = new AbortController();
+		void loadSpaces(AbortSignal.any([sheet.signal, mailLoginSignal()]));
+		return () => sheet.abort();
 	});
 
 	async function loadSpaces(signal: AbortSignal): Promise<void> {
@@ -84,22 +76,34 @@
 			const spaces = await api.listSpaces();
 			if (saving) await saving;
 			if (signal.aborted) return;
-			const saved = confirmed?.login === mailLoginSignal() ? confirmed.excludes : undefined;
-			const configured = new SvelteMap(mirrorBridge.status.perSpace.map((p): [number, typeof p] => [p.spaceId, p]));
-			const next: SpaceRow[] = spaces.map((s) => {
+			const snapshot = await mirrorBridge.readSelection(signal);
+			if (signal.aborted) return;
+			const configured = new SvelteMap(snapshot.perSpace.map((p) => [p.spaceId, p] as const));
+			const visible = new SvelteMap(spaces.map(s => [s.id, s] as const));
+			if (visible.size !== spaces.length || snapshot.perSpace.some(p => !p.selectionUnavailable && !visible.has(p.spaceId))) {
+				throw new Error('Drive space list changed');
+			}
+			selectionRevision = snapshot.selectionRevision;
+			const next: SpaceRow[] = [];
+			for (const s of spaces) {
 				const current = configured.get(s.id);
-				return {
+				if (current?.selectionUnavailable) continue;
+				if (s.classification !== 'regular' || s.aclMode !== 'acl') {
+					if (current) throw new Error('Drive space eligibility changed');
+					continue;
+				}
+				next.push({
 					id: s.id,
 					name: s.name,
 					included: current != null,
-					excludes: [...(saved?.get(s.id) ?? [])],
+					excludes: current ? [...current.excludes] : [],
 					folders: [],
 					foldersLoaded: false,
 					sheet: signal,
 					aclMode: 'acl',
 					acceptUnmanagedAclRisk: current?.unmanagedAclRiskAccepted === true,
-				};
-			});
+				});
+			}
 			for (const row of next) {
 				if (signal.aborted) return;
 				if (row.included) await loadFolders(row);
@@ -217,17 +221,19 @@
 
 	async function persistConfig(row: SpaceRow, previous: Settings): Promise<void> {
 		try {
-			const login = mailLoginSignal();
+			const revision = selectionRevision;
+			if (revision === undefined) throw new Error('Drive selection unavailable');
 			const spaces = rows.filter((r) => r.included).map((r) => ({
 				spaceId: r.id,
 				excludes: [...r.excludes],
 				acceptUnmanagedAclRisk: r.acceptUnmanagedAclRisk,
 			}));
-			await mirrorBridge.configure(spaces);
-			confirmed = {
-				login,
-				excludes: new SvelteMap(spaces.map((s) => [s.spaceId, s.excludes] as const)),
-			};
+			await mirrorBridge.configure(spaces, revision);
+			if (!isCurrent(row)) return;
+			selectionRevision = revision + 1;
+			for (const selected of rows) {
+				if (statusFor(selected.id)?.state === 'policy-blocked') selected.acceptUnmanagedAclRisk = false;
+			}
 		} catch {
 			if (!isCurrent(row)) return;
 			Object.assign(row, previous);

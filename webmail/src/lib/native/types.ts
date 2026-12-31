@@ -77,8 +77,15 @@ export interface DriveMirrorSpaceStatus {
   issues: number;
   aclMode?: "acl";
   unmanagedAclRiskAccepted?: boolean;
+  /** Present only on an authenticated selection read. Omission never means empty. */
+  excludes?: string[];
+  /** The native service retains this row privately on unrelated edits. */
+  selectionUnavailable?: true;
 }
 export interface DriveMirrorStatus {
+  /** Revision required for the next full replacement. */
+  selectionRevision?: number;
+  selectionCount?: number;
   running: boolean;
   paused: boolean;
   perSpace: DriveMirrorSpaceStatus[];
@@ -115,8 +122,10 @@ export interface DriveMirrorBridge {
   /** Version of this sub-shape. Bump `DRIVE_MIRROR_VERSION` on a breaking change; callers should
    *  assert it matches and degrade gracefully (not mis-call a changed API) on mismatch. */
   readonly version: number;
-  status(): Promise<DriveMirrorStatus>;
+  /** A selection read uses the existing scoped-token handoff. Polls omit folder names. */
+  status(auth?: { token: string; expiresAt: string }): Promise<DriveMirrorStatus>;
   configure(cfg: {
+    expectedRevision?: number;
     serverOrigin: string;
     spaces: Array<{
       spaceId: number;

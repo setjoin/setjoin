@@ -582,10 +582,10 @@ function createWindow(): void {
 				if (process.platform === "win32") widenDriveConfinement(native, userDataDir);
 				return result;
 			},
-			drive_mirror_refresh_token: async (token: unknown, expiresAt: unknown) => {
+			drive_mirror_refresh_token: async (token: unknown, expiresAt: unknown, selection: unknown) => {
 				if (process.platform === "win32" && !devServerUrl) throw new Error("Use paired Drive session");
 				if (typeof token !== "string" || !token || typeof expiresAt !== "string") throw new Error("Invalid Drive bearer");
-				const result = await mirrorHandlers.drive_mirror_refresh_token(token, expiresAt);
+				const result = await mirrorHandlers.drive_mirror_refresh_token(token, expiresAt, selection);
 				if (process.platform === "win32") widenDriveConfinement(native, userDataDir);
 				return result;
 			},

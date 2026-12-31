@@ -177,11 +177,14 @@ export function buildBridge(invoke: Invoke) {
     // this bridge; only status/config JSON and the renderer-minted token).
     driveMirror: {
       version: DRIVE_MIRROR_VERSION,
-      status: () => invoke("drive_mirror_status") as Promise<unknown>,
+      status: (auth?: { token: string; expiresAt: string }) => auth
+        ? invoke("drive_mirror_refresh_token", auth.token, auth.expiresAt, true)
+        : invoke("drive_mirror_status"),
       configure: (cfg: unknown) =>
         invoke("drive_mirror_configure", cfg) as Promise<void>,
-      refreshToken: (token: string, expiresAt: string) =>
-        invoke("drive_mirror_refresh_token", token, expiresAt) as Promise<void>,
+      refreshToken: async (token: string, expiresAt: string) => {
+        await invoke("drive_mirror_refresh_token", token, expiresAt, false);
+      },
       setPaused: (paused: boolean) =>
         invoke("drive_mirror_set_paused", paused) as Promise<void>,
       resync: (spaceId?: number) =>
