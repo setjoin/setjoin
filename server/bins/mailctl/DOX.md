@@ -48,7 +48,10 @@ fsync, atomic publication and cleanup.
 slots. Edit it and the runtime flag declarations directly. `flags_b.json`
 defines 91 local flag sets. Keep flag type, help, exit code and stream behavior
 covered for each command. `ca_schema.rs` owns offline CA validation and
-`ca_errors.json` supplies the operator diagnostics.
+`ca_errors.json` supplies the operator diagnostics. The `ca promote` preflight
+reports blocked sign-ins. It requires `--yes` for a positive count. A zero
+count proceeds to confirmation without `--yes`. The first promotion receipt
+counts distinct blocked people.
 
 ## User commands
 

@@ -3196,6 +3196,28 @@ upsert back. Each reducer owns its audit and `ca_notify_policy_change`.
 Soft deletion, restoration, restoration from audit, reordering and
 promotion call their existing reducers.
 
+[Policy impact](reducers/ca_policy_impact.sql) counts matching sign-ins by
+decision. Repeated blocks by one user increase `would_block` once per event.
+`distinct_users` includes users whose only outcome was step-up or notification.
+The blocked list counts each blocked ID once. It samples the lowest 200 IDs
+and includes every affected administrator separately. Both lists use the
+invoker's visibility of user records. A missing, nonpositive or invisible
+blocked identity raises SQLSTATE `22000` even outside the sample.
+
+The worker calls `rust_ca_policy_impact_reach` in the same statement.
+Only an organization-wide grant can pass for a missing policy. Scoped
+admins need reach to the current target. For a list they also need reach
+to every blocked person in that window, including prior targets. GET accepts
+policy read or write grants. Promotion preview requires write grants.
+Deny the entire list when any person is out of reach.
+
+[Promotion](reducers/ca_policy_promote.sql) checks reachability and locks
+the policy before evaluating its seven-day window. A successful transition
+returns the distinct blocked population in `would_block_users`. The audit
+snapshot keeps the historical number of blocked sign-ins. An already-on
+retry returns zero with no new audit or notification. Missing or off policies
+raise `BZ081`. The HTTP adapter still requires an explicit confirmation.
+
 `ca_named_location_set` writes `cidrs` to `ip_ranges` and replaces both
 range and country arrays. Deletion sets `deleted_at`. Restore can fail
 when an active row already owns the name. `ca_auth_strength_set` writes

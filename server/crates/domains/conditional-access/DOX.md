@@ -103,8 +103,9 @@ Stage B adds no route, persistent store or rollout approval.
 Every route mounts at `/api`. Reads need `access.policy_read` and writes
 need `access.policy_write`. Record denied requests in `console.denied` and
 return 403. Always constrain the resource by the authenticated actor's
-reach. Reject creation outside scope. Missing and unreachable policy
-targets have the same 404 response.
+reach. Reject creation outside scope. Return 404 for unreachable policy
+targets. Organization-wide grants retain the empty impact response for
+missing policies.
 
 ## Policy model
 
@@ -143,12 +144,26 @@ The host handles other processes, transport closure and already dispatched work.
   own audit row and change notification. A failed session update rolls the
   transaction back. Soft deletion, restore, restore from audit, reordering
   and promotion also use reducers.
-- Promotion reads seven days of impact before deciding. Without confirmation
-  the operation is read-only. Return a zero-impact 200 or a 409
-  `policy_impact` problem carrying the typed counts, user lists, window and
-  caller lockout flag at the top level for Webmail. Reject incomplete impact
-  data. A missing target previews with zero impact, and confirming it returns
-  404. Enforce only on explicit `confirm: true`.
+- Promotion requires policy write reach. A preview reads the seven-day
+  summary and blocked list in one statement. Return a zero-impact 200 or
+  a 409 `policy_impact` problem. `would_block_users` and `total` count distinct
+  blocked user IDs. `shown` covers up to 200 sampled people. The uncapped
+  `admin_users` list determines `would_block_admins`. Check both lists for
+  the caller, including administrators beyond the sample. Incomplete or
+  contradictory impact data cannot produce a clean preview.
+- `rust_ca_policy_impact_reach` checks the current policy and every blocked
+  person in the list window within that statement. This includes historical
+  targets beyond the sample. Use policy read or write reach for the GET list
+  and write reach for the preview. Return 404 for the entire list if any
+  person is outside that reach. Aggregate-only requests need policy reach.
+- The [impact report](../../../../sql/reducers/ca_policy_impact.sql) keeps
+  `would_block` as a sign-in event count. `distinct_users` includes every
+  decision. An org-wide writer can preview a missing target with zero
+  impact. Confirming a missing or off target returns 404.
+- Only explicit `confirm: true` reaches the write. The reducer recounts
+  people and events after locking the policy. The response reports people,
+  the audit field `would_block_snapshot` records events, and an already-on
+  retry returns zero without a second audit or notification.
 - Map recognized failures to public messages. A duplicate active priority
   gives 409. Keep SQL diagnostics and raw reducer hints internal.
 - Test via `suite_admin` group `ca_policies::` and the `ca_*` pgTAP tests.
@@ -245,8 +260,8 @@ or 403 (the scope being written) before a write, and each statement repeats the 
 need the org-wide grant (403). Named location, auth strength and break-glass writes need the org-wide write grant, and
 simulate, why-lookup, coverage and the break-glass read the org-wide read grant (403); the
 sign-in log by user needs reach (by correlation id: org-wide); the sessions log is filtered by
-reach on the worker credential; a missing and an unreachable policy both
-return 404. See `bins/setjoind/tests/secfix4.rs`.
+reach on the worker credential. See `bins/setjoind/tests/secfix4.rs` and
+`bins/setjoind/tests/ca_policies.rs` for retargeted policies.
 
 Priority floor (owner decision 2026-11-06, #467): a caller without an org-wide `access.policy_write`
 grant may not place a policy ahead of any live policy outside its reach. `rust_ca_priority_floor`

@@ -146,6 +146,15 @@ and again after domain work. A mismatch or expired authority rolls back
 the effects and receipt. The old three-argument overload refuses protected
 execution when conditional access or device trust enforcement is active.
 
+[Conditional access impact and promotion](../REFERENCE.md#rust-conditional-access-transactions-313)
+run as the caller. The seven-day promotion preview and first successful
+receipt count each blocked person once, including people outside the sample.
+The summary and audit snapshot count blocked sign-ins. Incomplete identities
+prevent a partial list or a successful promotion. For lists the worker
+binds the actor, policy ID, window and route permissions to
+`rust_ca_policy_impact_reach`. It checks the current target and all blocked
+IDs before applying the sample cap. Pass a null list window for totals only.
+
 For a signed decision, the verified capability supplies `p_signed_exp` in
 whole Unix seconds. The share and export wrappers reserve the space before
 decision. The external mail and group moderation wrappers also forward

@@ -26,7 +26,8 @@ persistence after repair. The V035 evidence restrictions still apply.
 
 The [V036 operation contracts](reducers/CONTRACTS.md#v036-concurrency-and-signed-decisions)
 cover retention, Office saves, source rebinds, agent confirmations, approval
-links and the UTC partition rotator. [Exchange receipts](../server/crates/domains/mailboxes/RUNNER_EXCHANGE.md#exchange-replacement-294)
+links, [conditional access promotion counts](REFERENCE.md#rust-conditional-access-transactions-313)
+and the UTC partition rotator. [Exchange receipts](../server/crates/domains/mailboxes/RUNNER_EXCHANGE.md#exchange-replacement-294)
 keep untagged Ed25519 and SM2 rows. The signed publish and deletion paths
 accept ML-DSA-65 with matching v2 claims and a 3309-byte signature. Install
 the readers before writing that format.
