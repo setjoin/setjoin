@@ -17,7 +17,20 @@ async fn documents(
         .collect()
 }
 pub(super) async fn policies(pool: &AppPool) -> Result<Vec<Policy>, StatementFailure> {
-    Ok(documents(pool,"SELECT to_jsonb(p)::text FROM conditional_access_policies p WHERE state IN ('on','report_only') AND deleted_at IS NULL ORDER BY priority ASC",&[]).await?.into_iter().filter(|p|["conditions","actions"].iter().all(|k|p[*k].is_null()||p[*k].is_object())).map(Policy::from_document).collect())
+    Ok(documents(
+        pool,
+        "SELECT to_jsonb(p)::text FROM public.ca_runtime_policies p ORDER BY priority ASC",
+        &[],
+    )
+    .await?
+    .into_iter()
+    .filter(|p| {
+        ["conditions", "actions"]
+            .iter()
+            .all(|k| p[*k].is_null() || p[*k].is_object())
+    })
+    .map(Policy::from_document)
+    .collect())
 }
 pub(super) async fn locations(pool: &AppPool) -> Result<Vec<Value>, StatementFailure> {
     documents(

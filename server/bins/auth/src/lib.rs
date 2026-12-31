@@ -245,6 +245,7 @@ pub struct AuthServer {
     /// device check-in parity).
     app_db: setjoin_pg::AuthDb,
     pre_auth_pool: Option<setjoin_pg::AdminWorkerPool>,
+    ca_signin_worker: Option<setjoin_pg::AdminWorkerPool>,
     policy_runtime: Option<Arc<setjoin_authz::policy_runtime::PolicyRuntime<AuthKeySource>>>,
     _policy_stop: Option<tokio::sync::watch::Sender<bool>>,
     device_resolver: setjoin_authz::device::DeviceResolver,
@@ -372,6 +373,7 @@ impl AuthServer {
             auth_db,
             app_db,
             pre_auth_pool,
+            ca_signin_worker: None,
             policy_runtime: None,
             _policy_stop: None,
             device_resolver,
@@ -403,6 +405,7 @@ impl AuthServer {
     ) -> Self {
         let mut s = Self::new(app_pool.clone());
         s.auth_db = setjoin_pg::AuthDb::from_pools(app_pool, admin_pool.clone());
+        s.ca_signin_worker = Some(admin_pool.clone());
         s.pre_auth_pool = Some(admin_pool);
         s
     }
@@ -522,12 +525,16 @@ impl AuthServer {
         let worker_env = std::env::var("DB_WORKER_DSN")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let resolved_worker_dsn = config
+        let worker_dsn = config
             .worker_dsn
             .as_deref()
             .filter(|s| !s.is_empty())
-            .or(worker_env.as_deref())
-            .or_else(|| (!config.dsn.is_empty()).then_some(config.dsn.as_str()));
+            .or(worker_env.as_deref());
+        // The legacy pre-auth fallback must never authorize a sign-in log append.
+        let explicit_worker = shared_worker.is_some()
+            || worker_dsn.is_some_and(|dsn| !dsn.trim().is_empty() && dsn != config.dsn);
+        let resolved_worker_dsn =
+            worker_dsn.or_else(|| (!config.dsn.is_empty()).then_some(config.dsn.as_str()));
         let has_worker_pool = shared_worker.is_some() || resolved_worker_dsn.is_some();
         let admin_pool = match shared_worker {
             Some(w) => {
@@ -568,6 +575,7 @@ impl AuthServer {
             Some(admin) => setjoin_pg::AuthDb::from_pools(app_pool.clone(), admin.clone()),
             None => app_db.clone(),
         };
+        let ca_signin_worker = admin_pool.as_ref().filter(|_| explicit_worker).cloned();
         let pre_auth_pool = admin_pool;
         // #458: fail closed at boot if `feature.forgot_password` cannot be read.
         let forgot_password = login::enabled(&auth_db, "feature.forgot_password")
@@ -730,6 +738,7 @@ impl AuthServer {
             auth_db,
             app_db,
             pre_auth_pool,
+            ca_signin_worker,
             policy_runtime,
             _policy_stop: Some(policy_stop),
             device_resolver,

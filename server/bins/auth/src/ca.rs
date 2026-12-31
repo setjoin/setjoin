@@ -152,12 +152,15 @@ impl AuthServer {
         }
     }
 
-    /// Best-effort telemetry append via `ca_signin_log_append` (Go `PgxSignInRecorder`).
+    /// Best-effort telemetry on the explicit worker only.
     async fn record_ca_signin(
         &self,
         ctx: &setjoin_authz::policy::eval::Context,
         result: &setjoin_authz::policy::eval::Result,
     ) {
+        let Some(worker) = &self.ca_signin_worker else {
+            return;
+        };
         let mut row = json!({
             "user_id": ctx.user_id,
             "source_ip": ctx.source_ip,
@@ -180,10 +183,9 @@ impl AuthServer {
             row["would_decision"] = json!(result.would_decision);
         }
         let payload = row.to_string();
-        if let Err(err) = self
-            .app_pool
+        if let Err(err) = worker
             .run_autocommit_statement(
-                "SELECT ca_signin_log_append($1::text::jsonb)",
+                "SELECT public.ca_signin_log_append($1::text::jsonb)",
                 &[(&payload, setjoin_pg::Type::TEXT)],
             )
             .await
@@ -223,7 +225,7 @@ impl AuthServer {
         self.sign(&claims).map_err(|_| ())
     }
 
-    /// Evaluates CA once, records telemetry once via `ca_signin_log_append`, and
+    /// Evaluates CA once, attempts worker telemetry once via `ca_signin_log_append`, and
     /// returns `Ok(matched_policy_id)` or `Err(terminal_response)`.
     ///
     /// `step_up_in_progress` MUST be `true` only on a verified server-pending

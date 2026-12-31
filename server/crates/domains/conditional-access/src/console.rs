@@ -6,6 +6,7 @@ use super::cmd::{
     one_i64, one_text, one_void, read_text, run_audited, run_checked_audited, PolicyLock,
 };
 use super::policies::compact;
+use super::policy::eval::Context;
 use super::{done, invalid, s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
@@ -112,6 +113,43 @@ pub async fn set_break_glass(
         one_void,
     )
     .await
+}
+
+#[derive(Debug)]
+pub enum SimulationSigninError {
+    Forbidden,
+    Invalid,
+}
+
+/// A revoked grant yields no rows. The left join keeps a missing event distinct.
+pub async fn simulation_signin(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    id: i64,
+) -> Result<Context, SimulationSigninError> {
+    use SimulationSigninError::{Forbidden, Invalid};
+
+    let actor = admin.actor().get();
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::SIMULATION_SIGNIN, &[&actor, &id])
+        .await
+        .map_err(|_| Invalid)?;
+    let row = match rows.as_slice() {
+        [] => return Err(Forbidden),
+        [row] => row,
+        _ => return Err(Invalid),
+    };
+    if row.try_get::<_, Option<i64>>(0).map_err(|_| Invalid)? != Some(id) {
+        return Err(Invalid);
+    }
+    Ok(Context {
+        user_id: row.try_get(1).map_err(|_| Invalid)?,
+        source_ip: row.try_get(2).map_err(|_| Invalid)?,
+        protocol: row.try_get(3).map_err(|_| Invalid)?,
+        client_type: row.try_get(4).map_err(|_| Invalid)?,
+        country: row.try_get(5).map_err(|_| Invalid)?,
+        ..Context::default()
+    })
 }
 
 fn signin_row(r: &setjoin_pg::Row) -> Result<String, StatementFailure> {

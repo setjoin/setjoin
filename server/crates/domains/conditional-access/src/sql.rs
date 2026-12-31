@@ -497,6 +497,27 @@ pub const BREAK_GLASS_SET: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
+pub const SIMULATION_SIGNIN: SqlContract = SqlContract {
+    id: "conditional_access.simulation_signin",
+    domain: "conditional-access",
+    sql: "SELECT s.id, COALESCE(s.user_id, 0), COALESCE(pg_catalog.host(s.source_ip), ''), \
+          COALESCE(s.protocol, ''), COALESCE(s.client_type, ''), COALESCE(s.country, '') \
+          FROM (SELECT 1 WHERE public.admin_org_wide_grant($1, '{access.policy_read,access.policy_write}'::text[])) AS permitted \
+          LEFT JOIN public.ca_signin_log AS s ON s.id = $2",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[
+        ColumnSpec::named("id", Type::INT8),
+        ColumnSpec::unnamed(Type::INT8),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 const SIGNIN_COLS: &[ColumnSpec] = &[
     ColumnSpec::named("id", Type::INT8),
     ColumnSpec::unnamed(Type::TEXT),
@@ -962,6 +983,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     GROUPS_BY_IDS,
     BREAK_GLASS_GET,
     BREAK_GLASS_SET,
+    SIMULATION_SIGNIN,
     SIGNIN_LOG_BY_CORRELATION,
     SIGNIN_LOG_BY_USER,
     USER_EXISTS,

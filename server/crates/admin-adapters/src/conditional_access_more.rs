@@ -696,6 +696,7 @@ struct SimulateBody {
     user_agent: String,
 }
 async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
+    use ca::console::SimulationSigninError;
     use ca::policy::{
         eval::{simulate_json, Context, Snapshot},
         store,
@@ -704,25 +705,19 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
     let Ok(b) = first::<SimulateBody>(r, 1 << 16).await else {
         return x.c.problem(400, "invalid JSON", x.id);
     };
-    let mut c = Context::default();
-    if let Some(id) = b.from_signin {
-        let rows=x.exec.run_public_read_pipelined("SELECT user_id,host(source_ip),protocol,client_type,country FROM ca_signin_log WHERE id=$1",&[(&id,Type::INT8)]).await;
-        let Ok(rows) = rows else {
-            return x
-                .c
-                .problem(400, "from_signin: row not found or invalid", x.id);
-        };
-        let Some(row) = rows.first() else {
-            return x
-                .c
-                .problem(400, "from_signin: row not found or invalid", x.id);
-        };
-        c.user_id = row.get::<_, Option<i64>>(0).unwrap_or(0);
-        c.source_ip = row.get::<_, Option<String>>(1).unwrap_or_default();
-        c.protocol = row.get::<_, Option<String>>(2).unwrap_or_default();
-        c.client_type = row.get::<_, Option<String>>(3).unwrap_or_default();
-        c.country = row.get::<_, Option<String>>(4).unwrap_or_default();
-    }
+    let mut c = if let Some(id) = b.from_signin {
+        match ca::console::simulation_signin(x.factory, x.admin, id).await {
+            Ok(context) => context,
+            Err(SimulationSigninError::Forbidden) => return org_wide_denied(x),
+            Err(SimulationSigninError::Invalid) => {
+                return x
+                    .c
+                    .problem(400, "from_signin: row not found or invalid", x.id);
+            }
+        }
+    } else {
+        Context::default()
+    };
     if let Some(user) = b.user_id {
         c.user_id = user;
     }
@@ -801,7 +796,11 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
 async fn org_wide_only(x: &Ctx<'_>, read: bool) -> Option<Response<Body>> {
     match ca::policies::org_wide(x.factory, x.admin, read).await {
         Ok(true) => None,
-        Ok(false) => Some(x.c.problem(403, "organization-wide access.policy grant required", x.id)),
+        Ok(false) => Some(org_wide_denied(x)),
         Err(_) => Some(x.database()),
     }
+}
+
+fn org_wide_denied(x: &Ctx<'_>) -> Response<Body> {
+    x.c.problem(403, "organization-wide access.policy grant required", x.id)
 }

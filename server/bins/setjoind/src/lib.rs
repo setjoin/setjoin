@@ -441,12 +441,12 @@ async fn init_in_process_auth(
 
     let app_pool =
         AppPool::from_dsn(&config.dsn, 25).map_err(|e| format!("open auth request pool: {e}"))?;
-    let worker_dsn = config
+    let admin_pool = config
         .worker_dsn
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&config.dsn);
-    let admin_pool = AdminWorkerPool::from_dsn(worker_dsn, 8)
+        .filter(|dsn| !dsn.trim().is_empty() && *dsn != config.dsn)
+        .map(|dsn| AdminWorkerPool::from_dsn(dsn, 8))
+        .transpose()
         .map_err(|e| format!("open auth worker pool: {e}"))?;
     let worker_pools =
         setjoin_threat::WorkerPools::from_dsns(&config.dsn, config.worker_dsn.as_deref())
@@ -502,7 +502,7 @@ async fn init_in_process_auth(
     let server = Arc::new(
         AuthServer::load_shared_with_hub(
             app_pool,
-            Some(admin_pool),
+            admin_pool,
             config,
             unified_with_http,
             listen_hub.cloned(),
