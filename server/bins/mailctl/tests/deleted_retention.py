@@ -155,7 +155,20 @@ def before_ledger(oid):
 
 def verify_step(dsn, before, *, legacy, applied, start=6, latest=36):
     after = snapshot(dsn, legacy=legacy and not applied, version=latest if applied else start)
-    assert after["data"] == before["data"], "V007 changed retention settings or mail"
+    after_data = dict(after["data"])
+    if applied:
+        mail_row = dict(after_data["mail"])
+        for ver, col, default in (
+            (17, "sender_addr", None),
+            (36, "imap_append_message_id", None),
+        ):
+            if start < ver <= latest:
+                assert col in mail_row, f"missing V{ver:03d} column messages.{col}"
+                assert mail_row.pop(col) == default, (
+                    f"unexpected default for V{ver:03d} column messages.{col}"
+                )
+        after_data["mail"] = mail_row
+    assert after_data == before["data"], "V007 changed retention settings or mail"
     assert after["functions"][SWEEP]["oid"] == before["functions"][SWEEP]["oid"]
     if not applied or (not legacy and latest < 36):
         assert after == before, "V007 rollback or replay changed the predecessor"
