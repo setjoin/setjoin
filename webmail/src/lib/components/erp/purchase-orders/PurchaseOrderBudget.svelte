@@ -93,7 +93,7 @@
 {#if enabled === true}
 	<section lang={$locale} aria-label={copy.title}>
 		<Card title={copy.title}>
-			<div class="budget" onpaste={pasteTotal} ondrop={dropTotal}>
+			<div class="budget" role="group" aria-label={copy.title} onpaste={pasteTotal} ondrop={dropTotal}>
 				{#if display && policy}
 					<dl>
 						<div>

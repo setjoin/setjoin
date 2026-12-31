@@ -90,7 +90,7 @@
 		return warningKinds.filter(kind => counts[kind]).map(kind => `${labels[kind]} ${counts[kind]}`).join(' · ');
 	});
 
-	let toolbar: HTMLDivElement;
+	let toolbar = $state<HTMLDivElement>();
 	let focused = $state<Command | null>(null);
 	type Operation = {
 		family: Props['family'];
@@ -133,7 +133,7 @@
 	async function run(type: Command) {
 		const action = actionFor(type);
 		if (!action || !onReview) return;
-		const hadFocus = toolbar.contains(document.activeElement);
+		const hadFocus = toolbar?.contains(document.activeElement);
 		const request: Operation = { family, readOnly, result: 'pending' };
 		operation = request;
 		let result: Operation['result'] | null = null;
@@ -167,7 +167,7 @@
 			event.preventDefault();
 			event.stopPropagation();
 			const next = nextToolbarIndex(index, event.key, commands);
-			toolbar.querySelectorAll('button')[next]?.focus();
+			toolbar?.querySelectorAll('button')[next]?.focus();
 		}
 	}
 </script>

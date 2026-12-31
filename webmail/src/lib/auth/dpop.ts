@@ -151,6 +151,10 @@ let recoveryInFlight: {
 	promise: Promise<string | null>;
 } | null = null;
 
+function finishRecovery(controller: AbortController): void {
+	if (recoveryInFlight?.controller === controller) recoveryInFlight = null;
+}
+
 // ── Rotation observers (r4 §3.1 lifecycle fencing) ──────────────────────────
 //
 // The recovery is the one token (re)bind that does NOT flow through the auth
@@ -288,7 +292,7 @@ export function recoverAccessTokenForProofs(signal?: AbortSignal): Promise<strin
 				if (timeout.aborted) throw new DpopRecoveryError('timeout', err);
 				throw new DpopRecoveryError('unavailable', err);
 			} finally {
-				if (recoveryInFlight?.controller === controller) recoveryInFlight = null;
+				finishRecovery(controller);
 			}
 		})();
 		recoveryInFlight = { controller, promise };

@@ -190,7 +190,7 @@ describe('Stage-0 rule tools', () => {
 			{ hurtWarning: false }, { hurtBreakdown: { ...after.hurtBreakdown, replied: 3 } },
 			{ hurtBreakdown: { replied: 1, marked: 0, trusted: 0, rescued: 0 } }
 		]) {
-			const current = { ...pending, diff: { before: null, after: { ...after, ...patch } } };
+			const current = { ...pending, diff: { before: null, after: { ...after, ...patch } } } as typeof pending;
 			expect(decideRuleProposal(current, access, approve)).toBeNull();
 		}
 		expect(decideRuleProposal(pending, access, approve)).toEqual({ status: 'approved', actionId });

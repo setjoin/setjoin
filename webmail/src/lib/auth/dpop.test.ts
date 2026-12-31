@@ -444,6 +444,35 @@ describe('per-tab access-token admission recovery (r3)', () => {
 		expect(observer).not.toHaveBeenCalled();
 	});
 
+	it('keeps a replacement recovery shared when the cancelled request finishes', async () => {
+		const dpop = await freshModule();
+		const observer = vi.fn();
+		dpop.onRecoveredAccessTokenRotation(observer);
+		const first = Promise.withResolvers<Response>();
+		const replacement = Promise.withResolvers<Response>();
+		const request = vi.fn<typeof fetch>()
+			.mockReturnValueOnce(first.promise)
+			.mockReturnValueOnce(replacement.promise);
+		vi.stubGlobal('fetch', request);
+
+		const cancelled = dpop.recoverAccessTokenForProofs();
+		await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+		dpop.rememberAccessTokenForProofs('new');
+		const active = dpop.recoverAccessTokenForProofs();
+		await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+		first.resolve(Response.json({ access_token: 'stale' }));
+		await expect(cancelled).rejects.toMatchObject({ reason: 'aborted' });
+		expect(dpop.accessTokenForProofs()).toBe('new');
+		expect(observer).not.toHaveBeenCalled();
+
+		const joined = dpop.recoverAccessTokenForProofs();
+		replacement.resolve(Response.json({ access_token: 'current' }));
+		await expect(Promise.all([active, joined])).resolves.toEqual(['current', 'current']);
+		expect(request).toHaveBeenCalledTimes(2);
+		expect(observer).toHaveBeenCalledExactlyOnceWith('new', 'current');
+		expect(dpop.accessTokenForProofs()).toBe('current');
+	});
+
 	it('times out all waiters when the key lookup stalls before fetch', async () => {
 		const dpop = await freshModule();
 		dpop.recoveryTimeout.ms = 15;
