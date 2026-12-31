@@ -1,4 +1,5 @@
-//! Frozen Go VerifyDPoP (runtime's non-ath variant), using ring for ES256.
+//! RFC 9449 DPoP proof and recovery verification with ES256 or ES384.
+use crate::es256::{EcAlgorithm, VerifyingKey};
 use base64::{
     alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
@@ -61,29 +62,20 @@ impl ReplayCache {
         true
     }
 }
-fn coordinate(raw: &str) -> Option<[u8; 32]> {
-    let bytes = URL.decode(raw).ok()?;
-    let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len());
-    let bytes = &bytes[first..];
-    if bytes.len() > 32 {
-        return None;
-    }
-    let mut out = [0; 32];
-    out[32 - bytes.len()..].copy_from_slice(bytes);
-    Some(out)
-}
-/// `cnf.jkt` is the RFC7638 digest of only crv,kty,x,y, in that order.
+/// RFC 7638 thumbprint of an EC public signing key.
 pub fn thumbprint(jwk: &Value) -> Option<String> {
-    if jwk["kty"] != "EC" || jwk["crv"] != "P-256" {
-        return None;
-    }
-    let x = jwk["x"].as_str().filter(|s| !s.is_empty())?;
-    let y = jwk["y"].as_str().filter(|s| !s.is_empty())?;
-    URL.decode(x).ok()?;
-    URL.decode(y).ok()?;
-    let canonical = json!({"crv":"P-256","kty":"EC","x":x,"y":y}).to_string();
-    Some(URL.encode(Sha256::digest(canonical.as_bytes())))
+    Some(key_thumbprint(&crate::jwks::parse_key(jwk)?))
 }
+
+fn key_thumbprint(key: &VerifyingKey) -> String {
+    let canonical = json!({
+        "crv": key.algorithm().curve(), "kty": "EC",
+        "x": URL.encode(key.x()), "y": URL.encode(key.y()),
+    })
+    .to_string();
+    URL.encode(Sha256::digest(canonical.as_bytes()))
+}
+
 /// RFC 9449 `ath`: the unpadded base64url SHA-256 of the access token.
 pub fn access_token_hash(access_token: &str) -> String {
     URL.encode(Sha256::digest(access_token.as_bytes()))
@@ -116,7 +108,7 @@ pub fn verify(
 /// Verifies a DPoP proof without requiring `ath`, for admission recovery
 /// (`GET/HEAD /auth/session/token`, #281) where a tab holds the bound cookie/key
 /// but does not yet know the access token string to hash into `ath`. All other
-/// checks (`htm`, `htu`, `jti` replay, `iat`, `exp`/`nbf`, ES256 signature, and
+/// checks (`htm`, `htu`, `jti` replay, `iat`, `exp`/`nbf`, EC signature, and
 /// `jwk` thumbprint == `expected_jkt`) still run.
 pub fn verify_without_ath(
     proof: &str,
@@ -143,25 +135,23 @@ fn checked(
     if parts.next().is_some() {
         return None;
     }
-    let header: Value = serde_json::from_slice(&URL.decode(h).ok()?).ok()?;
-    if header["alg"] != "ES256" || header["typ"] != "dpop+jwt" {
+    let header: Value = setjoin_contracts::json::parse_json(&URL.decode(h).ok()?).ok()?;
+    let algorithm = EcAlgorithm::from_alg(header["alg"].as_str()?)?;
+    if header["typ"] != "dpop+jwt" {
         return None;
     }
-    let jwk = &header["jwk"];
-    // RFC 9449 §4.3 requires a public key. The thumbprint omits the EC private parameter.
-    if jwk.get("d").is_some() {
+    let signature = URL.decode(s).ok()?;
+    if signature.len() != algorithm.signature_len() {
         return None;
     }
-    let x = coordinate(jwk["x"].as_str()?)?;
-    let y = coordinate(jwk["y"].as_str()?)?;
-    let key = crate::es256::VerifyingKey::from_affine(&x, &y)?;
-    if !key.verify(format!("{h}.{p}").as_bytes(), &URL.decode(s).ok()?) {
+    let key = crate::jwks::parse_key(&header["jwk"])?;
+    if key.algorithm() != algorithm
+        || key_thumbprint(&key) != expected_jkt
+        || !key.verify(&proof.as_bytes()[..h.len() + 1 + p.len()], &signature)
+    {
         return None;
     }
-    if thumbprint(jwk)?.as_str() != expected_jkt {
-        return None;
-    }
-    let claims: Value = serde_json::from_slice(&URL.decode(p).ok()?).ok()?;
+    let claims: Value = setjoin_contracts::json::parse_json(&URL.decode(p).ok()?).ok()?;
     claims.as_object()?;
     // jwt.MapClaims validates registered exp/nbf when nonzero, without requiring exp.
     for (field, expiry) in [("exp", true), ("nbf", false)] {
@@ -194,7 +184,73 @@ fn checked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token::tests::{public_key, sign, signing_key};
+    use crate::token::tests::{es384_fixture, public_key, sign, sign_es384, signing_key};
+
+    // RFC 9449 §§4.2, 4.3, 6.1. The proof uses SHA-384, but both the token
+    // hash and RFC 7638 thumbprint still use SHA-256.
+    #[test]
+    fn es384_proof_binds_public_key_and_token_before_claiming_replay() {
+        let (key, jwk) = es384_fixture();
+        let canonical = format!(
+            r#"{{"crv":"P-384","kty":"EC","x":{},"y":{}}}"#,
+            jwk["x"], jwk["y"]
+        );
+        let digest =
+            |s: &str| URL.encode(ring::digest::digest(&ring::digest::SHA256, s.as_bytes()));
+        let jkt = digest(&canonical);
+        assert_eq!(thumbprint(&jwk), Some(jkt.clone()));
+        let header = json!({"alg":"ES384", "typ":"dpop+jwt", "jwk":jwk});
+        let uri = "https://mail.example/auth/me";
+        let claims =
+            json!({"htm":"GET","htu":uri,"jti":"proof-384","iat":100,"ath":digest("access")});
+        let cache = ReplayCache::default();
+        let accepts = |proof: &str| verify(proof, "GET", uri, &jkt, 100.0, &cache, "access");
+        let proof = sign_es384(&key, &header, &claims);
+        assert!(!verify(
+            &proof, "GET", uri, "other", 100.0, &cache, "access"
+        ));
+        assert!(!verify(&proof, "GET", uri, &jkt, 100.0, &cache, "other"));
+        assert!(!verify(&proof, "GET", uri, &jkt, 161.0, &cache, "access"));
+        let mut mismatched = header.clone();
+        mismatched["alg"] = json!("ES256");
+        assert!(!accepts(&sign_es384(&key, mismatched, &claims)));
+        let mut invalid = header.clone();
+        for (field, value) in [
+            ("alg", json!("ES256")),
+            ("crv", json!("P-256")),
+            ("kty", json!("RSA")),
+            ("d", json!("private")),
+            ("x", json!(URL.encode([0; 48]))),
+        ] {
+            invalid["jwk"] = jwk.clone();
+            invalid["jwk"][field] = value;
+            assert_eq!(thumbprint(&invalid["jwk"]), None);
+            assert!(!accepts(&sign_es384(&key, &invalid, &claims)));
+        }
+        let (input, _) = proof.rsplit_once('.').unwrap();
+        assert!(!accepts(&format!("{input}.{}", URL.encode([0; 96]))));
+        assert!(accepts(&proof));
+        assert!(!accepts(&proof));
+        assert!(!verify_without_ath(&proof, "GET", uri, &jkt, 100.0, &cache));
+    }
+
+    #[test]
+    fn es384_recovery_accepts_a_public_jwk_without_alg_once() {
+        let (key, mut jwk) = es384_fixture();
+        jwk.as_object_mut().unwrap().remove("alg");
+        let header = json!({"alg":"ES384","typ":"dpop+jwt","jwk":jwk});
+        let jkt = thumbprint(&jwk).unwrap();
+        let uri = "https://mail.example/auth/session/token";
+        let claims = json!({"htm":"GET","htu":uri,"jti":"recovery-384","iat":100});
+        let proof = sign_es384(&key, header, &claims);
+        let cache = ReplayCache::default();
+        assert!(!verify(&proof, "GET", uri, &jkt, 100.0, &cache, "access"));
+        assert!(!verify_without_ath(
+            &proof, "POST", uri, &jkt, 100.0, &cache
+        ));
+        assert!(verify_without_ath(&proof, "GET", uri, &jkt, 100.0, &cache));
+        assert!(!verify_without_ath(&proof, "GET", uri, &jkt, 100.0, &cache));
+    }
 
     #[test]
     fn proof_requires_public_jwk_and_numeric_iat_before_replay_claim() {

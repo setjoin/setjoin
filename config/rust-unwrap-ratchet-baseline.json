@@ -181,11 +181,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/crates/authz/src/signing_keys.rs": {
-      "unwrap": 2,
-      "expect": 0,
-      "panic": 0
-    },
     "server/crates/authz/src/ssrf.rs": {
       "unwrap": 0,
       "expect": 1,
@@ -274,11 +269,6 @@
     "server/crates/domains/identity/src/login.rs": {
       "unwrap": 0,
       "expect": 3,
-      "panic": 0
-    },
-    "server/crates/domains/identity/src/oidc/keys.rs": {
-      "unwrap": 1,
-      "expect": 0,
       "panic": 0
     },
     "server/crates/domains/identity/src/oidc/requests.rs": {

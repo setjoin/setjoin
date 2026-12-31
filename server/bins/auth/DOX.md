@@ -29,11 +29,12 @@ revocation reconciliation and the Threat Gate's bounded worker pools
 (`WorkerPools::from_dsns`, `check` = 8 / `record` = 2); startup refuses to
 boot if the worker credential lacks lockout/spray privileges. Startup
 checks the embedded schema version and loads the existing encrypted signing key
-snapshot. JWT_SIGNING_ALG selects ES256 (default for `standard` and for `hybrid`
-without an SM2 key) or SM2 (default for `smx` and `hybrid` with an SM2 key);
-`HS256` is rejected fail-closed (`#758`), and `hybrid` with an SM2 key signs
-with SM2 (#268). No key rotation. JWT issuer/audience and access/refresh
-lifetimes remain compatible.
+snapshot. A new EC store defaults to ES256. The `standard` and `hybrid`
+profiles accept explicit `JWT_SIGNING_ALG=ES384` or `ES256`. Omission
+preserves the active EC algorithm. With an SM2 key, `hybrid` defaults
+to SM2 for sessions unless an EC algorithm is explicit. The `smx` profile
+requires SM2 sessions and a separate ES256 agent signer. It rejects
+explicit EC selection. HS256 user sessions remain unavailable.
 
 Native routes: POST /auth/login, GET /auth/password-policy (HEAD returns 405),
 GET/HEAD /.well-known/jwks.json, /.well-known/setjoin, /api/v1/version, /health and /ready; GET/HEAD /auth/me and
@@ -131,7 +132,7 @@ Mutations retain CSRF and authenticated source IP. HEAD preserves the
 pending representation length. Terms acceptance ignores request identity,
 returns 409 on BZ102 and never reports success after an unknown COMMIT.
 
-`POST /auth/scim/disable` (#333) and `POST /auth/agent/token` (#720) are internal-key-only (`INTERNAL_API_KEY`, blocked with 404 on the public unified listener). They never accept an ordinary user JWT or OAuth client as service authority. `POST /auth/agent/token` (and `InProcessAuthAuthority::mint_agent_token`) mints 15-minute asymmetric `ES256` agent access JWTs via `KeySet::sign` (`typ = "agent_access"`, `aud`, RFC 8693 `act`). User ID precedence,
+`POST /auth/scim/disable` (#333) and `POST /auth/agent/token` (#720) are internal-key-only (`INTERNAL_API_KEY`, blocked with 404 on the public unified listener). They never accept an ordinary user JWT or OAuth client as service authority. `POST /auth/agent/token` (and `InProcessAuthAuthority::mint_agent_token`) mints 15-minute `ES256` or `ES384` agent access JWTs via `KeySet::sign` (`typ = "agent_access"`, `aud`, RFC 8693 `act`). User ID precedence,
 external lookup misses, malformed values and reducer errors are covered
 by the SCIM cases. Check rollback and notification effects on OAuth write
 failure.
@@ -452,7 +453,10 @@ are shared with #332. When `AD_SYNC_ENABLED=true` (YAML `ad.sync_enabled`, defau
 `password::ad_writeback_target` and, for `sync_source = 'ad'` users with a non-empty
 `ad_object_guid`, invokes `AdPasswordWriteback::change_password` (verified LDAPS `objectGUID`
 lookup -> old-password proof bind -> RFC 3062 `PasswordModify`) under a 30 s bound; failures
-are logged and `204 No Content` is still returned. Slice B #338 has no additional reachable
+are logged and `204 No Content` is still returned. Password changes invalidate
+sessions issued at or before the revocation cutoff. Further changes require
+a fresh sign-in issued after that cutoff. See the [writeback cases](tests/fail_closed.rs).
+Slice B #338 has no additional reachable
 HTTP registration; see the Identity
 [census](../../crates/domains/identity/DOX.md#directory-connector-census-337-338).
 
@@ -546,7 +550,10 @@ any refusal is a generic 401/400/413/503 problem, an audit row `saml.acs.<class>
 cleared single-use tracking cookie. A link-purpose answer is held and completed by the same-site
 `GET /auth/saml/{idp}/link/complete` (never a login). Contract, checks, replay cache and limits:
 [ACS.md](../../crates/domains/identity/ACS.md). Run target `saml_acs` for
-HTTP and database tests and `suite_misc` group `saml_interop` for IdP checks.
+HTTP and database tests and `suite_misc` group `saml_interop` for IdP checks. The interop
+fixture uses one synthetic source address for the entire link, login and
+replay sequence. Only its loopback listener trusts the fixture proxy.
+The ordinary threat gate still records attempts for that source.
 
 OIDC RP follow-ups (#547, owner-approved security fixes 2026-11-05): the per-login address
 update is gone (`rust_identity_rp_settle` never rewrites `users.email`); with
@@ -641,13 +648,22 @@ existing connection. Login policy checks see committed membership changes after
 outbox delivery, and resubscription clears the membership cache.
 
 
-`src/http_threat.rs` is Go's `threat.Middleware`. It runs in three stages:
-- `threat_stage`: mount check, OPTIONS, the 1 MiB / 15 s body read, and the username.
-- `threat_admit`: `Gate::decide_with`, Go's response bytes and the bounded refusal row (`Gate::refusal`).
-- `threat_tail`: `Gate::record` and `ThreatOutcome`.
-Login and refresh are dynamic (`dynamic() == true`, admitted while one of the six gate
-toggles is on); forgot-password (`{begin,verify,reset}`) and all 21 `#349b` routes
-(`Route::Anonymous`, empty `""` username: `guest_invite_post`, `webpush`, `totp_{setup,confirm,enroll/setup,verify,enroll/confirm}`, `generate_backups`, `backup_verify`, `webauthn_register_{begin,finish}`, `push_{verify,approve,send}`, `password_grant`, `possession_{totp,webauthn_begin,webauthn_finish}`, and OIDC OP `/authorize`, `/authorize/callback`, `/oauth/`, `/userinfo`, `/revoke`, `/end_session` after CORS preflight) are always admitted (`dynamic() == false`).
+Mounted HTTP routes pass through `src/http_threat.rs`. Only OPTIONS
+preflight skips admission. Login and refresh retain IP rules, lockout
+checks and attempt recording even when optional controls are off. A
+supplied invalid CAPTCHA still requires a 403 challenge when the other
+checks allow the request. See the [route matrix](tests/delete_gate.rs)
+and the [independent oracle](tests/threat_oracle.rs).
+
+- `threat_stage` checks the mount, method and body limit, then derives
+  the username. The default cap is 1 MiB. SAML ACS keeps its 4 MiB limit.
+- `threat_admit` runs `Gate::decide_with` and records bounded refusals.
+- `threat_tail` records the handler result using `ThreatOutcome`.
+
+Password recovery uses its own route variants. Guest invites, WebPush,
+TOTP and backup management, WebAuthn registration, push challenges,
+password grants, possession checks and the OIDC OP endpoints that use
+`Route::Anonymous` pass an empty threat username.
 CA, device trust, rate limits, device proof and DPoP run on the host.
 `AuthServer::mux_fallback` handles unknown paths and wrong methods,
 including `Allow` and HEAD behavior. `WithUserID` device recording runs
@@ -723,3 +739,24 @@ across all seven sign-in families (`POST /auth/login`, `POST /auth/totp/verify`,
   `"user_choice"` with `stay_signed_in=true`, omitting `Max-Age` otherwise and never emitting
   `Max-Age=0` — while preserving the full-TTL cookie on MFA/WebAuthn and legacy `sif=None`/
   full-TTL cookie on SSO). Tests: `tests/ca_351.rs`.
+
+## Changing the first-party EC signer
+
+The database has one active signer. Each process loads a snapshot and
+gateways cache JWKS. An explicit EC selection at startup can change that
+active row. Use a coordinated maintenance window for either direction.
+
+1. Install readers that support both EC algorithms on all issuers and gateways.
+2. Drain issuance and traffic. Stop old issuers before starting one instance
+   with the selected algorithm. Confirm the selected algorithm is active.
+3. Start the remaining issuers with the same setting. Restart each gateway
+   that caches JWKS. Refresh any intermediary caches. The published JWKS can be cached for 300 seconds.
+4. Check both active and retiring keys through each issuer and gateway before
+   reopening traffic. Include agent tokens and a session from before rotation.
+5. Retain retiring keys through the latest expiry of every token signed with
+   them. Access, agent, pending or recovery tokens can outlive a short refresh
+   lifetime. Reload readers after a controlled retirement.
+
+For reversal, select the prior algorithm explicitly and repeat the procedure.
+Keep compatible binaries while any P-384 key is active or retiring. Unsetting
+the option does not switch the active row. See [key custody](../../crates/authz/DOX.md#first-party-key-custody-sm2-and-drive-native-jwts-331-758).

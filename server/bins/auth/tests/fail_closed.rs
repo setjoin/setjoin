@@ -1093,9 +1093,38 @@ async fn ad_password_writeback_runs_post_commit_for_ad_users_only() {
             &[&a.user, &guid],
         )
         .await?;
-        let s = AuthServer::load(e.exec.clone(), config(&e))
-            .await?
-            .with_ad_writeback(spy.clone());
+        let s = server(&e).await?.with_ad_writeback(spy.clone());
+        let ip = fixture_ip();
+        let sign_in = async |current: &str| -> Result<String, Err> {
+            let cutoff: i64 = e.c.query_one(
+                "SELECT floor(extract(epoch FROM max(not_before)))::bigint FROM session_revocations
+                 WHERE user_id=$1 AND scope='all' AND reason='credential_change'",
+                &[&a.user],
+            ).await?.try_get(0)?;
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                while now() <= cutoff {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+            let reply = send(
+                &s,
+                anonymous_from(
+                    &ip,
+                    "/auth/login",
+                    json!({"email":email,"password":current}),
+                )?,
+            )
+            .await?;
+            if reply.status != 200 {
+                return Err(format!("fresh sign-in failed with status {}", reply.status).into());
+            }
+            let body: Value = serde_json::from_str(&reply.body)?;
+            Ok(body["access_token"]
+                .as_str()
+                .ok_or("missing fresh session")?
+                .to_owned())
+        };
         let t = token(
             &e.secret,
             json!({"uid":a.user,"email":email,"jti":"ad-writeback-jti-1"}),
@@ -1111,12 +1140,27 @@ async fn ad_password_writeback_runs_post_commit_for_ad_users_only() {
         )
         .await?;
 
-        // Best-effort post-commit: AD failure still returns 204 and keeps local commit.
+        let after_first = stored_hash(&e, a.user).await?;
+        let stale = send(
+            &s,
+            bearer(
+                "PUT",
+                "/auth/password",
+                &t,
+                json!({"old_password":"Zq9#AdWriteback1!","new_password":"Zq9#AdWriteback2!"}),
+            )?,
+        )
+        .await?;
+        if stale.status != 401
+            || stored_hash(&e, a.user).await? != after_first
+            || spy.calls.lock().unwrap().len() != 1
+        {
+            return Err(
+                "a session from before the password change must be refused without writes".into(),
+            );
+        }
         *spy.fail.lock().unwrap() = true;
-        let t2 = token(
-            &e.secret,
-            json!({"uid":a.user,"email":email,"jti":"ad-writeback-jti-2"}),
-        );
+        let t2 = sign_in("Zq9#AdWriteback1!").await?;
         let err_reply = send(
             &s,
             bearer(
@@ -1136,10 +1180,7 @@ async fn ad_password_writeback_runs_post_commit_for_ad_users_only() {
         )
         .await?;
         *spy.fail.lock().unwrap() = false;
-        let t3 = token(
-            &e.secret,
-            json!({"uid":a.user,"email":email,"jti":"ad-writeback-jti-3"}),
-        );
+        let t3 = sign_in("Zq9#AdWriteback2!").await?;
         let local_reply = send(
             &s,
             bearer(
@@ -1161,7 +1202,8 @@ async fn ad_password_writeback_runs_post_commit_for_ad_users_only() {
                 .await
                 .map(|_| ())
                 .map_err(Into::into);
-        settle(hist, cleanup(&e, &a).await)
+        let events = login_residue(&e, a.user, std::slice::from_ref(&email)).await;
+        settle(settle(hist, events), cleanup(&e, &a).await)
     }
     .await;
     let (ok_reply, err_reply, local_reply, hash_after_err, calls) =

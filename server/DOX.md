@@ -782,7 +782,7 @@ The host dispatches to the in-process or remote Rust authority. Unknown
 OAuth and authorization paths cannot expose internal auth endpoints.
 DAV and Drive also support their own Basic and Negotiate admission.
 
-First-party user sessions use ES256 or the configured SM2 profile.
+First-party sessions use ES256, opt-in ES384 or the configured SM2 profile.
 HS256 user sessions are rejected. The separate Drive-native HMAC profile
 requires its dedicated key ID, Drive scope and explicit admission. See
 [key custody](crates/authz/DOX.md#first-party-key-custody-sm2-and-drive-native-jwts-331-758).

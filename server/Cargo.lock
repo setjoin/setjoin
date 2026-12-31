@@ -5572,6 +5572,7 @@ dependencies = [
  "mailparse",
  "maxminddb",
  "p256",
+ "p384",
  "pbkdf2 0.12.2",
  "reqwest",
  "ring",
@@ -6071,6 +6072,7 @@ dependencies = [
  "uuid",
  "webauthn-rs-core",
  "x509-parser 0.18.1",
+ "zeroize",
 ]
 
 [[package]]

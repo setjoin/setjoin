@@ -1,4 +1,4 @@
-//! OIDC Provider profile. Its RS256 universe is separate from first-party JWTs.
+//! OIDC Provider profile. Its signing key is independent of first-party JWTs.
 use serde_json::json;
 mod keys;
 pub use keys::SigningKey;
@@ -313,10 +313,13 @@ pub fn metadata(hostname: &str) -> String {
     ]) + "\n"
 }
 
-pub fn discovery(hostname: &str) -> String {
-    discovery_values(hostname).to_string()
+impl SigningKey {
+    pub fn discovery(&self, hostname: &str) -> String {
+        discovery_values(hostname, self.algorithm()).to_string()
+    }
 }
-fn discovery_values(hostname: &str) -> serde_json::Value {
+
+fn discovery_values(hostname: &str, signing_algorithm: &str) -> serde_json::Value {
     let base = format!("https://{hostname}");
     // Go's discovery wrapper serializes a sorted map, without a newline.
     json!({
@@ -326,7 +329,7 @@ fn discovery_values(hostname: &str) -> serde_json::Value {
         "code_challenge_methods_supported":["S256"],
         "end_session_endpoint":format!("{base}/end_session"),
         "grant_types_supported":["authorization_code","refresh_token"],
-        "id_token_signing_alg_values_supported":["RS256"],
+        "id_token_signing_alg_values_supported":[signing_algorithm],
         "introspection_endpoint":format!("{base}/oauth/introspect"),
         "introspection_endpoint_auth_methods_supported":["client_secret_basic"],
         "introspection_endpoint_auth_signing_alg_values_supported":["RS256"],

@@ -45,18 +45,21 @@ ownership key. Normal and narrow attachment verification retain the claim only
 after signature/type checks. Authority still comes from the sealed user/mailbox
 and each family's live grants and target predicates.
 
-## ES256 verification on ring (#388)
+## EC verification on ring (#388)
 
-`es256::VerifyingKey` verifies ES256 with `ring` (`ECDSA_P256_SHA256_FIXED`);
-p256 0.13 was removed. `jwks::parse` validates each JWK point once with
-ring's public-point check (on the curve, coordinates below the field prime),
-run through an ephemeral ECDH agreement because ring exposes the check no
-other way. Invalid keys are skipped as before. `token::signed_claims` rejects
-a signature that is not 64 bytes before the key lookup. `ring` rejects `r`
-or `s` outside `[1, n-1]` after the lookup. The tests cover independently signed
-inputs in `tests/fixtures/jwt-signatures.json`, high-S values, malformed
-signatures and off-curve JWKS points. Test signers use p256 0.14 (RustCrypto
-signs, ring verifies).
+`es256::VerifyingKey` binds each uncompressed public point to ES256 on
+P-256 or ES384 on P-384. Ring checks points during JWK parsing. The curve
+determines the required coordinate and signature widths. A declared JWK
+algorithm must agree with the curve. A token or DPoP proof must declare
+that exact algorithm. Reject a wrong signature length before looking up
+the key. Reject duplicate key IDs and private or ambiguous JWK material.
+
+The [RFC 7518 signature format](https://www.rfc-editor.org/rfc/rfc7518#section-3.4)
+uses fixed-width `r || s`, 64 bytes for ES256 and 96 for ES384.
+[DPoP](https://www.rfc-editor.org/rfc/rfc9449#section-4.2) keeps SHA-256
+for both `ath` and `jkt` on either curve. Access and proof keys may differ.
+Independent P-256 and P-384 signers exercise both ring verifiers, including
+wrong-curve, malformed, replayed and mixed-key cases.
 
 Advisory analysis, RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5, secret-dependent
 branches in subtraction, zero counting, division and Montgomery
@@ -64,13 +67,13 @@ multiplication): this crate only verified signatures. ECDSA verification has
 no secret input (public key, signature, signing input), so a timing leak
 could reveal nothing secret. `UintRef` and `BoxedMontyForm` do not exist in
 0.5.x. The use was not exploitable. It was removed anyway, so
-`cargo deny check advisories` passes with no ignore. The ES256 verification seam never signs or holds a private EC key; first-party
+`cargo deny check advisories` passes with no ignore. The EC verification seam never signs or holds a private EC key; first-party
 key custody is described below. Known divergence (pre-existing, kept): go-jose
 fails the whole JWKS document on an off-curve key, while Rust skips only that key.
 
 ## Shared authorize chain (moved verbatim from server-rust/AGENTS.md, #385)
 
-Shared `authorize` chain: ES256/JWKS or configured legacy keys,
+Shared `authorize` chain: ES256 or ES384 via JWKS or configured legacy keys,
 guest belt, denylist and primary-mailbox/
 lifecycle checks. `None` grants no authority.
 Sealed `AuthContext` takes user from the verified token, mailbox from that
@@ -193,18 +196,24 @@ JWTs). Go signs SM3(JWS input) directly, without ZA; its SM2 signature is ASN.1
 DER. SEC1 and PKCS#8 PEMs are accepted. `Jwks::with_profile_keys` adds these
 deployment-owned keys to the existing signature seam; the gateway wires
 optional `SM2_PRIVATE_KEY_FILE` and `DRIVE_NATIVE_TOKEN_SECRET` (falling back
-to `JWT_SECRET` when co-located with private-key access). ES256 remains the
-canonical user session format resolved exclusively by JWKS kid, and every
+to `JWT_SECRET` when co-located with private-key access). ES256 and ES384 use the
+first-party JWKS key ID, and every
 existing claim, session, ownership and guest gate remains at admission. Guest
 credential verification/admission completion is owned by #406.
 
-`signing_keys::KeySet::load` reads active/retiring `signing_keys` rows, opens the
-existing EK01 column envelope using the raw JWT secret, and loads PKCS#8 P-256
-keys. Retired keys never verify or appear in JWKS. An empty active set generates
-and seals one key with ring, inserts with `ON CONFLICT DO NOTHING`, and re-reads
-the winner. No cutover rotation. Public SPKI hashing derives Go's `es256-` kid.
-Snapshots are startup-loaded like Go. `sign` emits fixed-width JWS r||s, and the
-legacy signing helpers use audited primitives only. No secret implements Debug.
+`signing_keys::KeySet` opens EK01-protected PKCS#8 material at startup,
+checks the stored public key and retains the active private signer.
+JWKS includes public keys with status `active` or `retiring`. A `retired`
+row cannot verify after reload. Each key ID has an algorithm prefix and
+the first eight bytes of the SPKI SHA-256 digest in hex. An empty store
+defaults to ES256. A concurrent bootstrap reads back the winning key.
+
+Explicitly selecting a different EC algorithm retires the observed active
+row and inserts the new key in one SQL statement. A failed replacement
+rolls back the status update. A concurrent issuer must see the selected
+algorithm when it reads back the active row. Follow the [key switch
+procedure](../../bins/auth/DOX.md#changing-the-first-party-ec-signer)
+before changing issuance. Omission reuses the current EC key.
 
 Verification: `tests/legacy_jwt.rs` tests SM2, Drive-native (`mailserver-drive-native-1`), and negative `HS256` rejection vectors; `tests/signing_keys.rs` uses the assigned disposable DB and the fixture keys in `tests/conformance/identity-login/keys.json`. These are
 synthetic fixture keys, never production material.
@@ -237,7 +246,7 @@ shape and registered-claim checks without gateway mailbox/guest/scope admission.
 It alone grants no endpoint authority: identity's sealed SessionProof applies
 access type and the #405 DPoP boundary after the auth process's shared
 positive revocation-cache admission (#332). Auth
-loads existing ES256 plus deployment HS256/SM2 keys once, without rotation.
+loads the current EC snapshot and any configured profile keys on startup.
 
 ## Shared URL admission (#333)
 
@@ -280,7 +289,7 @@ Concrete Drive handlers supply their actual path. Intercept's member check is
 bucket-only and does not grant endpoint authority. `token::presented` is Go's
 first-header/first-cookie final selection moved verbatim from auth ingress;
 the conservative staging extractor remains available for other adapters.
-Arc<KeySource> delegates both ES256 lookup and configured legacy keys; wrapping a
+Arc<KeySource> delegates both EC lookup and configured legacy keys; wrapping a
 source must not erase HS256/SM2 support. The #333 Drive usage wire case covers the
 legacy-key path through the actual concrete adapter, not just a direct verifier.
 The Drive-only source proof accepts absent iat as Go does (the mirror receives a
@@ -333,7 +342,7 @@ consuming a nonce. Verification binds the timestamp, request URI and body
 hash to the device HMAC. Runtime requests use the external URI. Public
 [telemetry](../domains/static/DOX.md#device-telemetry-417) signs the inner
 URI after stripping `/api` and grants only device attribution. Runtime DPoP
-requires the access token hash, verifies ES256 and the JWK thumbprint,
+requires the access token hash, verifies ES256 or ES384 and the JWK thumbprint,
 and uses a bounded 300 s replay cache.
 
 `geoip::CountryDb` validates a MaxMind MMDB and optional SHA-256 pin. Default download-cache
@@ -480,7 +489,7 @@ unchanged for the callers that still use them.
 ## Auth-issuance seams (#350, #351, #352)
 
 `dpop::verify_without_ath` shares the `dpop::verify` checks (`htm`, `htu`, `jti`
-replay, `iat`, `exp`/`nbf`, ES256 signature and `jwk` thumbprint) while omitting
+replay, `iat`, `exp`/`nbf`, EC signature and `jwk` thumbprint) while omitting
 `ath` for `GET/HEAD /auth/session/token` admission recovery (#352/#281);
 `dpop::verify` retains strict `ath` enforcement. `DeviceResolver::resolve_for_user`
 shares `DeviceResolver::resolve`'s `#499`-ordered ownership-before-nonce check for
@@ -493,7 +502,7 @@ or `require_strength` cheapest missing factors, default `["totp","webauthn"]`),
 ## `AuthAuthority` seam & public-only SM2 (#543)
 
 `auth_authority::AuthAuthority` (zero domain dependencies) abstracts in-process
-vs remote (`RemoteAuthAuthority`) auth HTTP dispatch, ES256 key lookup, legacy
+vs remote (`RemoteAuthAuthority`) auth HTTP dispatch, EC key lookup, legacy
 verifier access, JWKS JSON, SCIM session disable, token introspection/revocation,
 Drive native-token minting, and reload; `AuthKeySource(Arc<dyn AuthAuthority>)`
 adapts it to `token::KeySource`. `jwks::Jwks::new` and `RemoteAuthAuthority::new`
@@ -534,15 +543,15 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
   `ProtocolSurface::Agent` (`allows_guest() == false`, `allows_step_up() == false`,
   `allows_device_bound_session() == false`, `enforces_http_csrf_or_origin() == true`).
 - `GateCredential::AgentToken(&str)` (`sja_...` SHA-256 hashed) and
-  `GateCredential::AgentOAuthJwt { token, expected_resource }` (strict `ES256`, `typ = "agent_access"`,
+  `GateCredential::AgentOAuthJwt { token, expected_resource }` (strict `ES256` or `ES384`, `typ = "agent_access"`,
   RFC 8707 `aud`, RFC 8693 `act: { grant_id, client_id }`, max 900s lifetime, live `oauth_client` grant)
   authenticate exclusively on `ProtocolSurface::Agent`, enforcing Stage-0 strict `Origin` /
   `Sec-Fetch-Site: cross-site` checks before DB work, failing closed on `feature.agent_access = FALSE`,
   rejecting disabled or guest users and revoked/expired/14d-idle grants, and intersecting live
   `user_permissions ∩ grant_scopes ∩ org_policy` (plus token `scope`).
-- `sja_...` tokens and `agent_access` ES256 JWTs are refused on all 11 non-Agent surfaces; first-party
+- `sja_...` tokens and `agent_access` EC JWTs are refused on all 11 non-Agent surfaces; first-party
   JWTs are refused on `ProtocolSurface::Agent`; `GateAdmission::mint_admin` is unreachable on `ProtocolSurface::Agent`.
-- `AuthAuthority::mint_agent_token` signs 15-min ES256 agent access JWTs via `KeySet::sign`;
+- `AuthAuthority::mint_agent_token` signs 15-minute EC agent access JWTs via `KeySet::sign`;
   `TxFactory::resolve_agent_oauth_code_user` / `resolve_agent_oauth_refresh_user` map OAuth credentials
   to owning `(user_id, email)` via private `AdminWorkerPool` `PreAuthReadTx`.
 

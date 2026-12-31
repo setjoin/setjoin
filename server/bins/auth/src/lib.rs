@@ -178,7 +178,7 @@ pub fn load_reloading_tls_config(
 fn body_cap() -> usize {
     1 << 20
 }
-/// Shared `KeySource` combining `setjoin-auth`'s rotating ES256 [`KeySet`] with
+/// Shared `KeySource` combining `setjoin-auth`'s rotating EC [`KeySet`] with
 /// optional SM2 profile keys for [`setjoin_authz::policy_runtime::PolicyRuntime`].
 #[derive(Clone)]
 pub struct AuthKeySource {
@@ -512,10 +512,11 @@ impl AuthServer {
         } else {
             None
         };
-        let keys = setjoin_authz::signing_keys::KeySet::load(
+        let keys = setjoin_authz::signing_keys::KeySet::load_with_algorithm(
             &app_pool,
             config.secret.as_bytes(),
             config.profile,
+            config.selected_ec_algorithm()?,
         )
         .await?;
         let worker_env = std::env::var("DB_WORKER_DSN")
@@ -690,7 +691,8 @@ impl AuthServer {
                 (None, engine)
             }
         };
-        Ok(Self {
+        let agent_algorithm = keys_arc.active_algorithm();
+        let server = Self {
             saml,
             rp,
             oidc_cipher: if config.oidc_enabled {
@@ -735,7 +737,13 @@ impl AuthServer {
             legacy,
             config,
             unified,
-        })
+        };
+        eprintln!(
+            "setjoin-auth: JWT signing algorithm={}, agent signing algorithm={}",
+            server.signing_alg(),
+            agent_algorithm.as_str()
+        );
+        Ok(server)
     }
     /// Embedding/test seam (#342): replace the guest-invite worker executor; the
     /// configured audit keys are applied. Grants no identity authority.
@@ -1093,10 +1101,10 @@ impl AuthServer {
             };
         }
         if req.uri().path() == "/.well-known/openid-configuration" {
-            return if self.config.oidc_enabled {
+            return if let Some(key) = &self.oidc_key {
                 // #306: serve the canonical discovery document for GET, HEAD, and POST
                 // instead of advertising unsupported implicit/jwt-bearer/device capabilities.
-                let text = setjoin_identity::oidc::discovery(&self.config.oidc_hostname);
+                let text = key.discovery(&self.config.oidc_hostname);
                 let mut reply = Response::builder()
                     .header("content-type", "application/json")
                     .header("vary", "Origin");
@@ -1909,10 +1917,14 @@ impl AuthServer {
     }
     /// Effective JWT signing algorithm for this auth server (#268).
     pub fn signing_alg(&self) -> &str {
-        self.config.effective_signing_alg()
+        match (self.config.effective_signing_alg(), &self.keys) {
+            ("SM2", _) => "SM2",
+            (_, Some(keys)) => keys.active_algorithm().as_str(),
+            (configured, None) => configured,
+        }
     }
 
-    /// Mint a 15-minute asymmetric ES256 agent access JWT via ARCH-005 `KeySet` (#720).
+    /// Mint a 15-minute agent access JWT with the active EC key, even in SM2 mode.
     pub(crate) fn mint_agent_access_token(
         &self,
         req: &setjoin_authz::auth_authority::AgentTokenMintRequest,
@@ -1940,9 +1952,10 @@ impl AuthServer {
                 "invalid agent access token mint request".into(),
             ));
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            AuthAuthorityError::Unavailable("ES256 signing keys unavailable".into())
-        })?;
+        let keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| AuthAuthorityError::Unavailable("EC signing keys unavailable".into()))?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1995,7 +2008,7 @@ impl AuthServer {
 
     fn sign(&self, claims: &Value) -> Result<String, String> {
         let text = claims.to_string();
-        if self.config.effective_signing_alg() == "SM2" {
+        if self.signing_alg() == "SM2" {
             if let Some(pem) = &self.config.sm2_pem {
                 return setjoin_authz::profile_jwt::sign_sm2(pem, &text).map_err(str::to_owned);
             }
@@ -2529,6 +2542,7 @@ fn load_geoip(path: &str) -> Option<Arc<setjoin_authz::geoip::CountryDb>> {
 mod unit_tests {
     use super::*;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
+    use setjoin_authz::es256::EcAlgorithm;
     use setjoin_config_secret::CryptoProfile;
 
     pub(super) fn test_server(mut config: Config) -> AuthServer {
@@ -2567,7 +2581,23 @@ mod unit_tests {
         config.oidc_enabled = true;
         let origin = "https://client.example";
         config.oidc_origins = origin.into();
-        let server = test_server(config);
+        let mut server = test_server(config);
+        let dir = tempfile::tempdir()?;
+        let private = dir.path().join("op.pem");
+        let public = dir.path().join("public.pem");
+        let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::SECP384R1)?;
+        let key = openssl::pkey::PKey::from_ec_key(openssl::ec::EcKey::generate(&group)?)?;
+        std::fs::write(&private, key.private_key_to_pem_pkcs8()?)?;
+        server.oidc_key = Some(setjoin_identity::oidc::SigningKey::load(
+            private.to_str().unwrap(),
+            public.to_str().unwrap(),
+        )?);
+        let keys = server.handle(Request::get("/keys").body(body(""))?).await;
+        assert_eq!(keys.status(), 200);
+        let jwks: Value = serde_json::from_slice(&keys.into_body().collect().await?.to_bytes())?;
+        assert_eq!(jwks["keys"][0]["alg"], "ES384");
+        assert_eq!(jwks["keys"][0]["crv"], "P-384");
+        assert_eq!(server.signing_alg(), "ES256");
         for (first, extra, allowed) in [
             (origin, None, true),
             (origin, Some(origin), false),
@@ -2609,6 +2639,11 @@ mod unit_tests {
                 assert!(!headers.contains_key("access-control-allow-methods"));
                 assert!(!headers.contains_key("access-control-allow-headers"));
             }
+            let doc: Value = serde_json::from_slice(&get.into_body().collect().await?.to_bytes())?;
+            assert_eq!(
+                doc["id_token_signing_alg_values_supported"],
+                json!(["ES384"])
+            );
         }
         Ok(())
     }
@@ -2744,6 +2779,104 @@ mod unit_tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn es384_session_and_recovery_tokens_use_the_reopened_key() {
+        use setjoin_identity::session::Session;
+
+        let mut server = test_server(Config::for_secret(String::new()));
+        let keys = test_keys_for(EcAlgorithm::Es384, server.config.secret.as_bytes());
+        server.keys = Some(Arc::new(keys));
+        assert_eq!(server.signing_alg(), "ES384");
+
+        let mut refresh = sample_claims();
+        refresh["typ"] = json!("refresh");
+        refresh["jti"] = json!("refresh-generation");
+        let (access, refresh, jti) = server.sign_session(sample_claims(), &refresh).unwrap();
+        let mut reset = sample_claims();
+        reset["typ"] = json!("password_reset");
+        reset["jti"] = json!("reset-once");
+        reset["exp"] = json!(reset["iat"].as_i64().unwrap() + 300);
+        let reset = server.sign(&reset).unwrap();
+        for (raw, kind, expected_jti) in [
+            (access, "access", jti.as_str()),
+            (refresh, "refresh", "refresh-generation"),
+            (reset, "password_reset", "reset-once"),
+        ] {
+            assert_eq!(
+                jwt_header(&raw),
+                json!({"alg":"ES384","kid":"k-test","typ":"JWT"})
+            );
+            let session =
+                Session::verify(&raw, server.keys.as_deref(), None, "mailserver").unwrap();
+            assert_eq!(session.user(), 7);
+            assert_eq!(session.text("typ"), kind);
+            assert_eq!(session.text("jti"), expected_jti);
+            assert!(Session::verify(&raw, server.keys.as_deref(), None, "other").is_none());
+        }
+    }
+
+    #[test]
+    fn hybrid_keeps_the_active_ec_agent_key_when_session_signing_uses_sm2() {
+        use setjoin_authz::auth_authority::AgentTokenMintRequest;
+
+        let mut config = Config::for_secret(String::new());
+        config.profile = CryptoProfile::Hybrid;
+        config.sm2_pem = Some(fixture_sm2_pem());
+        let mut server = test_server(config);
+        let keys = test_keys_for(EcAlgorithm::Es384, server.config.secret.as_bytes());
+        let jwk = &keys.jwks()["keys"][0];
+        assert_eq!(jwk["crv"], "P-384");
+        let mut point = vec![4];
+        for coordinate in ["x", "y"] {
+            point.extend(B64.decode(jwk[coordinate].as_str().unwrap()).unwrap());
+        }
+        server.keys = Some(Arc::new(keys));
+        let request = AgentTokenMintRequest {
+            user_id: 7,
+            email: "u@example.test".into(),
+            grant_id: "grant-7".into(),
+            client_id: "agent-client".into(),
+            resource: "https://agent.example.test".into(),
+            scopes: vec!["mail.read".into(), "calendar.read".into()],
+            jti: "agent-once".into(),
+        };
+        for (configured, session_alg) in [("", "SM2"), ("ES384", "ES384")] {
+            server.config.signing_alg = configured.into();
+            assert_eq!(server.signing_alg(), session_alg);
+            assert_eq!(
+                jwt_header(&server.sign(&sample_claims()).unwrap())["alg"],
+                session_alg
+            );
+            let response = server.mint_agent_access_token(&request).unwrap();
+            assert_eq!(response.expires_in, 900);
+            let token = response.access_token;
+            assert_eq!(
+                jwt_header(&token),
+                json!({"alg":"ES384","kid":"k-test","typ":"JWT"})
+            );
+            let (input, signature) = token.rsplit_once('.').unwrap();
+            ring::signature::UnparsedPublicKey::new(
+                &ring::signature::ECDSA_P384_SHA384_FIXED,
+                &point,
+            )
+            .verify(input.as_bytes(), &B64.decode(signature).unwrap())
+            .unwrap();
+            let payload = input.split_once('.').unwrap().1;
+            let claims: Value = serde_json::from_slice(&B64.decode(payload).unwrap()).unwrap();
+            assert_eq!(claims["typ"], "agent_access");
+            assert_eq!(claims["aud"], json!(["https://agent.example.test"]));
+            assert_eq!(
+                claims["act"],
+                json!({"grant_id":"grant-7","client_id":"agent-client"})
+            );
+            assert_eq!(claims["scope"], "mail.read calendar.read");
+            assert_eq!(
+                claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+                900
+            );
+        }
     }
 
     #[test]
@@ -3115,15 +3248,18 @@ mod unit_tests {
     }
 
     pub(super) fn test_keys(secret: &[u8]) -> setjoin_authz::signing_keys::KeySet {
+        test_keys_for(EcAlgorithm::Es256, secret)
+    }
+
+    fn test_keys_for(algorithm: EcAlgorithm, secret: &[u8]) -> setjoin_authz::signing_keys::KeySet {
         let rng = ring::rand::SystemRandom::new();
-        let der = ring::signature::EcdsaKeyPair::generate_pkcs8(
-            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
-            &rng,
-        )
-        .unwrap();
+        let der =
+            ring::signature::EcdsaKeyPair::generate_pkcs8(algorithm.signing_algorithm(), &rng)
+                .unwrap();
         let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard)
             .unwrap();
-        setjoin_authz::signing_keys::KeySet::from_sealed("k-test", &enc, secret).unwrap()
+        setjoin_authz::signing_keys::KeySet::from_sealed_for(algorithm, "k-test", &enc, secret)
+            .unwrap()
     }
 
     #[tokio::test]

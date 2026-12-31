@@ -1,15 +1,17 @@
 # OIDC Provider (#339)
 
-The OP is a separate RS256 token universe from Setjoin's first-party sessions.
+The OP uses a separate signing key from Setjoin first-party sessions.
 Its issuer is startup-bound `https://HOSTNAME`; discovery ignores request Host
 and identity fields. The two public metadata documents use separate
 projections. First-party signing keys and session formats are unchanged.
 
 `OIDC_PROVIDER_ENABLED` or `oidc_provider.enabled` controls the optional
 mount. The private and public files default to `/opt/setjoin/oidc_key.pem`
-and `oidc_pub.pem`. Paths must be nonempty and distinct. Reuse valid
-PKCS#8 RSA material. Private permissions become 0600 and SPKI output
-becomes 0644. Generate missing private material exclusively at 2048 bits.
+and `oidc_pub.pem`. Paths must be nonempty and distinct. Reuse a valid
+PKCS#8 RSA key for RS256 or a P-384 key for ES384. Discovery and `/keys`
+report the loaded ID token signing key. The client authentication profile
+stays separate. Private permissions become 0600 and SPKI output
+becomes 0644. Generate a 2048-bit RSA key only if the private file is missing.
 The kid is base64url SHA-256 of the SPKI. These files are distinct from
 first-party `signing_keys` in PostgreSQL.
 
@@ -53,7 +55,9 @@ verifies stored `code_challenge_method == "S256"` (rejecting `plain` or other
 methods with `invalid_grant`, #306). `/authorize` enforces `prompt=none` without
 interactive handoff (`login_required` / `consent_required`) and persists
 `prompt` and `max_age` (V302), enforced on `GET`/`POST /auth/oidc/op/complete`
-(#306). Refresh rotation locks the hash-derived owned anchor and preserves
+(#306). Completion rejects future `auth_time` and checks the fresh sign-in
+against the challenge before consent. Refresh rotation locks the
+hash-derived owned anchor and preserves
 `auth_time`, `acr`, and `amr` (V302) across rotated tokens (#306).
 
 Fresh access insertion and refresh-hash attachment commit separately.
@@ -64,6 +68,9 @@ signed access token and any ID token carry the same positive decimal
 `sub` from the credential owner. Empty and OAuth-only grants omit the
 ID token and skip its profile lookup. Verify signatures, approved scope,
 expiry and the ID token's `at_hash` and code exchange `c_hash` links.
+[OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0.html#CodeIDToken)
+uses the left half of the signing hash for those links. Keep 16 bytes of
+SHA-256 with RS256 and 24 bytes of SHA-384 with ES384.
 
 A fresh grant needs `offline_access` and a registered refresh grant to
 receive a refresh token. Store only its SHA-256 hash.
@@ -74,7 +81,7 @@ its refresh hash and revokes the old row in one acknowledged transaction.
 The successor inherits the family deadline and authentication context.
 A later refresh cannot restore removed scopes. Reuse revokes the family.
 
-Userinfo and introspection verify the configured RS256 key, issuer and expiry,
+Userinfo and introspection verify the configured key, algorithm, key ID, issuer and expiry,
 then consult the durable revocation record under the credential-derived user.
 Revocation scopes its guarded UPDATE by verified credential user and authenticated
 client; unknown/foreign tokens return idempotent success. Logout validates the
@@ -94,7 +101,7 @@ request invokes an RSA private-key operation in that crate. OP signatures use ri
 no RSA decryption exists. This does not expose the chosen-input timing
 oracle of RUSTSEC-2023-0071. The existing advisory rationale is updated to cover
 this additional consumer; request-driven RSA signing/decryption needs a new review.
-Use RS256 for new tokens and ring AEAD for codes. Reject CFB tokens.
+RS256 remains the default. Use ring AEAD for codes. Reject CFB tokens.
 Startup refuses keys below 2048 bits or exponents below 65537. The
 OpenSSL compatibility signer supports other valid keys that ring cannot
 load. New RSA2048/e65537 keys use ring. `legacy-rsa1024.pem` and

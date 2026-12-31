@@ -398,7 +398,7 @@ pub enum GateCredential<'a> {
     Negotiate { headers: &'a HeaderMap },
     /// Opaque `sja_...` Agent Access personal token (exclusively `ProtocolSurface::Agent`).
     AgentToken(&'a str),
-    /// Short-lived ES256 Agent OAuth 2.1 access JWT bound to an RFC 8707 `resource`
+    /// Short-lived EC Agent OAuth 2.1 access JWT bound to an RFC 8707 `resource`
     /// and RFC 8693 `act` grant (exclusively `ProtocolSurface::Agent`, #720).
     AgentOAuthJwt {
         token: &'a str,
@@ -2319,7 +2319,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         }
         let claims = tokio::time::timeout(
             crate::precheck_timeout(),
-            token::decoded_es256_claims(token, &*self.keys),
+            token::decoded_ec_claims(token, &*self.keys),
         )
         .await
         .map_err(|_| GateDenial::Unavailable("jwks verification timed out".into()))?

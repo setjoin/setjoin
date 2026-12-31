@@ -1929,7 +1929,7 @@ pub struct AgentOAuthTokenRequest {
     pub scope: Option<String>,
 }
 
-/// OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).
+/// OAuth 2.1 issues a 15-minute ES256 or ES384 access JWT and a rotating refresh token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentOAuthTokenResponse {
     pub access_token: String,

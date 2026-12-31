@@ -7,6 +7,7 @@
 //! unknown kid; a malformed or expired token) makes the route forward the
 //! request so Go authenticates — and rejects — it exactly as today.
 
+use crate::es256::EcAlgorithm;
 pub use crate::es256::VerifyingKey;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -17,7 +18,7 @@ use serde_json::{Map, Value};
 pub const AUDIENCE: &str = "mailserver-gateway";
 const ACCESS_COOKIE: &str = "access_token";
 
-/// Resolves an ES256 verification key by `kid` (the JWKS client) and optional
+/// Resolves a first-party EC verification key by `kid` (the JWKS client) and optional
 /// profile-scoped SM2 / Drive-native keys.
 pub trait KeySource: Send + Sync {
     fn profile_keys(&self) -> Option<&crate::profile_jwt::ProfileKeys> {
@@ -87,11 +88,11 @@ fn token_chars(t: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Verifies `token` as an ES256 first-party access token and applies the
+/// Verifies `token` as a first-party access token and applies the
 /// conservative claim checks for the pilot routes; `None` = let Go decide.
 ///
-/// Mirrors `jwtutil.Verifier.Validate` for the ES256 branch: header `alg`
-/// exactly `ES256`, non-empty `kid` resolved only through `keys` (never
+/// For EC signatures the protected header must name the key's algorithm
+/// (ES256 or ES384) and a non-empty `kid` resolved only through `keys` (never
 /// `jku`/`x5u`/`jwk`), signature over `header.payload`, `iss` equal to
 /// `issuer`, `aud` containing [`AUDIENCE`], `exp` required and in the
 /// future, `nbf` (if any) not in the future. Then `chain.go`/`RequireAuth`:
@@ -152,40 +153,53 @@ pub(crate) async fn verify_detailed(
     session_detailed(&claims, issuer, now_unix, drive, path)
 }
 
-/// Signature-checked claims with `exp`/`nbf`/`iat` decoded exactly as Go's
-/// Strict ES256 signature verification (never falls back to legacy HS256/SM2)
+/// Strict first-party EC verification (never falls back to HS256/SM2)
 /// returning normalized claims (#720).
-pub(crate) async fn decoded_es256_claims(
+pub(crate) async fn decoded_ec_claims(
     token: &str,
     keys: &impl KeySource,
 ) -> Option<Map<String, Value>> {
-    let mut claims = es256_signed_claims(token, keys).await?;
+    let mut claims = verify_signature(token, keys, SignaturePolicy::EcOnly).await?;
     crate::numeric_date::normalize_token_claims(token, &mut claims)?;
     Some(claims)
 }
 
-async fn es256_signed_claims(token: &str, keys: &impl KeySource) -> Option<Map<String, Value>> {
+enum SignaturePolicy {
+    EcOnly,
+    FirstParty { allow_drive_native: bool },
+}
+
+async fn verify_signature(
+    token: &str,
+    keys: &impl KeySource,
+    policy: SignaturePolicy,
+) -> Option<Map<String, Value>> {
     let mut parts = token.split('.');
     let (h, p, s) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
         return None;
     }
-    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).ok()?).ok()?;
-    let header = header.as_object()?;
-    if header.get("alg")?.as_str()? != "ES256" {
-        return None;
-    }
+    let header: Value =
+        setjoin_contracts::json::parse_json(&URL_SAFE_NO_PAD.decode(h).ok()?).ok()?;
+    let Some(algorithm) = EcAlgorithm::from_alg(header.get("alg")?.as_str()?) else {
+        let SignaturePolicy::FirstParty { allow_drive_native } = policy else {
+            return None;
+        };
+        return keys
+            .profile_keys()?
+            .verify_signature(token, allow_drive_native);
+    };
     let kid = header.get("kid")?.as_str()?;
     if kid.is_empty() {
         return None;
     }
     let signature = URL_SAFE_NO_PAD.decode(s).ok()?;
-    if signature.len() != crate::es256::SIGNATURE_LEN {
+    if signature.len() != algorithm.signature_len() {
         return None;
     }
     let key = keys.key(kid).await?;
     let signed = &token[..h.len() + 1 + p.len()];
-    if !key.verify(signed.as_bytes(), &signature) {
+    if key.algorithm() != algorithm || !key.verify(signed.as_bytes(), &signature) {
         return None;
     }
 
@@ -196,7 +210,7 @@ async fn es256_signed_claims(token: &str, keys: &impl KeySource) -> Option<Map<S
     }
 }
 
-/// `jwt.NumericDate` decodes them ([`crate::numeric_date`]); `None` = Go rejects.
+/// Signature-checked claims normalized with Go's `jwt.NumericDate` rules.
 pub(crate) async fn decoded_claims(
     token: &str,
     keys: &impl KeySource,
@@ -356,8 +370,8 @@ fn session_from(
     })
 }
 
-/// The ES256 / profile-scoped signature layer of [`verify`]: three segments,
-/// header `alg` `ES256` (resolved through `keys`), `SM2` (`authserver-sm2-1`),
+/// The EC / profile-scoped signature layer of [`verify`]: three segments,
+/// header `alg` `ES256` or `ES384` (resolved through `keys`), `SM2` (`authserver-sm2-1`),
 /// or `HS256` (`mailserver-drive-native-1` with `scp == "drive"` when
 /// `allow_drive_native` is true). No claim other than `scp == "drive"` for
 /// Drive-native tokens is checked here.
@@ -366,19 +380,12 @@ pub(crate) async fn signed_claims(
     keys: &impl KeySource,
     allow_drive_native: bool,
 ) -> Option<Map<String, Value>> {
-    let mut parts = token.split('.');
-    let (h, _p, _s) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() {
-        return None;
-    }
-    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).ok()?).ok()?;
-    let header = header.as_object()?;
-    if header.get("alg")?.as_str()? != "ES256" {
-        return keys
-            .profile_keys()?
-            .verify_signature(token, allow_drive_native);
-    }
-    es256_signed_claims(token, keys).await
+    verify_signature(
+        token,
+        keys,
+        SignaturePolicy::FirstParty { allow_drive_native },
+    )
+    .await
 }
 
 fn str_claim<'a>(claims: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -667,6 +674,30 @@ pub(crate) mod tests {
         format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
     }
 
+    // RFC 7518 §§3.4, 6.2.1. RustCrypto signs and supplies both 48-byte
+    // coordinates independently of the production JWK writer and ring.
+    pub(crate) fn es384_fixture() -> (p384::ecdsa::SigningKey, Value) {
+        let key = p384::ecdsa::SigningKey::from_slice(&[0x42; 48]).unwrap();
+        let point = key.verifying_key().to_sec1_point(false);
+        let jwk = json!({
+            "kty": "EC", "crv": "P-384", "alg": "ES384", "kid": "k2", "use": "sig",
+            "x": URL_SAFE_NO_PAD.encode(&point.as_bytes()[1..49]),
+            "y": URL_SAFE_NO_PAD.encode(&point.as_bytes()[49..]),
+        });
+        (key, jwk)
+    }
+
+    pub(crate) fn sign_es384(
+        key: &p384::ecdsa::SigningKey,
+        header: impl std::fmt::Display,
+        claims: &Value,
+    ) -> String {
+        let h = URL_SAFE_NO_PAD.encode(header.to_string());
+        let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let sig: p384::ecdsa::Signature = key.sign(format!("{h}.{p}").as_bytes());
+        format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+    }
+
     const NOW: f64 = 1_800_000_000.0;
 
     fn claims() -> Value {
@@ -709,6 +740,70 @@ pub(crate) mod tests {
         imp["act"] = json!(3);
         let imp_session = check(es256(), imp).await.expect("impersonation admitted");
         assert_eq!(imp_session.actor_id, Some(3));
+    }
+
+    #[tokio::test]
+    async fn mixed_jwks_binds_each_token_to_its_algorithm_and_key_id() {
+        let old = signing_key(1);
+        let (new, jwk) = es384_fixture();
+        let doc = json!({"keys": [crate::jwks::jwk("k1", &public_key(&old)), jwk]}).to_string();
+        let keys = crate::jwks::Jwks::with_fetch(Box::new(move || {
+            let bytes = doc.as_bytes().to_vec();
+            Box::pin(async move { Ok(bytes) })
+        }));
+        let header = json!({"alg": "ES384", "kid": "k2"});
+        let token = sign_es384(&new, &header, &claims());
+        let legacy = sign(&old, &es256(), &claims());
+        let session = verify(&legacy, "mailserver", NOW, &keys).await.unwrap();
+        assert_eq!(
+            verify(&token, "mailserver", NOW, &keys).await,
+            Some(session)
+        );
+        assert_eq!(
+            decoded_ec_claims(&token, &keys).await.map(Value::Object),
+            Some(claims())
+        );
+        assert!(verify(&token, "other", NOW, &keys).await.is_none());
+        assert!(verify(&token, "mailserver", NOW + 900.0, &keys)
+            .await
+            .is_none());
+
+        let mut altered = signature_of(&token);
+        altered[95] ^= 1;
+        for invalid in [
+            with_signature(&token, &altered),
+            sign_es384(&new, json!({"alg":"ES256","kid":"k2"}), &claims()),
+            sign_es384(&new, json!({"alg":"ES384","kid":"k1"}), &claims()),
+            sign(&old, &json!({"alg":"ES384","kid":"k1"}), &claims()),
+            sign(&old, &json!({"alg":"ES256","kid":"k2"}), &claims()),
+            sign_es384(
+                &new,
+                r#"{"alg":"ES256","alg":"ES384","kid":"k2"}"#,
+                &claims(),
+            ),
+            sign_es384(&new, r#"{"alg":"ES384","kid":"k1","kid":"k2"}"#, &claims()),
+        ] {
+            assert!(verify(&invalid, "mailserver", NOW, &keys).await.is_none());
+            assert!(decoded_ec_claims(&invalid, &keys).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn es384_requires_a_fixed_width_signature_before_key_lookup() {
+        let (key, jwk) = es384_fixture();
+        let token = sign_es384(&key, json!({"alg":"ES384","kid":"k2"}), &claims());
+        let keys = Counting(crate::jwks::parse_key(&jwk).unwrap(), Default::default());
+        for len in [0, 64, 95, 97] {
+            let mut bad = signature_of(&token);
+            bad.resize(len, 0);
+            assert!(
+                verify(&with_signature(&token, &bad), "mailserver", NOW, &keys)
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(keys.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(verify(&token, "mailserver", NOW, &keys).await.is_some());
     }
 
     #[tokio::test]

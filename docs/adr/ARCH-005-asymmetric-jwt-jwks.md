@@ -4,6 +4,15 @@
 **Date:** 2026-06-17
 **Source:** `/improve-codebase-architecture` on `authserver` (the auth-protocol-conformance refactor) + the JWT BCP (RFC 8725) gaps in `docs/standards/auth-protocol-conformance.md` (lines 27, 31) + the cross-service token-signing map (authserver issues, mailserver gateway verifies).
 
+## EC algorithm selection
+
+The Rust issuer defaults to ES256 on a new store. An operator may select
+ES384 for the standard or hybrid profile. Bind each `kid` to a single curve
+and algorithm, and publish both active and retiring public keys during
+rotation. Follow the [coordinated switch](../../server/bins/auth/DOX.md#changing-the-first-party-ec-signer).
+The independent OIDC provider defaults to RS256 and accepts P-384 PKCS#8
+material. The original HS256 migration below is historical.
+
 ## Context
 
 `authserver` mints six first-party token types — access, refresh, MFA-pending, force-password-change, password-reset, impersonation — and they all funnel through **one signing seam**, `JWTProvider.sign()` (`authserver/internal/token/jwt.go`), and **one verification seam**, `JWTProvider.Validate()`. Today `sign()` produces **HS256** (HMAC-SHA256) under a single static `kid` (`authserver-hmac-1`), keyed by the `JWT_SECRET` shared secret. The optional SMx profile swaps in an SM2 signature; the standard profile is HS256.

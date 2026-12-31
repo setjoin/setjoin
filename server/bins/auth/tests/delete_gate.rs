@@ -128,29 +128,13 @@ const ALL: &[&str] = &[
     "device-trust",
     "token-binding",
 ];
-const THREAT_ON: &[&str] = &[
-    "default",
-    "all-on",
-    "threat-feed",
-    "geo-block",
-    "spray-detect",
-    "captcha",
-    "tarpit",
-    "rate-limit",
-];
-const THREAT_OFF: &[&str] = &[
-    "none",
-    "conditional-access",
-    "device-trust",
-    "token-binding",
-];
 /// Reviewed outcomes. Hop cells only shrink (guard: MATRIX_HOPS = 0).
 const EXPECT: &[(&[&str], &str, Outcome)] = &[
     (ALL, "login", Native(200)),
     (ALL, "login-device", Native(200)),
     (ALL, "login-dpop", Native(200)),
-    (THREAT_ON, "login-captcha", Native(403)),
-    (THREAT_OFF, "login-captcha", Native(200)),
+    // threat_oracle::http_off_login_captcha_bogus also covers the all-off case.
+    (ALL, "login-captcha", Native(403)),
     (ALL, "login-guest", Native(200)),
     (ALL, "refresh", Native(200)),
 ];
@@ -196,7 +180,7 @@ impl Server {
         let _ = (&mut self.task).await;
     }
 }
-async fn serve(server: Arc<AuthServer>) -> Server {
+async fn serve(server: Arc<AuthServer>, source: std::net::Ipv4Addr) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -207,7 +191,8 @@ async fn serve(server: Arc<AuthServer>) -> Server {
             tokio::select! {
                 _ = &mut rx => break,
                 accepted = listener.accept() => {
-                    let (stream, peer) = accepted.unwrap();
+                    let (stream, mut peer) = accepted.unwrap();
+                    peer.set_ip(source.into());
                     let server = server.clone();
                     connections.spawn(async move {
                         let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
@@ -263,7 +248,7 @@ async fn fake_go(
     });
     Ok((addr, task))
 }
-async fn start(db: &Db, threat: [bool; 5], _go: std::net::SocketAddr) -> Result<Server, Err> {
+async fn start(db: &Db, threat: [bool; 5], source: std::net::Ipv4Addr) -> Result<Server, Err> {
     let keys: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/identity-login/keys.json"
     ))?;
@@ -284,12 +269,15 @@ async fn start(db: &Db, threat: [bool; 5], _go: std::net::SocketAddr) -> Result<
     }
     let exec =
         setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
-    Ok(serve(Arc::new(
-        AuthServer::load(exec, cfg)
-            .await?
-            .with_threat_gate(&db.dsn)
-            .await?,
-    ))
+    Ok(serve(
+        Arc::new(
+            AuthServer::load(exec, cfg)
+                .await?
+                .with_threat_gate(&db.dsn)
+                .await?,
+        ),
+        source,
+    )
     .await)
 }
 async fn post(
@@ -467,25 +455,32 @@ async fn auth_matrix_matches_reviewed_outcomes() -> Result<(), Err> {
     )
     .await?;
     let hits = Arc::new(AtomicUsize::new(0));
-    let (go, fake) = fake_go(hits.clone()).await?;
+    let (_go, fake) = fake_go(hits.clone()).await?;
+    let seed = uuid::Uuid::new_v4().into_bytes();
+    let source = std::net::Ipv4Addr::new(10, seed[0], seed[1], seed[2].max(1));
+    let ip = source.to_string();
+    let reset_history = async || -> Result<(), Err> {
+        c.execute(
+            "DELETE FROM rate_limit_counters WHERE key=$1",
+            &[&format!("auth:http:{source}")],
+        )
+        .await?;
+        c.execute(
+            "DELETE FROM auth_attempts WHERE source_ip=$1::text::inet AND occurred_at >= $2::text::timestamptz",
+            &[&ip, &since],
+        )
+        .await?;
+        Ok(())
+    };
     let outcome: Result<Vec<String>, Err> = async {
         let mut problems = Vec::new();
         for cell in CELLS {
-            c.execute(
-                "DELETE FROM rate_limit_counters WHERE key LIKE 'auth:http:%'",
-                &[],
-            )
-            .await?;
-            c.execute(
-                "DELETE FROM auth_attempts WHERE target_username=ANY($1::text[])",
-                &[&vec![email.clone(), guest_email.clone()]],
-            )
-            .await?;
+            reset_history().await?;
             for key in TOGGLES {
                 set_toggle(&c, key, false).await?;
             }
             let before = hits.load(Ordering::SeqCst);
-            let minter = start(&db, [false; 5], go).await?;
+            let minter = start(&db, [false; 5], source).await?;
             let refresh = mint_refresh(minter.addr, &email).await?;
             minter.close().await;
             if hits.load(Ordering::SeqCst) != before {
@@ -499,17 +494,22 @@ async fn auth_matrix_matches_reviewed_outcomes() -> Result<(), Err> {
                 }
                 None => restore(&c, &saved).await?,
             }
-            let server = start(&db, cell.threat, go).await?;
+            let server = start(&db, cell.threat, source).await?;
             for shape in SHAPES {
                 let want = expect[&(cell.name, shape)];
                 let before = hits.load(Ordering::SeqCst);
-                let (status, _, raw) =
+                let (status, headers, raw) =
                     send_shape(server.addr, shape, &email, &guest_email, &refresh).await?;
                 let hops = hits.load(Ordering::SeqCst) - before;
                 let ok = match want {
                     Hop(_) => hops == 1 && status == FAKE_GO_STATUS,
                     Native(code) => hops == 0 && status == code,
                 };
+                let ok = ok && (shape != "login-captcha"
+                    || (headers.get("x-threat-reason").is_some_and(|v| v == "captcha")
+                        && serde_json::from_str::<Value>(&raw).ok() == Some(json!({
+                            "error":"captcha","captcha_prompt":"CAPTCHA verification failed"
+                        }))));
                 if !ok {
                     problems.push(format!(
                         "cell {} shape {shape}: expected {want:?}, got status {status} with {hops} Go hit(s): {}",
@@ -524,24 +524,15 @@ async fn auth_matrix_matches_reviewed_outcomes() -> Result<(), Err> {
     }
     .await;
     restore(&c, &saved).await?;
-    c.execute(
-        "DELETE FROM rate_limit_counters WHERE key LIKE 'auth:http:%'",
-        &[],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM auth_attempts WHERE target_username=ANY($1::text[])",
-        &[&vec![email.clone(), guest_email.clone()]],
-    )
-    .await?;
+    reset_history().await?;
     c.execute(
         "DELETE FROM auth_event_log WHERE email=ANY($1::text[])",
         &[&vec![email.clone(), guest_email.clone()]],
     )
     .await?;
     c.execute(
-        "DELETE FROM login_events WHERE user_id=ANY($1::bigint[]) OR (user_id IS NULL AND source_ip='127.0.0.1' AND occurred_at >= $2::text::timestamptz)",
-        &[&vec![user.user, guest], &since],
+        "DELETE FROM login_events WHERE user_id=ANY($1::bigint[]) OR (user_id IS NULL AND source_ip=$3::text::inet AND occurred_at >= $2::text::timestamptz)",
+        &[&vec![user.user, guest], &since, &ip],
     )
     .await?;
     c.batch_execute(&format!(

@@ -6,7 +6,7 @@
 //! - Admin-allowlisted `client_id` or SSRF-verified HTTPS CIMD resolution;
 //! - Rejection of token passthrough parameters and open Dynamic Client Registration;
 //! - Grant-bound rotating refresh tokens where reuse revokes the entire family and grant;
-//! - 15-minute asymmetric ES256 access JWT minting via `AuthAuthority`.
+//! - 15-minute ES256 or ES384 access JWT minting via `AuthAuthority`.
 
 use std::collections::BTreeSet;
 

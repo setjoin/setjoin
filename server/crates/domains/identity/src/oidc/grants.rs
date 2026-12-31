@@ -99,17 +99,23 @@ impl TokenReply {
         issuer: &str,
         client_id: &str,
         actor: ActorId,
+        key: &SigningKey,
+        code: &str,
     ) -> Option<serde_json::Value> {
         // Both code exchange and refresh use the effective grant, including any narrowing.
         if !self.scopes.iter().any(|scope| scope == "openid") {
             return None;
         }
         let now = unix(SystemTime::now());
-        Some(json!({
+        let mut claims = json!({
             "iss": issuer, "sub": actor.decimal(), "aud": [client_id],
             "exp": now + 300, "iat": now, "azp": client_id, "client_id": client_id,
-            "at_hash": B64.encode(&Sha256::digest(self.access.as_bytes())[..16]),
-        }))
+            "at_hash": key.token_hash(&self.access),
+        });
+        if !code.is_empty() {
+            claims["c_hash"] = json!(key.token_hash(code));
+        }
+        Some(claims)
     }
 
     pub fn wire(&self) -> String {
@@ -382,7 +388,7 @@ async fn finish(
         validity,
         scopes: request.scopes.clone(),
     };
-    let Some(mut claims) = reply.id_token_claims(issuer, &client.id, actor) else {
+    let Some(mut claims) = reply.id_token_claims(issuer, &client.id, actor, key, code) else {
         return Ok(reply);
     };
     claims["acr"] = if request.acr.is_empty() {
@@ -401,9 +407,6 @@ async fn finish(
     let auth = unix(request.auth_time);
     if auth != 0 {
         claims["auth_time"] = json!(auth);
-    }
-    if !code.is_empty() {
-        claims["c_hash"] = json!(B64.encode(&Sha256::digest(code.as_bytes())[..16]));
     }
     let email = request.scopes.iter().any(|s| s == "email");
     let profile = request.scopes.iter().any(|s| s == "profile");
@@ -617,13 +620,18 @@ mod tests {
             validity: 300,
             scopes: vec!["email".into(), "openid".into()],
         };
-        let claims = reply.id_token_claims("issuer", "client", actor).unwrap();
+        let key = signing_tests::es384_signer();
+        let claims = reply
+            .id_token_claims("issuer", "client", actor, &key, "code")
+            .unwrap();
         assert_eq!(claims["sub"], "42");
         assert_eq!(claims["aud"], json!(["client"]));
 
         for scopes in [vec!["email".into()], vec!["OpenID".into()], vec![]] {
             reply.scopes = scopes;
-            assert!(reply.id_token_claims("issuer", "client", actor).is_none());
+            assert!(reply
+                .id_token_claims("issuer", "client", actor, &key, "code")
+                .is_none());
             let wire: serde_json::Value = serde_json::from_str(&reply.wire()).unwrap();
             assert!(wire.get("id_token").is_none());
             assert_eq!(wire["access_token"], "access");
@@ -631,3 +639,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "signing_tests.rs"]
+mod signing_tests;

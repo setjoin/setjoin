@@ -1,4 +1,5 @@
 //! Boot configuration for the ported auth process. JWT key custody is startup-only in Go.
+use setjoin_authz::es256::EcAlgorithm;
 use setjoin_boot::HostConfig;
 use setjoin_config_secret::CryptoProfile;
 pub struct Config {
@@ -27,6 +28,7 @@ pub struct Config {
     pub secret: String,
     pub issuer: String,
     pub signing_alg: String,
+    defaulted_es256: bool,
     pub profile: CryptoProfile,
     pub sm2_pem: Option<String>,
     pub access_seconds: i64,
@@ -70,6 +72,7 @@ impl Config {
             secret,
             issuer: "mailserver".into(),
             signing_alg: String::new(),
+            defaulted_es256: false,
             profile: CryptoProfile::Standard,
             sm2_pem: None,
             access_seconds: 3600,
@@ -201,8 +204,7 @@ impl Config {
             .unwrap_or_else(|| c.dsn.clone());
         c.geoip_path = get("GEOIP_DB_PATH", "geoip.db_path").unwrap_or_default();
         c.issuer = get("JWT_ISSUER", "jwt.issuer").unwrap_or(c.issuer);
-        let explicit_signing_alg =
-            get("JWT_SIGNING_ALG", "jwt.signing_alg").filter(|s| !s.is_empty());
+        c.signing_alg = get("JWT_SIGNING_ALG", "jwt.signing_alg").unwrap_or_default();
         let profile =
             get("CRYPTO_ALGORITHM_PROFILE", "crypto.algorithm_profile").unwrap_or_default();
         if !matches!(profile.as_str(), "" | "standard" | "smx" | "hybrid") {
@@ -218,34 +220,11 @@ impl Config {
                     Some(std::fs::read_to_string(path).map_err(|_| "read SM2_PRIVATE_KEY_FILE")?);
             }
         }
-        if let Some(ref alg) = explicit_signing_alg {
-            match alg.as_str() {
-                "HS256" => {
-                    return Err("JWT_SIGNING_ALG=HS256 is retired; use ES256 or SM2".into());
-                }
-                "ES256" => {
-                    if c.profile == CryptoProfile::Smx {
-                        return Err("JWT_SIGNING_ALG=ES256 is not supported for profile smx".into());
-                    }
-                }
-                "SM2" => {
-                    if c.profile == CryptoProfile::Standard {
-                        return Err(
-                            "JWT_SIGNING_ALG=SM2 requires CRYPTO_ALGORITHM_PROFILE=smx or hybrid"
-                                .into(),
-                        );
-                    }
-                    if c.profile == CryptoProfile::Hybrid && c.sm2_pem.is_none() {
-                        return Err(
-                            "JWT_SIGNING_ALG=SM2 under hybrid requires SM2_PRIVATE_KEY_FILE".into(),
-                        );
-                    }
-                }
-                _ => return Err("JWT_SIGNING_ALG must be ES256 or SM2".into()),
-            }
+        c.selected_ec_algorithm()?;
+        if c.signing_alg.is_empty() {
+            c.signing_alg = c.effective_signing_alg().into();
+            c.defaulted_es256 = c.signing_alg == "ES256";
         }
-        c.signing_alg = explicit_signing_alg.unwrap_or_default();
-        c.signing_alg = c.effective_signing_alg().into();
         c.access_seconds = duration(&get("JWT_EXPIRY", "jwt.expiry").unwrap_or("1h".into()))?;
         c.refresh_seconds =
             duration(&get("JWT_REFRESH_EXPIRY", "jwt.refresh_expiry").unwrap_or("720h".into()))?;
@@ -352,16 +331,41 @@ impl Config {
         Ok((now, access, refresh))
     }
 
-    /// Effective JWT signing algorithm matching `AuthServer::sign` dispatch (#268, #758).
+    /// Only an explicit EC selection requests a change to the stored key.
+    pub fn selected_ec_algorithm(&self) -> Result<Option<EcAlgorithm>, String> {
+        match self.signing_alg.as_str() {
+            "" => Ok(None),
+            "ES256" if self.defaulted_es256 => Ok(None),
+            "HS256" => Err("JWT_SIGNING_ALG=HS256 is retired; use ES256, ES384 or SM2".into()),
+            "SM2" if self.profile == CryptoProfile::Standard => {
+                Err("JWT_SIGNING_ALG=SM2 requires CRYPTO_ALGORITHM_PROFILE=smx or hybrid".into())
+            }
+            "SM2" if self.profile == CryptoProfile::Hybrid && self.sm2_pem.is_none() => {
+                Err("JWT_SIGNING_ALG=SM2 under hybrid requires SM2_PRIVATE_KEY_FILE".into())
+            }
+            "SM2" => Ok(None),
+            alg => {
+                let ec = EcAlgorithm::from_alg(alg)
+                    .ok_or("JWT_SIGNING_ALG must be ES256, ES384 or SM2")?;
+                if self.profile == CryptoProfile::Smx {
+                    return Err(format!(
+                        "JWT_SIGNING_ALG={alg} is not supported for profile smx"
+                    ));
+                }
+                Ok(Some(ec))
+            }
+        }
+    }
+
+    /// Configured default before opening the keystore. See `AuthServer::signing_alg` at runtime.
     pub fn effective_signing_alg(&self) -> &str {
+        let ec = EcAlgorithm::from_alg(&self.signing_alg);
         if self.profile == CryptoProfile::Smx
-            || (self.profile == CryptoProfile::Hybrid
-                && self.sm2_pem.is_some()
-                && self.signing_alg != "ES256")
+            || (self.profile == CryptoProfile::Hybrid && self.sm2_pem.is_some() && ec.is_none())
         {
             "SM2"
         } else {
-            "ES256"
+            ec.unwrap_or(EcAlgorithm::Es256).as_str()
         }
     }
 }

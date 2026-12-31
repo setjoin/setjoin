@@ -2,7 +2,7 @@
 //! token verification (`ARCH-005`, `ARCH-041`, `#758`).
 //!
 //! User session `HS256` (`authserver-hmac-1`) is retired; keys come strictly from
-//! deployment configuration and never fall back from `ES256` JWKS headers.
+//! deployment configuration and never fall back from EC JWKS headers.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::hmac;
 use serde_json::{Map, Value};
