@@ -140,11 +140,42 @@ a pass after a failed renewal also produces this status.
 A selected mirror detached after confirmed membership loss reports
 `policy-blocked`. Withdrawing approval for unmanaged copies also blocks sync.
 Polling a blocked status alone never requests a new token. The service keeps
-an in-memory marker for the detached selection solely to report this status.
-Deselecting the space or registering its mirror again clears the marker.
+an in-memory marker for the detached selection. Deselecting the space,
+registering its mirror again or recording the block without approval clears
+the marker.
 An expired session on another space still reports `auth-expired`.
 
 **Bridge:** `driveMirror` is a new `DriveMirrorBridge` sub-shape on `window.setjoinNative` (its own `DRIVE_MIRROR_VERSION`, the established sub-shape-versioning pattern) and a new `driveMirror` capability (desktop-only — the honest-subset rule). **Build:** `tsconfig.json` switched from `module:node16`/`moduleResolution:node16` to `module:esnext`/`moduleResolution:bundler` + `noEmit:true` (dropping `rootDir` and `tsconfig.build.json`) so `tsc --noEmit` typechecks the cross-package import without policing a CJS/ESM runtime mismatch esbuild resolves at bundle time; `scripts/bundle.mjs` (esbuild, four entry points: `main.js`/`preload.js`/`security/fuses.js`/`security/patch-cadence.js` — the last two stay standalone bundles because `flip-fuses.mjs`/`verify-fuses.mjs`/`check-electron-patch-cadence.mjs` import them directly) replaces the old per-file `tsc` emit; `tsc --noEmit` is now typecheck-only. `electron-builder.yml`'s explicit `files` list needed `node_modules/@parcel/watcher/**/*` added back (plus `asarUnpack`) since an explicit list replaces electron-builder's default node_modules inclusion. `handlers/db.ts`'s `appKeyDbFile` allowlist gained `'drive' → 'drive-meta.db'`.
+
+**Selective Sync (#2127).** The hosted sheet calls `driveMirror.status({ token, expiresAt })`.
+The `drive_mirror_refresh_token` handler distinguishes this request from a
+startup refresh. Before origin setup, only an explicit settings read binds
+the account. Main checks the bearer expiry and account ID without saving the
+token. The first configuration sets the trusted origin. A legacy renderer
+can configure spaces before sign-in only with empty exclusion lists. Setting,
+replacing or clearing a named exclusion requires the current revision from
+an authenticated settings read. Packaged Windows rejects renderer handoff
+and configuration. Selecting an inactive Windows root again retains its filters.
+
+Main checks current regular-space membership before returning each confirmed
+`excludes` list. Ordinary polls omit folder exclusions. A member can review settings
+before accepting the risk of unmanaged copies. If access is lost, main marks
+that row `selectionUnavailable` and withholds its filters. It keeps those
+filters on edits to other spaces and leaves consent off. The authenticated
+settings view always reports consent as false on a blocked mirror. Settings reads and subsequent polls include
+issue paths and details only for active ACL mirrors with confirmed regular
+membership. A failed membership refresh withholds issues until the next
+successful check.
+
+A complete selection includes `selectionCount` for all configured rows and
+`selectionRevision`. Each successful replacement advances the revision by
+one, so the same sheet can submit the next edit. A membership change or
+confirmed detachment invalidates the open sheet. Main rejects stale
+revisions, edits to unavailable rows and concurrent replacements. If a
+replacement cannot recheck membership, the original selection stays in
+place. A suspended root requests a fresh token through `auth-expired`
+before it resumes sync. The selection lasts for the life of the service. See the
+[service tests](desktop/electron/src/drive/service.test.ts).
 
 **Drive tray.** [MirrorService](desktop/electron/src/drive/service.ts) publishes
 status after configuration and token handoff even when no later pass runs.

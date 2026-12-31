@@ -1723,15 +1723,22 @@ Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` 
 - Tests: `src/routes/drive.test.ts` (space-list ordering + badge, tree a11y, version-drawer conflict badge, quota-bar `aria-valuenow`, BZ148 upload alert outside the persistent polite banner, pending storage lock notice in the banner), `src/lib/components/drive/MembersSheet.test.ts` (self-fetch, employee search/select/grant/reload, existing-member filtering, short-query floor, stale-response suppression, search error, close/reopen + space-switch reset, revoke/leave), `src/lib/stores/directory.test.ts` (current-account sentinel resolution, explicit-account preservation, missing-primary failure), `src/lib/drive/upload.test.ts` (chunk-split math, per-chunk/whole-file hash correctness, 0-byte file), `src/lib/i18n/drive-keys.test.ts` (en/de/zh key-parity + source-scan completeness gate).
 - **P2 — the shared sync engine + desktop sync-status UI.** `src/lib/drive/sync/` (`types.ts`/`names.ts`/`schema.ts`/`protocol.ts`/`engine.ts`) is a **pure, adapter-pure TS package** consumed by BOTH this webmail's vitest suite (the only place it's exercised in-browser-toolchain) AND the Electron desktop shell's main process (`clients/desktop/electron/src/drive/`, five `../` up, `.js`-suffixed relative imports so both the Vite and esbuild toolchains resolve the same source) — zero Svelte/SvelteKit/Node/Electron imports anywhere in the directory; the only mode-varying seam is the `ContentStore`/`MirrorContentStore` interface FolderMirror (desktop) implements — **P3's `VaultStore` (`sync/vaultstore.ts`) is the second implementation**, see below.
 - [The mirror bridge](src/lib/drive/mirrorBridge.svelte.ts) requires the native `driveMirror` capability and matching `DRIVE_MIRROR_VERSION`. `SyncStatusPill.svelte` polls status for the Drive toolbar and announces changes through `aria-live="polite"`. The plain browser has no mirror controls. On a hosted desktop, the renderer requests a scoped bearer from `POST /api/drive/native-token` at startup, after configuration and when a space reports `auth-expired`. It hands the bearer to main through `driveMirror.refreshToken`. A detached selection showing `policy-blocked` alone does not trigger renewal. Packaged Windows uses the paired session in main.
-- [Selective Sync](src/lib/components/drive/SelectiveSyncSheet.svelte) shows settings
-  only after loading the spaces and top-level folders for every included space.
-  Retry a failed opening with a fresh read. A newly checked space stays out of
+- [Selective Sync](src/lib/components/drive/SelectiveSyncSheet.svelte) offers
+  regular ACL spaces only. Each opening waits for outstanding saves, then
+  reads the [native selection](../clients/DOX.md#drive-roots) through a fresh
+  scoped handoff. The sheet loads top-level folders for each editable selection.
+  Main marks inaccessible rows unavailable, withholds their filters and keeps
+  them intact on other edits. The sheet preserves prefixes absent from the folder list.
+  A new Drive page recovers confirmed settings while the native service runs.
+  A missing, stale or malformed selection blocks edits. Retry reads the
+  settings again without starting a sync pass, even on paused spaces whose
+  last pass reported expired credentials. A newly checked space stays out of
   configuration writes until its folders load. A failed first inclusion offers
-  a retry on that row. Closing the sheet discards late reads.
+  a retry on that row. Closing the sheet discards late reads. See the
+  [remount tests](src/lib/components/drive/SelectiveSyncSheet.selection.test.ts).
 - **Re-check all files** runs a manual pass for one included space, then refreshes
   only its top-level folder choices. It preserves exclusions in the open sheet
-  without saving settings or resuming background sync. Native status omits
-  exclusions, so reopening starts with empty exclusion lists. A paused mirror
+  without saving settings or resuming background sync. A paused mirror
   can still show `auth-expired` after handoff. Use **Retry** on that space to
   request a fresh pass. Continued expiry or a failed read leaves a retryable
   error. A locked or blocked mirror has no re-check action. The sheet also
