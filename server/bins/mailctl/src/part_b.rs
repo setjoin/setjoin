@@ -1582,7 +1582,7 @@ fn ca(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failu
             .ok_or("invalid would_block count in policy impact response")?;
         if would_block > 0 && !f.boolean("yes") {
             return Err(format!(
-                "promote would block {would_block} user(s) — add --yes to confirm"
+                "promote would block {would_block} sign-in(s) — add --yes to confirm"
             )
             .into());
         }
