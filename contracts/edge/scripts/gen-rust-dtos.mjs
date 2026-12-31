@@ -19,6 +19,7 @@
  * Output uses deterministic ASCII codepoint sorting and is formatted to
  * satisfy `rustfmt --edition 2021 --check` directly.
  */
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import yaml from 'js-yaml';
@@ -273,6 +274,62 @@ for (const key of schemaKeys) {
   seenNames.set(rustName, key);
 }
 
+const verdictKey = 'Health.ReadyVerdict';
+const ruleValueKey = 'Rules.RuleConditionValue';
+function checkWireShape(target, schema, expected) {
+  assert.ok(schema && typeof schema === 'object' && !Array.isArray(schema), `Invalid schema for ${target}`);
+  const { description, ...shape } = schema;
+  assert.deepEqual(shape, expected, `Unexpected schema for ${target}`);
+}
+
+checkWireShape(verdictKey, schemas[verdictKey], { type: 'string', enum: ['ok'] });
+checkWireShape(ruleValueKey, schemas[ruleValueKey], {
+  anyOf: [
+    { type: 'string' },
+    { type: 'boolean' },
+    { type: 'integer', format: 'int64' },
+    { type: 'number', format: 'double' },
+  ],
+});
+
+const wireFields = new Map([
+  ['Rules.ApplyRetroRequest.window', {
+    shape: { $ref: '#/components/schemas/Rules.RetroWindowInput' },
+    deserialize: 'deserialize_optional_non_null',
+  }],
+  ['Rules.RuleTemplateParameter.required', {
+    shape: { type: 'boolean' },
+    deserialize: 'deserialize_optional_non_null',
+  }],
+  ['Rules.RuleAction.params', {
+    shape: { type: 'object', additionalProperties: { type: 'string' } },
+    deserialize: 'crate::wire::rule_params',
+  }],
+  ['Admin.GuestDetail.appEntitlements', {
+    shape: { type: 'object', additionalProperties: { type: 'boolean' } },
+    required: true,
+    deserialize: 'crate::wire::unique_rule_map',
+  }],
+  ['Rules.TemplateBindings#additionalProperties', {
+    shape: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    deserialize: 'crate::wire::unique_rule_map',
+  }],
+  ['Offline.ViewPreferences#additionalProperties', {
+    shape: {},
+    deserialize: 'crate::wire::unique_rule_map',
+    serialize: 'crate::wire::preference_extras',
+  }],
+]);
+
+function takeWireField(target, shape, required = false) {
+  const hook = wireFields.get(target);
+  if (!hook) return;
+  checkWireShape(target, shape, hook.shape);
+  assert.equal(required, hook.required ?? false, `Unexpected presence rule for ${target}`);
+  wireFields.delete(target);
+  return hook;
+}
+
 function collectRefs(schema, refs) {
   if (!schema || typeof schema !== 'object') return;
   if (schema.$ref) refs.add(resolveRefName(schema.$ref));
@@ -346,7 +403,7 @@ const orderedEntries = schemaKeys
   .map((key) => ({ key, rustName: schemaRustName(key), schema: schemas[key] }))
   .sort((a, b) => asciiCompare(a.rustName, b.rustName));
 
-for (const { rustName, schema } of orderedEntries) {
+for (const { key, rustName, schema } of orderedEntries) {
   // Skip TypeSpec wrapper models like Common.ForbiddenProblem or Common.NotFoundTextResponse
   // that only wrap `body: ProblemDetails` / `body: string`.
   if (
@@ -360,12 +417,14 @@ for (const { rustName, schema } of orderedEntries) {
     continue;
   }
 
-  for (const line of docLines(schema.description)) {
-    bodyLines.push(line);
-  }
-
+  const docs = docLines(schema.description);
   if (schema.type === 'string' && Array.isArray(schema.enum)) {
-    bodyLines.push('#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]');
+    if (key === verdictKey) {
+      bodyLines.push(...docs, '#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]');
+      bodyLines.push('#[serde(try_from = "String")]');
+    } else {
+      bodyLines.push('wire_string_enum! {', ...docs, '#[derive(Debug, Clone, PartialEq, Eq, Serialize)]');
+    }
     bodyLines.push(`pub enum ${rustName} {`);
     for (const val of schema.enum) {
       const variant = enumVariantName(String(val));
@@ -375,12 +434,14 @@ for (const { rustName, schema } of orderedEntries) {
       bodyLines.push(`    ${variant},`);
     }
     bodyLines.push('}');
+    if (key !== verdictKey) bodyLines.push('}');
     bodyLines.push('');
     continue;
   }
 
   const variants = unionVariants(schema);
   if (variants) {
+    bodyLines.push(...docs);
     const canEq = !transitiveUsesValue.get(rustName);
     if (canEq) {
       bodyLines.push('#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]');
@@ -390,7 +451,10 @@ for (const { rustName, schema } of orderedEntries) {
     bodyLines.push('#[serde(untagged)]');
     bodyLines.push(`pub enum ${rustName} {`);
     for (const { name, type } of variants) {
-      bodyLines.push(`    ${name}(${type}),`);
+      const attr = type === 'f64'
+        ? '#[serde(serialize_with = "crate::wire::finite_float")] '
+        : '';
+      bodyLines.push(`    ${name}(${attr}${type}),`);
     }
     bodyLines.push('}');
     bodyLines.push('');
@@ -398,11 +462,12 @@ for (const { rustName, schema } of orderedEntries) {
   }
 
   if (schema.type === 'object') {
+    bodyLines.push('wire_object! {', ...docs);
     const canEq = !transitiveUsesValue.get(rustName);
     if (canEq) {
-      bodyLines.push('#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]');
+      bodyLines.push('#[derive(Debug, Clone, PartialEq, Eq, Serialize)]');
     } else {
-      bodyLines.push('#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]');
+      bodyLines.push('#[derive(Debug, Clone, PartialEq, Serialize)]');
     }
     if (schema["x-setjoin-strict"] === true || schema.additionalProperties === false) {
       bodyLines.push('#[serde(deny_unknown_fields)]');
@@ -412,9 +477,13 @@ for (const { rustName, schema } of orderedEntries) {
     const requiredSet = new Set(Array.isArray(schema.required) ? schema.required : []);
     const props = schema.properties || {};
 
+    const fields = new Set();
     for (const [wireName, propSchema] of Object.entries(props)) {
       const fieldIdent = rustFieldIdent(wireName);
+      if (fields.has(fieldIdent)) throw new Error(`Duplicate Rust field ${key}.${fieldIdent}`);
+      fields.add(fieldIdent);
       const isRequired = requiredSet.has(wireName);
+      let deserialize = takeWireField(`${key}.${wireName}`, propSchema, isRequired)?.deserialize;
       const mapped = mapSchemaType(propSchema, schemas);
       const baseType = mapped.baseRustType.replaceAll('std::collections::BTreeMap', 'BTreeMap');
       const rawFieldName = fieldIdent.startsWith('r#') ? fieldIdent.slice(2) : fieldIdent;
@@ -436,8 +505,7 @@ for (const { rustName, schema } of orderedEntries) {
         attrs.push('default');
         attrs.push('skip_serializing_if = "Option::is_none"');
         if (schema["x-setjoin-strict"] === true || schema["x-setjoin-non-null-optionals"] === true) {
-          attrs.push('deserialize_with = "deserialize_optional_non_null"');
-          needsOptionalNonNullHelper = true;
+          deserialize ??= 'deserialize_optional_non_null';
         }
       } else {
         // Optional AND nullable: distinguish omitted (`None`) vs explicit `null` (`Some(None)`) vs value (`Some(Some(v))`).
@@ -448,6 +516,10 @@ for (const { rustName, schema } of orderedEntries) {
         needsOptionalNullableHelper = true;
       }
 
+      if (deserialize) {
+        attrs.push(`deserialize_with = "${deserialize}"`);
+        if (deserialize === 'deserialize_optional_non_null') needsOptionalNonNullHelper = true;
+      }
       if (attrs.length > 0) {
         const attrLine = `    #[serde(${attrs.join(', ')})]`;
         if (attrLine.length > 84) {
@@ -465,18 +537,25 @@ for (const { rustName, schema } of orderedEntries) {
     }
 
     if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
+      if (fields.has('extra')) throw new Error(`Duplicate Rust field ${key}.extra`);
+      const hook = takeWireField(`${key}#additionalProperties`, schema.additionalProperties);
       bodyLines.push('    #[serde(flatten)]');
+      if (hook) bodyLines.push(`    #[serde(deserialize_with = "${hook.deserialize}")]`);
+      if (hook?.serialize) bodyLines.push(`    #[serde(serialize_with = "${hook.serialize}")]`);
       const mapped = mapSchemaType(schema, schemas);
       const type = mapped.baseRustType.replaceAll('std::collections::BTreeMap', 'BTreeMap');
       bodyLines.push(`    pub extra: ${type},`);
     }
 
-    bodyLines.push('}');
-    bodyLines.push('');
+    bodyLines.push('}', '}', '');
     continue;
   }
 
   throw new Error(`Unsupported top-level schema kind for ${rustName}: ${JSON.stringify(schema)}`);
+}
+
+if (wireFields.size) {
+  throw new Error(`Missing wire fields: ${[...wireFields.keys()].join(', ')}`);
 }
 
 const out = [];

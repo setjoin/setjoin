@@ -14,8 +14,7 @@ pub mod routes;
 #[macro_use]
 mod wire;
 
-include!(concat!(env!("OUT_DIR"), "/wire.rs"));
-
+pub mod generated;
 pub use generated::*;
 
 #[cfg(test)]
