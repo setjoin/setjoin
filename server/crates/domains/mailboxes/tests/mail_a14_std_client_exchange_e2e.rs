@@ -325,7 +325,12 @@ fn matching_failures_never_establish_a_successful_submission() {
             result: Err(failure),
             ..reference
         };
-        assert_eq!(compare(&POLICY, &failed, &candidate), Err(Error::Pending));
+        assert_eq!(compare(&POLICY, &failed, &candidate), Err(expected));
+        let successful = Record {
+            result: reference.result,
+            ..candidate
+        };
+        assert_eq!(compare(&POLICY, &failed, &successful), Err(Error::Pending));
     }
 }
 
