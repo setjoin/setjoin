@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createV031AccountingClient, type JournalEntryPostRequest } from '$lib/api/erp/v031Accounting';
-import { typedFetch } from '$lib/http';
+import { httpRequest } from '$lib/http';
 import { switchLocale } from '$lib/i18n';
 import { previewReversal, type Voucher } from '../double-entry/voucher';
 import { exampleDraft, validateAccounting } from '../enterprise-accounting/accounting';
@@ -9,10 +9,10 @@ import EnterpriseAccountingPreview from '../enterprise-accounting/EnterpriseAcco
 
 vi.mock('$lib/http', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/http')>();
-	return { ...actual, typedFetch: vi.fn() };
+	return { ...actual, httpRequest: vi.fn() };
 });
 
-const send = vi.mocked(typedFetch);
+const send = vi.mocked(httpRequest);
 
 beforeEach(() => {
 	send.mockReset();
@@ -188,7 +188,7 @@ it('keeps asset schedule fields out of an explicit V031 journal entry', async ()
 		.rejects.toThrow('Unexpected accounting field');
 	expect(send).not.toHaveBeenCalled();
 
-	send.mockResolvedValueOnce('7');
+	send.mockResolvedValueOnce(Response.json('7'));
 	await expect(client.journalEntryPost(entry, { enabled: true })).resolves.toBe('7');
 	expect(send).toHaveBeenCalledOnce();
 	const [path, options] = send.mock.calls[0];

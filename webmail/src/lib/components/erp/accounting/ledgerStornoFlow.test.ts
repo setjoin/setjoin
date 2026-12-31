@@ -1,15 +1,15 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
-import { typedFetch } from '$lib/http';
+import { httpRequest } from '$lib/http';
 import { createV031AccountingClient, type V031AccountingRoutes } from '$lib/api/erp/v031Accounting';
 import { previewReversal, validateVoucher, type Voucher } from '../double-entry/voucher';
 
 vi.mock('$lib/http', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/http')>();
-	return { ...actual, typedFetch: vi.fn() };
+	return { ...actual, httpRequest: vi.fn() };
 });
 
-const send = vi.mocked(typedFetch);
+const send = vi.mocked(httpRequest);
 const routes = {
 	erp_account_create: '/api/fixtures/accounts',
 	erp_journal_create: '/api/fixtures/journals',
@@ -45,9 +45,12 @@ beforeEach(() => {
 describe('M0 chart of accounts and journal entries (#1937)', () => {
 	it('posts a split sale with the generated account IDs and reverses by posting receipt', async () => {
 		// The first two account IDs would collide as JS numbers.
-		send.mockResolvedValueOnce('9007199254740992').mockResolvedValueOnce('9007199254740993')
-			.mockResolvedValueOnce('9007199254740994').mockResolvedValueOnce('8')
-			.mockResolvedValueOnce('9007199254740995').mockResolvedValueOnce('9007199254740996');
+		send.mockResolvedValueOnce(Response.json('9007199254740992'))
+			.mockResolvedValueOnce(Response.json('9007199254740993'))
+			.mockResolvedValueOnce(Response.json('9007199254740994'))
+			.mockResolvedValueOnce(Response.json('8'))
+			.mockResolvedValueOnce(Response.json('9007199254740995'))
+			.mockResolvedValueOnce(Response.json('9007199254740996'));
 		const accounts = new SvelteMap<string, string>();
 		for (const account of chart) {
 			accounts.set(account.code, await client.accountCreate({ ...scope, ...account }, enabled));

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createV031AccountingClient, type V031AccountingRoutes } from '$lib/api/erp/v031Accounting';
-import { typedFetch } from '$lib/http';
+import { httpRequest } from '$lib/http';
 import {
 	canAccessPeriod, canPost, transitionPeriod, validateFxRates,
 	type FiscalPeriod, type FxSnapshot, type Transition
@@ -8,10 +8,10 @@ import {
 
 vi.mock('$lib/http', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/http')>();
-	return { ...actual, typedFetch: vi.fn() };
+	return { ...actual, httpRequest: vi.fn() };
 });
 
-const send = vi.mocked(typedFetch);
+const send = vi.mocked(httpRequest);
 const routes = {
 	erp_account_create: '/api/fixtures/accounts',
 	erp_journal_create: '/api/fixtures/journals',
@@ -88,8 +88,8 @@ describe('fiscal close and reopening (#1938)', () => {
 			{ ...target, from: 'closed', to: 'open', actorId: 'admin', at: reopenAt, reason: 'Correct year-end accrual' }
 		]);
 
-		send.mockResolvedValue(null);
 		for (const entry of history) {
+			send.mockResolvedValueOnce(Response.json(null));
 			await expect(client.fiscalPeriodTransition({
 				tenantId, companyId: entry.companyId, periodId: entry.periodId, state: entry.to, reason: entry.reason
 			}, { enabled: true })).resolves.toBeNull();
@@ -179,7 +179,7 @@ describe('fiscal close and reopening (#1938)', () => {
 				.rejects.toThrow('Unexpected accounting field');
 		}
 		expect(send).not.toHaveBeenCalled();
-		send.mockResolvedValueOnce(closed.audit);
+		send.mockResolvedValueOnce(Response.json(closed.audit));
 		await expect(client.fiscalPeriodTransition(request, { enabled: true }))
 			.rejects.toThrow('Expected a null fiscal transition result');
 		expect(send).toHaveBeenCalledOnce();
@@ -190,7 +190,7 @@ describe('fiscal close and reopening (#1938)', () => {
 		const current = scope('accountant');
 		const stillCurrent = () => canAccessPeriod(current, closing.period, fx);
 		expect(stillCurrent()).toBe(true);
-		send.mockResolvedValueOnce(null);
+		send.mockResolvedValueOnce(Response.json(null));
 		const pending = client.fiscalPeriodTransition({ ...ids, state: 'closed' }, {
 			enabled: true, stillCurrent
 		});
