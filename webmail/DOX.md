@@ -2571,7 +2571,9 @@ the meeting ID and available local times to distinguish same-name sessions.
 See the [landing cases](src/lib/components/meet/MeetApp.test.ts) and
 [transport tests](src/lib/meet/api.test.ts).
 
-On the [public lobby](src/routes/meet/join/join.test.ts), leaving the wait
+The [public lobby](src/routes/meet/join/join.test.ts) shares the initial
+session check with protected routes. Guests can enter a name. Signed-in
+visitors go to the meeting. Public booking skips this check. Leaving the wait
 returns focus to the editable name. The host may still see the earlier request.
 Stop local polling and [preview tracks](src/lib/components/meet/PreJoin.test.ts).
 Discard late admission, replacement, device and reconnect results after exit

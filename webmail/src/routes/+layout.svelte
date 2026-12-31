@@ -330,10 +330,8 @@
     return `${page.url.pathname}${search}${hash}`;
   }
 
-  // Public booking is a standalone unauthenticated app. Start the one auth
-  // bootstrap only when this persistent layout first enters a protected route.
   $effect(() => {
-    if (!publicRoute) ensureInitialAuthProbe();
+    if (!publicRoute || page.url.pathname.startsWith('/meet/join/')) ensureInitialAuthProbe();
   });
 
   // Product marks describe useful states for the real-gateway performance
