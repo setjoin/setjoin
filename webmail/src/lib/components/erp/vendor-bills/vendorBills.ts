@@ -1,3 +1,4 @@
+import { untrack } from 'svelte';
 import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 import type { DriveVersion } from '$lib/drive/api';
 import { localeCode } from '$lib/i18n';
@@ -55,7 +56,7 @@ export function prepareVendorBills(context: VendorBillContext | null, access: Ve
 	if (!visible(context.vendorId) || !visible(context.vendorName) || !currencies.has(context.currency)) return null;
 
 	const { companyId, vendorId, vendorName, currency, voucher, existing } = context;
-	const { maximumFractionDigits: digits } = new Intl.NumberFormat(localeCode(), {
+	const { maximumFractionDigits: digits } = new Intl.NumberFormat(untrack(localeCode), {
 		style: 'currency', currency,
 	}).resolvedOptions();
 	if (digits === undefined) return null;
