@@ -383,6 +383,7 @@ describe('TasksApp behavior', () => {
 
 	it('does not refresh a list from a component unmounted before the create was acknowledged', async () => {
 		h.activeView.set({ kind: 'list', listId: 'team' });
+		h.taskLists.set([{ id: 'team', name: 'Team', role: 'owner', members: [] }]);
 		const commit = Promise.withResolvers<string>();
 		h.createListTask.mockReturnValueOnce(commit.promise);
 		const view = render(TasksApp);

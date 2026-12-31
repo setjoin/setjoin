@@ -175,7 +175,8 @@ describe('ERP trade and inventory previews', () => {
 		const picker = stockScope(true, access.companyId, access.identityKey);
 		if (!picker) throw new Error('Missing picker scope');
 		expect(scopedLots([lot], picker, fulfillment.deliveryDate)).toStrictEqual({
-			choices: [{ stock: lot, expiry: Date.UTC(2026, 0, 3), blocked: null }], revokedCount: 0
+			choices: [{ key: 'lot:LOT-1', stock: lot, expiry: Date.UTC(2026, 0, 3), blocked: null }],
+			revokedCount: 0
 		});
 		expect(scopedLots([lot], picker, '2026-01-04')?.choices?.[0].blocked).toBe('expired');
 	});
