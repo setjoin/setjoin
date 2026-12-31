@@ -163,6 +163,23 @@ async fn independent_heartbeat(db: &Db, action: &Proposal, grant: &str) -> Resul
         1
     );
     let mut app = super::super::db_connect(db.app_dsn()).await;
+    let context = json!({
+        "grant_id": grant, "device_id": null, "device_hash": "", "country": "",
+        "session_device_hash": "a".repeat(64)
+    })
+    .to_string();
+    let no_actor = app
+        .query_one(
+            "SELECT public.agent_pending_action_execution_policy($1,$2::text::uuid,$3::text::jsonb)::text",
+            &[&action.alice, &action.id, &context],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        no_actor.code(),
+        Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    );
+    assert_eq!(no_actor.as_db_error().unwrap().message(), "Forbidden");
     let read = app.transaction().await?;
     read.batch_execute("SET LOCAL lock_timeout='2s'").await?;
     read.query_one(
@@ -170,15 +187,11 @@ async fn independent_heartbeat(db: &Db, action: &Proposal, grant: &str) -> Resul
         &[&action.alice.to_string()],
     )
     .await?;
-    let context = json!({
-        "grant_id": grant, "device_id": null, "device_hash": "", "country": "",
-        "session_device_hash": "a".repeat(64)
-    });
     let observed: String = read
         .query_one(
             "SELECT public.agent_pending_action_execution_policy(
                 $1,$2::text::uuid,$3::text::jsonb)::text",
-            &[&action.alice, &action.id, &context.to_string()],
+            &[&action.alice, &action.id, &context],
         )
         .await?
         .get(0);
@@ -200,7 +213,7 @@ async fn policy_race(tool: &str) -> Result<(), BoxError> {
             "SELECT jsonb_object_agg(key, enabled)::text,
             (SELECT value::text FROM system_config WHERE key='ca_break_glass_user_ids')
            FROM feature_toggles WHERE key IN ('feature.agent_access','feature.conditional_access',
-             'feature.device_lockdown','feature.device_trust_enforcement')",
+             'feature.device_lockdown','feature.device_trust_enforcement','feature.user_risk')",
             &[],
         )
         .await?;
@@ -211,7 +224,7 @@ async fn policy_race(tool: &str) -> Result<(), BoxError> {
     ).await?;
     owner.batch_execute(
         "UPDATE feature_toggles SET enabled=false WHERE key IN
-           ('feature.conditional_access','feature.device_lockdown','feature.device_trust_enforcement')"
+           ('feature.conditional_access','feature.device_lockdown','feature.device_trust_enforcement','feature.user_risk')"
     ).await?;
     let policy: i64 = owner.query_one(
         r#"INSERT INTO conditional_access_policies(priority,name,state,scope_type,scope_target,actions)
@@ -362,6 +375,75 @@ async fn run_race(
         .denied_after(owner, tx, approve(&second, &high))
         .await?;
     independent_heartbeat(db, &second, grant).await?;
+
+    // The JWT carries the fingerprint text that native discovery registers.
+    // A plain writer makes the approval wait on the actual trust row.
+    for wipe in [false, true] {
+        let label = if wipe { "wipe" } else { "revocation" };
+        let fp = format!("{:x}", Sha256::digest(format!("{label}-{grant}")));
+        let device_id: i64 = owner
+            .query_one(
+                "SELECT public.offline_device_register(id,$2,'desktop') FROM mailboxes
+                 WHERE user_id=$1 AND is_primary",
+                &[&alice, &fp],
+            )
+            .await?
+            .get(0);
+        let update = "UPDATE user_devices SET wipe_requested=$3,
+                offline_approval=CASE WHEN $4 THEN 'revoked' ELSE 'approved' END
+            WHERE user_id=$1 AND id=$2 AND fingerprint_hash=sha256(convert_to($5,'UTF8'))";
+        let clear: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
+            &[&alice, &device_id, &false, &false, &fp];
+        assert_eq!(owner.execute(update, clear).await?, 1);
+        let signed = common::recovery_token_with(
+            alice,
+            json!({"email":"alice779@example.test","acr":"aal2",
+                "device":{"id":fp,"trust_tier":"compliant","wipe_requested":false}}),
+        );
+        let action =
+            stage_action(owner, alice, bob, grant, tool, &format!("{label} {grant}")).await?;
+        let admitted = gateway(db, db.app_dsn(), db.worker_dsn()).await?;
+        let tx = writer.transaction().await?;
+        assert_eq!(
+            tx.execute(update, &[&alice, &device_id, &wipe, &!wipe, &fp])
+                .await?,
+            1
+        );
+        action
+            .denied_after(owner, tx, approve_at(&admitted, &action, &signed))
+            .await?;
+        let blocked = gateway(db, db.app_dsn(), db.worker_dsn()).await?;
+        let rejected = approve_at(&blocked, &action, &signed).send().await?;
+        assert_eq!(rejected.status(), 403);
+        assert!(!rejected.headers().contains_key("x-operation-id"));
+        assert!(rejected
+            .text()
+            .await?
+            .contains("device's access has been revoked"));
+        action.check(owner, false).await?;
+        assert_eq!(owner.execute(update, clear).await?, 1);
+        let retry = gateway(db, db.app_dsn(), db.worker_dsn()).await?;
+        let tx = writer.transaction().await?;
+        assert_eq!(
+            tx.execute(update, &[&alice, &device_id, &wipe, &!wipe, &fp])
+                .await?,
+            1
+        );
+        let response = after_admission(
+            owner,
+            tx,
+            approve_at(&retry, &action, &signed),
+            false,
+            action.mail,
+        )
+        .await?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            approve_at(&retry, &action, &signed).send().await?.status(),
+            409
+        );
+        action.check(owner, true).await?;
+    }
     owner
         .batch_execute(
             "UPDATE feature_toggles SET enabled=false WHERE key='feature.device_trust_enforcement'",
@@ -418,6 +500,55 @@ async fn run_race(
     owner
         .batch_execute(
             "UPDATE feature_toggles SET enabled=false WHERE key='feature.device_lockdown'",
+        )
+        .await?;
+
+    owner
+        .batch_execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.user_risk'")
+        .await?;
+    owner
+        .execute(
+            r#"UPDATE conditional_access_policies SET state='on',
+           actions='{"action":"require_risk_remediation"}' WHERE id=$1"#,
+            &[&policy],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO user_risk(user_id,score,level) VALUES($1,10,'low')
+        ON CONFLICT(user_id) DO UPDATE SET score=10, level='low', signals='[]'",
+            &[&alice],
+        )
+        .await?;
+    let risk = stage_action(owner, alice, bob, grant, tool, &format!("Risk {grant}")).await?;
+    let risk_gate = gateway(db, db.app_dsn(), db.worker_dsn()).await?;
+    let tx = writer.transaction().await?;
+    assert_eq!(
+        tx.execute(
+            "UPDATE user_risk SET level='high',score=90 WHERE user_id=$1",
+            &[&alice]
+        )
+        .await?,
+        1
+    );
+    risk.denied_after(owner, tx, approve_at(&risk_gate, &risk, &high))
+        .await?;
+    owner
+        .batch_execute("UPDATE feature_toggles SET enabled=false WHERE key='feature.user_risk'")
+        .await?;
+    assert_eq!(
+        approve_at(&risk_gate, &risk, &high).send().await?.status(),
+        200
+    );
+    risk.check(owner, true).await?;
+    owner
+        .execute("DELETE FROM user_risk WHERE user_id=$1", &[&alice])
+        .await?;
+    owner
+        .execute(
+            r#"UPDATE conditional_access_policies SET state='report_only',
+           actions='{"action":"block"}' WHERE id=$1"#,
+            &[&policy],
         )
         .await?;
 

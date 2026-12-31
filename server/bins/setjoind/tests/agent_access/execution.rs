@@ -29,6 +29,10 @@ async fn gateway(db: &Db, app: &str, worker: &str) -> Result<String, BoxError> {
     let gate = Arc::new(
         PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), issuer)
             .with_denylist(common::loaded_denylist(db).await?)
+            .with_device_revocation(
+                Arc::new(setjoin_authz::device_cache::DeviceCache::default())
+                    .into_revocation_view(exec.clone(), Some(admin.admin_pool())),
+            )
             .with_device_resolver(Arc::new(setjoin_authz::device::DeviceResolver::new(
                 exec.clone(),
                 policy::MASTER.to_vec(),

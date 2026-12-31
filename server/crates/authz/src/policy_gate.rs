@@ -2977,7 +2977,12 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             Some(b) => b,
             None => self.resolve_device_binding_for_request(req, verified).await,
         };
+        let mut country = self
+            .geo
+            .as_ref()
+            .map_or_else(String::new, |geo| geo.country(req.client_ip));
         if action.is_some() {
+            country.make_ascii_uppercase();
             subject.client_type = crate::policy::http_client_type(req.user_agent).into();
             subject.completed_factors = Some(
                 agent_approval::completed_factors(verified.claims.get("amr"))
@@ -2991,10 +2996,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             current_acr: text(&verified.claims, "acr").to_owned(),
             user_agent: req.user_agent.to_owned(),
             device_fp: fingerprint(req.user_agent, req.client_ip),
-            country: self
-                .geo
-                .as_ref()
-                .map_or_else(String::new, |geo| geo.country(req.client_ip)),
+            country,
             risk_level: text(&verified.claims["risk"], "level").to_owned(),
             request_time: Some(now as i64),
             device_bound: binding.bound,

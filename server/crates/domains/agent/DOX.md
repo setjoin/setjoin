@@ -40,7 +40,12 @@ still-pending proposal. Keep the existing grant cancellation outcomes
 and reconcile an uncertain COMMIT by reading the proposal. Run `suite_misc`
 group `agent_access::` for promotion during a wait, active authentication
 strength, emergency access, device lockdown, an unrelated device heartbeat,
-reverse lock order, duplicate approval and COMMIT loss.
+reverse lock order, duplicate approval and COMMIT loss. The same suite uses
+the production device cache and the native registration reducer to check
+a committed wipe and offline revocation after admission. Rolling the writer
+back allows exactly one decision. A separate writer raises the approver's
+risk while the request is waiting. Exercise both mailbox and mail-worker
+transactions.
 
 ## Reply drafts
 

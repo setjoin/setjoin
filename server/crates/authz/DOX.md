@@ -573,6 +573,18 @@ admission that checked it, then deny a current actor-specific wipe or
 revocation. [Execution](../domains/agent/DOX.md#confirmation-at-execution)
 uses fresh scoped facts even if the request's policy cache is stale.
 
+Normalize the confirmation country to uppercase before either evaluation.
+The SQL lookup also normalizes the supplied country. A session device ID
+remains text, even when it looks like a hex digest. Native registration,
+the worker denylist and the current actor check hash its UTF-8 bytes once.
+This differs from the numeric device ID established by request proof.
+
+When both conditional access and `feature.user_risk` are enabled, use
+the higher of the signed level and the locked current actor's level for
+risk remediation. A missing or lowered row cannot clear an elevated signed
+level. Disabling the risk feature leaves stored rows inert. Malformed
+live evidence for an active level aborts the confirmation.
+
 ## Shared policy runtime (#678)
 
 `policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The session denylist reconciles against the worker database every 30 seconds for the lifetime of the policy runtime. A connected listener also applies revocations as they arrive. Durable revocations continue to take effect if the listener stops. The request pool performs actor-scoped policy reads. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.

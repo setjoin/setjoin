@@ -19145,6 +19145,9 @@ DECLARE
   v_ca boolean;
   v_lockdown boolean;
   v_trust boolean;
+  v_risk_enabled boolean;
+  v_risk text := 'none';
+  v_signals jsonb;
   v_jit boolean;
   v_enabled boolean;
   v_session_revoked boolean := false;
@@ -19204,9 +19207,10 @@ BEGIN
   SELECT EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.conditional_access' AND enabled),
          EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.device_lockdown' AND enabled),
          EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.device_trust_enforcement' AND enabled),
+         EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.user_risk' AND enabled),
          EXISTS (SELECT FROM public.feature_toggles WHERE key = 'rbac.jit' AND enabled),
          EXISTS (SELECT FROM public.feature_toggles WHERE key = 'feature.agent_access' AND enabled)
-    INTO v_ca, v_lockdown, v_trust, v_jit, v_enabled;
+    INTO v_ca, v_lockdown, v_trust, v_risk_enabled, v_jit, v_enabled;
   IF NOT v_enabled THEN
     RAISE EXCEPTION 'Agent access is disabled'
       USING ERRCODE = 'BZ330', HINT = '{"type":"agent_access_disabled"}';
@@ -19246,6 +19250,19 @@ BEGIN
   END IF;
 
   IF v_ca THEN
+    IF v_risk_enabled THEN
+      SELECT level, signals INTO v_risk, v_signals
+        FROM public.user_risk WHERE user_id = p_user_id FOR SHARE;
+      IF NOT FOUND THEN
+        v_risk := 'none';
+      ELSIF v_risk <> 'none' AND (CASE
+        WHEN jsonb_typeof(v_signals) = 'array' THEN EXISTS (
+          SELECT FROM jsonb_array_elements(v_signals) AS signal(value)
+           WHERE jsonb_typeof(value) <> 'string')
+        ELSE true END) THEN
+        RAISE EXCEPTION 'Invalid user risk evidence' USING ERRCODE = '42501';
+      END IF;
+    END IF;
     PERFORM 1 FROM public.terms_of_use_acceptance WHERE user_id = p_user_id ORDER BY tou_id, version FOR SHARE;
     IF v_device_hash <> '' THEN
       PERFORM 1 FROM public.managed_devices WHERE user_id = p_user_id ORDER BY device_hash FOR SHARE;
@@ -19294,7 +19311,7 @@ BEGIN
         v_tier := 'known';
       END IF;
     END IF;
-    SELECT COALESCE((SELECT tier FROM public.geo_country_tiers WHERE country_code = p_context->>'country'), 'low')
+    SELECT COALESCE((SELECT tier FROM public.geo_country_tiers WHERE country_code = upper((p_context->>'country') COLLATE "C")), 'low')
       INTO v_geo;
 
     SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.priority, p.id), '[]'),
@@ -19327,6 +19344,7 @@ BEGIN
     'conditional_access', v_ca, 'device_lockdown', v_lockdown, 'device_trust_enforcement', v_trust,
     'session_revoked', v_session_revoked, 'device_bound', v_bound, 'enroll_state', v_state,
     'trust_tier', v_tier, 'geo_tier', v_geo, 'minute', v_minute,
+    'user_risk_enabled', v_ca AND v_risk_enabled, 'risk_level', v_risk,
     'break_glass_active', jsonb_array_length(v_break_glass) > 0,
     'break_glass_actor', v_break_glass @> jsonb_build_array(p_user_id),
     'groups', v_groups, 'roles', v_roles, 'unmet_terms', v_terms,

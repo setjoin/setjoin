@@ -132,6 +132,11 @@ impl AgentApproval {
         let groups = ids(&facts["groups"])?;
         let roles = ids(&facts["roles"])?;
         let unmet_terms = ids(&facts["unmet_terms"])?;
+        let risk_enabled = facts["user_risk_enabled"].as_bool()?;
+        let live_risk = facts["risk_level"].as_str()?;
+        if (risk_enabled && !enabled) || (!risk_enabled && live_risk != "none") {
+            return None;
+        }
         let emergency_enabled = facts["break_glass_active"].as_bool()?;
         let emergency_actor = facts["break_glass_actor"].as_bool()?;
         if emergency_actor && !emergency_enabled {
@@ -161,6 +166,7 @@ impl AgentApproval {
         let ctx = PolicyContext {
             group_ids: groups,
             role_group_ids: roles,
+            risk_level: risk_floor(&self.request.risk_level, live_risk)?.into(),
             device_bound: bound,
             enroll_state: enrollment.into(),
             trust_tier: trust.into(),
@@ -180,6 +186,24 @@ impl AgentApproval {
             _ => false,
         })
     }
+}
+
+// A later risk finding can require remediation. It cannot clear a requirement
+// established by the signed evidence on the request.
+fn risk_floor<'a>(signed: &'a str, current: &'a str) -> Option<&'a str> {
+    let rank = |level: &str| match level {
+        "none" => Some(0),
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(3),
+        _ => None,
+    };
+    let signed = if signed.is_empty() { "none" } else { signed };
+    Some(if rank(current)? > rank(signed)? {
+        current
+    } else {
+        signed
+    })
 }
 
 fn ids(value: &Value) -> Option<Vec<i64>> {
@@ -302,6 +326,7 @@ mod tests {
             "actor_id":72, "action_id":ACTION, "grant_id":GRANT, "conditional_access":true,
             "device_lockdown":false, "device_trust_enforcement":false,
             "session_revoked":false, "device_bound":false, "enroll_state":"",
+            "user_risk_enabled":false, "risk_level":"none",
             "trust_tier":"unknown", "geo_tier":"low", "minute":0,
             "break_glass_actor":false, "break_glass_active":false, "locations":[], "strengths":[], "groups":[], "roles":[],
             "unmet_terms":[], "policies":[{
@@ -368,6 +393,8 @@ mod tests {
             ("device_bound", json!(true)),
             ("break_glass_active", Value::Null),
             ("break_glass_actor", json!(true)),
+            ("user_risk_enabled", Value::Null),
+            ("risk_level", json!("high")),
         ] {
             let mut invalid = allow.clone();
             invalid[key] = value;
@@ -407,6 +434,34 @@ mod tests {
         assert!(!allowed(&gate, &live));
         live["conditional_access"] = json!(false);
         assert!(allowed(&gate, &live));
+    }
+
+    #[test]
+    fn risk_recheck_can_raise_but_never_lower_a_signed_requirement() {
+        assert_eq!(risk_floor("high", "none"), Some("high"));
+        assert_eq!(risk_floor("medium", "low"), Some("medium"));
+        assert_eq!(risk_floor("low", "high"), Some("high"));
+        assert_eq!(risk_floor("", "none"), Some("none"));
+        assert_eq!(risk_floor("unknown", "none"), None);
+        let mut live = facts(json!({"action":"require_risk_remediation"}));
+        let mut gate = admission(None, "aal2", &[]);
+        assert!(!allowed(&gate, &live));
+        Arc::get_mut(gate.agent_approval.as_mut().unwrap())
+            .unwrap()
+            .request
+            .risk_level
+            .clear();
+        assert!(allowed(&gate, &live));
+        live["user_risk_enabled"] = json!(true);
+        for (level, expected) in [
+            ("low", true),
+            ("medium", false),
+            ("high", false),
+            ("bad", false),
+        ] {
+            live["risk_level"] = json!(level);
+            assert_eq!(allowed(&gate, &live), expected);
+        }
     }
 
     #[test]

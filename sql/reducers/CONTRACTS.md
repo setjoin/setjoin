@@ -137,7 +137,10 @@ available, hashes and the country. Lock policy and registry changes before
 the grant and proposal, then lock the actor and scoped trust facts. Return
 only the two emergency-account flags and the current actor's revocation
 status for those decisions. The caller evaluates the locked facts with the
-existing policy engine. The five-argument `agent_pending_action_claim_and_execute`
+existing policy engine. Normalize country codes before the tier lookup.
+Only active conditional access plus `feature.user_risk` reads and locks
+`user_risk` for the approver. Return the effective flag and live level,
+never the signal list. A higher signed level still applies. The five-argument `agent_pending_action_claim_and_execute`
 compares the evaluated projection in the same transaction before claiming
 and again after domain work. A mismatch or expired authority rolls back
 the effects and receipt. The old three-argument overload refuses protected

@@ -12,11 +12,11 @@ $$;
 ROLLBACK;
 
 BEGIN;
-SELECT plan(36);
+SELECT plan(46);
 
 UPDATE public.feature_toggles SET enabled = (key = 'feature.agent_access')
  WHERE key IN ('feature.agent_access','feature.conditional_access','feature.device_lockdown',
-               'feature.device_trust_enforcement','rbac.jit');
+               'feature.device_trust_enforcement','rbac.jit','feature.user_risk');
 SELECT mk_account('approve-ca') AS mb, mk_account('approve-other') AS other_mb \gset
 SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
 SELECT user_id AS other FROM public.mailboxes WHERE id = :other_mb \gset
@@ -75,6 +75,12 @@ SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,ac
   '42501', NULL, 'the guarded overload requires a snapshot');
 
 RESET ROLE;
+INSERT INTO public.user_risk(user_id,level,score) VALUES (:actor,'high',90), (:other,'medium',50);
+UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.user_risk';
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx)
+                   @> '{"user_risk_enabled":false,"risk_level":"none"}' FROM _approval),
+  'user risk alone cannot enable conditional access');
+UPDATE public.feature_toggles SET enabled = false WHERE key = 'feature.user_risk';
 UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.device_trust_enforcement';
 INSERT INTO public.user_devices(user_id,device_name,platform,fingerprint_hash,offline_approval)
 VALUES (:other, 'other', 'web', decode(repeat('d',64),'hex'), 'revoked');
@@ -141,6 +147,39 @@ INSERT INTO public.geo_country_tiers(country_code,tier) VALUES ('ZZ','high')
 SET LOCAL ROLE setjoin_app;
 SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL) FROM _approval$$,
   '42501', NULL, 'legacy approval cannot bypass conditional access');
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx || '{"country":"zZ"}')
+                     @> '{"geo_tier":"high"}' FROM _approval),
+  'mixed case country resolves the same high tier as its uppercase spelling');
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT snap @> '{"user_risk_enabled":false,"risk_level":"none"}' FROM _approval),
+  'disabled user risk ignores an elevated stored row');
+RESET ROLE;
+UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.user_risk';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'a risk enable invalidates a prior policy read');
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT snap @> '{"user_risk_enabled":true,"risk_level":"high"}' AND NOT (snap ? 'signals')
+             FROM _approval), 'active risk projects the current actor level without signal details');
+RESET ROLE;
+UPDATE public.user_risk SET signals='{}' WHERE user_id=:actor;
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) FROM _approval$$,
+  '42501', NULL, 'active risk requires an array of signals');
+UPDATE public.user_risk SET signals='[42]' WHERE user_id=:actor;
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) FROM _approval$$,
+  '42501', NULL, 'active risk rejects a non-text signal');
+UPDATE public.user_risk SET signals='["reviewed"]' WHERE user_id=:actor;
+DELETE FROM public.user_risk WHERE user_id=:actor;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'the same projection cannot outlive a change in the associated user risk');
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT snap @> '{"user_risk_enabled":true,"risk_level":"none"}' FROM _approval),
+  'missing user risk cannot borrow another account level');
+UPDATE public.feature_toggles SET enabled = false WHERE key = 'feature.user_risk';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'a risk disable invalidates a prior policy read even without a row');
+
 UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
 SELECT ok((SELECT snap @> '{"device_bound":true,"enroll_state":"approved","trust_tier":"managed",
                           "geo_tier":"high","device_lockdown":true,"groups":[53101],"session_revoked":false}'
