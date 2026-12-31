@@ -101,6 +101,14 @@ export or share support email review. GET and HEAD check eligibility without
 a decision. POST accepts only an empty body and no query. It locks the bound
 request and repeats eligibility in a new statement before calling the
 consumer reducer. Expiration is floored to seconds and never extended.
+Pass the authenticated exclusive Unix expiry to the five-argument decision
+reducer on that transaction. Both Drive paths forward it after the tree
+lock. Both held-mail paths preserve it through the worker call. The final
+conditional UPDATE checks wall time against request and signed expiry
+together. A deadline reached during contention leaves the request pending
+and creates no grant, audit or notification. Ordinary member decisions
+keep their four-argument entry points. Run `suite_admin` group `approvals::`,
+including [expiry across the tree wait](../../../bins/setjoind/tests/approvals/races.rs).
 A replay has no second effect. Do not log signed paths or return them in
 errors.
 

@@ -390,6 +390,34 @@ pub const EMAIL_WORKER_REQUEST: SqlContract = SqlContract {
     ..EMAIL_REQUEST
 };
 
+pub const EMAIL_DECIDE_DRIVE_EXPORT: SqlContract = SqlContract {
+    id: "approvals.email_decide_drive_export",
+    sql: "SELECT drive_export_approval_decide($1,$2,$3,NULL::text,$4)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    ..DECIDE_DRIVE_EXPORT
+};
+
+pub const EMAIL_DECIDE_DRIVE_SHARE: SqlContract = SqlContract {
+    id: "approvals.email_decide_drive_share",
+    sql: "SELECT drive_share_approval_decide($1,$2,$3,NULL::text,$4)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    ..DECIDE_DRIVE_SHARE
+};
+
+pub const EMAIL_DECIDE_MAIL_EXTERNAL: SqlContract = SqlContract {
+    id: "approvals.email_decide_mail_external",
+    sql: "SELECT mail_external_approval_decide($1,$2,$3,NULL::text,$4)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    ..DECIDE_MAIL_EXTERNAL
+};
+
+pub const EMAIL_DECIDE_GROUP_MODERATION: SqlContract = SqlContract {
+    id: "approvals.email_decide_group_moderation",
+    sql: "SELECT group_moderation_approval_decide($1,$2,$3,NULL::text,$4)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    ..DECIDE_GROUP_MODERATION
+};
+
 pub const NOTIFY_REQUEST_LOOKUP: SqlContract = SqlContract {
     id: "approvals.notify_request_lookup",
     domain: "approvals",
@@ -487,6 +515,10 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     EMAIL_LOCK,
     EMAIL_WORKER_LOCK,
     EMAIL_WORKER_REQUEST,
+    EMAIL_DECIDE_DRIVE_EXPORT,
+    EMAIL_DECIDE_DRIVE_SHARE,
+    EMAIL_DECIDE_MAIL_EXTERNAL,
+    EMAIL_DECIDE_GROUP_MODERATION,
     NOTIFY_REQUEST_LOOKUP,
     NOTIFY_LOCK,
     NOTIFY_DELIVER,

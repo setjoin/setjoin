@@ -157,6 +157,9 @@ policy inputs, active grants and signed email contract. Keep policy audit
 and generation changes in the same reducer. External mail can commit `apply_failed` on either the signed link or member path. Only an uncertain applied mail
 release carries an operation lookup ID. A rolled-back group delivery failure
 returns retryable HTTP 503 (`BZ333`) without a lookup ID. Suppress signed paths on errors.
+For a signed email POST, use the verified actor and exclusive expiry.
+Forward the deadline to both Drive consumers and both held-mail consumers
+on the same decision transaction. A member request cannot supply it.
 
 ## MAM routes
 
@@ -178,6 +181,10 @@ or `device_id required` for wipe acknowledgements.
 ## Agent requests
 
 The [Agent adapter](src/agent.rs) accepts one bounded body up to 1 MiB.
+The human confirmation path keeps its sealed HTTP admission. Even for
+local-recipient delivery on the separate worker pool, obtain and verify
+the [execution snapshot](../domains/agent/DOX.md#confirmation-at-execution)
+inside the transaction that claims the proposal.
 Use the [Agent request and error contracts](../domains/agent/DOX.md) for
 REST commands, OAuth parameters and MCP tools. Check duplicate decoded
 names, repeated filters and malformed escapes before dispatch. Consent

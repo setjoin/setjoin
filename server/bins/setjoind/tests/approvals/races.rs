@@ -354,3 +354,199 @@ async fn decisions_expiry_policy_order_and_revocation_serialize() -> Result<(), 
     owner.batch_execute("COMMIT").await?;
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
+
+async fn share_state(owner: &Client, floor: i64) -> Result<serde_json::Value, BoxError> {
+    let row = owner.query_one(
+        "SELECT jsonb_build_object(
+           'request',to_jsonb(r),
+           'seq',s.change_seq,
+           'grant',(SELECT jsonb_build_array(user_id,role,granted_by) FROM drive_space_members
+                    WHERE space_id=s.id),
+           'journal',(SELECT jsonb_build_array(seq,op) FROM drive_changes WHERE space_id=s.id),
+           'audit',(SELECT jsonb_build_array(user_id,action) FROM admin_audit_log
+                    WHERE target_type='approval_request' AND target_id=r.id AND user_id=r.approver_ref),
+           'drive_audit',(SELECT jsonb_build_array(user_id,action,target_id) FROM drive_audit_log
+                          WHERE space_id=s.id),
+           'decision',(SELECT payload::jsonb FROM notify_intents
+                       WHERE id>$1 AND CASE WHEN channel='approval_decided' THEN payload::jsonb->>'request_id'='97949' END),
+           'drive',(SELECT payload::jsonb FROM notify_intents
+                    WHERE id>$1 AND CASE WHEN channel='drive' THEN payload::jsonb->>'spaceId'='97948' END),
+           'sync',(SELECT payload FROM notify_intents
+                   WHERE id>$1 AND channel='sync' AND payload LIKE 'space:97948:%')
+         )::text
+         FROM approval_requests r JOIN drive_spaces s ON s.owner_user_id=r.requester_user_id
+         WHERE r.id=97949 AND r.requester_user_id=97941 AND r.approver_ref=97942 AND s.id=97948
+           AND r.expires_at>clock_timestamp()",
+        &[&floor],
+    ).await?;
+    Ok(serde_json::from_str(row.get(0))?)
+}
+
+// The approval workflow requires the signed deadline to hold at the decision write.
+#[tokio::test]
+async fn signed_share_expires_while_waiting_for_drive_tree() -> Result<(), BoxError> {
+    use crate::common::{admin_cases, approval_admin, approvals::sign_claims, full, send};
+    use serde_json::json;
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("approval-share-expiry").ok_or("database required")?;
+    let owner = db.connect().await?;
+    let floor: i64 = owner
+        .query_one("SELECT coalesce(max(id),0) FROM notify_intents", &[])
+        .await?
+        .get(0);
+    let (addr, server) = approval_admin::serve(&db).await?;
+    owner.batch_execute(
+        "INSERT INTO domains(id,name,is_local) OVERRIDING SYSTEM VALUE
+           VALUES (97940,'share-expiry.test',true);
+         INSERT INTO users(id,username,domain_id,email,display_name,enabled) OVERRIDING SYSTEM VALUE VALUES
+           (97941,'share-owner',97940,'owner@share-expiry.test','Owner',true),
+           (97942,'share-reviewer',97940,'reviewer@share-expiry.test','Reviewer',true),
+           (97943,'share-grantee',97940,'grantee@share-expiry.test','Grantee',true);
+         INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary) OVERRIDING SYSTEM VALUE
+           SELECT id+3,id,domain_id,email,display_name,'personal',true FROM users
+           WHERE domain_id=97940 AND id IN (97941,97942,97943);
+         INSERT INTO drive_spaces(id,name,owner_user_id) OVERRIDING SYSTEM VALUE
+           VALUES (97948,'Signed share',97941);
+         INSERT INTO approval_requests(id,consumer_type,requester_user_id,subject,payload,
+                                       approver_kind,approver_ref,expires_at,domain_id)
+           VALUES (97949,'drive.share',97941,'Share review',
+                   jsonb_build_object('space_id',97948,'grantee',97943,'role','viewer'),
+                   'user',97942,clock_timestamp()+interval '1 hour',97940)"
+    ).await?;
+    let result = AssertUnwindSafe(async {
+        let post = async |expiry: i64| -> Result<String, BoxError> {
+            let claims = json!({"v":1,"p":"approval-email","r":97949,"a":97942,"d":"approve",
+                                "e":expiry,"consumer":"drive.share","revision":1});
+            let token = sign_claims(&claims.to_string(), "active");
+            let request = hyper::Request::post(format!("/approvals/email/{token}"))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("x-request-id", admin_cases::REQUEST)
+                .body(full(""))?;
+            let reply = admin_cases::Reply::read(send(addr, request).await).await?;
+            assert_eq!(reply.status, 200);
+            let html = String::from_utf8(reply.bytes)?;
+            assert!(!html.contains(&token));
+            Ok(html)
+        };
+
+        let pending = share_state(&owner, floor).await?;
+        assert_eq!(pending["request"]["status"], "pending");
+        assert_eq!(pending["request"]["revision"], 1);
+        assert_eq!(pending["seq"], 0);
+        for key in [
+            "grant",
+            "journal",
+            "audit",
+            "drive_audit",
+            "decision",
+            "drive",
+            "sync",
+        ] {
+            assert_eq!(pending[key], serde_json::Value::Null, "{key}");
+        }
+
+        let mut holder = db.connect().await?;
+        let tree = holder.transaction().await?;
+        tree.query_one("SELECT drive_tree_lock(97948)", &[]).await?;
+        // Leave room on both sides of the cutoff within the pool's 2s statement timeout.
+        const DEADLINE: &str =
+            "SELECT pg_backend_pid(),ceil(extract(epoch FROM clock_timestamp())+0.6)::bigint";
+        let clock = tree.query_one(DEADLINE, &[]).await?;
+        let blocker: i32 = clock.get(0);
+        let expiry: i64 = clock.get(1);
+        let blocked = post(expiry);
+        tokio::pin!(blocked);
+        let wait = async {
+            const OBSERVE: &str = "SELECT
+                    (SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+                     AND usename='setjoin_app' AND wait_event_type='Lock' AND wait_event='advisory'
+                     AND $1=ANY(pg_blocking_pids(pid))),
+                    extract(epoch FROM clock_timestamp()) >= $2::bigint";
+            let mut waiter = None;
+            loop {
+                let row = owner.query_one(OBSERVE, &[&blocker, &expiry]).await?;
+                let pid: Option<i32> = row.get(0);
+                let expired: bool = row.get(1);
+                if waiter.is_some() {
+                    assert_eq!(
+                        pid, waiter,
+                        "POST stopped waiting before the tree lock was released"
+                    );
+                    if expired {
+                        return Ok::<_, BoxError>(());
+                    }
+                } else {
+                    assert!(
+                        !expired,
+                        "signed deadline passed before observing the tree wait"
+                    );
+                    waiter = pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut blocked => return Err(BoxError::from("POST finished before tree release")),
+            result = timeout(Duration::from_secs(5), wait) => result??,
+        }
+        tree.commit().await?;
+        let inactive = timeout(Duration::from_secs(5), blocked).await??;
+        assert!(inactive.contains("This approval is no longer active"));
+        assert!(!inactive.contains("Decision recorded"));
+        assert_eq!(share_state(&owner, floor).await?, pending);
+
+        let fresh = expiry + 60;
+        let success = post(fresh).await?;
+        assert!(success.contains("You have <strong>approved</strong> this request."));
+        let applied = share_state(&owner, floor).await?;
+        assert_eq!(applied["request"]["status"], "applied");
+        assert_eq!(applied["request"]["revision"], 2);
+        assert_eq!(applied["request"]["decided_by_user_id"], 97942);
+        assert_eq!(applied["grant"], json!([97943, "viewer", 97941]));
+        assert_eq!(applied["seq"], 1);
+        assert_eq!(applied["journal"], json!([1, "member"]));
+        assert_eq!(applied["audit"], json!([97942, "approval_approved"]));
+        assert_eq!(
+            applied["drive_audit"],
+            json!([97942, "share.approved", 97943])
+        );
+        assert_eq!(
+            applied["decision"],
+            json!({"request_id":97949,"status":"approved"})
+        );
+        assert_eq!(applied["drive"], json!({"spaceId":97948,"seq":1}));
+        assert_eq!(applied["sync"], "space:97948:1");
+        let replay = post(fresh).await?;
+        assert!(replay.contains("This approval is no longer active"));
+        assert_eq!(share_state(&owner, floor).await?, applied);
+        Ok::<_, BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+    server.abort();
+    owner.batch_execute(
+        "BEGIN; SET LOCAL session_replication_role=replica;
+         DELETE FROM admin_audit_log WHERE user_id=97942 AND target_type='approval_request' AND target_id=97949;
+         DELETE FROM drive_audit_log WHERE space_id=97948 AND user_id=97942;
+         SET LOCAL session_replication_role=origin;
+         DELETE FROM approval_requests WHERE id=97949 AND requester_user_id=97941;
+         DELETE FROM drive_spaces WHERE id=97948 AND owner_user_id=97941;
+         DELETE FROM mailboxes WHERE domain_id=97940 AND id IN (97944,97945,97946);
+         DELETE FROM users WHERE domain_id=97940 AND id IN (97941,97942,97943);
+         DELETE FROM domains WHERE id=97940"
+    ).await?;
+    owner
+        .execute(
+            "DELETE FROM notify_intents WHERE id>$1 AND CASE channel
+           WHEN 'approval_decided' THEN payload::jsonb->>'request_id'='97949'
+           WHEN 'drive' THEN payload::jsonb->>'spaceId'='97948'
+           WHEN 'sync' THEN payload LIKE 'space:97948:%'
+           ELSE false END",
+            &[&floor],
+        )
+        .await?;
+    owner.batch_execute("COMMIT").await?;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
