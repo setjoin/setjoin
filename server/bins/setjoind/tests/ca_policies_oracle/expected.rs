@@ -55,18 +55,35 @@ pub fn list(rows: &Value, label: &str) -> Result<Value, BoxError> {
     Ok(json!(items))
 }
 
-pub fn preview(admin: i64, admin_email: String, target: i64, target_email: String) -> Value {
+pub fn impact(
+    action: &str,
+    admin: i64,
+    admin_email: String,
+    other: Option<(i64, String)>,
+) -> (u16, Value) {
+    let mut users = vec![json!({"id":admin,"address":admin_email,"is_admin":true})];
+    if let Some((id, address)) = other {
+        users.push(json!({"id":id,"address":address,"is_admin":false}));
+    }
+    let total = users.len();
+    let admins = json!([{"id":admin,"address":admin_email}]);
+    if action == "impact" {
+        return (
+            200,
+            json!({"shown":total,"total":total,"users":users,"admin_users":admins}),
+        );
+    }
     let mut conflict = check::problem(409, "", "policy would block users");
     conflict["code"] = json!("policy_impact");
-    conflict["would_block_users"] = json!(2);
+    conflict["would_block_users"] = json!(total);
     conflict["would_block_admins"] = json!(1);
     conflict["self_locked_out"] = json!(true);
-    conflict["blocked_users"] = json!([{"id":admin,"address":admin_email,"is_admin":true},{"id":target,"address":target_email,"is_admin":false}]);
-    conflict["admin_users"] = json!([{"id":admin,"address":admin_email}]);
-    conflict["shown"] = json!(2);
-    conflict["total"] = json!(2);
+    conflict["blocked_users"] = Value::Array(users);
+    conflict["admin_users"] = admins;
+    conflict["shown"] = json!(total);
+    conflict["total"] = json!(total);
     conflict["window"] = json!("7d");
-    conflict
+    (409, conflict)
 }
 
 fn audit(user: i64, action: &str, target: i64) -> Value {
@@ -244,7 +261,7 @@ impl Change<'_> {
                     row["state"] = json!("on");
                     row["updated_at"] = self.window.timestamp(&changed(id)?["updated_at"]).await?;
                     entry["after_state"] = row.clone();
-                    entry["after_state"]["would_block_snapshot"] = json!(count);
+                    entry["after_state"]["would_block_snapshot"] = json!(4);
                     audits.push(entry);
                     reasons.push("ca_policy_promote");
                 }

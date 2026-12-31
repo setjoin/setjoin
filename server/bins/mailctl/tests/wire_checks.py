@@ -128,6 +128,29 @@ def check_policy_responses(binary, observe):
             code=1,
             err="Error: invalid would_block count in policy impact response\n",
         )
+    case = {
+        "args": ["ca", "promote", "--id", "7"],
+        "responses": [{"body": '{"would_block":4,"distinct_users":2}'}],
+    }
+    check(
+        observe(binary, case),
+        calls=[admin("GET", "conditional-access/policies/7/impact")],
+        code=1,
+        err="Error: promote would block 4 sign-in(s) — add --yes to confirm\n",
+    )
+    receipt = {"state": "on", "would_block_users": 0}
+    case = {
+        "args": ["ca", "promote", "--id", "7"],
+        "responses": [{"body": '{"would_block":0}'}, {"body": json.dumps(receipt)}],
+    }
+    check(
+        observe(binary, case),
+        calls=[
+            admin("GET", "conditional-access/policies/7/impact"),
+            admin("POST", "conditional-access/policies/7/promote", {"confirm": True}),
+        ],
+        out=pretty(receipt) + "Policy 7 promoted to enforced.\n",
+    )
     for op in ("diff", "plan"):
         case = {
             "args": ["ca", op, "-f", "-"],

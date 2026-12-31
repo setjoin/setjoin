@@ -2,7 +2,9 @@
 -- would_block_admins, blocked_users list with admin_users uncapped.
 -- Read-only reducer: no audit/notify.
 BEGIN;
-SELECT plan(14);
+SELECT plan(50);
+SET LOCAL TIME ZONE 'UTC';
+SET LOCAL app.capture_notify = 'on';
 
 -- Seed domain + users (IDs in isolated range to avoid fixture collisions)
 INSERT INTO domains (id, name, is_local) VALUES (97100, 'ci.test', TRUE) ON CONFLICT DO NOTHING;
@@ -29,7 +31,7 @@ INSERT INTO conditional_access_policies (id, priority, name, state, scope_type, 
 --   u2 (admin): 1 row  — would_block
 --   u3 (non-admin): 1 row — would_block
 --   u4 (non-admin): 1 row — would_step_up
--- Total matched=5, would_block=3 rows (3 distinct users: u1,u2,u3), would_step_up=1
+-- Total matched=5, would_block=4 rows (3 distinct users: u1,u2,u3), would_step_up=1
 INSERT INTO ca_signin_log (user_id, source_ip, matched_policy_id, decision, would_decision, report_only, evaluated)
   VALUES
   (84001, '10.0.0.1'::inet, 900001, 'allow', 'block', TRUE, '[]'),
@@ -119,6 +121,145 @@ SELECT is(
 SELECT lives_ok(
   $$ SELECT ca_policy_impact(900001, '7d', NULL), ca_policy_impact(900001, '30d', NULL) $$,
   '7d and 30d windows parse without error');
+
+SELECT is(ca_policy_impact(900002, '7d', 'blocked_users'),
+          '{"total":0,"shown":0,"users":[],"admin_users":[]}'::jsonb,
+          'an empty window returns an empty list');
+INSERT INTO ca_signin_log (user_id, matched_policy_id, decision, would_decision, report_only)
+VALUES (84004, 900002, 'allow', 'step_up', TRUE);
+SELECT is(ca_policy_impact(900002, '7d', 'blocked_users'),
+          '{"total":0,"shown":0,"users":[],"admin_users":[]}'::jsonb,
+          'a step-up alone blocks nobody');
+
+-- Add 198 people to the three blocked above. The last has two live roles.
+INSERT INTO users (id, username, domain_id, email, display_name, enabled)
+SELECT id, 'ci_u' || id, 97100, 'u' || id || '@ci.test', 'User' || id, TRUE
+FROM generate_series(84005, 84202) AS id;
+INSERT INTO admin_role_groups (id, name) VALUES (92002, 'ci-second');
+INSERT INTO admin_role_assignments (user_id, role_group_id, expires_at) VALUES
+  (84003, 92001, now() - interval '1 second'),
+  (84202, 92001, NULL),
+  (84202, 92002, now() + interval '1 day');
+
+INSERT INTO ca_signin_log (user_id, matched_policy_id, decision, would_decision, report_only, occurred_at)
+SELECT id, 900001, 'allow', 'block', TRUE, now() - interval '7 days'
+FROM generate_series(84005, 84202) AS id;
+INSERT INTO ca_signin_log (user_id, matched_policy_id, decision, would_decision, report_only, occurred_at)
+VALUES
+  (84003, 900001, 'allow', 'block', TRUE, now()),
+  (84202, 900001, 'allow', 'block', TRUE, now()),
+  (84004, 900001, 'allow', 'block', TRUE, now() - interval '7 days 1 microsecond'),
+  (84004, 900002, 'allow', 'block', TRUE, now());
+
+SELECT is(ca_policy_impact(900001, '7d', NULL),
+          '{"window":"7d","window_has_data":true,"matched":205,"would_block":204,
+            "would_step_up":1,"would_notify":0,"distinct_users":202,"would_block_admins":3}'::jsonb,
+          'summary counts events, all matched users and distinct blocked admins separately');
+
+CREATE TEMP TABLE impact_sample AS SELECT ca_policy_impact(900001, '7d', 'blocked_users') AS result;
+SELECT is((SELECT result - 'users' - 'admin_users' FROM impact_sample),
+          '{"total":201,"shown":200}'::jsonb,
+          'the cap applies only to the sample');
+SELECT results_eq(
+  $$ SELECT (u->>'id')::int, (u->>'is_admin')::boolean
+     FROM impact_sample, jsonb_array_elements(result->'users') AS u
+     ORDER BY 1 $$,
+  $$ SELECT id, id IN (84001, 84002) FROM generate_series(84001, 84201) AS id
+     WHERE id <> 84004 ORDER BY id $$,
+  'sample contains exactly 200 distinct people, excludes step-up and ignores expired roles');
+SELECT is((SELECT result->'admin_users' FROM impact_sample),
+          '[{"id":84001,"address":"u1@ci.test"},{"id":84002,"address":"u2@ci.test"},
+            {"id":84202,"address":"u84202@ci.test"}]'::jsonb,
+          'the repeated admin outside the sample appears exactly once');
+
+-- Promotion rejects incomplete impact (conditional-access/DOX.md, #313).
+-- Keep each bad block in a separate append-only history with valid blocks.
+INSERT INTO users (id, username, domain_id, email, display_name, enabled) VALUES
+  (0, 'ci_zero', 97100, 'zero@ci.test', 'Zero', TRUE),
+  (-1, 'ci_negative', 97100, 'negative@ci.test', 'Negative', TRUE);
+CREATE TEMP TABLE bad_blocks (policy_id bigint, bad_id bigint, valid_count int, reason text);
+INSERT INTO bad_blocks VALUES
+  (900003, NULL, 1, 'missing identity'),
+  (900004, 83999, 1, 'orphan identity'),
+  (900005, 0, 1, 'zero ID with a matching account'),
+  (900006, -1, 1, 'negative ID with a matching account'),
+  (900007, NULL, 200, 'missing identity after 200 users'),
+  (900008, 84999, 200, 'orphan identity after 200 users'),
+  (900009, NULL, 0, 'blocked events without an identified person');
+
+INSERT INTO conditional_access_policies (id, priority, name, state, scope_type, scope_target, actions)
+SELECT policy_id, (policy_id - 899900)::integer, 'ci-invalid-' || policy_id, 'report_only', 'user', '84001',
+       '{"operator":"all","grants":[{"action":"block"}]}'
+FROM bad_blocks;
+INSERT INTO ca_signin_log (user_id, matched_policy_id, decision, would_decision, report_only)
+SELECT id, policy_id, 'allow', 'block', TRUE
+FROM bad_blocks, generate_series(84001, 84000 + valid_count) AS id
+UNION ALL
+SELECT bad_id, policy_id, 'allow', 'block', TRUE FROM bad_blocks;
+
+SELECT is(ca_policy_impact(900003, '7d', NULL)->'would_block', '2'::jsonb,
+          'event analytics still count a block without a user ID');
+SELECT throws_ok(
+  format($$ SELECT ca_policy_impact(%s, '7d', 'blocked_users') $$, policy_id),
+  '22000', 'invalid blocked user identity', 'blocked list rejects ' || reason)
+FROM bad_blocks ORDER BY policy_id;
+SELECT throws_ok(
+  format($$ SELECT ca_policy_promote(%s, 84001) $$, policy_id),
+  '22000', 'invalid blocked user identity', 'confirmation rejects ' || reason)
+FROM bad_blocks ORDER BY policy_id;
+
+SELECT is(
+  (SELECT count(*) FROM conditional_access_policies
+   WHERE id BETWEEN 900001 AND 900009 AND state='report_only' AND NOT enabled),
+  9::bigint, 'impact reads and rejected confirmations leave all policies in report-only mode');
+SELECT is(
+  (SELECT count(*) FROM admin_audit_log
+   WHERE target_type='conditional_access_policy' AND target_id BETWEEN 900001 AND 900009),
+  0::bigint, 'impact reads and rejected confirmations produce no audits');
+SELECT is(notify_count('conditional_access'), 0, 'impact reads and rejected confirmations never notify');
+
+-- Keep an administrator reachable for the real global-policy transition.
+UPDATE conditional_access_policies SET exclude_users = '[84002]' WHERE id = 900001;
+SELECT is(ca_policy_promote(900001, 84002)->'would_block_users', '201'::jsonb,
+          'promotion uses the uncapped person count, not 200 rows or 204 sign-ins');
+SELECT is((SELECT after_state->'would_block_snapshot' FROM admin_audit_log
+            WHERE action = 'ca_policy_promote' AND target_id = 900001), '204'::jsonb,
+          'audit records all 204 blocked sign-ins, including repeats');
+SELECT is(notify_count('conditional_access'), 1, 'only the successful promotion notifies');
+
+INSERT INTO domains (id, name, is_local) VALUES (97101, 'other-ci.test', TRUE);
+INSERT INTO users (id, username, domain_id, email, display_name, enabled) VALUES
+  (84203, 'ci_external', 97101, 'external@other-ci.test', 'External', TRUE);
+INSERT INTO admin_role_groups (id, name, permissions, domain_scope) VALUES
+  (92003, 'ci-writer', ARRAY['access.policy_write'], 97100),
+  (92004, 'ci-reader', ARRAY['access.policy_read'], NULL);
+INSERT INTO admin_role_assignments (user_id, role_group_id) VALUES
+  (84001, 92003), (84002, 92003), (84002, 92004);
+INSERT INTO ca_signin_log (user_id, matched_policy_id, decision, would_decision, report_only, occurred_at)
+VALUES
+  (84203, 900001, 'allow', 'block', TRUE, now() - interval '7 days'),
+  (84203, 900002, 'allow', 'block', TRUE, now() - interval '30 days'),
+  (84203, 900001, 'allow', 'step_up', TRUE, now());
+UPDATE conditional_access_policies SET scope_type='user', scope_target='84003' WHERE id IN (900001, 900002);
+SELECT is(rust_ca_policy_impact_reach(84001, 900001, NULL, '{access.policy_write}'), true,
+          'a scoped writer can read totals after the policy moves to a reachable user');
+SELECT is(rust_ca_policy_impact_reach(84001, 900001, '24h', '{access.policy_write}'), true,
+          'an older foreign block and a recent step-up do not hide the 24-hour list');
+SELECT is(rust_ca_policy_impact_reach(84001, 900001, '7d', '{access.policy_read,access.policy_write}'), false,
+          'a foreign block at the seven-day boundary denies the list even beyond the first 200');
+SELECT is(rust_ca_policy_impact_reach(84002, 900001, '7d', '{access.policy_read,access.policy_write}'), true,
+          'an organization-wide reader can see the full historical list');
+SELECT is(rust_ca_policy_impact_reach(84002, 900001, '7d', '{access.policy_write}'), false,
+          'an organization-wide read grant cannot extend write preview reach');
+SELECT is(rust_ca_policy_impact_reach(84001, 900002, '7d', '{access.policy_write}'), true,
+          'a scoped writer sees the preview with only older foreign blocks');
+SELECT is(rust_ca_policy_impact_reach(84001, 900002, '30d', '{access.policy_write}'), false,
+          'the thirty-day list still includes the foreign block on its boundary');
+UPDATE conditional_access_policies SET scope_target='84203' WHERE id=900001;
+SELECT is(rust_ca_policy_impact_reach(84001, 900001, '24h', '{access.policy_write}'), false,
+          'a reachable history cannot substitute for current target reach');
+SELECT is(rust_ca_policy_impact_reach(84001, 999999999, NULL, '{access.policy_write}'), false,
+          'missing policy IDs stay hidden from scoped callers');
 
 SELECT finish();
 ROLLBACK;
