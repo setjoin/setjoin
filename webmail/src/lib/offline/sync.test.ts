@@ -1,4 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import type { OfflineDbBridge } from '$lib/native/types';
+import { MAIL_MIGRATION_MANIFEST, MAIL_SCHEMA_VERSION } from './migrations';
+import { admitBatch, admitOrdinaryStatement, tokenizeStatement } from './nativeBatch';
 
 vi.mock('$lib/jmap/client', () => ({
 	emailQuery: vi.fn(),
@@ -12,30 +16,50 @@ vi.mock('$lib/offline/network', () => ({
 	onNetworkChange: vi.fn(() => () => {})
 }));
 
-function fakeDb() {
-	// Full row persisted so getMessage's dirty_fields pre-check works in applyRecord.
-	const messages = new Map<string, Record<string, unknown>>();
+const windowCutoff = '2026-05-24T00:00:00.000Z';
+
+function mailDb(sqlite: DatabaseSync): Partial<OfflineDbBridge> {
+	for (const step of MAIL_MIGRATION_MANIFEST.steps) for (const sql of step.statements) sqlite.exec(sql);
+	sqlite.prepare('INSERT INTO meta_mail(key,value) VALUES (?,?)').run('schema_version', String(MAIL_SCHEMA_VERSION));
+
+	function prepare(app: string, sql: string) {
+		expect(app).toBe('mail');
+		expect(admitOrdinaryStatement(sql).kind).toBe('ok');
+		return sqlite.prepare(sql);
+	}
 	return {
-		open: vi.fn(async (_a: string) => {}), isOpen: vi.fn(async (_a: string) => true), wipe: vi.fn(async (_a: string) => {}),
-		migrateStore: vi.fn(async (_appKey: string, version: number) => ({ version })),
-		exec: vi.fn(async (_appKey: string, sql: string, p: unknown[] = []) => {
-			if (/^\s*CREATE/i.test(sql)) return 0;
-			// upsertMessage passes: id[0], threadId[1], receivedAt[2], flags[3], hasAttachment[4],
-			// cacheState[5], syncedAt[6], from[7], to[8], cc[9], bcc[10], subject[11],
-			// preview[12], version[13], dirty_fields[14]
-			if (/INSERT OR REPLACE INTO messages\b/i.test(sql)) messages.set(p[0] as string, { id: p[0], thread_id: p[1], received_at: p[2], flags: p[3] ?? '[]', has_attachment: p[4] ?? 0, cache_state: p[5] ?? 'meta', synced_at: p[6] ?? 0, from_: p[7] ?? '', to_: p[8] ?? '', cc: p[9] ?? '', bcc: p[10] ?? '', subject: p[11] ?? '', preview: p[12] ?? '', version: p[13] ?? 0, dirty_fields: p[14] ?? '[]' });
-			else if (/DELETE FROM messages WHERE received_at </i.test(sql)) { for (const [id, m] of messages) if ((m.received_at as number) < (p[0] as number)) messages.delete(id); }
-			return 1;
-		}),
-		query: vi.fn(async (_appKey: string, sql: string, p: unknown[] = []) => {
-			if (/COUNT\(\*\).*received_at </i.test(sql)) { let n = 0; for (const m of messages.values()) if ((m.received_at as number) < (p[0] as number)) n++; return [{ n }]; }
-			if (/ORDER BY received_at/i.test(sql)) return [...messages.values()].map((m) => ({ ...m, tag_ids: '' }));
-			// getMessage: WHERE m.id = ? (also covers mergeServerDelta's SELECT * FROM messages WHERE id = ?)
-			if (/WHERE m?\.?id\s*=\s*\?/i.test(sql) && p.length === 1) { const m = messages.get(p[0] as string); return m ? [{ ...m, tag_ids: '' }] : []; }
-			// mergeServerDelta's SELECT version, dirty_fields FROM messages WHERE id = ?
-			if (/SELECT.*version.*dirty_fields.*FROM messages WHERE id/i.test(sql) && p.length === 1) { const m = messages.get(p[0] as string); return m ? [{ version: m.version ?? 0, dirty_fields: m.dirty_fields ?? '[]' }] : []; }
-			return [];
-		}),
+		async isOpen(app) { expect(app).toBe('mail'); return true; },
+		async migrateStore(app, version) {
+			expect([app, version]).toEqual(['mail', MAIL_SCHEMA_VERSION]);
+			return { version: MAIL_SCHEMA_VERSION };
+		},
+		async query<T>(app: string, sql: string, params: unknown[] = []) {
+			return prepare(app, sql).all(...params as SQLInputValue[]) as T[];
+		},
+		async exec(app, sql, params = []) {
+			return Number(prepare(app, sql).run(...params as SQLInputValue[]).changes);
+		},
+		async transactionBatch(app, statements, budget) {
+			expect(app).toBe('mail');
+			expect(budget).toEqual({ maxStatements: 64, maxParamBytes: 1_048_576 });
+			expect(admitBatch('mail', app, budget, statements)).toMatchObject({ kind: 'admitted', statementCount: 4 });
+			for (const { sql, params } of statements) {
+				expect(tokenizeStatement(sql).leadingKeyword).toBe('delete');
+				expect(params).toStrictEqual([Date.parse(windowCutoff)]);
+			}
+			sqlite.exec('BEGIN IMMEDIATE');
+			try {
+				let changed = 0;
+				for (const { sql, params } of statements) {
+					changed += Number(sqlite.prepare(sql).run(...params as SQLInputValue[]).changes);
+				}
+				sqlite.exec('COMMIT');
+				return changed;
+			} catch (error) {
+				sqlite.exec('ROLLBACK');
+				throw error;
+			}
+		}
 	};
 }
 
@@ -43,9 +67,15 @@ import { emailQuery, emailGet } from '$lib/jmap/client';
 
 describe('windowed sync', () => {
 	let sync: typeof import('./sync');
+	let sqlite: DatabaseSync;
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		sqlite.close();
+	});
 	beforeEach(async () => {
 		vi.resetModules();
-		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
+		sqlite = new DatabaseSync(':memory:');
+		vi.stubGlobal('setjoinNative', { version: 2, capabilities: ['mailDb'], db: mailDb(sqlite) });
 		vi.mocked(emailQuery).mockResolvedValue({ ids: ['10'], total: 1 } as never);
 		vi.mocked(emailGet).mockResolvedValue([
 			{ id: '10', threadId: 't', mailboxIds: { Inbox: true }, keywords: { $seen: true }, receivedAt: '2026-06-20T00:00:00Z', hasAttachment: false, preview: 'p', subject: 'S', from: [{ email: 'a@x' }], to: [{ email: 'b@y' }] }
@@ -57,14 +87,35 @@ describe('windowed sync', () => {
 		await sync.syncWindow({ window: '30d', now: Date.parse('2026-06-23T00:00:00Z') });
 		expect(emailGet).toHaveBeenCalledWith(['10'], sync.METADATA_PROPS, undefined);
 		const filter = vi.mocked(emailQuery).mock.calls[0][0] as { after?: string };
-		expect(filter.after).toBeDefined();
+		expect(filter.after).toBe(windowCutoff);
 	});
 
 	it('evicts rows older than the window', async () => {
 		const store = (await import('./store')).getStore()!;
-		await store.upsertMessage({ id: 'old', threadId: 't', receivedAt: Date.parse('2020-01-01T00:00:00Z'), flags: [], hasAttachment: false, cacheState: 'meta', syncedAt: 0, from: '', to: '', cc: '', bcc: '', subject: 'o', preview: '', tagIds: [] });
+		const old = {
+			id: 'old', threadId: 't', receivedAt: Date.parse(windowCutoff) - 1, flags: [], hasAttachment: false,
+			cacheState: 'full' as const, syncedAt: 0, from: '', to: '', cc: '', bcc: '', subject: 'o', preview: '', tagIds: ['Inbox']
+		};
+		const boundary = { ...old, id: 'boundary', receivedAt: Date.parse(windowCutoff) };
+		const children = [
+			'SELECT id FROM bodies WHERE id = ?', 'SELECT id FROM messages_fts WHERE id = ?',
+			'SELECT message_id FROM message_tags WHERE message_id = ?'
+		].map(sql => sqlite.prepare(sql));
+		for (const row of [old, boundary]) {
+			await store.upsertMessage(row);
+			sqlite.prepare('INSERT INTO bodies(id) VALUES (?)').run(row.id);
+			expect(await store.getMessage(row.id)).toMatchObject(row);
+			for (const query of children) expect(query.all(row.id)).toHaveLength(1);
+		}
 		const res = await sync.syncWindow({ window: '30d', now: Date.parse('2026-06-23T00:00:00Z') });
-		expect(res!.evicted).toBeGreaterThanOrEqual(1);
+		expect(res!.evicted).toBe(1);
+		expect(await store.getMessage('old')).toBeNull();
+		expect(await store.getMessage('boundary')).toMatchObject(boundary);
+		for (const query of children) {
+			expect(query.all('old')).toHaveLength(0);
+			expect(query.all('boundary')).toHaveLength(1);
+		}
+		expect(await store.getMessage('10')).toMatchObject({ id: '10', subject: 'S' });
 	});
 
 	it('F2 barrier: a mid-replay StateChange does not clobber an optimistic row', async () => {
@@ -109,9 +160,12 @@ describe('windowed sync', () => {
 		// The two domains are incomparable — after a windowed resync, emailState must be
 		// cleared so syncDelta never treats a receivedAt value as a valid sinceState.
 		const store = (await import('./store')).getStore()!;
+		await store.setMeta('emailState', 'prior');
+		expect(await store.getMeta('emailState')).toBe('prior');
 		const spy = vi.spyOn(store, 'setMeta');
 		await sync.syncWindow({ window: '30d', now: Date.parse('2026-06-23T00:00:00Z') });
 		expect(spy).toHaveBeenCalledWith('emailState', '');
+		expect(await store.getMeta('emailState')).toBe('');
 	});
 });
 
