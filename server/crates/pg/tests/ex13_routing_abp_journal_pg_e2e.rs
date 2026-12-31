@@ -577,6 +577,7 @@ async fn address_book_resolution_is_bound_to_live_viewer_and_tenant() {
 }
 
 const TRANSPORT: &str = "2dc693be-a9b2-4b27-95dd-730dd67ba2e1";
+const SECOND_TRANSPORT: &str = "2dc693be-a9b2-4b27-95dd-730dd67ba2e2";
 const MESSAGE: &str = "<original@example.test>";
 const PARTICIPANTS: &[&str] = &[
     "sender@example.test",
@@ -617,6 +618,19 @@ impl Fixture {
         wrapped: bool,
         outcome: &str,
     ) -> Result<Row, StatementFailure> {
+        self.capture_report(tx, revision, wrapped, outcome, TRANSPORT, REPORT)
+            .await
+    }
+
+    async fn capture_report(
+        &self,
+        tx: &mut WorkerTx,
+        revision: i64,
+        wrapped: bool,
+        outcome: &str,
+        transport: &str,
+        report: &[u8],
+    ) -> Result<Row, StatementFailure> {
         tx.query(
             "SELECT incident_id::text,generation,attempt_count,status,outcome,
                     next_attempt_at=recorded_at+interval '1 minute',next_attempt_at IS NULL
@@ -624,14 +638,14 @@ impl Fixture {
             &[
                 (&self.tenant, Type::INT8),
                 (&revision, Type::INT8),
-                (&TRANSPORT, Type::TEXT),
+                (&transport, Type::TEXT),
                 (&self.first.mailbox, Type::INT8),
                 (&self.second.mailbox, Type::INT8),
                 (&self.first.email, Type::TEXT),
                 (&self.second.email, Type::TEXT),
                 (&MESSAGE, Type::TEXT),
                 (&PARTICIPANTS, Type::TEXT_ARRAY),
-                (&REPORT, Type::BYTEA),
+                (&report, Type::BYTEA),
                 (&wrapped, Type::BOOL),
                 (&outcome, Type::TEXT),
             ],
@@ -683,55 +697,72 @@ async fn strict_journaling_blocks_delivery_and_defer_pins_the_complete_report() 
             tx.rollback().await.unwrap();
         }
         let mut tx = fx.worker.begin_read_write().await.unwrap();
-        let first = fx.capture(&mut tx, 2, true, "transient").await.unwrap();
-        let incident: String = first.get(0);
-        assert_eq!(first.get::<_, i32>(1), 1);
-        assert_eq!(first.get::<_, i32>(2), 1);
-        assert_eq!(first.get::<_, String>(3), "deferred");
-        assert_eq!(first.get::<_, String>(4), "transient");
-        assert!(first.get::<_, bool>(5));
+        let mut incidents = std::collections::BTreeSet::new();
+        for transport in [TRANSPORT, SECOND_TRANSPORT] {
+            let first = fx
+                .capture_report(&mut tx, 2, true, "transient", transport, REPORT)
+                .await
+                .unwrap();
+            let incident: String = first.get(0);
+            assert_eq!(first.get::<_, i32>(1), 1);
+            assert_eq!(first.get::<_, i32>(2), 1);
+            assert_eq!(first.get::<_, String>(3), "deferred");
+            assert_eq!(first.get::<_, String>(4), "transient");
+            assert!(first.get::<_, bool>(5));
 
-        let evidence = one(tx
-            .query(
-                "SELECT e.transport_id::text,e.rule_id,e.rule_revision,e.alternate_mailbox_id,
-                    e.journal_address,e.alternate_address,e.message_id,e.participants,e.report,
-                    e.report_sha256=sha256($4) AS digest_matches,
-                    d.retention_until=e.created_at+interval '7 days' AS retained,
-                    d.generation=1 AND d.status='deferred' AND d.attempt_count=1 AS first_attempt,
-                    EXISTS(SELECT FROM public.notify_intents n WHERE n.channel='admin:alert'
-                           AND n.payload=jsonb_build_object('type','journal_dead_letter',
-                               'incident',e.incident_id,'failure','transient','severity','warning')::text)
-                        AS redacted_alert
-             FROM public.journaling_envelopes e
-             JOIN public.journaling_dead_letter d USING (tenant_id,incident_id)
-             WHERE e.tenant_id=$1 AND e.incident_id=$2::uuid AND e.journal_mailbox_id=$3",
-                &[
-                    (&fx.tenant, Type::INT8),
-                    (&incident, Type::TEXT),
-                    (&fx.first.mailbox, Type::INT8),
-                    (&REPORT, Type::BYTEA),
-                ],
-            )
-            .await
-            .unwrap());
-        assert_eq!(evidence.get::<_, String>(0), TRANSPORT);
-        assert_eq!(evidence.get::<_, i64>(1), 19);
-        assert_eq!(evidence.get::<_, i64>(2), 2);
-        assert_eq!(evidence.get::<_, i64>(3), fx.second.mailbox);
-        assert_eq!(evidence.get::<_, String>(4), fx.first.email);
-        assert_eq!(evidence.get::<_, String>(5), fx.second.email);
-        assert_eq!(evidence.get::<_, String>(6), MESSAGE);
-        assert_eq!(evidence.get::<_, Vec<String>>(7), PARTICIPANTS);
-        assert_eq!(evidence.get::<_, Vec<u8>>(8), REPORT);
-        for field in [
-            "digest_matches",
-            "retained",
-            "first_attempt",
-            "redacted_alert",
-        ] {
-            assert!(evidence.get::<_, bool>(field), "journal evidence: {field}");
+            let evidence = one(tx
+                .query(
+                    "SELECT e.transport_id::text,e.rule_id,e.rule_revision,e.alternate_mailbox_id,
+                        e.journal_address,e.alternate_address,e.message_id,e.participants,e.report,
+                        e.report_sha256=sha256($4) AS digest_matches,
+                        d.retention_until=e.created_at+interval '7 days' AS retained,
+                        d.generation=1 AND d.status='deferred' AND d.attempt_count=1 AS first_attempt,
+                        ARRAY(SELECT n.payload FROM public.notify_intents n WHERE n.channel='admin:alert'
+                              AND n.payload LIKE '%'||e.incident_id::text||'%')
+                           = ARRAY[jsonb_build_object('type','journal_dead_letter',
+                               'incident',e.incident_id,'failure','transient','severity','warning')::text]
+                           AS redacted_alert
+                 FROM public.journaling_envelopes e
+                 JOIN public.journaling_dead_letter d USING (tenant_id,incident_id)
+                 WHERE e.tenant_id=$1 AND e.incident_id=$2::uuid AND e.journal_mailbox_id=$3",
+                    &[
+                        (&fx.tenant, Type::INT8),
+                        (&incident, Type::TEXT),
+                        (&fx.first.mailbox, Type::INT8),
+                        (&REPORT, Type::BYTEA),
+                    ],
+                )
+                .await
+                .unwrap());
+            assert_eq!(evidence.get::<_, String>(0), transport);
+            assert_eq!(evidence.get::<_, i64>(1), 19);
+            assert_eq!(evidence.get::<_, i64>(2), 2);
+            assert_eq!(evidence.get::<_, i64>(3), fx.second.mailbox);
+            assert_eq!(evidence.get::<_, String>(4), fx.first.email);
+            assert_eq!(evidence.get::<_, String>(5), fx.second.email);
+            assert_eq!(evidence.get::<_, String>(6), MESSAGE);
+            assert_eq!(evidence.get::<_, Vec<String>>(7), PARTICIPANTS);
+            assert_eq!(evidence.get::<_, Vec<u8>>(8), REPORT);
+            for field in [
+                "digest_matches",
+                "retained",
+                "first_attempt",
+                "redacted_alert",
+            ] {
+                assert!(evidence.get::<_, bool>(field), "journal evidence: {field}");
+            }
+            assert!(incidents.insert(incident));
         }
         rejected(fx.capture(&mut tx, 2, true, "transient").await, "23505");
+        tx.rollback().await.unwrap();
+
+        let mut tx = fx.worker.begin_read_write().await.unwrap();
+        fx.capture(&mut tx, 2, true, "transient").await.unwrap();
+        rejected(
+            fx.capture_report(&mut tx, 2, true, "transient", TRANSPORT, DUE_REPORT)
+                .await,
+            "23505",
+        );
         tx.rollback().await.unwrap();
 
         let mut tx = fx.worker.begin_read_write().await.unwrap();
@@ -851,6 +882,8 @@ async fn dead_letter_retry_requires_a_due_tenant_bound_receipt() {
             let initial = fx.capture(&mut tx, 1, true, "transient").await.unwrap();
             let expired = outcome == "expired";
             let id = due(&mut tx, fx, initial.get(0), expired).await;
+            let sibling = due(&mut tx, fx, initial.get(0), false).await;
+            assert_ne!(id, sibling);
             if !expired {
                 let claim = retry(&mut tx, fx.tenant, &id, 1, "claim", journal, DUE_REPORT)
                     .await
@@ -871,6 +904,13 @@ async fn dead_letter_retry_requires_a_due_tenant_bound_receipt() {
             } else {
                 assert!(settled.get::<_, bool>(4));
             }
+            let independent = retry(
+                &mut tx, fx.tenant, &sibling, 1, "terminal", journal, DUE_REPORT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(independent.get::<_, i32>(0), 2);
+            assert_eq!(independent.get::<_, String>(3), "terminal");
             let history = one(tx
                 .query(
                     "SELECT array_agg(status ORDER BY generation)

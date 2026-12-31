@@ -1,6 +1,6 @@
 -- EX13-17/18/19. Loaded after provisioning and reducer replay.
 BEGIN;
-SELECT plan(105);
+SELECT plan(108);
 SELECT mk_account('ex28-viewer') AS a, mk_account('ex28-admin') AS b,
        mk_account('ex28-journal') AS j, mk_account('ex28-alternate') AS alt \gset
 SELECT user_id AS ua, domain_id AS tenant FROM account_scope(:a) \gset
@@ -219,9 +219,10 @@ SELECT throws_ok(format($$SELECT journaling_rule_apply(1,0,'Global',NULL,%s,%s,'
 SELECT is(journaling_rule_apply(1,0,'Global',NULL,:j,:alt,'fail_closed',true),1::bigint,
   'admin installs fail closed journal rule');
 RESET ROLE;
-SELECT format($q$SELECT journaling_failure(%s,1,1,gen_random_uuid(),%s,%s,%L,%L,'<msg@test>',
+SELECT gen_random_uuid() AS transport, gen_random_uuid() AS second_transport \gset
+SELECT format($q$SELECT journaling_failure(%s,1,1,%L,%s,%s,%L,%L,'<msg@test>',
   ARRAY['sender@example.test','recipient@example.test'],'report'::bytea,true,'transient')$q$,
-  :tenant,:j,:alt,:'ja',:'aa') AS failed \gset
+  :tenant,:'transport',:j,:alt,:'ja',:'aa') AS failed \gset
 SET LOCAL ROLE setjoin_worker;
 SELECT throws_ok(:'failed','42501','Journal failure blocks primary delivery','fail closed stops primary delivery');
 SELECT is((SELECT count(*) FROM journaling_envelopes WHERE tenant_id=:tenant),0::bigint,
@@ -245,7 +246,7 @@ SELECT throws_ok(format($$DELETE FROM admin_audit_log WHERE user_id=%s AND actio
 
 SET LOCAL ROLE setjoin_worker;
 SELECT throws_ok(:'failed','42501',NULL,'old rule revision cannot admit a report');
-SELECT replace(:'failed',',1,1,gen_random_uuid()',',1,2,gen_random_uuid()') AS deferred \gset
+SELECT replace(:'failed',',1,1,',',1,2,') AS deferred \gset
 SELECT throws_ok(replace(:'deferred','recipient@example.test',upper(:'aa')),'42501',NULL,
   'expanded alternate recipient loop is denied');
 SELECT throws_ok(replace(:'deferred','sender@example.test',:'ja'),'42501',NULL,'journal sender loop is denied');
@@ -253,15 +254,29 @@ SELECT throws_ok(replace(:'deferred',:'ja','wrong@example.test'),'42501',NULL,'r
 SELECT throws_ok(replace(:'deferred','true','false'),'42501',NULL,'unverified wrapper marker is denied');
 SELECT throws_ok(replace(:'deferred','sender@example.test','bad..sender@example.test'),'42501',NULL,
   'malformed sender is denied');
-SELECT incident_id AS incident FROM journaling_failure(:tenant,1,2,gen_random_uuid(),:j,:alt,:'ja',:'aa',
+SELECT incident_id AS incident FROM journaling_failure(:tenant,1,2,:'transport',:j,:alt,:'ja',:'aa',
   '<msg@test>',ARRAY['sender@example.test','recipient@example.test'],'report'::bytea,true,'transient') \gset
-SELECT ok((SELECT report='report'::bytea AND report_sha256=sha256('report'::bytea) AND journal_mailbox_id=:j
-  FROM journaling_envelopes WHERE tenant_id=:tenant AND incident_id=:'incident'),'worker persists exact journal envelope');
-SELECT ok((SELECT status='deferred' AND attempt_count=1 AND next_attempt_at=recorded_at+interval '1 minute'
-  FROM journaling_dead_letter WHERE tenant_id=:tenant AND incident_id=:'incident'),'worker appends first deferred attempt');
-SELECT ok(EXISTS (SELECT 1 FROM notify_intents WHERE channel='admin:alert' AND payload LIKE '%'||:'incident'||'%'
-  AND payload NOT LIKE '%@%' AND payload NOT LIKE '%report%'),'defer includes a redacted alert');
 SELECT throws_ok(:'deferred','23505',NULL,'same pinned report cannot restart retries');
+SELECT throws_ok(replace(:'deferred','''report''::bytea','''changed''::bytea'),'23505',NULL,
+  'changed bytes cannot restart the same transport');
+SELECT incident_id AS second_incident FROM journaling_failure(:tenant,1,2,:'second_transport',:j,:alt,:'ja',:'aa',
+  '<msg@test>',ARRAY['sender@example.test','recipient@example.test'],'report'::bytea,true,'transient') \gset
+SELECT ok((SELECT count(*)=2 AND count(DISTINCT incident_id)=2
+    AND bool_and(report='report'::bytea AND report_sha256=sha256('report'::bytea)
+      AND ((incident_id=:'incident' AND transport_id=:'transport')
+        OR (incident_id=:'second_incident' AND transport_id=:'second_transport')))
+  FROM journaling_envelopes WHERE tenant_id=:tenant AND journal_mailbox_id=:j),
+  'worker persists exact journal envelope');
+SELECT ok((SELECT count(*)=2 AND count(DISTINCT incident_id)=2
+    AND bool_and(status='deferred' AND generation=1 AND attempt_count=1 AND next_attempt_at=recorded_at+interval '1 minute')
+  FROM journaling_dead_letter WHERE tenant_id=:tenant AND incident_id IN (:'incident',:'second_incident')),
+  'worker appends first deferred attempt');
+SELECT ok((SELECT bool_and(ARRAY(
+    SELECT payload FROM notify_intents WHERE channel='admin:alert' AND payload LIKE '%'||e.incident_id::text||'%'
+  )=ARRAY[jsonb_build_object('type','journal_dead_letter','incident',e.incident_id,
+    'failure','transient','severity','warning')::text])
+  FROM journaling_envelopes e WHERE tenant_id=:tenant AND journal_mailbox_id=:j),
+  'each transport emits exactly one redacted alert');
 SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'delivered',%s,sha256('report'::bytea))$$,:tenant,:'incident',:j),
   '42501',NULL,'early retry rejected');
 SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'delivered',%s,sha256('report'::bytea))$$,:other,:'incident',:j),
@@ -278,7 +293,8 @@ SELECT throws_ok(format('UPDATE journaling_envelopes SET report=NULL WHERE incid
 INSERT INTO journaling_envelopes(tenant_id,transport_id,rule_id,rule_revision,journal_mailbox_id,
   alternate_mailbox_id,journal_address,alternate_address,message_id,participants,report,created_at)
 SELECT tenant_id,gen_random_uuid(),rule_id,rule_revision,journal_mailbox_id,alternate_mailbox_id,
-  journal_address,alternate_address,label,participants,label::bytea,now()-age
+  journal_address,alternate_address,label,participants,
+  CASE WHEN label='retry' THEN 'receipt' ELSE label END::bytea,now()-age
   FROM journaling_envelopes CROSS JOIN (VALUES ('retry',interval '1 hour'),('last',interval '1 day'),
     ('expired',interval '8 days'),('receipt',interval '1 hour')) f(label,age)
   WHERE tenant_id=:tenant AND incident_id=:'incident';
@@ -292,11 +308,11 @@ SELECT incident_id AS last_id FROM journaling_envelopes WHERE tenant_id=:tenant 
 SELECT incident_id AS expired FROM journaling_envelopes WHERE tenant_id=:tenant AND message_id='expired' \gset
 SELECT incident_id AS receipt FROM journaling_envelopes WHERE tenant_id=:tenant AND message_id='receipt' \gset
 SET LOCAL ROLE setjoin_worker;
-SELECT is((SELECT generation FROM journaling_retry(:tenant,:'retry',1,'claim',:j,sha256('retry'::bytea))),
+SELECT is((SELECT generation FROM journaling_retry(:tenant,:'retry',1,'claim',:j,sha256('receipt'::bytea))),
   1,'due claim locks the current attempt without consuming a retry');
 SELECT ok((SELECT attempt_count=2 AND next_attempt_at=recorded_at+interval '2 minutes'
-  FROM journaling_retry(:tenant,:'retry',1,'transient',:j,sha256('retry'::bytea))),'bounded backoff doubles');
-SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'terminal',%s,sha256('retry'::bytea))$$,:tenant,:'retry',:j),
+  FROM journaling_retry(:tenant,:'retry',1,'transient',:j,sha256('receipt'::bytea))),'bounded backoff doubles');
+SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'terminal',%s,sha256('receipt'::bytea))$$,:tenant,:'retry',:j),
   '42501',NULL,'lost claim cannot append stale attempt');
 SELECT ok((SELECT attempt_count=10 AND status='quarantined' AND next_attempt_at IS NULL
   FROM journaling_retry(:tenant,:'last_id',9,'transient',:j,sha256('last'::bytea))),'tenth attempt quarantines');
@@ -308,8 +324,13 @@ SELECT ok((SELECT attempt_count=1 AND status='quarantined'
   FROM journaling_retry(:tenant,:'expired',1,'expired',:j,sha256('expired'::bytea))),'deadline preserves evidence without retry');
 SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'delivered',%s,sha256('wrong'::bytea))$$,:tenant,:'receipt',:j),
   '42501','Unverified journal attempt','unmatched digest cannot settle delivery');
+SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'delivered',%s,sha256('receipt'::bytea))$$,:tenant,:'receipt',:alt),
+  '42501','Unverified journal attempt','wrong mailbox cannot settle delivery');
 SELECT is((SELECT status FROM journaling_retry(:tenant,:'receipt',1,'delivered',:j,sha256('receipt'::bytea))),
   'delivered','matching receipt settles delivery');
+SELECT is((SELECT array_agg(status ORDER BY generation) FROM journaling_dead_letter
+  WHERE tenant_id=:tenant AND incident_id=:'retry'),ARRAY['deferred','deferred'],
+  'settling an equal digest leaves the other transport on its own retry schedule');
 RESET ROLE;
 
 SET LOCAL ROLE setjoin_app;

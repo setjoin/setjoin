@@ -3,8 +3,8 @@
 
 use setjoin_compliance::{
     journal_delivery_policy::{
-        plan_replay, DeliveryReceipt, Denial as PolicyDenial, FailurePlan, ReplayPlan, Severity,
-        MAX_RETENTION_SECONDS,
+        plan_replay, DeliveryReceipt as PolicyReceipt, Denial as PolicyDenial, FailurePlan,
+        ReplayPlan, Severity, MAX_RETENTION_SECONDS,
     },
     journal_envelope_guard::{
         build, Binding, CommitReceipt, Denial, FailureCode, JournalFailureMode, Request, Snapshot,
@@ -16,7 +16,7 @@ use setjoin_compliance::{
 };
 use setjoin_contracts::ids::OperationId;
 use setjoin_mime::journal_envelope as mime;
-use setjoin_worker_adapters::journaling_worker::Settings;
+use setjoin_worker_adapters::journaling_worker::{DeliveryReceipt, Settings};
 use sha2::{Digest, Sha256};
 
 const NOW: u64 = 1_750_000_000;
@@ -133,9 +133,11 @@ fn overlapping_rules_collapse_copies_but_keep_both_blind_deliveries() -> Result<
         message_id: "transport-18",
         ..message
     };
-    let copies = evaluate(&rules, &[message, message, distinct]);
+    let copies: Vec<_> = evaluate(&rules, &[message, message, distinct])
+        .into_iter()
+        .collect();
     assert_eq!(
-        copies.into_iter().collect::<Vec<_>>(),
+        copies,
         ["transport-17", "transport-18"].map(|message_id| JournalCopy {
             message_id,
             journal_mailbox_id: live.binding.journal_mailbox_id,
@@ -146,6 +148,38 @@ fn overlapping_rules_collapse_copies_but_keep_both_blind_deliveries() -> Result<
     let pending =
         build(live, request(live.binding, &p1))?.plan_failure(live, FailureCode::Transient, NOW)?;
     let report = pending.envelope().report();
+    let other = build(
+        live,
+        Request {
+            transport_id: OperationId([18; 16]),
+            ..request(live.binding, &p1)
+        },
+    )?
+    .plan_failure(live, FailureCode::Transient, NOW)?;
+    let other_report = other.envelope().report();
+    assert!(report.bytes == other_report.bytes);
+    let receipt = |copy: JournalCopy<'_>, report: &Report<'_>| DeliveryReceipt {
+        tenant_id: live.binding.tenant_id,
+        journal_mailbox_id: copy.journal_mailbox_id,
+        transport_id: copy.message_id.to_owned(),
+        report_sha256: Sha256::digest(&report.bytes).into(),
+    };
+    let first = receipt(copies[0], report);
+    let second = receipt(copies[1], other_report);
+    assert!(first != second);
+    for (event, matching, unrelated) in [(&pending, &first, &second), (&other, &second, &first)] {
+        let replay = |saved: &DeliveryReceipt| {
+            plan_replay(
+                &event.letter().record,
+                live.binding.tenant_id,
+                event.envelope().report(),
+                saved.for_transport(&matching.transport_id),
+                NOW + 60,
+            )
+        };
+        assert!(matches!(replay(unrelated), Ok(ReplayPlan::Replay(_))));
+        assert!(matches!(replay(matching), Ok(ReplayPlan::AlreadyDelivered)));
+    }
     let journaled = Message {
         already_journaled: report.already_journaled,
         ..message
@@ -181,6 +215,7 @@ fn overlapping_rules_collapse_copies_but_keep_both_blind_deliveries() -> Result<
         ]
     );
     let wire = String::from_utf8_lossy(&report.bytes);
+    assert!(copies.iter().all(|copy| !wire.contains(copy.message_id)));
     let (headers, _) = wire.split_once("\r\n\r\n").expect("outer MIME headers");
     assert!(headers.contains("\r\nX-MS-Journal-Report:\r\n"));
     assert!(!headers.contains(BLIND) && !headers.contains("confidential"));
@@ -283,7 +318,7 @@ fn a_receipt_cannot_hide_a_lost_duplicate_or_suppress_another_archive() -> Resul
     let pending = build(live, input)?.plan_failure(live, FailureCode::Transient, NOW)?;
     let record = &pending.letter().record;
     let rebuilt = build(live, input)?;
-    let receipt = DeliveryReceipt {
+    let receipt = PolicyReceipt {
         tenant_id: 11,
         journal_mailbox_id: 41,
         report_sha256: Sha256::digest(&rebuilt.report().bytes).into(),
@@ -302,17 +337,17 @@ fn a_receipt_cannot_hide_a_lost_duplicate_or_suppress_another_archive() -> Resul
         replay(rebuilt.report(), receipt, NOW + 60),
         Ok(ReplayPlan::AlreadyDelivered)
     ));
-    let sibling = DeliveryReceipt {
+    let sibling = PolicyReceipt {
         journal_mailbox_id: 43,
         ..receipt
     };
     for unrelated in [
         sibling,
-        DeliveryReceipt {
+        PolicyReceipt {
             tenant_id: 12,
             ..receipt
         },
-        DeliveryReceipt {
+        PolicyReceipt {
             report_sha256: Sha256::digest(&changed.report().bytes).into(),
             ..receipt
         },
