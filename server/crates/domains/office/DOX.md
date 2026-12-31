@@ -13,6 +13,12 @@ chunk advisory lock. Bound registration rechecks the epoch under that tree.
 WOPI uses the SHA-256 of an opaque launch token. `office_wopi_file_query` resolves
 actor, file and live authority together; URL IDs never supply ownership.
 The HTTP edge is `crates/http-adapters/src/office.rs`. Office is mounted at `/api`.
+WOPI lock changes and saves use READ COMMITTED. Both reserve the same
+Drive tree before examining session locks. After waiting, recheck launch
+and lease deadlines against wall time. A peer session's live lock blocks
+acquisition and fresh saves without returning its value. An authorized
+retry can recover its committed receipt. See the [database contract](../../../../sql/reducers/CONTRACTS.md#v036-concurrency-and-signed-decisions)
+and the two-backend `office_recorded::lock_races` cases.
 The gateway and curated apps use the same
 [Office response projection](../platform/DOX.md) in
 `setjoin_platform::http::office_response`. It preserves Office SQLSTATE
