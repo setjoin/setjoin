@@ -214,6 +214,12 @@ async fn scim_delta_pages_deliver_tied_users_once() -> Result<(), BoxError> {
             .await?
             .get(0);
         tx.execute(
+            "INSERT INTO mailboxes(user_id,domain_id,email,display_name,type,is_primary)
+             SELECT id,domain_id,email,display_name,'personal',true FROM users WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+        tx.execute(
             "INSERT INTO user_identity_links(user_id,source_id,external_subject,purposes,state,link_method)
              VALUES ($1,$2,$3,ARRAY['provision'],'active','hard_anchor')",
             &[&id, &source, &name],
