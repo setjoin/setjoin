@@ -12,15 +12,33 @@ export PGPASSWORD="${E2E_PGPASSWORD:-${PGPASSWORD:-mail}}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --db) DB_NAME="$2"; shift 2 ;;
-    --pid-file) PID_FILE="$2"; shift 2 ;;
-    --evidence-dir) EVIDENCE_DIR="$2"; shift 2 ;;
-    --run-dir) RUN_DIR="$2"; shift 2 ;;
-    *) echo "Usage: cleanup.sh --db DB_NAME [--pid-file PATH] [--evidence-dir PATH] [--run-dir PATH]" >&2; exit 2 ;;
+    --db)
+      DB_NAME="$2"
+      shift 2
+      ;;
+    --pid-file)
+      PID_FILE="$2"
+      shift 2
+      ;;
+    --evidence-dir)
+      EVIDENCE_DIR="$2"
+      shift 2
+      ;;
+    --run-dir)
+      RUN_DIR="$2"
+      shift 2
+      ;;
+    *)
+      echo "Usage: cleanup.sh --db DB_NAME [--pid-file PATH] [--evidence-dir PATH] [--run-dir PATH]" >&2
+      exit 2
+      ;;
   esac
 done
 
-[ -n "$DB_NAME" ] || { echo "ERROR: --db required" >&2; exit 2; }
+[ -n "$DB_NAME" ] || {
+  echo "ERROR: --db required" >&2
+  exit 2
+}
 if [[ ! "$DB_NAME" =~ ^mailserver_vskill_[a-z0-9_]+$ ]]; then
   echo "CLEANUP REFUSED: database '$DB_NAME' does not match ^mailserver_vskill_[a-z0-9_]+\$" >&2
   exit 2
@@ -49,13 +67,13 @@ if [ -n "$PID_FILE" ]; then
     echo "CLEANUP REFUSED: pid file '$PID_FILE' does not exist" >&2
     exit 2
   fi
-  SUP_PID="$(tr -d '[:space:]' < "$PID_FILE")"
+  SUP_PID="$(tr -d '[:space:]' <"$PID_FILE")"
   if [[ ! "$SUP_PID" =~ ^[1-9][0-9]*$ ]] || [ "$SUP_PID" -eq 1 ]; then
     echo "CLEANUP REFUSED: invalid or protected PID '$SUP_PID'" >&2
     exit 2
   fi
   if kill -0 "$SUP_PID" 2>/dev/null; then
-    CMDLINE="$(tr '\0' ' ' < "/proc/${SUP_PID}/cmdline" 2>/dev/null || true)"
+    CMDLINE="$(tr '\0' ' ' <"/proc/${SUP_PID}/cmdline" 2>/dev/null || true)"
     if [[ "$CMDLINE" != *"start-test-stack.sh"* ]]; then
       echo "CLEANUP REFUSED: PID $SUP_PID cmdline does not belong to start-test-stack.sh" >&2
       exit 2

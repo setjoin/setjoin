@@ -12,6 +12,7 @@ DB_NAME="${DB_NAME:-mailserver_test}"
 
 check_static() {
   python3 - "$1" <<'PY'
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -30,14 +31,41 @@ def sql_code(sql, *, mask_strings=False):
     )
 
 
+# These two immutable prefixes wrapped every transfer in one CREATE
+# window. Pin the actual SQL, then verify the window and the role behavior.
+historical = {
+    "V019__a04_shared_calendar_imip_dst.sql": (
+        "67fc8d974d361a7a841987fd61fe61852f83b5bafa50118c2da469f7c317350b", 13
+    ),
+    "V020__a08_mail_task_reminders_and_ref_separation.sql": (
+        "da5dae79f1e51d2d53c0d7483b4292f08051f5d22d09607a071c9cf035921def", 8
+    ),
+}
 errors = []
+for name in historical:
+    if not (migrations / name).is_file():
+        errors.append(f"{name}: missing frozen migration")
 for path in sorted(migrations.glob("V*.sql")):
     version = re.match(r"V(\d+)__", path.name)
     if not version or int(version[1]) < 2:
         continue
-    sql = path.read_text(encoding="utf-8")
+    raw = path.read_bytes()
+    sql = raw.decode("utf-8")
     uncommented = sql_code(sql)
-    if re.search(r'\bapply_worker_ownership"?\s*\(', uncommented, re.IGNORECASE):
+    transfers = list(re.finditer(r'\bapply_worker_ownership"?\s*\(', uncommented, re.IGNORECASE))
+    if path.name in historical:
+        expected, count = historical[path.name]
+        grant = "GRANT CREATE ON SCHEMA public TO setjoin_worker;"
+        revoke = "REVOKE CREATE ON SCHEMA public FROM setjoin_worker;"
+        if path.is_symlink() or hashlib.sha256(raw).hexdigest() != expected:
+            errors.append(f"{path.name}: changed frozen migration")
+        if (len(transfers) != count or uncommented.count(grant) != 1
+                or uncommented.count(revoke) != 1 or not all(
+                    uncommented.index(grant) < call.start() < uncommented.index(revoke)
+                    for call in transfers
+                )):
+            errors.append(f"{path.name}: invalid ownership transfer window")
+    elif transfers:
         errors.append(
             f"{path.name}: apply_worker_ownership() can fail under setjoin_owner on PG15+. "
             "Use transaction-local GRANT CREATE ON SCHEMA -> ALTER FUNCTION ... OWNER TO setjoin_worker "
@@ -61,6 +89,13 @@ if [[ "${1:-}" == "--self-test" ]]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   printf '%s\n' '-- V001 is loaded by the bootstrap.' >"$tmp/V001__baseline.sql"
+  frozen=(
+    V019__a04_shared_calendar_imip_dst.sql
+    V020__a08_mail_task_reminders_and_ref_separation.sql
+  )
+  for name in "${frozen[@]}"; do
+    cp "$ROOT/sql/dbschema/$name" "$tmp/$name"
+  done
   check_static "$tmp"
   migration="$tmp/V002__probe.sql"
 
@@ -71,6 +106,25 @@ if [[ "${1:-}" == "--self-test" ]]; then
       exit 1
     fi
   }
+
+  for name in "${frozen[@]}"; do
+    mv "$tmp/$name" "$tmp/renamed"
+    expect_static_failure "$name: missing frozen migration"
+    cp "$tmp/renamed" "$tmp/$name"
+    printf '\n' >>"$tmp/$name"
+    expect_static_failure "$name: changed frozen migration"
+    sed '/^REVOKE CREATE ON SCHEMA public FROM setjoin_worker;/d' "$tmp/renamed" >"$tmp/$name"
+    expect_static_failure "$name: invalid ownership transfer window"
+    mv "$tmp/renamed" "$tmp/$name"
+  done
+
+  cat >"$tmp/V037__unsupported.sql" <<'SQL'
+GRANT CREATE ON SCHEMA public TO setjoin_worker;
+SELECT public.apply_worker_ownership('sample()'::regprocedure);
+REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+SQL
+  expect_static_failure 'V037__unsupported.sql: apply_worker_ownership()'
+  rm "$tmp/V037__unsupported.sql"
 
   printf '%s\n' "SELECT public.apply_worker_ownership('sample()'::regprocedure);" >"$migration"
   expect_static_failure 'V002__probe.sql: apply_worker_ownership()'
@@ -122,7 +176,8 @@ BEGIN
     RAISE EXCEPTION 'setjoin_owner must remain NOSUPERUSER NOBYPASSRLS';
   END IF;
   -- PG16 split SET membership from MEMBER. In PG15, MEMBER permits SET ROLE.
-  IF NOT pg_has_role('setjoin_owner', 'setjoin_worker',
+  IF NOT pg_has_role('setjoin_owner', 'setjoin_worker', 'USAGE')
+     OR NOT pg_has_role('setjoin_owner', 'setjoin_worker',
       CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END) THEN
     RAISE EXCEPTION 'setjoin_owner cannot transfer reducer ownership to setjoin_worker';
   END IF;
@@ -146,6 +201,49 @@ BEGIN
   END IF;
   IF has_schema_privilege('setjoin_worker', 'identity_owner_guard', 'CREATE') THEN
     RAISE EXCEPTION 'setjoin_worker retained CREATE after ownership transfer';
+  END IF;
+END
+$guard$;
+
+-- V001's INVOKER helper must fail without CREATE. Its grants execute
+-- after the transfer, through the owner's inherited worker privileges.
+CREATE FUNCTION identity_owner_guard.legacy_probe() RETURNS integer
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog
+AS 'SELECT 1';
+DO $guard$
+DECLARE
+  target regprocedure := 'identity_owner_guard.legacy_probe()'::regprocedure;
+  original_acl aclitem[];
+BEGIN
+  SELECT proacl INTO STRICT original_acl FROM pg_proc WHERE oid=target;
+  BEGIN
+    PERFORM public.apply_worker_ownership(target);
+    RAISE EXCEPTION 'legacy transfer succeeded without CREATE';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  IF NOT EXISTS (SELECT FROM pg_proc WHERE oid=target AND proowner='setjoin_owner'::regrole
+                 AND proacl IS NOT DISTINCT FROM original_acl) THEN
+    RAISE EXCEPTION 'refused transfer edited owner or grants';
+  END IF;
+END
+$guard$;
+GRANT CREATE ON SCHEMA identity_owner_guard TO setjoin_worker;
+SELECT public.apply_worker_ownership('identity_owner_guard.legacy_probe()'::regprocedure);
+REVOKE CREATE ON SCHEMA identity_owner_guard FROM setjoin_worker;
+DO $guard$
+BEGIN
+  IF has_schema_privilege('setjoin_worker', 'identity_owner_guard', 'CREATE')
+     OR NOT EXISTS (
+       SELECT FROM pg_proc p
+       WHERE p.oid='identity_owner_guard.legacy_probe()'::regprocedure
+         AND p.proowner='setjoin_worker'::regrole
+         AND (SELECT bool_and(g.grantor=p.proowner AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+                     AND array_agg(g.grantee ORDER BY g.grantee) = ARRAY(
+                       SELECT oid FROM pg_roles
+                        WHERE rolname IN ('setjoin_worker','setjoin_owner','setjoin_app') ORDER BY oid)
+                FROM aclexplode(p.proacl) g)
+     ) THEN
+    RAISE EXCEPTION 'historical ownership or execution grants drifted';
   END IF;
 END
 $guard$;
@@ -180,6 +278,13 @@ BEGIN
 END
 $guard$;
 ROLLBACK;
+DO $guard$
+BEGIN
+  IF to_regnamespace('identity_owner_guard') IS NOT NULL THEN
+    RAISE EXCEPTION 'ownership probe survived rollback';
+  END IF;
+END
+$guard$;
 SQL
 
 echo "identity owner migration guard: OK"

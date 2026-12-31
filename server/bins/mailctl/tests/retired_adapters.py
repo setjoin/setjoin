@@ -166,9 +166,7 @@ _FORWARD_COLUMNS = {
         (17, "sender_addr", None),
         (36, "imap_append_message_id", None),
     ),
-    "timers": (
-        (17, "send_handed_off_at", None),
-    ),
+    "timers": ((17, "send_handed_off_at", None),),
 }
 
 
@@ -185,10 +183,12 @@ def strip_forward_columns(data, before_ver, after_ver):
             copy = dict(row)
             for ver, col, default in specs:
                 if before_ver < ver <= after_ver:
-                    assert col in copy, f"missing V{ver:03d} column {key}.{col}"
-                    assert copy.pop(col) == default, (
-                        f"unexpected default for V{ver:03d} column {key}.{col}"
-                    )
+                    if col not in copy:
+                        raise AssertionError(f"missing V{ver:03d} column {key}.{col}")
+                    if copy.pop(col) != default:
+                        raise AssertionError(
+                            f"unexpected default for V{ver:03d} column {key}.{col}"
+                        )
             cleaned.append(copy)
         normalized[key] = cleaned
     return normalized

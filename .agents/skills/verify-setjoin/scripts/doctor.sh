@@ -12,16 +12,37 @@ export PGPASSWORD="${E2E_PGPASSWORD:-${PGPASSWORD:-mail}}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --base) BASE="$2"; shift 2 ;;
-    --db) DB_NAME="$2"; shift 2 ;;
-    --pid-file) PID_FILE="$2"; shift 2 ;;
-    --proof) PROOF_FILE="$2"; shift 2 ;;
-    *) echo "Usage: doctor.sh --base URL --db DB_NAME [--pid-file PATH] [--proof PATH]" >&2; exit 2 ;;
+    --base)
+      BASE="$2"
+      shift 2
+      ;;
+    --db)
+      DB_NAME="$2"
+      shift 2
+      ;;
+    --pid-file)
+      PID_FILE="$2"
+      shift 2
+      ;;
+    --proof)
+      PROOF_FILE="$2"
+      shift 2
+      ;;
+    *)
+      echo "Usage: doctor.sh --base URL --db DB_NAME [--pid-file PATH] [--proof PATH]" >&2
+      exit 2
+      ;;
   esac
 done
 
-[ -n "$BASE" ] || { echo "ERROR: --base required" >&2; exit 2; }
-[ -n "$DB_NAME" ] || { echo "ERROR: --db required" >&2; exit 2; }
+[ -n "$BASE" ] || {
+  echo "ERROR: --base required" >&2
+  exit 2
+}
+[ -n "$DB_NAME" ] || {
+  echo "ERROR: --db required" >&2
+  exit 2
+}
 
 write_proof() {
   local ok="$1"
@@ -68,18 +89,18 @@ fail_doctor() {
 
 if [ -n "$PID_FILE" ]; then
   [ -f "$PID_FILE" ] || fail_doctor "missing pid file $PID_FILE"
-  SUP_PID="$(tr -d '[:space:]' < "$PID_FILE")"
+  SUP_PID="$(tr -d '[:space:]' <"$PID_FILE")"
   [[ "$SUP_PID" =~ ^[1-9][0-9]*$ ]] || fail_doctor "invalid supervisor PID in $PID_FILE"
   kill -0 "$SUP_PID" 2>/dev/null || fail_doctor "supervisor PID $SUP_PID not running"
   echo "OK supervisor_pid=$SUP_PID"
 fi
 
-HEALTH_BODY="$(curl --noproxy '*' -fsS --max-time 5 "${BASE%/}/health" 2>/dev/null)" \
-  || fail_doctor "health check failed for ${BASE%/}/health"
+HEALTH_BODY="$(curl --noproxy '*' -fsS --max-time 5 "${BASE%/}/health" 2>/dev/null)" ||
+  fail_doctor "health check failed for ${BASE%/}/health"
 echo "OK health=$(printf '%s' "$HEALTH_BODY" | tr -d '\n' | head -c 160)"
 
-JWKS_BODY="$(curl --noproxy '*' -fsS --max-time 5 "${BASE%/}/.well-known/jwks.json" 2>/dev/null)" \
-  || fail_doctor "JWKS fetch failed for ${BASE%/}/.well-known/jwks.json"
+JWKS_BODY="$(curl --noproxy '*' -fsS --max-time 5 "${BASE%/}/.well-known/jwks.json" 2>/dev/null)" ||
+  fail_doctor "JWKS fetch failed for ${BASE%/}/.well-known/jwks.json"
 JWKS_KEYS="$(printf '%s' "$JWKS_BODY" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(len(d.get("keys", [])))' 2>/dev/null || true)"
 [[ "$JWKS_KEYS" =~ ^[1-9][0-9]*$ ]] || fail_doctor "JWKS returned 0 keys or invalid JSON"
 echo "OK jwks_keys=$JWKS_KEYS"

@@ -154,7 +154,9 @@ def before_ledger(oid):
 
 
 def verify_step(dsn, before, *, legacy, applied, start=6, latest=36):
-    after = snapshot(dsn, legacy=legacy and not applied, version=latest if applied else start)
+    after = snapshot(
+        dsn, legacy=legacy and not applied, version=latest if applied else start
+    )
     after_data = dict(after["data"])
     if applied:
         mail_row = dict(after_data["mail"])
@@ -163,10 +165,12 @@ def verify_step(dsn, before, *, legacy, applied, start=6, latest=36):
             (36, "imap_append_message_id", None),
         ):
             if start < ver <= latest:
-                assert col in mail_row, f"missing V{ver:03d} column messages.{col}"
-                assert mail_row.pop(col) == default, (
-                    f"unexpected default for V{ver:03d} column messages.{col}"
-                )
+                if col not in mail_row:
+                    raise AssertionError(f"missing V{ver:03d} column messages.{col}")
+                if mail_row.pop(col) != default:
+                    raise AssertionError(
+                        f"unexpected default for V{ver:03d} column messages.{col}"
+                    )
         after_data["mail"] = mail_row
     assert after_data == before["data"], "V007 changed retention settings or mail"
     assert after["functions"][SWEEP]["oid"] == before["functions"][SWEEP]["oid"]

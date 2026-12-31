@@ -7,14 +7,14 @@ tmp="$(cd "$tmp" && pwd)"
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 mkdir -p bin scripts/{ci,guards} server/sample/tests webmail clients/desktop/electron
-: > server/sample/tests/cases.rs
+: >server/sample/tests/cases.rs
 cp "$ci"/{quick-check.sh,precheck-integration.py,server-rust-parallel-lane.sh,verify-architecture-r2.sh} scripts/ci/
-printf '%s\n' 'set -euo pipefail' 'ROOT="$PWD"' > scripts/_base.sh
+printf '%s\n' 'set -euo pipefail' 'ROOT="$PWD"' >scripts/_base.sh
 while IFS= read -r guard; do
-  : > "$guard"
+  : >"$guard"
 done < <(grep -hoE 'scripts/guards/check-[a-z0-9-]+\.(sh|py)' scripts/ci/*.sh)
 
-cat > bin/git <<'EOF'
+cat >bin/git <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   *rev-parse*) printf '%040d\n' 1 ;;
@@ -27,7 +27,7 @@ case "$*" in
   *) exit 2 ;;
 esac
 EOF
-cat > bin/cargo <<'EOF'
+cat >bin/cargo <<'EOF'
 #!/usr/bin/env bash
 case "$1" in
   metadata) echo '{"packages":[{"name":"sample","manifest_path":"server/sample/Cargo.toml","targets":[{"kind":["test"],"name":"cases","src_path":"server/sample/tests/cases.rs"}]}]}' ;;
@@ -35,7 +35,7 @@ case "$1" in
   *) exit 2 ;;
 esac
 EOF
-cat > bin/psql <<'EOF'
+cat >bin/psql <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   *"SELECT datname"*)
@@ -45,20 +45,20 @@ case "$*" in
   *slot_1*) echo second >> drops ;;
 esac
 EOF
-cat > bin/tee <<'EOF'
+cat >bin/tee <<'EOF'
 #!/usr/bin/env bash
 "$REAL_TEE" "$@" || exit $?
 exit "${TEE_RC:-0}"
 EOF
 for tool in go npm rustc npx docker openssl; do
-  printf '%s\n' '#!/usr/bin/env bash' 'echo fixture' > "bin/$tool"
+  printf '%s\n' '#!/usr/bin/env bash' 'echo fixture' >"bin/$tool"
 done
 chmod +x bin/*
 
 expect_rc() {
   local expected="$1" rc=0
   shift
-  env -i PATH="$PWD/bin:$PATH" REAL_TEE="$(command -v tee)" "$@" > output 2>&1 || rc=$?
+  env -i PATH="$PWD/bin:$PATH" REAL_TEE="$(command -v tee)" "$@" >output 2>&1 || rc=$?
   if [[ "$rc" != "$expected" ]]; then
     cat output >&2
     echo "expected exit $expected, got $rc" >&2
@@ -76,14 +76,14 @@ expect_rc 0 bash scripts/ci/quick-check.sh run
 grep -Fq 'no Rust file added' output
 expect_rc 1 ADDED_RC=19 bash scripts/ci/quick-check.sh run
 grep -Fq 'git diff for added Rust files failed' output
-cat > scripts/ci/quick-check-tests.sh <<'EOF'
+cat >scripts/ci/quick-check-tests.sh <<'EOF'
 [[ $# == 2 && "$1" == fmt && "$2" == "$ADDED" ]]
 EOF
 expect_rc 0 ADDED=$'example file\nname.rs' bash scripts/ci/quick-check.sh run
 grep -Fq 'PASS: rustfmt --check added files (1)' output
 
 # A failing first check must survive the second check, quick aggregation and logging.
-echo 'exit "${DRIFT_RC:-0}"' > scripts/guards/check-edge-contract-drift.sh
+echo 'exit "${DRIFT_RC:-0}"' >scripts/guards/check-edge-contract-drift.sh
 arch=(bash scripts/ci/verify-architecture-r2.sh)
 route_status() {
   python3 - "$1" <<'PY'
@@ -105,7 +105,7 @@ expect_rc 27 TEE_RC=27 "${arch[@]}" route
 route_status failed
 
 # Startup must stop before checks. At exit try both drops and preserve prior failures.
-printf '%s\n' 'touch checked' 'exit "${CHECK_RC:-0}"' > scripts/guards/check-server-rust.sh
+printf '%s\n' 'touch checked' 'exit "${CHECK_RC:-0}"' >scripts/guards/check-server-rust.sh
 lane=(LANE_MODE=serial LANE_SKIP_SCHEMA=1 LANE_PG_PORT=1 PGPASSWORD="$RANDOM"
   LANE_ARTIFACT_DIR="$PWD/results" bash scripts/ci/server-rust-parallel-lane.sh)
 for prefix in 'job_e2e_.' "job_e2e_$(printf '%032d' 0)"; do
@@ -116,7 +116,7 @@ expect_rc 1 START_RC=17 "${lane[@]}"
 [[ ! -e checked && ! -e results/lane-complete.txt ]]
 grep -Fq 'cannot list clone/slot databases (startup)' output
 for pair in 0:0 0:1 29:1; do
-  : > drops
+  : >drops
   want=${pair%:*}
   if [[ "$pair" == 0:1 ]]; then want=1; fi
   expect_rc "$want" CHECK_RC="${pair%:*}" DROP_RC="${pair#*:}" "${lane[@]}"

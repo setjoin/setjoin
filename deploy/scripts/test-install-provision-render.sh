@@ -149,7 +149,11 @@ bash -n "$UPGRADE"
     NONINTERACTIVE=0
     info() { :; }
     die() { exit 1; }
-    failed_generator() { touch "$tmp/generated"; printf partial; return 17; }
+    failed_generator() {
+      touch "$tmp/generated"
+      printf partial
+      return 17
+    }
     for prior in '' 'JWT_SECRET=fixture'; do
       rm -f "$tmp/generated"
       printf '%s\n' "$prior" >"$CONFIG_ENV"
@@ -202,7 +206,13 @@ bash -n "$UPGRADE"
   die() { exit 1; }
   # shellcheck source=/dev/null
   source <(sed -n '/^persist_db_credentials() {/,/^}$/p' "$INSTALL")
-  if (cat() { printf partial; return 17; }; persist_db_credentials); then
+  if (
+    cat() {
+      printf partial
+      return 17
+    }
+    persist_db_credentials
+  ); then
     echo 'install provision render: failed credential write accepted' >&2
     exit 1
   fi
@@ -221,7 +231,13 @@ bash -n "$UPGRADE"
   info() { :; }
   die() { exit 1; }
   sed -n '/^if \[ ! -f "\$BACKUP_SIGNING_KEY_FILE" \]; then$/,/^chmod 600 "\$BACKUP_SIGNING_KEY_FILE"$/p' "$INSTALL" >"$tmp/backup-step"
-  if (openssl() { printf partial; return 17; }; source "$tmp/backup-step"); then
+  if (
+    openssl() {
+      printf partial
+      return 17
+    }
+    source "$tmp/backup-step"
+  ); then
     echo 'install provision render: failed backup key generation accepted' >&2
     exit 1
   fi
