@@ -52,6 +52,16 @@ impl Policy {
             }
         })
     }
+    pub(super) fn report_fields(&self) -> (Vec<String>, Vec<&str>) {
+        let hosts: Vec<_> = self.mx.iter().map(|mx| mx.trim_end_matches('.')).collect();
+        let mut lines = vec![
+            format!("version: {}", self.version),
+            format!("mode: {}", self.mode),
+        ];
+        lines.extend(hosts.iter().map(|host| format!("mx: {host}")));
+        lines.push(format!("max_age: {}", self.max_age));
+        (lines, hosts)
+    }
     fn is_valid_mode(mode: &str) -> bool {
         matches!(mode, "enforce" | "testing" | "none")
     }

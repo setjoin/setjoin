@@ -1,6 +1,8 @@
 //! Thin gateway adapter for `tls-rpt`; domain logic lives in
 //! `setjoin_mail_security::worker::tls_rpt`.
 
+use setjoin_contracts::json::{parse_json, Object};
+use setjoin_mail_security::tlsrpt_report_parser::MAX_REPORT_BYTES;
 use setjoin_mail_security::worker::{
     tls_rpt::{
         BoxFuture, TlsRptEvaluation, TlsRptPolicy, TlsRptRunner, TlsRptSessionRow, TlsRptSnapshot,
@@ -45,19 +47,26 @@ pub async fn enabled(pool: &WorkerPool) -> bool {
 
 struct GatewayTlsRptStore(WorkerPool);
 
-async fn read_snapshot(
+async fn read_snapshots(
     tx: &mut WorkerTx,
     domain: &str,
     date: &str,
     uri: &str,
-) -> Result<TlsRptSnapshot, String> {
+) -> Result<Vec<TlsRptSnapshot>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Evidence {
+        policy_string: Vec<String>,
+        mx_host: Vec<String>,
+    }
+
     // The primary key identifies the aggregate. xmin and ctid identify its tuple
     // version, including updates that leave all projected fields unchanged.
     let rows = tx
         .query(
             "SELECT id::text || ':' || xmin::text || ':' || ctid::text, policy_type,
                     mx_host, COALESCE(mx_ip, ''), result, COALESCE(failure_reason, ''),
-                    session_count
+                    session_count, policy_evidence::text
              FROM tls_rpt_sessions
              WHERE policy_domain = $1 AND report_date = $2::text::date AND report_uri = $3
              ORDER BY id",
@@ -72,37 +81,61 @@ async fn read_snapshot(
     if rows.is_empty() {
         return Err("empty TLS-RPT snapshot".into());
     }
-    let mut versions = Vec::with_capacity(rows.len());
-    let mut sessions = Vec::with_capacity(rows.len());
+    // Both formats may be present on the upgrade date. Keep each version
+    // alongside the session it fences before either report is rendered.
+    let mut batches = std::collections::BTreeMap::<bool, (Vec<String>, Vec<_>)>::new();
     for row in rows {
         let version: String = row.try_get(0).map_err(|e| e.to_string())?;
-        let policy = TlsRptPolicy {
-            policy_type: row.try_get(1).map_err(|e| e.to_string())?,
-            policy_string: Vec::new(),
-            mx_host: Vec::new(),
+        let raw: &str = row.try_get(7).map_err(|e| e.to_string())?;
+        if raw.len() > MAX_REPORT_BYTES {
+            return Err("oversized TLS-RPT policy evidence".into());
+        }
+        // PostgreSQL's jsonb text output canonicalizes the empty object.
+        let legacy = raw == "{}";
+        let evidence = if legacy {
+            Evidence {
+                policy_string: Vec::new(),
+                mx_host: Vec::new(),
+            }
+        } else {
+            let Object(evidence): Object<Evidence> =
+                parse_json(raw.as_bytes()).map_err(|_| "invalid TLS-RPT policy evidence")?;
+            evidence
         };
-        if !policy.valid_for_report() {
+        let result = TlsRptEvaluation {
+            outcome: row.try_get(4).map_err(|e| e.to_string())?,
+            legacy,
+            policy: TlsRptPolicy {
+                policy_type: row.try_get(1).map_err(|e| e.to_string())?,
+                policy_string: evidence.policy_string,
+                mx_host: evidence.mx_host,
+            },
+        };
+        if !result.valid_for_report() {
             return Err("invalid TLS-RPT policy type".into());
         }
+        let (versions, sessions) = batches.entry(legacy).or_default();
         versions.push(version);
         sessions.push(TlsRptSessionRow {
             mx_host: row.try_get(2).map_err(|e| e.to_string())?,
             mx_ip: row.try_get(3).map_err(|e| e.to_string())?,
-            result: TlsRptEvaluation {
-                outcome: row.try_get(4).map_err(|e| e.to_string())?,
-                policy,
-            },
+            result,
             failure_reason: row.try_get(5).map_err(|e| e.to_string())?,
             session_count: row.try_get(6).map_err(|e| e.to_string())?,
         });
     }
-    Ok(TlsRptSnapshot {
-        domain: domain.into(),
-        date: date.into(),
-        uri: uri.into(),
-        fence: serde_json::to_vec(&versions).map_err(|e| e.to_string())?,
-        sessions,
-    })
+    batches
+        .into_values()
+        .map(|(versions, sessions)| {
+            Ok(TlsRptSnapshot {
+                domain: domain.into(),
+                date: date.into(),
+                uri: uri.into(),
+                fence: serde_json::to_vec(&versions).map_err(|e| e.to_string())?,
+                sessions,
+            })
+        })
+        .collect()
 }
 
 async fn settle_snapshot(
@@ -191,22 +224,22 @@ impl TlsRptStore for GatewayTlsRptStore {
         })
     }
 
-    fn load_snapshot<'a>(
+    fn load_snapshots<'a>(
         &'a self,
         domain: &'a str,
         date: &'a str,
         uri: &'a str,
-    ) -> BoxFuture<'a, Result<TlsRptSnapshot, String>> {
+    ) -> BoxFuture<'a, Result<Vec<TlsRptSnapshot>, String>> {
         Box::pin(async move {
             let mut tx = self
                 .0
                 .begin_repeatable_read_only()
                 .await
                 .map_err(|e| e.message)?;
-            match read_snapshot(&mut tx, domain, date, uri).await {
-                Ok(snapshot) => {
+            match read_snapshots(&mut tx, domain, date, uri).await {
+                Ok(snapshots) => {
                     tx.commit().await.map_err(|e| e.message)?;
-                    Ok(snapshot)
+                    Ok(snapshots)
                 }
                 Err(e) => {
                     let _ = tx.rollback().await;
@@ -291,6 +324,11 @@ impl TlsRptReport {
 mod tests {
     use super::*;
 
+    fn only_snapshot(mut snapshots: Vec<TlsRptSnapshot>) -> TlsRptSnapshot {
+        assert_eq!(snapshots.len(), 1);
+        snapshots.pop().unwrap()
+    }
+
     #[tokio::test]
     async fn snapshot_retirement_is_versioned_and_scoped_to_the_report_uri() {
         let Some(dsn) = std::env::var("DB_WORKER_DSN")
@@ -308,7 +346,7 @@ mod tests {
              SELECT id, 'remote.test'::text AS policy_domain, date '2026-11-28' AS report_date,
                     'mx.remote.test'::text AS mx_host, NULL::text AS mx_ip,
                     'success'::text AS result, NULL::text AS failure_reason,
-                    1 AS session_count, report_uri, policy_type
+                    1 AS session_count, report_uri, policy_type, '{}'::jsonb AS policy_evidence
              FROM (VALUES (1, 'mailto:a@remote.test', 'no-policy-found'),
                           (2, 'https://remote.test/report', 'no-policy-found'),
                           (3, 'mailto:b@remote.test', 'sts'),
@@ -346,15 +384,69 @@ mod tests {
                 raw: "report",
             })
         };
-        let sts = read_snapshot(&mut tx, domain, date, "mailto:b@remote.test")
-            .await
-            .unwrap();
+        let sts = only_snapshot(
+            read_snapshots(&mut tx, domain, date, "mailto:b@remote.test")
+                .await
+                .unwrap(),
+        );
         assert_eq!(sts.sessions[0].result.policy.policy_type, "sts");
         assert!(matches!(
-            read_snapshot(&mut tx, domain, date, "mailto:bad@remote.test").await,
+            read_snapshots(&mut tx, domain, date, "mailto:bad@remote.test").await,
             Err(e) if e == "invalid TLS-RPT policy type"
         ));
-        let stale = read_snapshot(&mut tx, domain, date, uri).await.unwrap();
+        assert!(sts.sessions[0].result.legacy);
+        assert!(sts.sessions[0].result.policy.policy_string.is_empty());
+        assert!(sts.sessions[0].result.policy.mx_host.is_empty());
+        for (kind, evidence) in [
+            ("sts", serde_json::json!(null)),
+            ("sts", serde_json::json!([["mode: enforce"], []])),
+            (
+                "sts",
+                serde_json::json!({"policy_string":["mode: enforce"]}),
+            ),
+            ("sts", serde_json::json!({"mx_host":[]})),
+            ("sts", serde_json::json!({"policy_string":[1],"mx_host":[]})),
+            ("sts", serde_json::json!({"policy_string":[],"mx_host":[]})),
+            ("tlsa", serde_json::json!({"policy_string":[],"mx_host":[]})),
+            (
+                "tlsa",
+                serde_json::json!({"policy_string":[" "],"mx_host":[]}),
+            ),
+            (
+                "no-policy-found",
+                serde_json::json!({"policy_string":["mode: enforce"],"mx_host":[]}),
+            ),
+            (
+                "no-policy-found",
+                serde_json::json!({"policy_string":[],"mx_host":[],"unknown":0}),
+            ),
+            (
+                "sts",
+                serde_json::json!({"policy_string":["mode: testing"],"mx_host":["*..test"]}),
+            ),
+            (
+                "tlsa",
+                serde_json::json!({"policy_string":["x".repeat(2049)],"mx_host":[]}),
+            ),
+            (
+                "tlsa",
+                serde_json::json!({"policy_string":vec!["x";129],"mx_host":[]}),
+            ),
+        ] {
+            tx.execute(
+                "UPDATE pg_temp.tls_rpt_sessions SET policy_type=$1, policy_evidence=$2::jsonb WHERE id=3",
+                &[(&kind, Type::TEXT), (&evidence.to_string(), Type::TEXT)],
+            )
+            .await
+            .unwrap();
+            assert!(
+                read_snapshots(&mut tx, domain, date, "mailto:b@remote.test")
+                    .await
+                    .is_err(),
+                "{kind} {evidence}"
+            );
+        }
+        let stale = only_snapshot(read_snapshots(&mut tx, domain, date, uri).await.unwrap());
         assert_eq!(stale.sessions.len(), 1);
         assert_eq!(
             stale.sessions[0].result.policy.policy_type,
@@ -367,12 +459,12 @@ mod tests {
         .await
         .unwrap();
         assert!(settle_snapshot(&mut tx, &stale, mail()).await.is_err());
-        let current = read_snapshot(&mut tx, domain, date, uri).await.unwrap();
+        let current = only_snapshot(read_snapshots(&mut tx, domain, date, uri).await.unwrap());
         assert_eq!(current.sessions[0].session_count, 2);
         tx.execute(
             "INSERT INTO pg_temp.tls_rpt_sessions
              SELECT 4, policy_domain, report_date, 'late.remote.test',
-                    mx_ip, result, failure_reason, 1, report_uri, policy_type
+                    mx_ip, result, failure_reason, 1, report_uri, policy_type, policy_evidence
              FROM pg_temp.tls_rpt_sessions WHERE id = 1",
             &[],
         )
@@ -380,9 +472,11 @@ mod tests {
         .unwrap();
         settle_snapshot(&mut tx, &current, mail()).await.unwrap();
         assert!(settle_snapshot(&mut tx, &current, mail()).await.is_err());
-        let https = read_snapshot(&mut tx, domain, date, "https://remote.test/report")
-            .await
-            .unwrap();
+        let https = only_snapshot(
+            read_snapshots(&mut tx, domain, date, "https://remote.test/report")
+                .await
+                .unwrap(),
+        );
         settle_snapshot(&mut tx, &https, None).await.unwrap();
         let remaining = tx
             .query("SELECT id FROM pg_temp.tls_rpt_sessions ORDER BY id", &[])
@@ -398,6 +492,153 @@ mod tests {
         assert_eq!(queued[0].get::<_, Vec<String>>(0), rcpts);
         assert_eq!(queued[0].get::<_, &str>(1), "pending");
         tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_settlement_rolls_back_partial_matches_and_races() {
+        let Some(dsn) = std::env::var("DB_WORKER_DSN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            assert_ne!(std::env::var("REQUIRE_DB").as_deref(), Ok("1"));
+            eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=tls_rpt_settlement");
+            return;
+        };
+        let store = || GatewayTlsRptStore(WorkerPool::from_dsn(&dsn, 1).unwrap());
+        let (first, second) = (store(), store());
+        let domain = format!("tls-{}.test", jiff::Timestamp::now().as_nanosecond());
+        let message_id = format!("<report@{domain}>");
+        let date = "2001-02-03";
+        let uri = "mailto:a@remote.test";
+        let rcpts = ["a@remote.test".to_owned()];
+        let mail = || {
+            Some(ReportMail {
+                message_id: &message_id,
+                from: "tls-rpt@sender.test",
+                rcpts: &rcpts,
+                raw: "report",
+            })
+        };
+        let mut tx = second.0.begin_read_write().await.unwrap();
+        tx.execute(
+            "INSERT INTO public.tls_rpt_sessions
+                (policy_domain, report_date, mx_host, result, report_uri)
+             SELECT $1, date '2001-02-03', host, 'success', $2
+             FROM (VALUES ('one.test'), ('two.test')) s(host)",
+            &[(&domain, Type::TEXT), (&uri, Type::TEXT)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let mut snapshot = only_snapshot(first.load_snapshots(&domain, date, uri).await.unwrap());
+        assert_eq!(snapshot.sessions.len(), 2);
+        let original = snapshot.fence.clone();
+        let versions: Vec<String> = serde_json::from_slice(&original).unwrap();
+        let state = || async {
+            let mut tx = second.0.begin_repeatable_read_only().await.unwrap();
+            let rows = tx
+                .query(
+                    "SELECT ARRAY(SELECT mx_host FROM public.tls_rpt_sessions
+                              WHERE policy_domain=$1 ORDER BY mx_host),
+                        (SELECT count(*) FROM public.outbound_queue WHERE message_id=$2)",
+                    &[(&domain, Type::TEXT), (&message_id, Type::TEXT)],
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            (rows[0].get::<_, Vec<String>>(0), rows[0].get::<_, i64>(1))
+        };
+        let initial = (vec!["one.test".to_owned(), "two.test".to_owned()], 0);
+        for bad in [
+            vec![],
+            b"{}".to_vec(),
+            b"[]".to_vec(),
+            serde_json::to_vec(&versions[..1]).unwrap(),
+            serde_json::to_vec(&[&versions[0], &versions[0]]).unwrap(),
+            serde_json::to_vec(&[versions[0].as_str(), ""]).unwrap(),
+        ] {
+            snapshot.fence = bad;
+            assert!(first.retire_snapshot(&snapshot, mail()).await.is_err());
+            assert_eq!(state().await, initial);
+        }
+        snapshot.fence = original;
+        snapshot.uri = "mailto:other@remote.test".into();
+        assert!(first.retire_snapshot(&snapshot, mail()).await.is_err());
+        assert_eq!(state().await, initial);
+        snapshot.uri = uri.into();
+
+        // Only this backend sees the queue constraint. The DELETE must roll
+        // back even though both versions match and the INSERT is attempted.
+        let mut tx = first.0.begin_read_write().await.unwrap();
+        tx.execute(
+            "CREATE TEMP TABLE pg_temp.outbound_queue (
+               message_id text, from_addr text, rcpt_addrs text[], status text,
+               raw_ref text CONSTRAINT test_queue_full CHECK (raw_ref <> 'report'))",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert!(first
+            .retire_snapshot(&snapshot, mail())
+            .await
+            .unwrap_err()
+            .contains("test_queue_full"));
+        assert_eq!(state().await, initial);
+        let first = store();
+
+        // The report fields stay the same but the tuple version changes.
+        let mut tx = second.0.begin_read_write().await.unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE public.tls_rpt_sessions SET session_count=session_count
+             WHERE policy_domain=$1 AND mx_host='two.test'",
+                &[(&domain, Type::TEXT)],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        tx.commit().await.unwrap();
+        assert!(first.retire_snapshot(&snapshot, mail()).await.is_err());
+        assert_eq!(state().await, initial);
+        assert!(first.retire_snapshot(&snapshot, None).await.is_err());
+        assert_eq!(state().await, initial);
+
+        let current = only_snapshot(first.load_snapshots(&domain, date, uri).await.unwrap());
+        let rival = only_snapshot(second.load_snapshots(&domain, date, uri).await.unwrap());
+        let mut tx = second.0.begin_read_write().await.unwrap();
+        tx.execute(
+            "INSERT INTO public.tls_rpt_sessions
+               (policy_domain, report_date, mx_host, result, report_uri)
+             VALUES ($1, date '2001-02-03', 'late.test', 'success', $2)",
+            &[(&domain, Type::TEXT), (&uri, Type::TEXT)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let (a, b) = tokio::join!(
+            first.retire_snapshot(&current, mail()),
+            second.retire_snapshot(&rival, mail())
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let restarted = store();
+        assert!(restarted.retire_snapshot(&current, mail()).await.is_err());
+        assert_eq!(state().await, (vec!["late.test".to_owned()], 1));
+        let mut tx = second.0.begin_read_write().await.unwrap();
+        tx.execute(
+            "DELETE FROM public.tls_rpt_sessions WHERE policy_domain=$1",
+            &[(&domain, Type::TEXT)],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "DELETE FROM public.outbound_queue WHERE message_id=$1",
+            &[(&message_id, Type::TEXT)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]

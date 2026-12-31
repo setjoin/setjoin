@@ -1,8 +1,8 @@
 //! `tls-rpt-report` (#323, #282): the daily TLS-RPT (RFC 8460) report worker.
 //!
 //! Waits ten minutes, then every 24 hours reads yesterday's `tls_rpt_sessions` rows,
-//! builds one report per (policy domain, report URI) pair, and tries each comma-separated
-//! `rua=` URI in order:
+//! reports legacy and current observations separately for each (policy domain, report URI)
+//! pair, and tries each comma-separated `rua=` URI in order:
 //! - `https://`: POSTs `application/tlsrpt+json` via the SSRF-guarded client (no redirects),
 //!   succeeding only on HTTP 2xx.
 //! - `mailto:`: validates recipient/domain, enforces any `!size` cap, wraps gzip+base64 at
@@ -12,7 +12,10 @@
 //! Retires only the loaded snapshot after HTTPS success or in the mail queue transaction.
 //! Launches only when `feature.tls_rpt` is enabled (default ON).
 use super::ReportMail;
-use crate::tlsrpt_report_parser::{valid_failure_type, valid_policy, MAX_POLICIES, MAX_TEXT_BYTES};
+use crate::tlsrpt_report_parser::{
+    parse_report, valid_failure_type, valid_policy, valid_text, MAX_POLICIES, MAX_REPORT_BYTES,
+    MAX_TEXT_BYTES,
+};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -32,24 +35,27 @@ pub struct TlsRptPolicy {
     pub mx_host: Vec<String>,
 }
 
-impl TlsRptPolicy {
-    pub fn valid_for_report(&self) -> bool {
-        // Session aggregates persist only the type. Never infer historical
-        // policy lines or MX patterns from today's DNS or the delivery host.
-        if self.policy_string.is_empty() && self.mx_host.is_empty() {
-            return matches!(
-                self.policy_type.as_str(),
-                "sts" | "tlsa" | "no-policy-found"
-            );
-        }
-        valid_policy(&self.policy_type, &self.policy_string, &self.mx_host)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsRptEvaluation {
     pub outcome: String,
     pub policy: TlsRptPolicy,
+    /// Pre-evidence rows retain their original type-only wire format.
+    pub legacy: bool,
+}
+
+impl TlsRptEvaluation {
+    pub fn valid_for_report(&self) -> bool {
+        let policy = &self.policy;
+        if self.legacy {
+            return policy.policy_string.is_empty()
+                && policy.mx_host.is_empty()
+                && matches!(
+                    policy.policy_type.as_str(),
+                    "sts" | "tlsa" | "no-policy-found"
+                );
+        }
+        valid_policy(&policy.policy_type, &policy.policy_string, &policy.mx_host)
+    }
 }
 
 /// Legacy stores return a bare outcome. Only evaluated rows can enter a report.
@@ -72,23 +78,49 @@ pub struct TlsRptSnapshot {
 }
 
 impl TlsRptSessionRow<TlsRptEvaluation> {
-    fn valid_failure_detail(&self) -> bool {
-        valid_failure_type(&self.result.outcome)
-            && (self.mx_ip.is_empty() || self.mx_ip.parse::<std::net::IpAddr>().is_ok())
-            && self.failure_reason.len() <= MAX_TEXT_BYTES
-            && !self.failure_reason.chars().any(char::is_control)
-            && valid_mx_host(&self.mx_host)
+    fn failure_detail(&self) -> Option<Value> {
+        if !valid_failure_type(&self.result.outcome)
+            || (!self.mx_ip.is_empty() && self.mx_ip.parse::<std::net::IpAddr>().is_err())
+            || self.failure_reason.len() > MAX_TEXT_BYTES
+            || self.failure_reason.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let host = self.mx_host.as_str();
+        let canonical = if host.is_ascii() {
+            std::borrow::Cow::Borrowed(host)
+        } else {
+            if host.len() > MAX_TEXT_BYTES || host.contains('%') {
+                return None;
+            }
+            let url::Host::Domain(name) = url::Host::parse(host).ok()? else {
+                return None;
+            };
+            std::borrow::Cow::Owned(name)
+        };
+        if !is_valid_domain(&canonical) {
+            return None;
+        }
+        let mut detail = json!({
+            "result-type": self.result.outcome,
+            "failed-session-count": self.session_count,
+        });
+        if self.result.legacy {
+            detail["sending-mta-ip"] = json!("0.0.0.0");
+            detail["receiving-mx-hostname"] = json!(self.mx_host);
+            detail["receiving-ip"] = json!(self.mx_ip);
+            detail["additional-information"] = json!(self.failure_reason);
+        } else {
+            detail["receiving-mx-hostname"] = json!(canonical);
+            if !self.mx_ip.is_empty() {
+                detail["receiving-ip"] = json!(self.mx_ip);
+            }
+            if valid_text(&self.failure_reason) {
+                detail["failure-reason-code"] = json!(self.failure_reason);
+            }
+        }
+        Some(detail)
     }
-}
-
-// Validate the IDNA form while preserving the original spelling in the JSON.
-fn valid_mx_host(host: &str) -> bool {
-    if host.is_ascii() {
-        return is_valid_domain(host);
-    }
-    host.len() <= MAX_TEXT_BYTES
-        && !host.contains('%')
-        && matches!(url::Host::parse(host), Ok(url::Host::Domain(name)) if is_valid_domain(&name))
 }
 
 pub trait TlsRptStore: Send + Sync {
@@ -97,14 +129,14 @@ pub trait TlsRptStore: Send + Sync {
         &'a self,
         date: &'a str,
     ) -> BoxFuture<'a, Result<Vec<(String, String)>, String>>;
-    /// Return evidence and its fence from the same read. Stores without
-    /// fenced settlement must refuse this read before any external POST.
-    fn load_snapshot<'a>(
+    /// Return one snapshot per evidence format from the same read, with
+    /// disjoint fences. Refuse unfenced reads before any external POST.
+    fn load_snapshots<'a>(
         &'a self,
         _domain: &'a str,
         _date: &'a str,
         _uri: &'a str,
-    ) -> BoxFuture<'a, Result<TlsRptSnapshot, String>> {
+    ) -> BoxFuture<'a, Result<Vec<TlsRptSnapshot>, String>> {
         Box::pin(async { Err("TLS-RPT snapshots unavailable".into()) })
     }
 
@@ -212,6 +244,18 @@ pub fn parse_mailto_target(rest: &str) -> Result<(String, Option<usize>), String
     Ok((addr.to_owned(), limit))
 }
 
+struct ReportIdentity<'a> {
+    domain: &'a str,
+    date: &'a str,
+    tag: String,
+}
+
+impl ReportIdentity<'_> {
+    fn report_id(&self) -> String {
+        format!("{}{}.{}", self.date.replace('-', ""), self.tag, self.domain)
+    }
+}
+
 pub fn build_mailto_mime(
     hostname: &str,
     domain: &str,
@@ -221,7 +265,25 @@ pub fn build_mailto_mime(
     now: jiff::Timestamp,
     max_bytes: Option<usize>,
 ) -> Result<(String, String, String), String> {
+    let identity = ReportIdentity {
+        domain,
+        date,
+        tag: String::new(),
+    };
+    mailto_mime(hostname, &identity, to, data, now, max_bytes)
+}
+
+fn mailto_mime(
+    hostname: &str,
+    identity: &ReportIdentity<'_>,
+    to: &str,
+    data: &str,
+    now: jiff::Timestamp,
+    max_bytes: Option<usize>,
+) -> Result<(String, String, String), String> {
     use std::io::Write;
+    let domain = identity.domain;
+    let date = identity.date;
     let from = submitter_address(hostname)
         .ok_or_else(|| format!("invalid submitter hostname '{hostname}'"))?;
     if !is_valid_domain(domain) {
@@ -233,8 +295,12 @@ pub fn build_mailto_mime(
     if !jiff::civil::Date::strptime("%Y-%m-%d", date).is_ok_and(|day| day.to_string() == date) {
         return Err("invalid TLS-RPT report date".into());
     }
-    let report_id = format!("{}.{domain}", date.replace('-', ""));
-    let message_id = format!("<tls-rpt-{domain}-{date}-{}@{hostname}>", now.as_second());
+    let report_id = identity.report_id();
+    let message_id = format!(
+        "<tls-rpt-{domain}-{date}{}-{}@{hostname}>",
+        identity.tag,
+        now.as_second()
+    );
     let boundary = format!("tlsrpt-{}", now.as_nanosecond());
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
@@ -348,25 +414,32 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
             if !is_valid_domain(&domain) || uri.is_empty() {
                 continue;
             }
-            let Ok(snapshot) = self.store.load_snapshot(&domain, &yesterday, &uri).await else {
-                eprintln!("tls-rpt: could not load evaluated session snapshot");
+            let Ok(snapshots) = self.store.load_snapshots(&domain, &yesterday, &uri).await else {
+                eprintln!("tls-rpt: could not load evaluated session snapshots");
                 continue;
             };
-            if snapshot.domain != domain
-                || snapshot.date != yesterday
-                || snapshot.uri != uri
-                || snapshot.fence.is_empty()
-            {
-                eprintln!("tls-rpt: invalid session snapshot");
-                continue;
-            }
-            if let Some(report) = self.build_report(&snapshot) {
-                self.submit(&snapshot, &report).await;
+            for snapshot in snapshots {
+                if snapshot.domain != domain
+                    || snapshot.date != yesterday
+                    || snapshot.uri != uri
+                    || snapshot.fence.is_empty()
+                {
+                    eprintln!("tls-rpt: invalid session snapshot");
+                    continue;
+                }
+                if let Some((identity, report)) = self.build_report(&snapshot) {
+                    self.submit(&snapshot, &identity, &report).await;
+                }
             }
         }
     }
 
-    fn build_report(&self, snapshot: &TlsRptSnapshot) -> Option<String> {
+    fn build_report<'a>(
+        &self,
+        snapshot: &'a TlsRptSnapshot,
+    ) -> Option<(ReportIdentity<'a>, String)> {
+        use sha2::{Digest, Sha256};
+
         #[derive(Default)]
         struct Totals {
             success: i64,
@@ -374,11 +447,13 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
             details: Vec<Value>,
         }
 
+        let legacy = snapshot.sessions.first()?.result.legacy;
         let domain = &snapshot.domain;
         let mut groups = BTreeMap::<&TlsRptPolicy, Totals>::new();
         for s in &snapshot.sessions {
             let policy = &s.result.policy;
-            if !policy.valid_for_report()
+            if s.result.legacy != legacy
+                || !s.result.valid_for_report()
                 || s.session_count < 0
                 || (s.result.outcome != "success" && s.session_count == 0)
             {
@@ -391,23 +466,13 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
             } else {
                 totals.failure = totals.failure.checked_add(count)?;
                 // Invalid detail metadata does not invalidate the session count.
-                if s.valid_failure_detail() {
-                    totals.details.push(json!({
-                        "result-type": s.result.outcome,
-                        "sending-mta-ip": "0.0.0.0",
-                        "receiving-mx-hostname": s.mx_host,
-                        "receiving-ip": s.mx_ip,
-                        "failed-session-count": s.session_count,
-                        "additional-information": s.failure_reason,
-                    }));
+                if let Some(detail) = s.failure_detail() {
+                    totals.details.push(detail);
                 }
             }
             if groups.len() > MAX_POLICIES {
                 return None;
             }
-        }
-        if groups.is_empty() {
-            return None;
         }
         let mut policies = Vec::with_capacity(groups.len());
         for (policy, totals) in groups {
@@ -432,6 +497,25 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
         let start = day.at(0, 0, 0, 0);
         let next = day.tomorrow().ok()?.at(0, 0, 0, 0);
         let rfc = |t: jiff::civil::DateTime| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+        // Tag current reports even on retry, when their historical sibling
+        // may already be gone. Never expose the store's tuple versions.
+        let tag = if legacy {
+            String::new()
+        } else {
+            let hash = Sha256::new()
+                .chain_update(snapshot.uri.as_bytes())
+                .chain_update([0])
+                .chain_update(&snapshot.fence)
+                .finalize();
+            let mut tag = format!("-{hash:x}");
+            tag.truncate(33);
+            tag
+        };
+        let identity = ReportIdentity {
+            domain,
+            date: &snapshot.date,
+            tag,
+        };
         let report = json!({
             "organization-name": self.hostname,
             "date-range": {
@@ -439,13 +523,22 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
                 "end-datetime": rfc(next),
             },
             "contact-info": format!("tls-rpt@{}", self.hostname),
-            "report-id": format!("{}.{}", day.strftime("%Y%m%d"), domain),
+            "report-id": identity.report_id(),
             "policies": policies,
         });
-        serde_json::to_string_pretty(&report).ok()
+        let data = serde_json::to_string_pretty(&report).ok()?;
+        if data.len() > MAX_REPORT_BYTES {
+            return None;
+        }
+        // Historical type-only STS/TLSA reports cannot pass the strict
+        // evidence profile. New reports must be readable by the receiver.
+        if !legacy {
+            parse_report(data.as_bytes()).ok()?;
+        }
+        Some((identity, data))
     }
 
-    async fn submit(&self, snapshot: &TlsRptSnapshot, data: &str) {
+    async fn submit(&self, snapshot: &TlsRptSnapshot, identity: &ReportIdentity<'_>, data: &str) {
         for entry in snapshot.uri.split(',').map(str::trim) {
             let result = if entry.starts_with("https://") {
                 if let Err(err) = self.post_https(entry, data).await {
@@ -457,12 +550,11 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
                 let Ok((to, max_bytes)) = parse_mailto_target(rest) else {
                     continue;
                 };
-                let Ok((message_id, from, raw)) = build_mailto_mime(
+                let Ok((message_id, from, raw)) = mailto_mime(
                     &self.hostname,
-                    &snapshot.domain,
+                    identity,
                     &to,
                     data,
-                    &snapshot.date,
                     jiff::Timestamp::now(),
                     max_bytes,
                 ) else {

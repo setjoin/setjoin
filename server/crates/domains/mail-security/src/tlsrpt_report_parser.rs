@@ -307,7 +307,7 @@ struct Failure {
     failure_reason_code: Option<String>,
 }
 
-fn valid_text(value: &str) -> bool {
+pub(crate) fn valid_text(value: &str) -> bool {
     value.len() <= MAX_TEXT_BYTES
         && !value.trim().is_empty()
         && !value.chars().any(|c| {

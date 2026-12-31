@@ -7,12 +7,16 @@ fn tlsrpt_dns_name(domain: &str) -> String {
     format!("_smtp._tls.{}", domain.to_ascii_lowercase())
 }
 
-const RECORD_SESSION: &str = "INSERT INTO tls_rpt_sessions(
-    policy_domain, mx_host, mx_ip, result, failure_reason, report_uri, report_date, session_count
-) VALUES ($1, $2, '', $3, $4, $5, $6::date, 1)
-ON CONFLICT (policy_domain, mx_host, mx_ip, result, report_date) DO UPDATE SET
+const RECORD_SESSION: &str = "INSERT INTO public.tls_rpt_sessions(
+    policy_domain, mx_host, mx_ip, result, failure_reason, report_uri, report_date, session_count,
+    policy_type, policy_evidence
+) VALUES ($1, $2, '', $3, $4, $5, $6::date, 1, $7, $8::jsonb)
+ON CONFLICT (policy_domain, mx_host, mx_ip, result, report_date, policy_type,
+    sha256(jsonb_send(policy_evidence))) DO UPDATE SET
     session_count = tls_rpt_sessions.session_count + 1,
-    report_uri = COALESCE(NULLIF(tls_rpt_sessions.report_uri, ''), EXCLUDED.report_uri)";
+    report_uri = COALESCE(NULLIF(tls_rpt_sessions.report_uri, ''), EXCLUDED.report_uri)
+WHERE tls_rpt_sessions.policy_evidence = $8::jsonb
+RETURNING id";
 
 pub(super) struct Reporter {
     db: WorkerPool,
@@ -36,15 +40,37 @@ impl Reporter {
         }
         String::new()
     }
-    pub async fn record(&self, domain: &str, host: &str, uri: &str, error: Option<&str>) {
+    pub async fn record(
+        &self,
+        domain: &str,
+        host: &str,
+        uri: &str,
+        error: Option<&str>,
+        tlsa: Option<Vec<String>>,
+        mta: Option<&super::mtasts::Policy>,
+    ) {
+        let (kind, lines, hosts) = match (tlsa, mta) {
+            (Some(lines), _) => ("tlsa", lines, Vec::new()),
+            (None, Some(sts)) if sts.mode != "none" => {
+                let (lines, hosts) = sts.report_fields();
+                ("sts", lines, hosts)
+            }
+            _ => ("no-policy-found", Vec::new(), Vec::new()),
+        };
+        if crate::tls_rpt_parse_guard::validate_policy_fields(kind, &lines, &hosts).is_err() {
+            eprintln!("tls-rpt: skipping session with unrepresentable policy evidence");
+            return;
+        }
+        let evidence = serde_json::json!({"policy_string": lines, "mx_host": hosts}).to_string();
         let domain = domain.to_ascii_lowercase();
+        let host = host.trim_end_matches('.');
         let result = classify_tls_error(error);
         let date = jiff::Timestamp::now()
             .to_zoned(jiff::tz::TimeZone::UTC)
             .date()
             .to_string();
         let failure = error.unwrap_or("");
-        if let Err(err) = crate::worker_query(
+        let recorded = crate::worker_query(
             &self.db,
             RECORD_SESSION,
             &[
@@ -54,12 +80,19 @@ impl Reporter {
                 (&failure, Type::TEXT),
                 (&uri, Type::TEXT),
                 (&date, Type::TEXT),
+                (&kind, Type::TEXT),
+                (&evidence, Type::TEXT),
             ],
         )
-        .await
-        {
-            eprintln!("tls-rpt: failed to record session domain={domain} host={host} result={result}: {err}");
-        }
+        .await;
+        let err = match recorded {
+            Ok(rows) if rows.len() == 1 => return,
+            Ok(_) => "session evidence conflict".to_owned(),
+            Err(err) => err,
+        };
+        eprintln!(
+            "tls-rpt: failed to record session domain={domain} host={host} result={result}: {err}"
+        );
     }
 }
 

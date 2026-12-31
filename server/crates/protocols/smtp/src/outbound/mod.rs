@@ -287,12 +287,8 @@ impl OutboundWorker {
         to: &str,
         raw: &[u8],
         tls_policy: DeliveryTlsPolicy,
+        policy: Option<Arc<dane::Policy>>,
     ) -> Result<Reply, Failure> {
-        let policy = if let Some(security) = &self.transport {
-            lease.io(security.dane_policy(host)).await??
-        } else {
-            None
-        };
         let dane_required = policy.is_some();
         let require_tls = tls_policy.require_tls || dane_required;
         let pooled = self
@@ -940,10 +936,23 @@ impl OutboundWorker {
                     final_result = Err(recipient_error.clone().into());
                     continue;
                 }
-                final_result = match self
-                    .deliver(lease, &final_host, address, raw, delivery_policy)
-                    .await
-                {
+                let lookup = if let Some(security) = &self.transport {
+                    lease.io(security.dane_policy(&final_host)).await?
+                } else {
+                    Ok(None)
+                };
+                let (attempt, tlsa) = match lookup {
+                    Ok(policy) => {
+                        let (verifier, lines) = policy.unzip();
+                        let result = self
+                            .deliver(lease, &final_host, address, raw, delivery_policy, verifier)
+                            .await;
+                        (result, lines)
+                    }
+                    // A resolver failure is an attempted MX, eligible for fallback.
+                    Err(error) => (Err(error.into()), None),
+                };
+                final_result = match attempt {
                     Err(e) if e.disposition == Disposition::Interrupted => return Err(e),
                     result => result,
                 };
@@ -956,7 +965,14 @@ impl OutboundWorker {
                         Err(e) => Some(e.error.as_str()),
                     };
                     lease
-                        .io(security.record_session(domain, &final_host, &report_uri, tls_error))
+                        .io(security.record_session(
+                            domain,
+                            &final_host,
+                            &report_uri,
+                            tls_error,
+                            tlsa,
+                            mta_policy.as_ref(),
+                        ))
                         .await?;
                 }
                 match &final_result {

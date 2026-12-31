@@ -1,6 +1,7 @@
 //! `dmarc-report` (#324, #245, #684): RFC 7489 aggregate DMARC report worker.
 //! Five minutes after start and then every 24 hours it builds one RFC 7489
-//! aggregate report per `(report_uri, domain)` older than an hour, gzip-compresses
+//! aggregate report for all rows of each `(report_uri, domain)` with at least one
+//! observation older than an hour. It gzip-compresses
 //! and base64-encodes the XML attachment, queues it as an inline-raw outbound
 //! email, and passes the original observations to [`DmarcReportStore`] for retirement.
 
@@ -9,6 +10,7 @@ use crate::dmarc_report_quota::{parse_destination, Destination};
 use crate::dmarc_rua_parser;
 use flate2::{Compression, GzBuilder};
 use setjoin_http_wire::xml_escape as escape;
+use sha2::{Digest, Sha256};
 use std::{future::Future, io::Write, net::IpAddr, pin::Pin, time::Duration};
 
 pub const NAME: &str = "dmarc-report";
@@ -46,63 +48,29 @@ pub struct DomainReportData {
 
 pub struct DmarcSnapshot {
     pub data: DomainReportData,
-    /// Opaque row identities and versions from the same read, when supported.
-    pub fence: Option<Vec<u8>>,
+    /// Opaque row identities and versions from the same read as the report data.
+    pub fence: Vec<u8>,
 }
 
 pub trait DmarcReportStore: Send + Sync {
     fn pending_domain_uris(&self) -> BoxFuture<'_, Result<Vec<(String, String)>, String>>;
-    fn load_domain_report(
-        &self,
-        domain: &str,
-    ) -> BoxFuture<'_, Result<Option<DomainReportData>, String>>;
-    fn enqueue_and_delete<'a>(
-        &'a self,
-        domain: &'a str,
-        message_id: &'a str,
-        from: &'a str,
-        rcpts: &'a [String],
-        raw: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
 
-    /// Fenced stores select only observations for this domain and report URI.
+    /// Recheck eligibility and load only this exact stored domain and RUA.
     fn load_snapshot<'a>(
         &'a self,
         domain: &'a str,
-        _uri: &'a str,
-    ) -> BoxFuture<'a, Result<Option<DmarcSnapshot>, String>> {
-        Box::pin(async move {
-            Ok(self
-                .load_domain_report(domain)
-                .await?
-                .map(|data| DmarcSnapshot { data, fence: None }))
-        })
-    }
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DmarcSnapshot>, String>>;
 
-    /// Snapshot-aware stores must compare the scoped observations and enqueue
-    /// and retire them in one reducer. The legacy combined operation can only
-    /// detect drift up to the last read, not concurrent writes during commit.
+    /// Enqueue and retire every matching row version in one transaction.
+    /// An incomplete match must leave both the queue and the reports unchanged.
     fn enqueue_snapshot<'a>(
         &'a self,
         domain: &'a str,
         uri: &'a str,
         snapshot: &'a DmarcSnapshot,
         mail: ReportMail<'a>,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            if snapshot.fence.is_some() {
-                return Err("DMARC snapshot retirement unavailable".into());
-            }
-            let pending = self.pending_domain_uris().await?;
-            if !pending.iter().any(|(u, d)| u == uri && d == domain)
-                || self.load_domain_report(domain).await?.as_ref() != Some(&snapshot.data)
-            {
-                return Err("DMARC report snapshot changed".into());
-            }
-            self.enqueue_and_delete(domain, mail.message_id, mail.from, mail.rcpts, mail.raw)
-                .await
-        })
-    }
+    ) -> BoxFuture<'a, Result<(), String>>;
 }
 
 fn warn(what: &str, error: impl std::fmt::Display) {
@@ -283,13 +251,14 @@ pub fn aggregate_xml(
         policy_aspf: "r".into(),
         rows: Vec::new(),
     };
-    render_aggregate_xml(hostname, domain, now_unix, begin, end, &policy, records)
+    let report_id = format!("{domain}.{now_unix}");
+    render_aggregate_xml(hostname, domain, &report_id, begin, end, &policy, records)
 }
 
 fn render_aggregate_xml(
     hostname: &str,
     domain: &str,
-    now_unix: i64,
+    report_id: &str,
     begin: i64,
     end: i64,
     policy: &DomainReportData,
@@ -313,13 +282,7 @@ fn render_aggregate_xml(
                 escape(&format!("dmarc-reports@{hostname}"))
             ),
         ),
-        (
-            2,
-            format!(
-                "<report_id>{}</report_id>",
-                escape(&format!("{domain}.{now_unix}"))
-            ),
-        ),
+        (2, format!("<report_id>{}</report_id>", escape(report_id))),
         (2, "<date_range>".into()),
         (3, format!("<begin>{begin}</begin>")),
         (3, format!("<end>{end}</end>")),
@@ -470,6 +433,8 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             Ok(rows) => rows,
             Err(e) => return warn("query failed", e),
         };
+        let now = jiff::Timestamp::now();
+        let seconds = now.as_second();
         for (uri, domain) in rows {
             let Some(target) = report_destination(&uri) else {
                 eprintln!("dmarc report worker: skipping invalid or unsupported RUA");
@@ -478,19 +443,30 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             if !dmarc_rua_parser::domain(&domain) {
                 continue;
             }
-            let Ok(Some(snapshot)) = self.store.load_snapshot(&domain, &uri).await else {
-                continue;
+            let snapshot = match self.store.load_snapshot(&domain, &uri).await {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => continue,
+                Err(e) => {
+                    warn("snapshot read failed", e);
+                    continue;
+                }
             };
-            if snapshot.fence.as_ref().is_some_and(Vec::is_empty) {
+            if snapshot.fence.is_empty() {
                 continue;
             }
-            let Some(xml) = self.build(&domain, &snapshot.data) else {
+            // Different stored RUAs can resolve to the same mailbox in one sweep.
+            let digest = Sha256::new()
+                .chain_update(uri.as_bytes())
+                .chain_update([0])
+                .chain_update(&snapshot.fence)
+                .finalize();
+            let token = &format!("{digest:x}")[..32];
+            let report_id = format!("{domain}.{seconds}.{token}");
+            let Some(xml) = self.build(&domain, &snapshot.data, &report_id) else {
                 continue;
             };
-            let now = jiff::Timestamp::now();
             let message_id = format!(
-                "<dmarc-report-{domain}-{}@{}>",
-                now.as_second(),
+                "<dmarc-report-{domain}-{seconds}-{token}@{}>",
                 self.hostname
             );
             let Ok(raw) = raw_message(
@@ -528,7 +504,7 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
         }
     }
 
-    fn build(&self, domain: &str, data: &DomainReportData) -> Option<String> {
+    fn build(&self, domain: &str, data: &DomainReportData, report_id: &str) -> Option<String> {
         let disposition = |v: &str| {
             matches!(
                 v.to_ascii_lowercase().as_str(),
@@ -601,7 +577,7 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
         Some(render_aggregate_xml(
             &self.hostname,
             domain,
-            jiff::Timestamp::now().as_second(),
+            report_id,
             min_begin,
             max_end,
             data,
