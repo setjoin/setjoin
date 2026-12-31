@@ -83,7 +83,10 @@ def check_policy_apply(binary, observe):
     def apply(*args, reply=None):
         return observe(
             binary,
-            {"args": ["eap", "apply", *args], "responses": [{"body": json.dumps(reply)}]},
+            {
+                "args": ["eap", "apply", *args],
+                "responses": [{"body": json.dumps(reply)}],
+            },
         )
 
     for args in (["7"], ["--id", "7", "8"]):
@@ -179,7 +182,11 @@ def check_approval_documents(binary, observe):
                 code=1,
                 err=f"Error: {error}\n",
             )
-        case = {"args": args, "stdin": json.dumps([policy]), "responses": [{"body": "{}"}]}
+        case = {
+            "args": args,
+            "stdin": json.dumps([policy]),
+            "responses": [{"body": "{}"}],
+        }
         check(
             observe(binary, case),
             calls=[admin("GET", "approval-policies")],
@@ -191,9 +198,21 @@ def check_approval_documents(binary, observe):
 def check_dane_bounds(binary, observe, cases):
     case = next(c for c in cases if c["name"] == "c-dane-spki")
     for name, value, error in (
-        ("usage", "259", "invalid usage 259: must be 0-3 (PKIX-TA, PKIX-EE, DANE-TA, DANE-EE)"),
-        ("selector", "-255", "invalid selector -255: must be 0 (full cert) or 1 (SPKI)"),
-        ("matching", "256", "invalid matching type 256: must be 0 (exact), 1 (SHA-256), or 2 (SHA-512)"),
+        (
+            "usage",
+            "259",
+            "invalid usage 259: must be 0-3 (PKIX-TA, PKIX-EE, DANE-TA, DANE-EE)",
+        ),
+        (
+            "selector",
+            "-255",
+            "invalid selector -255: must be 0 (full cert) or 1 (SPKI)",
+        ),
+        (
+            "matching",
+            "256",
+            "invalid matching type 256: must be 0 (exact), 1 (SHA-256), or 2 (SHA-512)",
+        ),
     ):
         args = [*case["args"], "--" + name, value]
         check(observe(binary, dict(case, args=args)), code=1, err=f"Error: {error}\n")
@@ -216,7 +235,10 @@ def check_office_dependencies(binary, observe):
         ]
         return observe(
             binary,
-            {"args": ["office", "doctor", "--quiet"], "responses": [{"body": json.dumps(rows)}]},
+            {
+                "args": ["office", "doctor", "--quiet"],
+                "responses": [{"body": json.dumps(rows)}],
+            },
         )
 
     calls = [admin("GET", "features")]
@@ -288,7 +310,10 @@ def check_admin_mutations(binary, observe, cases):
     create = fixtures["b-role-create"]["args"]
     base = create[: create.index("--domain-scope")]
     for tail, error in (
-        (["--domain-scope", "-1"], "--domain-scope must be zero or a positive domain ID"),
+        (
+            ["--domain-scope", "-1"],
+            "--domain-scope must be zero or a positive domain ID",
+        ),
         (["extra", "--domain-scope", "7"], "role create accepts flags only"),
     ):
         check(observe(binary, {"args": base + tail}), code=1, err=f"Error: {error}\n")
@@ -297,10 +322,15 @@ def check_admin_mutations(binary, observe, cases):
         "name": flag(create, "name"),
         "permissions": [p.strip() for p in flag(create, "permissions").split(",")],
     }
-    call = admin("POST", "roles", role, headers={"x-audit-reason": flag(create, "reason")})
+    call = admin(
+        "POST", "roles", role, headers={"x-audit-reason": flag(create, "reason")}
+    )
     for body in ("{}", '{"id":0}', '{"id":"7"}'):
         check(
-            observe(binary, {"args": base + ["--domain-scope", "0"], "responses": [{"body": body}]}),
+            observe(
+                binary,
+                {"args": base + ["--domain-scope", "0"], "responses": [{"body": body}]},
+            ),
             calls=[call],
             code=1,
             err="Error: invalid role ID in creation response\n",
@@ -328,7 +358,10 @@ def check_role_reconciliation(binary, observe):
         ({"roles": None}, "role document must contain a roles array"),
         ({"roles": [entry, entry]}, "role names must be nonempty and unique"),
         ({"roles": [role]}, "role members must be an array"),
-        ({"roles": [dict(entry, members=[None])]}, "role member emails must be nonempty and unique"),
+        (
+            {"roles": [dict(entry, members=[None])]},
+            "role member emails must be nonempty and unique",
+        ),
         (
             {"roles": [dict(entry, members=["a@example.test"] * 2)]},
             "role member emails must be nonempty and unique",
@@ -348,10 +381,21 @@ def check_role_reconciliation(binary, observe):
     scoped = {"domainScope": 9007199254740993}
     for live, error in (
         ({}, "invalid role list response"),
-        ([dict(role, id=7), dict(role, id=8)], "invalid or ambiguous role in list response"),
-        ([dict(role, id=7) | scoped], 'role "Reader": set domainScope to 0 to clear domain scope'),
+        (
+            [dict(role, id=7), dict(role, id=8)],
+            "invalid or ambiguous role in list response",
+        ),
+        (
+            [dict(role, id=7) | scoped],
+            'role "Reader": set domainScope to 0 to clear domain scope',
+        ),
     ):
-        check(run({"roles": [entry]}, live), calls=reads[:1], code=1, err=f"Error: {error}\n")
+        check(
+            run({"roles": [entry]}, live),
+            calls=reads[:1],
+            code=1,
+            err=f"Error: {error}\n",
+        )
     for current, target in (({}, scoped), (scoped, {})):
         desired = {"domainScope": target.get("domainScope", 0)}
         doc = {"roles": [entry | desired]}
@@ -396,7 +440,13 @@ def check_identity_responses(binary, observe, cases):
     result["sourceKey"] = "other"
     check(
         observe(binary, {**plan, "responses": [{"body": json.dumps(result)}]}),
-        calls=[admin("POST", "identity/v2/sources/plan", json.loads(plan["files"]["source.json"]))],
+        calls=[
+            admin(
+                "POST",
+                "identity/v2/sources/plan",
+                json.loads(plan["files"]["source.json"]),
+            )
+        ],
         code=1,
         err=f"Error: {mismatch}\n",
     )
@@ -415,10 +465,14 @@ def check_identity_responses(binary, observe, cases):
         **json.loads(blocked["body"]),
     )
     for field in ("valid", "personWrites"):
-        reject("source-dry-run", "invalid identity source dry-run result", **{field: None})
+        reject(
+            "source-dry-run", "invalid identity source dry-run result", **{field: None}
+        )
 
     other = "00000000-0000-4000-8000-000000000099"
-    reject("person-show", "identity response userId does not match the request", userId="8")
+    reject(
+        "person-show", "identity response userId does not match the request", userId="8"
+    )
     for op in ("conflict-show", "conflict-decide"):
         reject(op, "identity response id does not match the request", id=other)
     reject(
@@ -778,7 +832,10 @@ def check_user_lookup(binary, observe):
     quota_usage = "usage: mailctl user quota get <email> | set <email> <bytes>"
     for args, usage in (
         (["delete", "--yes", email], "expected exactly one nonempty target"),
-        (["password", email, "--new-password-stdin"], "expected exactly one nonempty target"),
+        (
+            ["password", email, "--new-password-stdin"],
+            "expected exactly one nonempty target",
+        ),
         (["quota", "get", email], quota_usage),
         (["quota", "set", email, "2048"], quota_usage),
     ):
