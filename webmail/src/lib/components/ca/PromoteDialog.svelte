@@ -50,14 +50,17 @@
 	// permissive `?? 0` defaults and selected the calm one-click confirm arc.
 	// A VALID structured 409 preview (conflict/lockout result) passes; malformed
 	// or error-shaped bodies return null → blocked-read error state (§e).
-	function isBlockedUser(v: unknown): v is BlockedUser {
+	function isPreviewIdentity(v: unknown): v is Pick<BlockedUser, 'id' | 'address'> {
 		if (typeof v !== 'object' || v === null) return false;
 		const u = v as Record<string, unknown>;
 		return (
 			typeof u.id === 'number' && Number.isSafeInteger(u.id) && u.id > 0 &&
-			typeof u.address === 'string' && u.address.trim() !== '' &&
-			typeof u.is_admin === 'boolean'
+			typeof u.address === 'string' && u.address.trim() !== ''
 		);
+	}
+
+	function isBlockedUser(v: unknown): v is BlockedUser {
+		return isPreviewIdentity(v) && 'is_admin' in v && typeof v.is_admin === 'boolean';
 	}
 
 	function parsePromotePreview(body: unknown): PromotePreview | null {
@@ -68,27 +71,37 @@
 		if (!num(b.shown) || !num(b.total)) return null;
 		if (typeof b.self_locked_out !== 'boolean' || (b.self_locked_out && b.total === 0)) return null;
 		if (!Array.isArray(b.blocked_users) || !b.blocked_users.every(isBlockedUser)) return null;
-		if (!Array.isArray(b.admin_users) || !b.admin_users.every(isBlockedUser)) return null;
+		if (!Array.isArray(b.admin_users)) return null;
 		if (b.window !== '7d') return null;
 		if (b.shown > b.total || b.total !== b.would_block_users || b.would_block_admins > b.total) return null;
 		if (b.admin_users.length !== b.would_block_admins || b.blocked_users.length !== b.shown) return null;
 		// The sample can overlap the uncapped admin list. Neither list may
 		// duplicate a keyed row or contradict the admin warning.
-		const admins = new SvelteMap<number, string>();
+		const admins = new SvelteMap<number, BlockedUser>();
 		for (const user of b.admin_users) {
-			if (!user.is_admin || admins.has(user.id)) return null;
-			admins.set(user.id, user.address);
+			if (!isPreviewIdentity(user) || admins.has(user.id)) return null;
+			if ('is_admin' in user && user.is_admin !== true) return null;
+			admins.set(user.id, { id: user.id, address: user.address, is_admin: true });
 		}
 		const seen = new SvelteSet<number>();
 		let nonAdmins = 0;
 		for (const user of b.blocked_users) {
 			if (seen.has(user.id) || user.is_admin !== admins.has(user.id)) return null;
-			if (user.is_admin && admins.get(user.id) !== user.address) return null;
+			if (user.is_admin && admins.get(user.id)?.address !== user.address) return null;
 			seen.add(user.id);
 			if (!user.is_admin) nonAdmins++;
 		}
 		if (nonAdmins + admins.size > b.total) return null;
-		return b as unknown as PromotePreview;
+		return {
+			would_block_users: b.would_block_users,
+			would_block_admins: b.would_block_admins,
+			self_locked_out: b.self_locked_out,
+			blocked_users: b.blocked_users,
+			admin_users: [...admins.values()],
+			shown: b.shown,
+			total: b.total,
+			window: b.window
+		};
 	}
 
 	interface Props {
