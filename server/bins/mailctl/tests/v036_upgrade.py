@@ -78,6 +78,9 @@ APPROVE = "public.mail_external_approval_decide(bigint,bigint,text,text,bigint)"
 EMAIL_UPDATE = "public.jmap_email_set_update(bigint,jsonb)"
 SEEN = "public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)"
 CHAT = "public.chat_channel_set_classification(bigint,bigint,text)"
+CA_IMPACT = "public.ca_policy_impact(bigint,text,text)"
+CA_REACH = "public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])"
+CA_PROMOTE = "public.ca_policy_promote(bigint,bigint)"
 EAS_ARGS = "(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)"
 EAS_BOUND = "public.eas_partnership_apply_bound" + EAS_ARGS
 EAS_TRANSITION = "public.eas_partnership_transition" + EAS_ARGS
@@ -186,6 +189,16 @@ INSERT INTO public.users (id,username,domain_id,email,display_name,enabled) VALU
 INSERT INTO public.mailboxes (id,user_id,domain_id,email,display_name,type,is_primary)
 SELECT id+10,id,domain_id,email,display_name,'personal',true FROM public.users
 WHERE domain_id=73600 AND id IN (73601,73602,73603);
+
+-- CA-1 C4/C5 distinguish blocked sign-ins, distinct people and all outcomes.
+INSERT INTO public.user_group_members(user_id,group_id)
+VALUES (73601,75600),(73602,75600),(73603,75600);
+INSERT INTO public.conditional_access_policies(id,priority,name,state,scope_type,scope_target,actions)
+VALUES (75601,75601,'V036 scoped block','report_only','group','75600','{"action":"block"}');
+INSERT INTO public.ca_signin_log(user_id,matched_policy_id,decision,would_decision,report_only)
+SELECT actor,75601,'allow',outcome,true FROM (VALUES
+    (73602,'block'),(73602,'block'),(73603,'block'),(73603,'block'),(73601,'step_up')
+) AS events(actor,outcome);
 
 -- Identity IDs have an independent namespace. An alias can share the
 -- owner's numeric suffix, or even repeat their primary address.
@@ -2134,7 +2147,7 @@ def check_state(dsn, worker, *, upgraded):
     )
     require(sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants")
     require(
-        sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail or Drive invoker grants"
+        sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail, Drive or CA invoker grants"
     )
     require(
         sql(
@@ -2329,7 +2342,7 @@ WHERE c.oid IN ('public.outbound_queue_hot'::regclass,'public.outbound_queue'::r
 
 
 MAILBOX_INVOKERS = f"""
-    SELECT count(*)=6
+    SELECT count(*)=8
       AND (SELECT count(*) FROM pg_proc
             WHERE pronamespace='public'::regnamespace AND proname='import_message')=1
       AND bool_and((
@@ -2347,7 +2360,8 @@ MAILBOX_INVOKERS = f"""
     ) IS TRUE)
     FROM pg_proc p WHERE p.oid IN ('{MAILBOX_QUERY}'::regprocedure,'{MAILBOX_DELTA}'::regprocedure,
                                    '{DRIVE_LOCK}'::regprocedure,'{IMPORT_MESSAGE}'::regprocedure,
-                                   '{EMAIL_UPDATE}'::regprocedure,'{EVENT_GET}'::regprocedure)
+                                   '{EMAIL_UPDATE}'::regprocedure,'{EVENT_GET}'::regprocedure,
+                                   '{CA_IMPACT}'::regprocedure,'{CA_PROMOTE}'::regprocedure)
 """
 
 
@@ -3998,6 +4012,86 @@ def exercise_smtp_recipients(worker):
     )
 
 
+def exercise_ca_promotion(app, worker):
+    sql(
+        app,
+        """
+        BEGIN;
+        SET LOCAL app.current_user_id='73602';
+        DO $scope$
+        BEGIN
+            IF NOT EXISTS (SELECT FROM pg_class WHERE oid='public.users'::regclass
+                            AND relrowsecurity AND relforcerowsecurity)
+               OR (SELECT array_agg(id) FROM public.users WHERE id IN (73602,73603))
+                    IS DISTINCT FROM ARRAY[73602::bigint] THEN
+                RAISE EXCEPTION 'app did not see exactly its own user';
+            END IF;
+            BEGIN
+                PERFORM public.ca_policy_impact(75601,'7d','blocked_users');
+                RAISE EXCEPTION 'app received a partial or foreign blocked list';
+            EXCEPTION WHEN SQLSTATE '22000' THEN
+                IF SQLSTATE <> '22000' THEN RAISE; END IF;
+            END;
+            IF has_function_privilege('public','public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])','EXECUTE')
+               OR has_function_privilege('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])','EXECUTE') THEN
+                RAISE EXCEPTION 'policy history reach exposed to app or PUBLIC';
+            END IF;
+            IF has_function_privilege('public','public.rust_ca_policy_promote(bigint,bigint)','EXECUTE')
+               OR has_function_privilege('public.rust_ca_policy_promote(bigint,bigint)','EXECUTE') THEN
+                RAISE EXCEPTION 'worker promotion exposed to app or PUBLIC';
+            END IF;
+            BEGIN
+                PERFORM public.rust_ca_policy_promote(73602,75601);
+                RAISE EXCEPTION 'app promoted a policy';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END;
+        END $scope$;
+        ROLLBACK;
+        """,
+    )
+    sql(
+        worker,
+        """
+        BEGIN;
+        INSERT INTO public.admin_role_groups(id,name,permissions,sod_class)
+        VALUES (75602,'V036 policy writer',ARRAY['access.policy_write'],'security');
+        INSERT INTO public.admin_role_assignments(user_id,role_group_id) VALUES (73602,75602);
+        DO $promotion$
+        DECLARE summary jsonb; blocked jsonb; receipt jsonb; expected_users integer;
+        BEGIN
+            SELECT public.ca_policy_impact(75601,'7d',NULL),
+                   public.ca_policy_impact(75601,'7d','blocked_users') INTO summary,blocked
+            WHERE public.rust_ca_policy_impact_reach(73602,75601,'7d','{access.policy_write}');
+            IF (summary @> '{"matched":5,"would_block":4,"would_step_up":1,
+                             "distinct_users":3,"would_block_admins":1}') IS NOT TRUE
+               OR blocked IS DISTINCT FROM '{"total":2,"shown":2,"users":[
+                   {"id":73602,"address":"holder@v036.invalid","is_admin":true},
+                   {"id":73603,"address":"journal@v036.invalid","is_admin":false}],
+                   "admin_users":[{"id":73602,"address":"holder@v036.invalid"}]}'::jsonb THEN
+                RAISE EXCEPTION 'worker lost V035 impact counts or identities';
+            END IF;
+            FOREACH expected_users IN ARRAY ARRAY[2,0] LOOP
+                receipt := public.rust_ca_policy_promote(73602,75601);
+                IF receipt IS DISTINCT FROM jsonb_build_object('id',75601,'state','on',
+                        'promoted_from','report_only','would_block_users',expected_users)
+                   OR (SELECT state FROM public.conditional_access_policies WHERE id=75601)
+                        IS DISTINCT FROM 'on' THEN
+                    RAISE EXCEPTION 'expected promotion receipt for % blocked users',expected_users;
+                END IF;
+                IF (SELECT jsonb_agg(after_state->'would_block_snapshot') FROM public.admin_audit_log
+                     WHERE user_id=73602 AND action='ca_policy_promote'
+                       AND target_type='conditional_access_policy' AND target_id=75601) IS DISTINCT FROM '[4]'::jsonb
+                   OR (SELECT count(*) FROM public.notify_intents WHERE channel='conditional_access'
+                        AND payload::jsonb->>'reason'='ca_policy_promote') <> 1 THEN
+                    RAISE EXCEPTION 'expected one four-event promotion audit and one notification';
+                END IF;
+            END LOOP;
+        END $promotion$;
+        ROLLBACK;
+        """,
+    )
+
+
 def exercise_actor_boundaries(app, worker):
     sql(
         app,
@@ -4400,6 +4494,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)
     exercise_smtp_recipients(worker)
+    exercise_ca_promotion(app, worker)
     exercise_actor_boundaries(app, worker)
     exercise_reducers(app, worker)
     inspect_target(owner, True)
@@ -4461,6 +4556,9 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
         REVOKE EXECUTE ON FUNCTION {DRIVE_LOCK}, {IMPORT_MESSAGE} FROM setjoin_app, setjoin_worker;
         GRANT EXECUTE ON FUNCTION {PROJECTION_V2}, {PROJECTION} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {MAILBOX_QUERY}, {MAILBOX_DELTA} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {CA_IMPACT}, {CA_PROMOTE} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {CA_REACH} FROM setjoin_worker;
+        GRANT EXECUTE ON FUNCTION {CA_REACH} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {EMAIL_UPDATE} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {EMAIL_GET}, {SUBMIT_GET}, {SUBMIT_QUERY}, {RULE_ACTION}
             FROM setjoin_app, setjoin_worker;
@@ -4488,6 +4586,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
         run("provision-roles")
         check_state(dsn, worker, upgraded=True)
         inspect_target(owner, True)
+        exercise_ca_promotion(app, worker)
         exercise_root_query(app, old_token)
         exercise_ad_retry(worker, history)
         exercise_open_page(worker, pending)
@@ -4548,6 +4647,8 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
             "smtp_submit_resolved.sql",
             "jmap_calendar.sql",
             "calendar_recurrence.sql",
+            "ca_policy_impact.sql",
+            "ca_policy_promote.sql",
         ):
             standalone(
                 owner, source=(ROOT / "sql/reducers" / reducer).read_text("utf-8")
@@ -4560,6 +4661,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
         run("provision-roles")
         inspect_target(owner, True)
         check_state(dsn, worker, upgraded=True)
+        exercise_ca_promotion(app, worker)
         exercise_root_query(app, old_token)
         exercise_ad_retry(worker, history)
         exercise_open_page(worker, pending)

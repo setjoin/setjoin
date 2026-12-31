@@ -471,6 +471,10 @@ def check(files):
     names = re.findall(r"^    \('public\.(\w+)\(", values, re.M)
     require(Counter(names) == Counter({n: len(fns) for n, fns in installed.items()}),
             "reducer and ACL counts differ")
+    ordered(files[rehearsal], "installed_snapshot = snapshot(dsn)",
+            "exercise_ca_promotion(app, worker)", 'run("provision-roles")',
+            "exercise_ca_promotion(app, worker)", '"ca_policy_impact.sql",',
+            '"ca_policy_promote.sql",', "exercise_ca_promotion(app, worker)")
     require(files[rehearsal].count("    exercise_partition_rotation(owner, app, worker)") == 2,
             "check partition rotation before and after repair")
     ordered(files[rehearsal], "def exercise_partition_rotation(owner, app, worker):",
@@ -486,7 +490,10 @@ def check(files):
             "date_trunc('month', now() AT TIME ZONE 'UTC')",
             "CREATE TABLE public.%I PARTITION OF public.%I FOR VALUES FROM (%L) TO (%L)",
             "to_char(v_start,", "00:00:00+00", "to_char(v_end,", "00:00:00+00")
+    require("('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', false, true, false, false, false, NULL)"
+            in values, "policy impact reach must remain a worker-only invoker")
     for signature in ("create_monthly_partitions(integer)",
+                      "ca_policy_impact(bigint,text,text)", "ca_policy_promote(bigint,bigint)",
                       "jmap_mailbox_parent_valid(bigint,bigint,bigint)",
                       "jmap_email_set_update(bigint,jsonb)",
                       "jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)",
@@ -541,7 +548,8 @@ def check(files):
     private = "public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text)"
     require(f"('{private}', false, true, true, false, false, NULL)" in values,
             "session revocation body must stay worker-only")
-    for signature in (private, "public.chat_ediscovery_message_json(bigint)",
+    for signature in (private, "public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])",
+                      "public.chat_ediscovery_message_json(bigint)",
                       "public.meeting_local_capture_lease_expire(integer)"):
         require(f"('{signature}')" in exclusions, f"missing worker-only exclusion for {signature}")
     for path, signature in (
@@ -1074,6 +1082,12 @@ def check(files):
 count, digest_count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
+        (migration, "('public.ca_policy_impact(bigint,text,text)',", "('public.ca_policy_impact(integer,text,text)',"),
+        (migration, "('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', false,",
+         "('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', true,"),
+        (migration, "'would_block_users', v_block_users", "'would_block_users', v_block_events"),
+        (rehearsal, "    exercise_ca_promotion(app, worker)\n", ""),
+        (provision, "('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])'),", ""),
         (provision, "('public.meeting_local_capture_lease_expire(integer)'),", ""),
         (ownership, "('public.chat_ediscovery_message_json(bigint)', false", "('public.chat_ediscovery_message_json(bigint)', true"),
         (migration, "IF v_approved AND p_source_message_id IS NOT NULL AND (", "IF false AND ("),
