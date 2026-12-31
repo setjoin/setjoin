@@ -226,6 +226,10 @@ function mapSchemaType(schema, schemas) {
   return { baseRustType: 'serde_json::Value', usesValue: true, nullable: false };
 }
 
+function isFloatVariant({ type }) {
+  return type === 'f32' || type === 'f64';
+}
+
 function unionVariants(schema) {
   const branches = schema.anyOf ?? schema.oneOf;
   if (!Array.isArray(branches)) return null;
@@ -249,8 +253,7 @@ function unionVariants(schema) {
   });
   if (variants.some((variant) => variant === null)) return null;
   // A float can also decode a JSON integer, so try the integer variant first.
-  const isFloat = ({ type }) => type === 'f32' || type === 'f64';
-  return variants.sort((a, b) => Number(isFloat(a)) - Number(isFloat(b)));
+  return variants.sort((a, b) => Number(isFloatVariant(a)) - Number(isFloatVariant(b)));
 }
 
 function docLines(text) {
@@ -274,6 +277,7 @@ for (const key of schemaKeys) {
   seenNames.set(rustName, key);
 }
 
+const preferenceKey = 'Offline.ViewPreferences';
 const verdictKey = 'Health.ReadyVerdict';
 const ruleValueKey = 'Rules.RuleConditionValue';
 function checkWireShape(target, schema, expected) {
@@ -314,7 +318,7 @@ const wireFields = new Map([
     shape: { anyOf: [{ type: 'string' }, { type: 'null' }] },
     deserialize: 'crate::wire::unique_rule_map',
   }],
-  ['Offline.ViewPreferences#additionalProperties', {
+  [`${preferenceKey}#additionalProperties`, {
     shape: {},
     deserialize: 'crate::wire::unique_rule_map',
     serialize: 'crate::wire::preference_extras',
@@ -371,7 +375,7 @@ for (const key of schemaKeys) {
     }
   } else if (Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf)) {
     collectRefs(schema, refs);
-    usesValue = unionVariants(schema)?.some(({ type }) => type === "f32" || type === "f64") ?? false;
+    usesValue = unionVariants(schema)?.some(isFloatVariant) ?? false;
   }
   directUsesValue.set(rustName, usesValue);
   refsMap.set(rustName, refs);
@@ -450,8 +454,9 @@ for (const { key, rustName, schema } of orderedEntries) {
     }
     bodyLines.push('#[serde(untagged)]');
     bodyLines.push(`pub enum ${rustName} {`);
-    for (const { name, type } of variants) {
-      const attr = type === 'f64'
+    for (const variant of variants) {
+      const { name, type } = variant;
+      const attr = isFloatVariant(variant)
         ? '#[serde(serialize_with = "crate::wire::finite_float")] '
         : '';
       bodyLines.push(`    ${name}(${attr}${type}),`);
@@ -548,6 +553,11 @@ for (const { key, rustName, schema } of orderedEntries) {
     }
 
     bodyLines.push('}', '}', '');
+    if (key === preferenceKey) {
+      bodyLines.push('pub(crate) const TYPED_PREFERENCE_FIELDS: &[&str] = &[');
+      for (const name of Object.keys(props)) bodyLines.push(`    ${JSON.stringify(name)},`);
+      bodyLines.push('];', '');
+    }
     continue;
   }
 

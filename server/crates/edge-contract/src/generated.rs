@@ -7554,6 +7554,16 @@ pub struct ViewPreferences {
 }
 }
 
+pub(crate) const TYPED_PREFERENCE_FIELDS: &[&str] = &[
+    "defaultView",
+    "readingPane",
+    "senderImages",
+    "extSenderWarning",
+    "smartMute",
+    "undoSendDelay",
+    "offlineWindow",
+];
+
 wire_object! {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebAuthnAssertionPayload {

@@ -106,14 +106,16 @@ impl TryFrom<String> for crate::ReadyVerdict {
     }
 }
 
-pub(crate) fn finite_float<S: serde::Serializer>(
-    value: &f64,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    if !value.is_finite() {
+pub(crate) fn finite_float<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
+where
+    T: Copy + serde::Serialize,
+    f64: From<T>,
+    S: serde::Serializer,
+{
+    if !f64::from(*value).is_finite() {
         return Err(serde::ser::Error::custom("expected a finite rule value"));
     }
-    serializer.serialize_f64(*value)
+    value.serialize(serializer)
 }
 
 // A duplicate forwarding field must not succeed on the template bindings
@@ -155,21 +157,11 @@ pub(crate) fn rule_params<'de, D: serde::Deserializer<'de>>(
     unique_rule_map(deserializer).map(Some)
 }
 
-const TYPED_PREFERENCE_FIELDS: [&str; 7] = [
-    "defaultView",
-    "readingPane",
-    "senderImages",
-    "extSenderWarning",
-    "smartMute",
-    "undoSendDelay",
-    "offlineWindow",
-];
-
 pub(crate) fn preference_extras<S: serde::Serializer>(
     extra: &BTreeMap<String, serde_json::Value>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    for field in TYPED_PREFERENCE_FIELDS {
+    for &field in crate::generated::TYPED_PREFERENCE_FIELDS {
         if extra.contains_key(field) {
             return Err(serde::ser::Error::custom("reserved view preference key"));
         }
@@ -181,6 +173,38 @@ pub(crate) fn preference_extras<S: serde::Serializer>(
 mod tests {
     use crate::generated::*;
     use serde_json::json;
+
+    const EXPECTED_PREFERENCE_FIELDS: [&str; 7] = [
+        "defaultView",
+        "readingPane",
+        "senderImages",
+        "extSenderWarning",
+        "smartMute",
+        "undoSendDelay",
+        "offlineWindow",
+    ];
+
+    #[test]
+    fn float32_rejects_nonfinite_values_and_preserves_precision() -> Result<(), serde_json::Error> {
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Scalar {
+            Float32(#[serde(serialize_with = "super::finite_float")] f32),
+        }
+
+        for number in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let value = Scalar::Float32(number);
+            assert!(serde_json::to_string(&value).is_err());
+            assert!(serde_json::to_value(&value).is_err());
+        }
+        for number in [f32::MIN, -0.0, 0.1, f32::MAX] {
+            assert_eq!(
+                serde_json::to_string(&Scalar::Float32(number))?,
+                serde_json::to_string(&number)?
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn reserved_keys_match_generated_view_preferences() -> Result<(), serde_json::Error> {
@@ -194,9 +218,10 @@ mod tests {
             offline_window: Some(None),
             extra: Default::default(),
         };
-        let reserved = super::TYPED_PREFERENCE_FIELDS.map(|key| (key, serde_json::Value::Null));
+        let reserved = EXPECTED_PREFERENCE_FIELDS.map(|key| (key, serde_json::Value::Null));
         let expected = super::BTreeMap::from(reserved);
         assert_eq!(expected.len(), 7);
+        assert_eq!(TYPED_PREFERENCE_FIELDS.len(), expected.len());
         assert_eq!(
             serde_json::to_value(prefs)?,
             serde_json::to_value(expected)?
@@ -209,7 +234,7 @@ mod tests {
         let valid = json!({"senderImages":false,"defaultView":null,"custom":null});
         let mut prefs: ViewPreferences = serde_json::from_value(valid.clone())?;
         assert_eq!(serde_json::to_value(&prefs)?, valid);
-        for key in super::TYPED_PREFERENCE_FIELDS {
+        for key in EXPECTED_PREFERENCE_FIELDS {
             prefs.extra.insert(key.to_owned(), json!(true));
             assert!(serde_json::to_string(&prefs).is_err(), "{key}");
             assert!(serde_json::to_value(&prefs).is_err(), "{key}");
@@ -294,6 +319,12 @@ mod tests {
             Ok(())
         }
 
+        assert_eq!(
+            ReadyVerdict::try_from("ok".to_owned()),
+            Ok(ReadyVerdict::Ok)
+        );
+        assert!(ReadyVerdict::try_from("OK".to_owned()).is_err());
+        check(ReadyVerdict::Ok, "ok")?;
         check(DriveAclGrantScope::SelfValue, "self")?;
         check(MfaReauthOperation::TotpEnroll, "totp.enroll")?;
         check(RetroWindowInput::Empty, "")?;
