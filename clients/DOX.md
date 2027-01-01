@@ -174,7 +174,11 @@ confirmed detachment invalidates the open sheet. Main rejects stale
 revisions, edits to unavailable rows and concurrent replacements. If a
 replacement cannot recheck membership, the original selection stays in
 place. A suspended root requests a fresh token through `auth-expired`
-before it resumes sync. The selection lasts for the life of the service. See the
+before it resumes sync. A partial or ambiguous list leaves that root
+suspended. A token handoff waits for a pending hosted save to finish.
+A stale selection read retains only placeholder rows without a revision,
+folder names or issue paths. The sheet requires a fresh read before editing.
+The selection lasts for the life of the service. See the
 [service tests](desktop/electron/src/drive/service.test.ts).
 
 **Drive tray.** [MirrorService](desktop/electron/src/drive/service.ts) publishes

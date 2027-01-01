@@ -11,7 +11,9 @@ read the source rows and their versions (`id`, `xmin`, `ctid`) in one
 repeatable-read snapshot. Match the domain and exact stored `report_uri`.
 TLS-RPT also matches the UTC report date. The worker-only
 [`dmarc_report_settle`](../../../sql/reducers/dmarc_report_settle.sql)
-returns the queue ID. TLS-RPT checks the deletion and enqueue counts.
+returns the queue ID. TLS-RPT reads `public.feature_toggles` and
+`public.tls_rpt_sessions`, writes `public.outbound_queue` and checks
+the deletion and enqueue counts.
 Both adapters enqueue one message and delete only the recorded versions
 in one transaction. An incomplete match or failed enqueue rolls back both
 writes. Later arrivals remain. For HTTPS, TLS-RPT deletes the reported
@@ -74,7 +76,8 @@ with the `archive_export_worker` unit test filter.
 The [Stage B worker](src/journaling_worker.rs) processes one rule-selected
 copy under an exclusive `JournalClaim`. Supply live principals, verified
 tenant settings and the immutable transport snapshot. Keep the transport
-ID separate from the Internet Message-ID. Preserve the P1 sender, original
+ID separate from the Internet Message-ID. Reject blank transport IDs
+before dispatch and receipt matching. Preserve the P1 sender, original
 timestamp, ordered To/Cc/Bcc deliveries, list membership and exact P2 bytes.
 Rebuilding the report on replay must reproduce the pinned SHA-256.
 

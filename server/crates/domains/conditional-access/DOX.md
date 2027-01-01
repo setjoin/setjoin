@@ -147,7 +147,8 @@ The host handles other processes, transport closure and already dispatched work.
 - Only the worker pool runs `ca_policy_impact`, `ca_policy_promote` and
   `ca_coverage_report` at runtime. Each rejects unprivileged callers with
   `42501` before accessing data.
-- `ca_lockout_guard` runs with the caller's privileges. It checks each global
+- `ca_lockout_guard` requires an effective role with `BYPASSRLS` or
+  superuser status before taking the lock. It checks each global
   policy in state `on` with a `block` or `step_up` action, including nested
   grants. BZ080 rejects a policy unless it exempts an enabled administrator
   with a permanent, non-JIT assignment. Direct user exclusions, excluded

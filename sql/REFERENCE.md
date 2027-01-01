@@ -2315,7 +2315,10 @@ turn that policy off or establish an enabled permanent non-JIT escape admin, the
 retry the idempotent migration.
 
 In V036, only the worker can call `ca_lockout_guard` directly at runtime.
-The guard runs as invoker. Each global `on` policy containing `block` or
+The guard checks the effective role before taking the authority lock.
+A caller without `BYPASSRLS` or superuser status gets `42501` even with
+a stray execution grant. Inherited worker privileges alone do not grant
+row visibility. Each global `on` policy containing `block` or
 `step_up` needs a qualifying administrator in `exclude_users`, an excluded
 user group or `ca_break_glass_user_ids`. The guard matches `exclude_groups`
 against `user_group_members.group_id`.

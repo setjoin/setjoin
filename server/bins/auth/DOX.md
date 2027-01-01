@@ -743,7 +743,10 @@ across all seven sign-in families (`POST /auth/login`, `POST /auth/totp/verify`,
   evaluation.
 - When conditional access is enabled, `evaluate_ca` evaluates once.
   `record_ca_signin` attempts one `ca_signin_log_append` through the explicit
-  or shared worker pool. Without that pool it skips the append. A failed
+  or shared worker pool. In standalone auth, a blank configured worker
+  connection falls back to a nonblank `DB_WORKER_DSN`. The same choice
+  supplies revocations and policy settings. Without an explicit or shared
+  worker pool, auth skips the append. A failed
   append leaves the decision unchanged. Auth never uses the request pool
   or pre-auth fallback for telemetry.
   Hard blocks (`remediation.is_empty()`) return `403` + `X-CA-Correlation-Id`, including during step-up

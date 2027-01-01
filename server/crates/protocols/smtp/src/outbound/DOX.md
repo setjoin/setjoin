@@ -161,6 +161,8 @@ change applies before reusing an idle connection.
   store `no-policy-found`.
 - Before recording a session, [check the policy fields](../tls_rpt_parse_guard.rs).
   The report allows up to 128 lines of 2048 bytes each and 128 MX patterns.
+  Strip a single DNS root dot from a reported MX host or pattern. Skip
+  the observation if either ends in multiple dots.
   If the policy fails validation, log a fixed warning and skip only this
   session. Keep the delivery decision and other sessions unchanged.
 - V036 groups sessions by domain, attempted MX, IP, result, UTC date,
