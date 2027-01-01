@@ -239,7 +239,8 @@ impl Write<'_> {
             .filter(|n| *n > 0)
             .ok_or("invalid revocation id")?;
         rows(&mut s["revocations"])?.push(json!({
-            "id":id,"occurred_at":self.now,"scope_kind":"mailbox","scope_id":self.id,"user_id":null,"subtree_anchor_id":null,"reason":reason
+            "id":id,"occurred_at":self.now,"scope_kind":"mailbox","scope_id":self.id,"user_id":null,
+            "subtree_anchor_id":null,"reason":reason,"notes_acl_version":null
         }));
         changes.revoked.push(json!(id));
         Ok(())

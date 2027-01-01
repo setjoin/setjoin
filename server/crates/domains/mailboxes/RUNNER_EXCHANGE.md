@@ -50,6 +50,11 @@ does not synchronize later state changes. See the
   before running connectors and checks the final completion transition. Each
   active job holds the session advisory lock `migration-job:<id>` so recovery
   on a peer process skips live jobs and fails only orphaned rows.
+- Run `migration::job_delete_fenced` in `suite_calendar_mail` with an idle,
+  schema-loaded `LANE_TEMPLATE_DB` and matching disposable owner, direct,
+  app and worker database URLs. Both libtest and nextest use the
+  [database wrapper](../../../../scripts/nextest-db-wrapper.sh) to drop the
+  clone with its protected job and EWS head intact.
 - Run `migration_runner::` in `suite_serial_platform` against the assigned
   PostgreSQL fixture. The tests drive the gateway, a loopback IMAP server,
   provider peers and S3. A held fetch synchronizes job controls. Every request

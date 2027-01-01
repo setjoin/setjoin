@@ -1,4 +1,4 @@
-//! Run one recorded Drive B test per disposable database. The lane wrapper
+//! Isolate protected Drive versions and EWS fences. The lane wrapper
 //! creates it before the test executable starts and drops it after exit, even
 //! when fixture setup fails or the test panics. Never clone the busy parent.
 
@@ -10,7 +10,16 @@ use setjoin_conformance::{
 use std::{env, path::Path, process::Command};
 use url::Url;
 
-const CHILD: &str = "SETJOIN_DRIVE_B_CLONE_CASE";
+pub(super) fn ledger(line: &str) -> Result<(), BoxError> {
+    use std::io::Write;
+    if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(path)?,
+            "{line}"
+        )?;
+    }
+    Ok(())
+}
 
 pub(super) enum Execution {
     Here(Db),
@@ -45,7 +54,7 @@ fn owner_url(db: &Db) -> Result<Url, BoxError> {
         .path()
         .strip_prefix('/')
         .filter(|name| disposable(name))
-        .ok_or("Drive requires a disposable test database")?;
+        .ok_or("expected a disposable test database")?;
     for (dsn, role) in [
         (db.dsn.as_str(), None),
         (db.direct.as_str(), None),
@@ -75,9 +84,7 @@ fn owner_url(db: &Db) -> Result<Url, BoxError> {
             })
             || role.is_some_and(|user| config.get_user() != Some(user))
         {
-            return Err(
-                "Drive requires matching test URLs and separate app and worker roles".into(),
-            );
+            return Err("expected matching test URLs and separate app and worker roles".into());
         }
     }
     Ok(owner)
@@ -91,7 +98,7 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
         worker,
     } = db_gate::resolve(|key| env::var(key).ok())
     else {
-        return Err("Drive test database required".into());
+        return Err("test database required".into());
     };
     let db = Db {
         dsn,
@@ -109,16 +116,20 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
         || !prefix.contains("_e2e_")
         || prefix.len() > 63 - 24
     {
-        return Err("Drive requires a disposable template and safe lane prefix".into());
+        return Err("expected a disposable template and safe lane prefix".into());
     }
     let thread = std::thread::current();
-    let test = thread
-        .name()
-        .filter(|n| n.starts_with("drive_b_recorded::"))
-        .ok_or("missing exact Drive test name")?;
+    let test = thread.name().ok_or("missing exact test name")?;
+    let (case, child_key) = match test {
+        "migration::job_delete_fenced" => ("migration-http", "SETJOIN_EWS_CLONE_CASE"),
+        name if name.starts_with("drive_b_recorded::") => {
+            ("drive3-http", "SETJOIN_DRIVE_B_CLONE_CASE")
+        }
+        _ => return Err("unexpected clone test name".into()),
+    };
     // Reuse a fresh nextest clone. Leave pooled slots untouched and give them
     // the same fresh inner clone as serial libtest.
-    let child = env::var_os(CHILD);
+    let child = env::var_os(child_key);
     if child.is_some() || (env::var_os("NEXTEST_RUN_ID").is_some() && fresh(&name, &prefix)) {
         let base = env::var("LANE_BASE_DB")?;
         if !fresh(&name, &prefix)
@@ -129,10 +140,10 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
             || name != env::var("PGDATABASE")?
             || child.is_some_and(|case| case != test)
         {
-            return Err("Drive B case did not receive its fresh database".into());
+            return Err("test did not receive its fresh database".into());
         }
-        super::ledger(&format!("Assigned Drive B clone {name}"))?;
-        let db = Db::for_case("drive3-http").ok_or("Drive test database required")?;
+        ledger(&format!("Assigned {case} clone {name}"))?;
+        let db = Db::for_case(case).ok_or("test database required")?;
         return Ok(Execution::Here(db));
     }
 
@@ -158,12 +169,12 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
             command.env(key, value);
         }
     }
-    super::ledger(&format!("Plan Drive B clone {prefix}<24 hex> for {test}"))?;
+    ledger(&format!("Plan {case} clone {prefix}<24 hex> for {test}"))?;
     let output = command
         .arg(wrapper)
         .arg(env::current_exe()?)
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD, test)
+        .env(child_key, test)
         .env("LANE_ADMIN_DSN", admin.as_str())
         .env("LANE_BASE_DB", name)
         .env("LANE_TEMPLATE_DB", template)
@@ -184,7 +195,7 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
     {
         return Err(format!("{test} failed ({})\n{stdout}\n{stderr}", output.status).into());
     }
-    super::ledger(&format!("Wrapper reaped Drive B clone for {test}"))?;
+    ledger(&format!("Wrapper reaped {case} clone for {test}"))?;
     Ok(Execution::Reaped)
 }
 

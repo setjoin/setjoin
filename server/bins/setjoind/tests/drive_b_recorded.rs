@@ -12,6 +12,7 @@ mod isolation;
 use crate::common;
 use crate::drive_wire;
 use crate::fixture;
+use isolation::ledger;
 #[path = "common/drive_b_observation.rs"]
 mod observation;
 use crate::storage_wire;
@@ -2500,16 +2501,6 @@ async fn capture(
         raw,
         failed,
     })
-}
-fn ledger(line: &str) -> Result<(), BoxError> {
-    use std::io::Write;
-    if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(path)?,
-            "{line}"
-        )?;
-    }
-    Ok(())
 }
 async fn plant_private(
     c: &tokio_postgres::Client,

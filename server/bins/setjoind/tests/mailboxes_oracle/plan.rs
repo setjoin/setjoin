@@ -410,6 +410,13 @@ impl Fx {
             )
             .await?;
         let extra: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
+        // Both seed and the update endpoint can place the secondary mailbox on hold.
+        c.execute(
+            "UPDATE mailboxes SET litigation_hold=FALSE \
+             WHERE id=$1 AND user_id=$2 AND domain_id=$3 AND litigation_hold",
+            &[&self.s, &self.tu, &self.a.domain],
+        )
+        .await?;
         c.execute("DELETE FROM messages WHERE mailbox_id=ANY($1)", &[&extra])
             .await?;
         let lock_free = "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM mailbox_audit_log WHERE mailbox_id=ANY(ARRAY[";
