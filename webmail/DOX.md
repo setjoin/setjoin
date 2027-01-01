@@ -3180,8 +3180,11 @@ durable dismissals, UI and Playwright E2E verification remain pending.
 reports scoped Agent audit separately from role permissions. When Access
 appears solely for this purpose, [navigation](src/lib/admin/guard.ts)
 keeps Agent Access and My Roles. Check direct links as well as the sidebar.
-A pure scoped reader opens [Audit](src/routes/admin/(access)/agent-access/+page.svelte)
-without loading the organization overview. Both download formats require
+When Agent audit alone adds Access, open
+[Audit](src/routes/admin/(access)/agent-access/+page.svelte) without requesting
+the organization overview. This includes an OU reader with a separate global
+export grant. Restore a saved tab only for its original account and only
+while the tab remains available. Both download formats require
 export access and must honor the current reason policy. The export client
 sends the reason in the query. It repeats only printable ASCII in the
 optional audit header so a browser can send a reason in any language.

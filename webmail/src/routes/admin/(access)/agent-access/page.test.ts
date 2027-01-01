@@ -387,6 +387,34 @@ describe('/admin/agent-access governance page', () => {
 		},
 	);
 
+	it.each(['first visit', 'unavailable saved tab'])(
+		'opens Audit without a governance request for an OU reader with global export on %s',
+		async (visit) => {
+			mocks.adminPermissions.set(['audit.export']);
+			mocks.scopedAgentAudit.set({ query: true, export: true, accessOnly: true });
+			if (visit === 'unavailable saved tab') {
+				sessionStorage.setItem(uiStateKey(), JSON.stringify(persistedState({ tab: 'grants' })));
+			}
+			render(AgentAccessAdminPage);
+			await screen.findByText('drive_delete');
+			expect(screen.getByRole('tab', { name: 'Audit & Export', selected: true })).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Export CSV' })).toBeEnabled();
+			expect(mocks.adminQueryAgentAudit).toHaveBeenCalledOnce();
+			expect(mocks.adminGetAgentOverview).not.toHaveBeenCalled();
+			expect(mocks.adminListAgentGrants).not.toHaveBeenCalled();
+		},
+	);
+
+	it('restores a saved Overview for a global reader with scoped export', async () => {
+		mocks.adminPermissions.set(['audit.read']);
+		mocks.scopedAgentAudit.set({ query: true, export: true, accessOnly: true });
+		sessionStorage.setItem(uiStateKey(), JSON.stringify(persistedState({ tab: 'overview' })));
+		render(AgentAccessAdminPage);
+		await waitFor(() => expect(mocks.adminGetAgentOverview).toHaveBeenCalledOnce());
+		expect(screen.getByRole('tab', { name: 'Feature & Policy', selected: true })).toBeInTheDocument();
+		expect(mocks.adminQueryAgentAudit).not.toHaveBeenCalled();
+	});
+
 	it('opens scoped Audit alongside User Grants without an Overview request', async () => {
 		mocks.adminPermissions.set(['users.read']);
 		mocks.scopedAgentAudit.set({ query: true, export: false, accessOnly: true });

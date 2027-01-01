@@ -64,21 +64,7 @@
 		auditOffset: number;
 	}
 
-	const DEFAULT_UI_STATE: PersistedUiState = {
-		tab: 'overview',
-		appliedGrantsQuery: '',
-		appliedGrantsStatus: 'active',
-		grantsOffset: 0,
-		appliedAuditQuery: '',
-		appliedAuditOutcome: '',
-		auditOffset: 0,
-	};
-
-	// Recoverable per-tab UI state survives navigating away and back within the
-	// same browser tab. Nothing here is authority data; invalid or incomplete
-	// storage falls back to safe defaults (overview tab, no filters, offset 0).
-	// Keyed by the normalized authenticated account so another administrator
-	// using the same tab never inherits the previous account's search or page.
+	// Restore only a valid choice for the current account. The landing tab depends on live access.
 	function currentUiStateOwnerKey(): string | null {
 		const raw = $user?.email || $jmapSession?.username || '';
 		const owner = raw.trim().toLowerCase();
@@ -89,15 +75,15 @@
 		return `${UI_STATE_KEY}:${ownerKey}`;
 	}
 
-	function loadPersistedUiState(ownerKey: string | null): PersistedUiState {
-		if (!ownerKey) return { ...DEFAULT_UI_STATE };
+	function loadPersistedUiState(ownerKey: string | null): PersistedUiState | null {
+		if (!ownerKey) return null;
 		try {
-			if (typeof sessionStorage === 'undefined') return { ...DEFAULT_UI_STATE };
+			if (typeof sessionStorage === 'undefined') return null;
 			const raw = sessionStorage.getItem(uiStateStorageKey(ownerKey));
-			if (!raw) return { ...DEFAULT_UI_STATE };
+			if (!raw) return null;
 			const parsed: unknown = JSON.parse(raw);
 			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			const obj = parsed as Record<string, unknown>;
 			if (
@@ -106,37 +92,37 @@
 				obj.tab !== 'grants' &&
 				obj.tab !== 'audit'
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (
 				typeof obj.appliedGrantsQuery !== 'string' ||
 				typeof obj.appliedAuditQuery !== 'string' ||
 				typeof obj.appliedAuditOutcome !== 'string'
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (
 				typeof obj.appliedGrantsStatus !== 'string' ||
 				!GRANTS_STATUSES.includes(obj.appliedGrantsStatus as GrantsStatus)
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (!(AUDIT_OUTCOMES as readonly string[]).includes(obj.appliedAuditOutcome)) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (
 				typeof obj.grantsOffset !== 'number' ||
 				!Number.isInteger(obj.grantsOffset) ||
 				obj.grantsOffset < 0
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (
 				typeof obj.auditOffset !== 'number' ||
 				!Number.isInteger(obj.auditOffset) ||
 				obj.auditOffset < 0
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			return {
 				tab: obj.tab,
@@ -148,7 +134,7 @@
 				auditOffset: obj.auditOffset,
 			};
 		} catch {
-			return { ...DEFAULT_UI_STATE };
+			return null;
 		}
 	}
 
@@ -857,7 +843,17 @@
 		grantsLoading = false;
 		clearAudit();
 		persistedUiStateOwner = ownerKey;
-		const restored = loadPersistedUiState(ownerKey);
+		const auditEntry = $scopedAgentAudit?.query && $scopedAgentAudit.accessOnly;
+		const fallback: TabId = canViewOverview && !auditEntry ? 'overview' : canViewAudit ? 'audit' : 'grants';
+		const restored = loadPersistedUiState(ownerKey) ?? {
+			tab: fallback,
+			appliedGrantsQuery: '',
+			appliedGrantsStatus: 'active',
+			grantsOffset: 0,
+			appliedAuditQuery: '',
+			appliedAuditOutcome: '',
+			auditOffset: 0,
+		};
 		grantsQuery = restored.appliedGrantsQuery;
 		grantsStatus = restored.appliedGrantsStatus;
 		grantsOffset = restored.grantsOffset;
@@ -869,7 +865,6 @@
 		appliedAuditQuery = restored.appliedAuditQuery;
 		appliedAuditOutcome = restored.appliedAuditOutcome;
 		uiStateReady = true;
-		const fallback = canViewOverview ? 'overview' : canViewAudit ? 'audit' : 'grants';
 		changeTab(tabs.some((tab) => tab.id === restored.tab) ? restored.tab : fallback);
 	}
 
