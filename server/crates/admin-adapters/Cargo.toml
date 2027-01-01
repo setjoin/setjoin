@@ -11,7 +11,6 @@ base64 = "=0.22.1"
 bcrypt = "=0.17.1"
 bytes = "=1.12.1"
 futures-util = "=0.3.34"
-html-escape = "=0.3.0"
 http-body-util = "=0.1.5"
 httpdate = "=1.0.3"
 hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }

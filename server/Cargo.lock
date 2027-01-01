@@ -5362,7 +5362,6 @@ dependencies = [
  "bcrypt",
  "bytes",
  "futures-util",
- "html-escape",
  "http-body-util",
  "httpdate",
  "hyper",
@@ -5952,7 +5951,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "hmac 0.12.1",
- "html-escape",
  "html5gum",
  "http-body-util",
  "httpdate",
@@ -6571,7 +6569,6 @@ version = "0.0.0"
 dependencies = [
  "regex",
  "setjoin-mime",
- "setjoin-pg",
 ]
 
 [[package]]
@@ -6766,7 +6763,6 @@ dependencies = [
  "getrandom 0.2.17",
  "hickory-resolver",
  "hmac 0.12.1",
- "html-escape",
  "html5gum",
  "http-body-util",
  "httpdate",
