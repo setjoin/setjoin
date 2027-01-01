@@ -19,6 +19,8 @@ import { jmapSession, effectiveCaps, firstEnabledApp, sessionResolved } from '$l
 import { composeStore } from '$lib/stores/compose';
 import { registerShortcut } from '$lib/hooks/useKeyboard.svelte';
 import * as deferredViews from '$lib/components/deferredViews';
+import * as shellOverlays from '$lib/components/shellOverlays';
+import * as riskDialog from '$lib/components/RiskRemediation.svelte';
 import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { riskRemediation } from '$lib/stores/riskRemediation';
@@ -1018,12 +1020,14 @@ describe('Guest route allowlist (P11c / C-6)', () => {
 		expect(mockGoto).not.toHaveBeenCalledWith('/inbox', { replaceState: true });
 	});
 
-	it('a guest at /chat with caps absent sees no member shell or command-palette actions', async () => {
+	it('a guest at /chat with caps absent sees no member shell or command-palette actions', async ({ onTestFinished }) => {
 		setPathname('/chat');
 		setGuestAuthenticated();
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays').mockResolvedValue(shellOverlays);
+		onTestFinished(() => load.mockRestore());
 		const { getByLabelText, queryByLabelText, findByRole } = render(Layout);
-
-		await vi.runAllTimersAsync().catch(() => {});
+		await tick();
+		expect(load).toHaveBeenCalledOnce();
 		expect(getByLabelText('Chat')).toBeTruthy();
 		expect(queryByLabelText('Mail')).toBeNull();
 		expect(queryByLabelText('Settings')).toBeNull();
@@ -1409,27 +1413,40 @@ describe('Signed-in shell overlays', () => {
 		setPathname('/');
 		setUnauthenticated();
 		const { queryByRole, getByRole } = render(Layout);
-		await vi.dynamicImportSettled();
+		await tick();
 		expect(load).not.toHaveBeenCalled();
 		expect(queryByRole('button', { name: 'Menu' })).toBeNull();
 
 		setAuthenticated();
 		await tick();
 		expect(getByRole('button', { name: 'Menu' })).toBeInTheDocument();
-		await vi.dynamicImportSettled();
+		expect(load).toHaveBeenCalledOnce();
+		await load.mock.results[0].value;
+		await tick();
 		expect(load).toHaveBeenCalledOnce();
 		expect(queryByRole('dialog')).toBeNull();
 	});
 
 	function delayOverlays(fail = false) {
-		const loadActual = deferredViews.loadShellOverlays;
-		const waiting = Promise.withResolvers<void>();
-		vi.spyOn(deferredViews, 'loadShellOverlays').mockImplementationOnce(async () => {
-			await waiting.promise;
-			if (fail) throw new Error('untrusted chunk URL');
-			return loadActual();
-		});
-		return waiting.resolve;
+		const waiting = Promise.withResolvers<typeof shellOverlays>();
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays')
+			.mockReturnValueOnce(waiting.promise)
+			.mockResolvedValue(shellOverlays);
+		return async () => {
+			// A guest remount can finish before the original member request.
+			if (load.mock.calls.length > 1) {
+				await load.mock.results.at(-1)?.value;
+				await tick();
+			}
+			if (fail) {
+				waiting.reject(new Error('untrusted chunk URL'));
+				await expect(waiting.promise).rejects.toThrow('untrusted chunk URL');
+			} else {
+				waiting.resolve(shellOverlays);
+				await waiting.promise;
+			}
+			await tick();
+		};
 	}
 
 	it('replaces pending help with one palette and returns focus to the original trigger', async () => {
@@ -1444,7 +1461,7 @@ describe('Signed-in shell overlays', () => {
 			await fireEvent.keyDown(pending, { key: 'k', ctrlKey: true });
 			expect(pending).toHaveFocus();
 		} finally {
-			release();
+			await release();
 		}
 		const palette = await findByRole('dialog', { name: 'Command palette' });
 		expect(getByRole('dialog')).toBe(palette);
@@ -1478,7 +1495,7 @@ describe('Signed-in shell overlays', () => {
 			const pending = getByRole('dialog', { name: t('common.loading') });
 			await ignoredKeys(pending);
 		} finally {
-			release();
+			await release();
 		}
 		expect(await findByRole('dialog', { name: 'Keyboard shortcuts' })).toHaveFocus();
 	});
@@ -1487,6 +1504,7 @@ describe('Signed-in shell overlays', () => {
 		['risk', false], ['risk', true], ['terms', false], ['terms', true],
 	] as const)('keeps %s in charge of focus when a pending import settles (failure=%s)', async (kind, fail) => {
 		const release = delayOverlays(fail);
+		vi.spyOn(deferredViews, 'loadRiskRemediation').mockResolvedValue(riskDialog);
 		setAuthenticated();
 		const { getByRole, findByRole, queryByRole } = render(Layout);
 		const title = kind === 'risk' ? t('risk_rem.title') : 'AUP';
@@ -1506,10 +1524,8 @@ describe('Signed-in shell overlays', () => {
 			const mandatory = await findByRole('dialog', { name: title });
 			expect(mandatory.contains(document.activeElement)).toBe(true);
 		} finally {
-			release();
+			await release();
 		}
-		await tick();
-		await vi.dynamicImportSettled();
 		const mandatory = getByRole('dialog', { name: title });
 		expect(getByRole('dialog')).toBe(mandatory);
 		for (const key of [{ key: '?' }, { key: 'k', ctrlKey: true }, { key: 'Escape' }]) {
@@ -1524,6 +1540,7 @@ describe('Signed-in shell overlays', () => {
 	});
 
 	function renderTourInbox() {
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays').mockResolvedValue(shellOverlays);
 		const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
 		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 40));
 		const view = render(Layout, {
@@ -1534,7 +1551,10 @@ describe('Signed-in shell overlays', () => {
 			},
 		});
 		async function settleTour() {
-			await vi.dynamicImportSettled();
+			await tick();
+			const request = load.mock.results.at(-1);
+			if (request?.type !== 'return') throw new Error('Missing tour view request');
+			await request.value;
 			await tick();
 			// Let the host measure the first anchor set, then cross the real
 			// three-second fallback for an Inbox with unresolved readiness.
@@ -1589,9 +1609,8 @@ describe('Signed-in shell overlays', () => {
 			setGuestAuthenticated();
 			await tick();
 		} finally {
-			release();
+			await release();
 		}
-		await vi.dynamicImportSettled();
 		expect(queryByRole('dialog')).toBeNull();
 		expect(tourRequest.pending).toBe(false);
 	});
@@ -1652,7 +1671,7 @@ describe('Signed-in shell overlays', () => {
 			expect(archive).toHaveBeenCalledOnce();
 		} finally {
 			stopArchive();
-			release();
+			await release();
 		}
 
 		const palette = await findByRole('dialog', { name: 'Command palette' });
@@ -1676,9 +1695,8 @@ describe('Signed-in shell overlays', () => {
 			setGuestAuthenticated();
 			await tick();
 		} finally {
-			release();
+			await release();
 		}
-		await vi.dynamicImportSettled();
 		expect(queryByRole('dialog')).toBeNull();
 		await fireEvent.keyDown(document, { key: '?' });
 		const dialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
