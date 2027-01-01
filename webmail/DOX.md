@@ -4890,6 +4890,9 @@ npm run build    # clean build in build/
 npm run test:coverage # Vitest unit tests + measured no-regression thresholds
 ```
 
+The Svelte checker and ESLint each use a 6 GiB Node old-space limit for the
+full project. Their watch and fix commands use the same limits.
+
 ESLint uses `eslint.config.mjs` (with frozen baselines in `eslint-ratchets.mjs`)
 with TypeScript and Svelte's recommended AST rules plus `#708` C1 quality gates:
 `@typescript-eslint/no-unused-vars` (`^_` prefix allowed), `svelte/no-unused-svelte-ignore`,
