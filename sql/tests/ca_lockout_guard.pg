@@ -2,7 +2,7 @@
 -- Two-namespace join: admin reachability = admin_role_assignments.role_group_id;
 -- exclusion = user_group_members.group_id / exclude_users / break-glass.
 BEGIN;
-SELECT plan(31);
+SELECT plan(39);
 
 SELECT has_function(
   'public', 'ca_grant_discriminators_valid', ARRAY['jsonb'],
@@ -24,6 +24,30 @@ SELECT throws_ok(
 SELECT throws_ok($$ SELECT ca_revalidate_active_lockout_policies() $$,
   '42501', NULL, 'app cannot invoke the private worker revalidator');
 RESET ROLE;
+
+GRANT EXECUTE ON FUNCTION public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb) TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+SELECT ok(has_function_privilege(current_user,'public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb)','EXECUTE'),
+  'the app has the stale grant under test');
+SELECT throws_ok($$ SELECT public.ca_lockout_guard('off','global','{}','[]','[]') $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'a stale grant cannot use the off shortcut');
+SELECT throws_ok($$ SELECT public.ca_lockout_guard('on','global','{"action":"block"}','[81001]','[]') $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'a stale grant cannot probe a live exclusion');
+SELECT throws_ok($$ SELECT public.ca_lockout_guard('on','global','{"grants":[{"type":"allow","action":"block"}]}','[]','[]') $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'the guard refuses before checking the discriminator');
+RESET ROLE;
+REVOKE EXECUTE ON FUNCTION public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb) FROM setjoin_app;
+
+SET LOCAL ROLE setjoin_owner;
+SELECT ok(has_function_privilege(current_user,'public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb)','EXECUTE'),
+  'the non-bypass owner can reach the guard');
+SELECT throws_ok($$ SELECT public.ca_lockout_guard('off','global','{}','[]','[]') $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'the owner cannot use the off shortcut');
+SELECT throws_ok($$ SELECT public.ca_lockout_guard('on','global','{"action":"block"}','[81001]','[]') $$,
+  '42501', 'insufficient privilege for worker-only reducer', 'the owner cannot mistake restricted visibility for lockout');
+RESET ROLE;
+SELECT lives_ok($$ SELECT public.ca_lockout_guard('on','global','{"action":"block"}','[81001]','[]') $$,
+  'the administrative fixture sees the same exempt principal as the worker');
 
 SET LOCAL ROLE setjoin_worker;
 SELECT throws_ok(

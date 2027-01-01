@@ -589,16 +589,20 @@ impl setjoin_identity::rp::Http for FakeOidcHttp {
 
 #[tokio::test]
 async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() -> Result<(), Err> {
-    // Only the parent acquires the suite's database lock. Run the missing-worker
-    // case with an isolated environment so parallel tests keep their DB_WORKER_DSN.
+    // Only the parent holds the database lock. Each child has its own worker setting.
     let ip = "127.0.51.10";
-    if let Ok(email) = std::env::var("CA351_NO_WORKER_LOGIN") {
+    if let Ok(email) = std::env::var("CA351_WORKER_LOGIN") {
         let app = std::env::var("DB_APP_DSN")?;
         let worker = std::env::var("CA351_GATE_WORKER")?;
-        // Make the existing pre-auth fallback capable of appending. A mistaken
-        // use of it for telemetry will leave a row visible to the parent.
-        let cfg = load_config(master_secret(), &worker, ip);
-        check!(cfg.worker_dsn.is_none());
+        let case = std::env::var("CA351_WORKER_CASE")?;
+        // In both negative cases the pre-auth fallback could append a row.
+        let dsn = if case == "environment" { &app } else { &worker };
+        let mut cfg = load_config(master_secret(), dsn, ip);
+        if case == "missing" {
+            check!(cfg.worker_dsn.is_none());
+        } else {
+            cfg.worker_dsn = Some(" \t ".into());
+        }
         let srv = AuthServer::load(setjoin_pg::AppPool::from_dsn(&app, 4)?, cfg)
             .await?
             .with_threat_gate_dsns(&app, &worker)
@@ -699,15 +703,26 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
             .map(|r| (r.get(0), r.get(1)))?;
         check_eq!(ro_row, (true, Some("block".into())));
 
-        let probe = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "ca_351::ca_351_password_decisions_session_controls_refresh_and_threat_gate"])
-            .env_remove("DB_WORKER_DSN")
-            .env("CA351_GATE_WORKER", worker)
-            .env("CA351_NO_WORKER_LOGIN", &email)
-            .output()?;
-        check!(probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("1 passed"),
-            "missing-worker login must pass exactly once");
-        check_eq!(ca_log_count(&c, a.user).await?, 1, "no pre-auth fallback");
+        for (case, env_worker, expected_logs) in [
+            ("missing", None, 1),
+            ("environment", Some(worker), 2),
+            ("blank", Some(" \t "), 2),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe()?);
+            cmd.args(["--exact", "ca_351::ca_351_password_decisions_session_controls_refresh_and_threat_gate"])
+                .env_remove("DB_WORKER_DSN")
+                .env("CA351_GATE_WORKER", worker)
+                .env("CA351_WORKER_LOGIN", &email)
+                .env("CA351_WORKER_CASE", case);
+            if let Some(dsn) = env_worker {
+                cmd.env("DB_WORKER_DSN", dsn);
+            }
+            let probe = cmd.output()?;
+            check!(probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("1 passed"),
+                "{case} worker login must pass exactly once");
+            check_eq!(ca_log_count(&c, a.user).await?, expected_logs,
+                "unexpected sign-in log count for {case} worker");
+        }
 
         // Refuse only the worker append, then confirm the same shared pool
         // records exactly once when writes resume.
@@ -727,7 +742,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         lock.rollback().await?;
         check_eq!(status, 200, "telemetry failure must not block login");
         check!(serde_json::from_str::<Value>(&raw)?["access_token"].is_string());
-        check_eq!(ca_log_count(&c, a.user).await?, 1, "failed append must not persist");
+        check_eq!(ca_log_count(&c, a.user).await?, 2, "failed append must not persist");
 
         // 2. Active allow with user_choice + 4h sif.
         insert_policy(
@@ -756,7 +771,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         )
         .await?;
         check_eq!(st, 200, "allow login: {raw}");
-        check_eq!(ca_log_count(&c, a.user).await?, 2);
+        check_eq!(ca_log_count(&c, a.user).await?, 3);
         let cookies = access_cookie_headers(&hdrs);
         check_eq!(cookies.len(), 1);
         check!(!cookies[0].contains("Max-Age="), "user_choice unchecked must omit Max-Age: {}", cookies[0]);
@@ -790,7 +805,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         check_eq!(ac2["auth_time"], ac["auth_time"]);
         check_eq!(rc2["auth_time"], ac["auth_time"]);
         check_eq!(ac2["device"]["trust_tier"], json!("compliant"));
-        check_eq!(ca_log_count(&c, a.user).await?, 2, "refresh must not re-evaluate login CA");
+        check_eq!(ca_log_count(&c, a.user).await?, 3, "refresh must not re-evaluate login CA");
 
         // 2b. stay_signed_in: true + user_choice => sets Max-Age={access_secs}.
         let body_stay = json!({"email": email, "password": PASSWORD, "stay_signed_in": true}).to_string();
@@ -805,7 +820,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
             access_cookie_headers(&hdrs)[0].contains(&format!("Max-Age={access_secs}")),
             "stay_signed_in=true must set Max-Age"
         );
-        check_eq!(ca_log_count(&c, a.user).await?, 3);
+        check_eq!(ca_log_count(&c, a.user).await?, 4);
 
         // 2. persistent_session: "never" omits Max-Age even when stay_signed_in: true.
         delete_policies(&c, &mut policy_ids).await?;

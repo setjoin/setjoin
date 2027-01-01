@@ -183,6 +183,10 @@ async fn auth_binary_serves_health_and_readiness_on_its_own_listener() {
             fx.command().env_remove("DB_WORKER_DSN"),
             "DB_DSN and DB_WORKER_DSN share role",
         );
+        fx.refused(
+            fx.command().env("DB_WORKER_DSN", " \t "),
+            "DB_WORKER_DSN is required and must not be blank",
+        );
         let mut child = fx.start(fx.command().env(
             "SM2_PRIVATE_KEY_FILE",
             fx.dir.path().join("missing-standard-key"),

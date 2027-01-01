@@ -4431,6 +4431,8 @@ def exercise_ca_denials(app, worker, *, stale):
                 $q$SELECT public.ca_signin_log_prune(0)$q$,
                 $q$SELECT public.ca_signin_log_prune(1)$q$,
                 $q$SELECT public.ca_coverage_report()$q$,
+                $q$SELECT public.ca_lockout_guard('off','global','{}','[]','[]')$q$,
+                $q$SELECT public.ca_lockout_guard('on','global','{"action":"block"}','[73601]','[]')$q$,
                 $q$SELECT public.rust_ca_policy_impact_reach(73602,75601,'7d','{access.policy_write}')$q$
             ] LOOP
                 BEGIN
@@ -4505,7 +4507,15 @@ def exercise_ca_grants(dsn, owner, app, worker, run):
             "V036 requires private conditional access history and a read-only policy projection",
             upgraded=True,
         )
-    sql(owner, f"GRANT EXECUTE ON FUNCTION {CA_RAW}, {CA_REACH} TO setjoin_app")
+    sql(
+        owner,
+        f"GRANT EXECUTE ON FUNCTION {CA_RAW}, {CA_REACH}, {CA_GUARD} TO setjoin_app",
+    )
+    require(
+        sql(app, f"SELECT has_function_privilege(current_user,'{CA_GUARD}','EXECUTE')")
+        == "t",
+        "missing stale app grant on the lockout guard",
+    )
     inspect_target(owner, False)
     exercise_ca_denials(app, worker, stale=True)
     run("provision-roles")
