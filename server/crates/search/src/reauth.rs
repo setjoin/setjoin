@@ -756,20 +756,19 @@ pub async fn reauthorize_admin_mail_candidates(
     if !neg_candidates.is_empty() {
         let date_from = filter.date_from;
         let date_to = filter.date_to;
-        let sql = "WITH actions AS ( \
-                       SELECT id, action_kind, fire_at, payload, mailbox_id, \
-                              coalesce(payload->>'message_id', payload->>'messageId') AS draft_id, \
-                              coalesce(payload->>'received_at', payload->>'receivedAt') AS draft_ts \
-                         FROM public.scheduled_actions \
-                        WHERE status IN ('pending', 'enqueued', 'processing', 'failed') \
-                          AND fire_at = ANY($5::timestamptz[]) \
-                          AND ($1::bigint[] IS NULL OR mailbox_id = ANY($1::bigint[])) \
-                          AND ($2::timestamptz IS NULL OR fire_at >= $2) \
-                          AND ($3::timestamptz IS NULL OR fire_at <= $3) \
-                   ) \
-                   SELECT a.id::text, a.action_kind, a.fire_at, a.payload::text, a.mailbox_id, \
+        let sql = "SELECT a.id::text, a.action_kind, a.fire_at, a.payload::text, a.mailbox_id, \
                           d.subject, d.from_addr \
-                     FROM actions a \
+                     FROM ( \
+                         SELECT id, action_kind, fire_at, payload, mailbox_id, \
+                                coalesce(payload->>'message_id', payload->>'messageId') AS draft_id, \
+                                coalesce(payload->>'received_at', payload->>'receivedAt') AS draft_ts \
+                           FROM public.scheduled_actions \
+                          WHERE status IN ('pending', 'enqueued', 'processing', 'failed') \
+                            AND fire_at = ANY($5::timestamptz[]) \
+                            AND ($1::bigint[] IS NULL OR mailbox_id = ANY($1::bigint[])) \
+                            AND ($2::timestamptz IS NULL OR fire_at >= $2) \
+                            AND ($3::timestamptz IS NULL OR fire_at <= $3) \
+                     ) a \
                      LEFT JOIN LATERAL ( \
                          SELECT m.id, coalesce(m.subject, '') AS subject, m.from_addr, m.is_deleted \
                            FROM public.messages m \

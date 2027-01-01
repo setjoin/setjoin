@@ -582,6 +582,18 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
             assert_eq!(hits[0].from_addr, "alice@example.test");
         }
 
+        let excluded = reauthorize_admin_mail_candidates(
+            &mut atx,
+            &scheduled_mail,
+            &AdminMailReauthFilter {
+                mailbox_ids: Some(vec![mb_b]),
+                ..AdminMailReauthFilter::default()
+            },
+        )
+        .await
+        .expect("scheduled mail with a restricted mailbox scope");
+        assert!(excluded.is_empty(), "scheduled draft escaped its mailbox");
+
         for (mailbox_id, allowed) in [(mb_a, vec![]), (mb_b, vec![mb_a])] {
             let hits = reauthorize_admin_mail_candidates(
                 &mut atx,
