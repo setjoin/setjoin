@@ -2965,6 +2965,7 @@ mod mixed_role_parity {
         use super::agent_audit::AgentAuditAction::{Export, Query};
 
         let (mut admin, _) = global_admin();
+        assert!(!admin.has_ou_agent_audit_assignment());
         assert!(admin.require_agent_audit(Query).is_ok());
         assert!(admin.require_agent_audit(Export).is_ok());
 
@@ -2974,6 +2975,7 @@ mod mixed_role_parity {
         admin
             .agent_audit
             .record(&export, Some("set"), Some(8), None);
+        assert!(!admin.has_ou_agent_audit_assignment());
         assert!(admin.require_agent_audit(Query).is_err());
         assert!(admin.require_agent_audit(Export).is_err());
 
@@ -2983,6 +2985,7 @@ mod mixed_role_parity {
         admin
             .agent_audit
             .record(&export, Some("ou"), Some(2), Some("/sales"));
+        assert!(admin.has_ou_agent_audit_assignment());
         assert!(admin.require_agent_audit(Query).is_ok());
         assert!(admin.require_agent_audit(Export).is_err());
         assert!(admin
@@ -2990,13 +2993,16 @@ mod mixed_role_parity {
             .is_err());
 
         admin.enforced_domain_scope = Some(1);
+        assert!(!admin.has_ou_agent_audit_assignment());
         assert!(admin.require_agent_audit(Query).is_err());
         admin.global_permissions.insert("audit.export".into());
         assert!(admin.require_agent_audit(Export).is_err());
 
         admin.enforced_domain_scope = None;
+        assert!(admin.has_ou_agent_audit_assignment());
         admin.global_permissions.remove("audit.export");
         admin.agent_audit.record(&read, Some("ou"), Some(1), None);
+        assert!(!admin.has_ou_agent_audit_assignment());
         assert!(admin.require_agent_audit(Query).is_err());
     }
 

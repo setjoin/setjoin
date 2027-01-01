@@ -215,19 +215,18 @@ impl JmapCommands {
         } else {
             actor.signed_permissions().to_vec()
         };
-        let admin = if actor.signed_admin()
+        let principal = if actor.signed_admin()
             && permissions
                 .iter()
                 .any(|p| AUDIT_READ_PERMS.contains(&p.as_str()))
         {
-            let principal = tx
-                .mint_admin_from_authorized(&authorized, &client_ip)
+            tx.mint_admin_from_authorized(&authorized, &client_ip)
                 .await
-                .ok();
-            audit_navigation(permissions, principal.as_ref())
+                .ok()
         } else {
-            json!({"consoles": consoles(&permissions), "permissions": permissions})
+            None
         };
+        let admin = audit_navigation(permissions, principal.as_ref());
         let mut capabilities = json!({
             (CORE):{
                 "maxSizeUpload":services.max_upload,"maxConcurrentUpload":4,
@@ -400,12 +399,12 @@ fn audit_navigation(mut permissions: Vec<String>, principal: Option<&AdminPrinci
     let mut ids = consoles(&permissions).unwrap_or_default();
     let mut admin = json!({"permissions": permissions});
     if let Some(principal) = principal {
-        let query = principal.require_agent_audit(AgentAuditAction::Query);
-        let export = principal.require_agent_audit(AgentAuditAction::Export);
-        if query.is_ok()
-            && (query.as_ref().is_ok_and(|p| p.is_scoped())
-                || export.as_ref().is_ok_and(|p| p.is_scoped()))
+        if principal.has_ou_agent_audit_assignment()
+            && principal
+                .require_agent_audit(AgentAuditAction::Query)
+                .is_ok()
         {
+            let export = principal.require_agent_audit(AgentAuditAction::Export);
             let access_only = !ids.contains(&"access");
             if access_only {
                 ids.push("access");

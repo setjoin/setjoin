@@ -78,13 +78,19 @@ impl AgentAuditProof {
     pub const fn action(&self) -> AgentAuditAction {
         self.action
     }
-
-    pub const fn is_scoped(&self) -> bool {
-        !self.global
-    }
 }
 
 impl AdminPrincipal {
+    /// Discovery must retain a valid OU assignment even when a global key covers both actions.
+    pub fn has_ou_agent_audit_assignment(&self) -> bool {
+        self.enforced_domain_scope.is_none()
+            && self
+                .agent_audit
+                .units
+                .keys()
+                .any(|key| self.has_permission(key) && !self.agent_audit.mixed.contains(key))
+    }
+
     pub fn require_agent_audit(
         &self,
         action: AgentAuditAction,

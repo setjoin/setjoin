@@ -276,6 +276,11 @@ to a department. A permission shared with a scope set cannot supply OU
 reach. An independent eligible key can still authorize a query. An
 unrestricted proof requires a live global grant for an admitted key.
 
+[JMAP discovery](../domains/jmap/DOX.md#scoped-agent-audit-discovery)
+checks for an eligible OU assignment separately from the reach of the
+action proof. A global export grant can cover both actions without
+removing a separate OU assignment. The assignment check supplies no proof.
+
 See [Agent audit scope](../domains/agent/DOX.md#agent-audit-scope) and
 [the live role and policy tests](tests/policy_gate_db.rs).
 

@@ -1697,8 +1697,15 @@ async fn audit_query_and_export_use_only_their_own_ou_assignments() {
     assert_eq!(get("").await.status(), 403);
     assert!(discovery().await.get("agentAudit").is_none());
 
+    let global_keys = |menu: &Value, key: &str| {
+        let keys = menu["permissions"].as_array().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&json!("users.create")));
+        assert!(keys.contains(&json!(key)));
+    };
     make_user_admin(&owner, actor, reader, None, actor).await;
     let global = discovery().await;
+    global_keys(&global, "audit.read");
     assert!(global.get("agentAudit").is_none());
     assert!(global["consoles"]
         .as_array()
@@ -1707,20 +1714,44 @@ async fn audit_query_and_export_use_only_their_own_ou_assignments() {
     make_user_admin(&owner, actor, exporter, Some(eng), actor).await;
     let mixed = discovery().await;
     assert_eq!(mixed["agentAudit"]["export"], true);
-    assert_eq!(mixed["permissions"], global["permissions"]);
+    global_keys(&mixed, "audit.read");
     assert!(mixed["consoles"]
         .as_array()
         .unwrap()
         .contains(&json!("access")));
+
+    make_user_admin(&owner, actor, reader, Some(sales), actor).await;
+    make_user_admin(&owner, actor, exporter, None, actor).await;
+    let global_export = discovery().await;
+    assert_eq!(
+        global_export["agentAudit"],
+        json!({"query":true, "export":true, "accessOnly":true})
+    );
+    assert_eq!(global_export["consoles"], json!(["access"]));
+    global_keys(&global_export, "audit.export");
     assert_eq!(
         owner
             .execute(
-                "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=ANY($2)",
-                &[&actor, &vec![reader, exporter]],
+                "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
+                &[&actor, &reader],
             )
             .await
             .unwrap(),
-        2
+        1
+    );
+    let export_only = discovery().await;
+    global_keys(&export_only, "audit.export");
+    assert_eq!(export_only.get("consoles"), Some(&Value::Null));
+    assert!(export_only.get("agentAudit").is_none());
+    assert_eq!(
+        owner
+            .execute(
+                "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
+                &[&actor, &exporter],
+            )
+            .await
+            .unwrap(),
+        1
     );
     proc.finish_checked(&notify_sock).await.unwrap();
     owner

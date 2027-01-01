@@ -233,8 +233,11 @@ Keep a generic audit key only when it qualifies for the global gate.
 For a scoped viewer the vendor mail capability adds `admin.agentAudit`
 with boolean `query`, `export` and `accessOnly`. The last field is true
 when only Agent audit adds Access to `admin.consoles`. An unavailable
-principal supplies no audit access. The hint contains no OU identifiers
-and confers no authority to read entries. Each request rechecks its scope.
+principal supplies no audit access, even if signed claims list audit keys.
+A valid OU assignment keeps its entry when a separate global grant also
+covers the action. A global export grant never turns an OU read grant
+into global Logs access. The hint contains no OU identifiers and confers
+no authority to read entries. Each request rechecks its scope.
 
 ### Deleted items discovery
 
