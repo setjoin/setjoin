@@ -222,6 +222,9 @@ mod tests {
         let expected = super::BTreeMap::from(reserved);
         assert_eq!(expected.len(), 7);
         assert_eq!(TYPED_PREFERENCE_FIELDS.len(), expected.len());
+        for key in expected.keys() {
+            assert!(TYPED_PREFERENCE_FIELDS.contains(key), "{key}");
+        }
         assert_eq!(
             serde_json::to_value(prefs)?,
             serde_json::to_value(expected)?
