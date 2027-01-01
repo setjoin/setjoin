@@ -142,7 +142,10 @@ fn exact_limits_are_inclusive_and_each_breach_has_the_right_direction() {
     assert_eq!(exact["candidate"]["boundary"], "within-limits");
     assert_eq!(exact["candidate"]["breaches"], json!([]));
     assert_eq!(exact["readings"].as_array().unwrap().len(), 7);
-    for ((metric, _), pair) in probes.into_iter().zip(results[1..].chunks_exact(2)) {
+    let (pairs, remainder) = results[1..].as_chunks::<2>();
+    assert!(remainder.is_empty());
+    assert_eq!(pairs.len(), probes.len());
+    for ((metric, _), pair) in probes.into_iter().zip(pairs) {
         for result in pair {
             assert_eq!(result["candidate"]["breaches"], json!([metric]));
             assert_eq!(result["reference"]["boundary"], "within-limits");

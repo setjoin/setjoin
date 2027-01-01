@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
@@ -213,7 +212,6 @@ fn participant(sid: &str, identity: &str, tracks: Vec<lk::TrackInfo>) -> lk::Par
         identity: identity.into(),
         state: lk::participant_info::State::Active as i32,
         tracks,
-        ..Default::default()
     }
 }
 
@@ -223,22 +221,12 @@ async fn serve_connection(
     options: SfuOptions,
 ) {
     let capture = shared.clone();
-    let callback = move |request: &Request, response: Response| {
-        let headers = request
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
-            .collect();
+    let callback = super::CaptureUpgrade(move |path_and_query, headers| {
         capture.lock().unwrap().upgrade = Some(Upgrade {
-            path_and_query: request
-                .uri()
-                .path_and_query()
-                .map(|p| p.as_str().to_owned())
-                .unwrap_or_default(),
+            path_and_query,
             headers,
         });
-        Ok(response)
-    };
+    });
     let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
         return;
     };
@@ -281,14 +269,12 @@ async fn serve_connection(
         vec![lk::TrackInfo {
             sid: SPEAKER_TRACK_SID.into(),
             r#type: lk::TrackType::Audio as i32,
-            ..Default::default()
         }],
     );
     let join = lk::JoinResponse {
         room: Some(lk::Room {
             sid: "RM_test".into(),
             name: "meeting-1".into(),
-            ..Default::default()
         }),
         participant: Some(participant("PA_bot", BOT_IDENTITY, vec![])),
         other_participants: if options.late_participant_info {

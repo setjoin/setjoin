@@ -928,7 +928,10 @@ async fn revocation_fences_a_racing_admit_and_evicts_only_the_admitted_meeting()
 
     let livekit = &sweep.runner.livekit;
     let removal = lobby.revoke(Identity::User(user), async |room, identity| {
-        livekit.remove_participant(room, identity).await
+        livekit
+            .remove_participant(room, identity)
+            .await
+            .map_err(|_| ())
     });
     // The competing decision loses even before the first network call.
     assert!(!lobby.is_admitted(first, Identity::User(user)));
@@ -1138,7 +1141,10 @@ async fn captions_survive_unconfigured_asr_failures_and_restarts_until_confirmed
     let (livekit, offline) = livekit_peer(false, false, |_, _| CLOSED).await;
     let runner = MeetReconcileRunner::<_, MockStore>::new(db, livekit, None);
     runner.tick().await;
-    assert_eq!(*runner.db.captions.lock().unwrap(), [caption.clone()]);
+    assert_eq!(
+        runner.db.captions.lock().unwrap().as_slice(),
+        std::slice::from_ref(&caption)
+    );
     offline.abort();
 
     let replies = [
@@ -1162,7 +1168,10 @@ async fn captions_survive_unconfigured_asr_failures_and_restarts_until_confirmed
     let runner = MeetReconcileRunner::<_, MockStore>::new(runner.db, livekit, None);
     for _ in 0..6 {
         runner.tick().await;
-        assert_eq!(*runner.db.captions.lock().unwrap(), [caption.clone()]);
+        assert_eq!(
+            runner.db.captions.lock().unwrap().as_slice(),
+            std::slice::from_ref(&caption)
+        );
     }
     runner.db.fail_clear.store(true, Ordering::Relaxed);
     runner.tick().await;

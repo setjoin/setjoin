@@ -17,7 +17,7 @@
 //! completes failed with Go's fixed reason. The grace map of breakout absences
 //! is process-local. The host supplies typed worker and object storage operations.
 
-use crate::livekit::LiveKit;
+use crate::livekit::{LiveKit, LiveKitError};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -332,7 +332,7 @@ struct BreakoutPresence {
 }
 
 impl BreakoutPresence {
-    fn observe(&mut self, room: &str, participants: Result<Vec<String>, ()>) {
+    fn observe(&mut self, room: &str, participants: Result<Vec<String>, LiveKitError>) {
         match participants {
             Ok(ids) => {
                 for id in ids {
@@ -342,7 +342,7 @@ impl BreakoutPresence {
                         .push(room.to_owned());
                 }
             }
-            Err(()) => {
+            Err(_) => {
                 self.incomplete = true;
                 warn("breakout ListParticipants failed", room);
             }
@@ -413,7 +413,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         };
         let live: HashSet<String> = match self.livekit.list_rooms().await {
             Ok(rooms) => rooms.into_iter().collect(),
-            Err(()) => return warn("ListRooms failed", "twirp"),
+            Err(_) => return warn("ListRooms failed", "twirp"),
         };
         self.retry_delete(
             &live,
@@ -496,7 +496,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             std::mem::take(&mut *self.empty_staging.lock().unwrap_or_else(|e| e.into_inner()));
         let live = match self.livekit.list_egress().await {
             Ok(l) => l,
-            Err(()) => return warn("ListEgress failed", "twirp"),
+            Err(_) => return warn("ListEgress failed", "twirp"),
         };
         // Time spent processing other recordings cannot age this snapshot.
         let observed = Instant::now();
@@ -941,7 +941,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             };
             let present = match self.livekit.list_participants(&main.room_name).await {
                 Ok(p) => p,
-                Err(()) => {
+                Err(_) => {
                     warn(
                         "absent-sweep ListParticipants failed, retaining entry for retry",
                         &main.room_name,
@@ -989,7 +989,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         let now = now_secs();
         let sessions = match self.livekit.captions_status().await {
             Ok(s) => s,
-            Err(()) => return warn("captions Status failed", "asrbot"),
+            Err(_) => return warn("captions Status failed", "asrbot"),
         };
         clear_missing_captions(&rows, &sessions, now, |row| {
             self.db.clear_captions_if_unchanged(row)
@@ -1290,7 +1290,14 @@ mod tests {
         for failed in ["main", "child", "sibling"] {
             let mut presence = BreakoutPresence::default();
             for room in ["main", "child", "sibling"] {
-                presence.observe(room, if room == failed { Err(()) } else { Ok(vec![]) });
+                presence.observe(
+                    room,
+                    if room == failed {
+                        Err(LiveKitError)
+                    } else {
+                        Ok(vec![])
+                    },
+                );
             }
             assert!(presence.rooms_for("alex").is_none());
         }
@@ -1306,7 +1313,7 @@ mod tests {
     #[test]
     fn partial_sweep_still_reports_confirmed_presence() {
         let mut presence = BreakoutPresence::default();
-        presence.observe("main", Err(()));
+        presence.observe("main", Err(LiveKitError));
         presence.observe("child", Ok(vec!["alex".into()]));
         assert_eq!(
             presence.rooms_for("alex"),

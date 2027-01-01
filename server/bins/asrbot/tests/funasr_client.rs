@@ -97,8 +97,8 @@ async fn immediate_close_flushes_all_queued_pcm_before_the_stop_frame() {
 
     let seen = fake.observed.lock().unwrap();
     assert_eq!(seen.frames.len(), 34);
-    for n in 1..=32 {
-        assert_eq!(seen.frames[n], (1, Frame::Binary(2 * n)));
+    for (i, frame) in seen.frames[1..=32].iter().enumerate() {
+        assert_eq!(*frame, (1, Frame::Binary(2 * (i + 1))));
     }
     assert_eq!(
         seen.frames[33],

@@ -157,6 +157,16 @@ pub enum PeripheralError {
     Failed,
 }
 
+/// An opaque failure to issue a grant, process a webhook or complete a sidecar call.
+#[derive(Debug, Eq, PartialEq)]
+pub struct LiveKitError;
+
+impl From<()> for LiveKitError {
+    fn from((): ()) -> Self {
+        Self
+    }
+}
+
 impl LiveKit {
     pub fn new(
         key: &str,
@@ -285,16 +295,16 @@ impl LiveKit {
 
     /// Go's `MintToken`: the reducer-composed grant spec translated to a
     /// LiveKit join token. `roomCreate` and `recorder` cannot be expressed.
-    pub fn mint(&self, spec: &GrantSpec) -> Result<(String, String), ()> {
+    pub fn mint(&self, spec: &GrantSpec) -> Result<(String, String), LiveKitError> {
         let mut ttl = spec.ttl_seconds;
         if spec.identity.starts_with("u:") {
             ttl = ttl.min(AUTHENTICATED_TTL);
         }
         if ttl < 1 || spec.room.trim().is_empty() || spec.identity.trim().is_empty() {
-            return Err(());
+            return Err(LiveKitError);
         }
         let (mut claims, expires) = self.registered(&spec.identity, ttl)?;
-        let expires = jiff::Timestamp::from_second(expires).map_err(|_| ())?;
+        let expires = jiff::Timestamp::from_second(expires).map_err(|_| LiveKitError)?;
         claims.insert("identity".into(), json!(spec.identity));
         if !spec.name.is_empty() {
             claims.insert("name".into(), json!(spec.name));
@@ -449,15 +459,20 @@ impl LiveKit {
     }
 
     /// Go's `captions.Stop`.
-    pub async fn captions_stop(&self, room: &str) -> Result<(), ()> {
+    pub async fn captions_stop(&self, room: &str) -> Result<(), LiveKitError> {
         match self.asr("/stop", json!({"room":room})).await {
             Ok(200) => Ok(()),
-            _ => Err(()),
+            _ => Err(LiveKitError),
         }
     }
 
     /// Idempotently pre-creates a room (auto-create is off in livekit.yaml).
-    pub async fn create_room(&self, room: &str, empty: u32, departure: u32) -> Result<(), ()> {
+    pub async fn create_room(
+        &self,
+        room: &str,
+        empty: u32,
+        departure: u32,
+    ) -> Result<(), LiveKitError> {
         let out = self
             .twirp_call(
                 "RoomService",
@@ -466,36 +481,36 @@ impl LiveKit {
                 json!({"name":room,"emptyTimeout":empty,"departureTimeout":departure}),
             )
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| LiveKitError)?;
         if out.as_object().is_some_and(|fields| fields.is_empty()) {
             return Ok(());
         }
-        let name = identifier(out.get("name").ok_or(())?)?;
+        let name = identifier(out.get("name").ok_or(LiveKitError)?)?;
         (name == room && out.get("code").is_none())
             .then_some(())
-            .ok_or(())
+            .ok_or(LiveKitError)
     }
 
-    async fn evict(&self, method: &str, room: &str, body: Value) -> Result<(), ()> {
+    async fn evict(&self, method: &str, room: &str, body: Value) -> Result<(), LiveKitError> {
         let grant = json!({"roomAdmin":true,"room":room});
         match self.twirp_call("RoomService", method, grant, body).await {
             Ok(Value::Object(fields)) if fields.is_empty() => Ok(()),
-            _ => Err(()),
+            _ => Err(LiveKitError),
         }
     }
 
     /// The kick/assign eviction call.
-    pub async fn remove_participant(&self, room: &str, identity: &str) -> Result<(), ()> {
+    pub async fn remove_participant(&self, room: &str, identity: &str) -> Result<(), LiveKitError> {
         let body = json!({"room":room,"identity":identity});
         self.evict("RemoveParticipant", room, body).await
     }
 
     /// The end/close eviction call (#176: signed with room-scoped `roomAdmin`).
-    pub async fn delete_room(&self, room: &str) -> Result<(), ()> {
+    pub async fn delete_room(&self, room: &str) -> Result<(), LiveKitError> {
         self.evict("DeleteRoom", room, json!({"room":room})).await
     }
 
-    pub async fn stop_egress(&self, egress_id: &str) -> Result<(), ()> {
+    pub async fn stop_egress(&self, egress_id: &str) -> Result<(), LiveKitError> {
         let out = self
             .twirp_call(
                 "Egress",
@@ -504,16 +519,16 @@ impl LiveKit {
                 json!({"egressId":egress_id}),
             )
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| LiveKitError)?;
         if out.as_object().is_some_and(|fields| fields.is_empty()) {
             return Ok(());
         }
         let (id, _, _) = egress_entry(&out)?;
-        (id == egress_id).then_some(()).ok_or(())
+        (id == egress_id).then_some(()).ok_or(LiveKitError)
     }
 
     /// Go's `ListRooms`: every room name live on the SFU.
-    pub async fn list_rooms(&self) -> Result<Vec<String>, ()> {
+    pub async fn list_rooms(&self) -> Result<Vec<String>, LiveKitError> {
         let out = self
             .twirp_call(
                 "RoomService",
@@ -522,12 +537,12 @@ impl LiveKit {
                 json!({}),
             )
             .await
-            .map_err(|_| ())?;
-        names(&out, "rooms", "name")
+            .map_err(|_| LiveKitError)?;
+        names(&out, "rooms", "name").map_err(|_| LiveKitError)
     }
 
     /// Go's `ListParticipants`: identities connected to one room.
-    pub async fn list_participants(&self, room: &str) -> Result<Vec<String>, ()> {
+    pub async fn list_participants(&self, room: &str) -> Result<Vec<String>, LiveKitError> {
         let out = self
             .twirp_call(
                 "RoomService",
@@ -536,13 +551,13 @@ impl LiveKit {
                 json!({"room":room}),
             )
             .await
-            .map_err(|_| ())?;
-        names(&out, "participants", "identity")
+            .map_err(|_| LiveKitError)?;
+        names(&out, "participants", "identity").map_err(|_| LiveKitError)
     }
 
     /// Go's `ListEgress` projection: `(egress id, active, start unix ns)`. The
     /// start falls back to `updatedAt` while the pipeline has not gone active.
-    pub async fn list_egress(&self) -> Result<Vec<(String, bool, i64)>, ()> {
+    pub async fn list_egress(&self) -> Result<Vec<(String, bool, i64)>, LiveKitError> {
         let out = self
             .twirp_call(
                 "Egress",
@@ -551,38 +566,40 @@ impl LiveKit {
                 json!({}),
             )
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| LiveKitError)?;
         let entries = proto_list(&out, "items")?
             .iter()
             .map(egress_entry)
             .collect::<Result<Vec<_>, _>>()?;
-        unique(entries, |entry| &entry.0)
+        unique(entries, |entry| &entry.0).map_err(|_| LiveKitError)
     }
 
     /// The bot probes its own configured FunASR endpoint with the recognition dialer.
-    pub async fn captions_ready(&self) -> Result<(), ()> {
+    pub async fn captions_ready(&self) -> Result<(), LiveKitError> {
         let response = self
             .client()?
             .get(format!("{}/readyz", self.asr_url))
             .bearer_auth(&self.asr_token)
             .send()
             .await
-            .map_err(|_| ())?;
-        (response.status().as_u16() == 200).then_some(()).ok_or(())
+            .map_err(|_| LiveKitError)?;
+        (response.status().as_u16() == 200)
+            .then_some(())
+            .ok_or(LiveKitError)
     }
 
     /// Go's `httpCaptionsClient.Status`: rooms the bot is captioning.
-    pub async fn captions_status(&self) -> Result<Vec<String>, ()> {
+    pub async fn captions_status(&self) -> Result<Vec<String>, LiveKitError> {
         let mut request = self.client()?.get(format!("{}/status", self.asr_url));
         if !self.asr_token.is_empty() {
             request = request.bearer_auth(&self.asr_token);
         }
-        let response = request.send().await.map_err(|_| ())?;
+        let response = request.send().await.map_err(|_| LiveKitError)?;
         if response.status().as_u16() != 200 {
-            return Err(());
+            return Err(LiveKitError);
         }
         let bytes = sidecar_body(response).await?;
-        caption_rooms(&bytes)
+        caption_rooms(&bytes).map_err(|_| LiveKitError)
     }
 
     /// Go's `webhook.Receive`: HS256 token from the configured key pair
@@ -827,9 +844,9 @@ fn int64(raw: Option<&str>) -> Result<i64, ()> {
 /// Go's `ReceiveWebhookEvent` decode step for the fields the receiver uses.
 /// A body protojson would refuse (bad JSON, wrong types, duplicates) is an
 /// error, which Go reports as an invalid signature.
-pub fn parse_webhook(body: &[u8]) -> Result<WebhookEvent, ()> {
-    let text_body = std::str::from_utf8(body).map_err(|_| ())?;
-    let root = object(text_body)?.ok_or(())?;
+pub fn parse_webhook(body: &[u8]) -> Result<WebhookEvent, LiveKitError> {
+    let text_body = std::str::from_utf8(body).map_err(|_| LiveKitError)?;
+    let root = object(text_body)?.ok_or(LiveKitError)?;
     let event = text(field(&root, "event", "event")?)?;
     let room = match field(&root, "room", "room")? {
         Some(raw) => match object(raw)? {

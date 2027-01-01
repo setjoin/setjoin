@@ -608,7 +608,7 @@ pub(crate) async fn mint_join(
             };
             let allowed = row.try_get(0).map_err(|_| invalid_result())?;
             checked_grant(uid, prepared, &current, allowed)?;
-            livekit.mint(&current).map_err(|()| invalid_result())
+            livekit.mint(&current).map_err(|_| invalid_result())
         })
         .await
 }

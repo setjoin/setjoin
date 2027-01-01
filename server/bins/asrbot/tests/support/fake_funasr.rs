@@ -53,13 +53,9 @@ impl FakeFunasr {
                 let shared = shared.clone();
                 tokio::spawn(async move {
                     let capture = shared.clone();
-                    let callback = move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                                         response: tokio_tungstenite::tungstenite::handshake::server::Response| {
-                        let headers = request.headers().iter().map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned())).collect();
-                        let target = request.uri().path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_default();
+                    let callback = super::CaptureUpgrade(move |target, headers| {
                         capture.lock().unwrap().upgrades.push((target, headers));
-                        Ok(response)
-                    };
+                    });
                     let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await
                     else {
                         return;

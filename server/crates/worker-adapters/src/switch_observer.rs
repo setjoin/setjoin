@@ -123,9 +123,9 @@ impl Observer {
     }
 }
 
-async fn observe(
+async fn observe<E>(
     configured: bool,
-    probe: impl Future<Output = Result<(), ()>>,
+    probe: impl Future<Output = Result<(), E>>,
 ) -> Option<&'static str> {
     if !configured {
         return None;
@@ -163,8 +163,11 @@ mod tests {
 
     #[tokio::test]
     async fn observe_and_egress_status_cover_sidecar_branches() {
-        assert_eq!(observe(false, async { Ok(()) }).await, None);
-        assert_eq!(observe(true, async { Ok(()) }).await, Some("ready"));
+        assert_eq!(observe(false, async { Ok::<(), ()>(()) }).await, None);
+        assert_eq!(
+            observe(true, async { Ok::<(), ()>(()) }).await,
+            Some("ready")
+        );
         assert_eq!(observe(true, async { Err(()) }).await, Some("unavailable"));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

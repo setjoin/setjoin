@@ -92,7 +92,7 @@ impl HandRaiseQueue {
         // A replacement queue can issue the same sequence to the same participant.
         static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
         let queue_id = NEXT_QUEUE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Denial::SequenceExhausted)?;
         Ok(Self {
             queue_id,

@@ -264,7 +264,7 @@ impl Default for RtcSessionPolicy {
 impl RtcSessionPolicy {
     fn next_serial(&self) -> Result<u64, Refusal> {
         self.serial
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map(|previous| previous + 1)
             .map_err(|_| Refusal::Capacity)
     }

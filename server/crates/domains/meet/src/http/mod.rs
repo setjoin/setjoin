@@ -81,7 +81,9 @@ impl MintFence {
         spec: &GrantSpec,
     ) -> Result<Option<(String, String)>, ()> {
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        open.issue_at(request, Instant::now(), || livekit.mint(spec))
+        open.issue_at(request, Instant::now(), || {
+            livekit.mint(spec).map_err(|_| ())
+        })
     }
 
     fn allow_at(open: &mut MintWindows, request: i64, at: Instant) -> bool {
@@ -710,16 +712,15 @@ pub(crate) fn failure(
         _ => return problem(500, "request failed", path, scheme, id, language),
     };
     match slug {
-        Some(slug) => meet_problem(status, detail, slug, code, path, scheme, id, language),
+        Some(slug) => meet_problem(status, detail, (slug, code), path, scheme, id, language),
         None => problem(status, detail, path, scheme, id, language),
     }
 }
 
-pub(crate) fn meet_problem(
+fn meet_problem(
     status: u16,
     detail: &str,
-    slug: &str,
-    code: &str,
+    (slug, code): (&str, &str),
     path: &str,
     scheme: &'static str,
     id: String,
@@ -736,31 +737,7 @@ pub(crate) fn meet_problem(
     response
 }
 
-fn committed<T>(
-    outcome: setjoin_pg::CommandOutcome<T, StatementFailure>,
-    path: &str,
-    scheme: &'static str,
-    id: String,
-    language: &str,
-) -> Result<T, Response<Body>> {
-    match outcome {
-        setjoin_pg::CommandOutcome::Committed(v) => Ok(v),
-        setjoin_pg::CommandOutcome::Unknown { .. } => Err(problem(
-            503,
-            "meet command outcome unknown",
-            path,
-            scheme,
-            id,
-            language,
-        )),
-        setjoin_pg::CommandOutcome::RolledBack(error) => Err(match &error {
-            setjoin_pg::Rejection::Body(e) | setjoin_pg::Rejection::Statement(e) => {
-                failure(e, path, scheme, id, language)
-            }
-            _ => problem(500, "request failed", path, scheme, id, language),
-        }),
-    }
-}
+type RouteResult<T> = Result<T, Box<Response<Body>>>;
 
 /// An authenticated, entitled, LiveKit-configured request for the routes that
 /// call the room controller. The verified user is the only identity.
@@ -784,13 +761,13 @@ struct Envelope {
     my_breakout_id: Option<i64>,
 }
 
-async fn evict_ended_rooms<'a, F>(
+async fn evict_ended_rooms<'a, F, E>(
     parent: &'a str,
     children: &'a Result<Vec<String>, StatementFailure>,
     mut delete: impl FnMut(&'a str) -> F,
 ) -> Result<(), ()>
 where
-    F: std::future::Future<Output = Result<(), ()>> + Send,
+    F: std::future::Future<Output = Result<(), E>> + Send,
 {
     let mut result = Ok(());
     match children {
@@ -808,56 +785,104 @@ where
         }
     }
     // Always attempt the parent, even when child cleanup was incomplete.
-    delete(parent).await.and(result)
+    delete(parent).await.map_err(|_| ()).and(result)
 }
 
 impl Authed<'_> {
-    pub(crate) fn problem(&self, status: u16, detail: &str) -> Response<Body> {
-        problem(
+    fn problem(&self, status: u16, detail: &str) -> Box<Response<Body>> {
+        Box::new(problem(
             status,
             detail,
             self.path,
             self.scheme,
             self.id.clone(),
             self.language,
-        )
+        ))
     }
 
-    pub(crate) fn plain(&self, status: u16, detail: &str) -> Response<Body> {
-        plain(status, detail, self.scheme, self.id.clone())
-    }
-
-    pub(crate) fn commit<T>(
+    fn meet_problem(
         &self,
-        outcome: setjoin_pg::CommandOutcome<T, StatementFailure>,
-    ) -> Result<T, Response<Body>> {
-        committed(
-            outcome,
+        status: u16,
+        detail: &str,
+        slug: &str,
+        code: &str,
+    ) -> Box<Response<Body>> {
+        Box::new(meet_problem(
+            status,
+            detail,
+            (slug, code),
             self.path,
             self.scheme,
             self.id.clone(),
             self.language,
-        )
+        ))
+    }
+
+    fn plain(&self, status: u16, detail: &str) -> Box<Response<Body>> {
+        Box::new(plain(status, detail, self.scheme, self.id.clone()))
+    }
+
+    fn failure(&self, error: &StatementFailure) -> Box<Response<Body>> {
+        Box::new(failure(
+            error,
+            self.path,
+            self.scheme,
+            self.id.clone(),
+            self.language,
+        ))
+    }
+
+    fn commit<T>(
+        &self,
+        outcome: setjoin_pg::CommandOutcome<T, StatementFailure>,
+    ) -> RouteResult<T> {
+        match outcome {
+            setjoin_pg::CommandOutcome::Committed(v) => Ok(v),
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Err(self.problem(503, "meet command outcome unknown"))
+            }
+            setjoin_pg::CommandOutcome::RolledBack(error) => Err(match &error {
+                setjoin_pg::Rejection::Body(e) | setjoin_pg::Rejection::Statement(e) => {
+                    self.failure(e)
+                }
+                _ => self.problem(500, "request failed"),
+            }),
+        }
+    }
+
+    fn operation(&self) -> RouteResult<[u8; 16]> {
+        random_16().ok_or_else(|| self.problem(500, "request failed"))
+    }
+
+    fn id_of(&self, text: &str, what: &str) -> RouteResult<i64> {
+        text.parse::<i64>()
+            .map_err(|_| self.problem(400, &format!("invalid {what} id")))
     }
 
     /// A raw reducer JSON value in Go's compact form with a trailing newline.
     pub(crate) fn json(&self, status: u16, raw: &str) -> Response<Body> {
         match setjoin_http_wire::input::compact_json(raw) {
             Some(body) => json_reply(status, body + "\n", self.scheme, self.id.clone()),
-            None => self.problem(500, "request failed"),
+            None => *self.problem(500, "request failed"),
         }
     }
 
-    pub(crate) fn grant(&self, text: &str) -> Result<GrantSpec, Response<Body>> {
+    pub(crate) fn grant(&self, text: &str) -> RouteResult<GrantSpec> {
         serde_json::from_str::<Option<GrantSpec>>(text)
             .map(Option::unwrap_or_default)
             .map_err(|_| self.plain(500, "internal error"))
     }
 
-    pub(crate) async fn fields(&self, r: &mut Request<Body>) -> Result<Fields, Response<Body>> {
-        body_fields(r)
-            .await
-            .map_err(|err| body_error(err, self.path, self.scheme, self.id.clone(), self.language))
+    pub(crate) async fn fields(&self, r: &mut Request<Body>) -> RouteResult<Fields> {
+        body_fields(r).await.map_err(|err| {
+            Box::new(body_error(
+                err,
+                self.path,
+                self.scheme,
+                self.id.clone(),
+                self.language,
+            ))
+        })
     }
 
     async fn run(
@@ -868,7 +893,8 @@ impl Authed<'_> {
         mut r: Request<Body>,
     ) -> Response<Body> {
         match self.dispatch(kind, meeting, request, &mut r).await {
-            Ok(reply) | Err(reply) => reply,
+            Ok(reply) => reply,
+            Err(reply) => *reply,
         }
     }
 
@@ -878,14 +904,10 @@ impl Authed<'_> {
         meeting: &str,
         request: Option<&str>,
         r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    ) -> RouteResult<Response<Body>> {
         let (factory, user, livekit) = (self.factory, self.user, self.livekit);
-        let operation = || random_16().ok_or_else(|| self.problem(500, "request failed"));
-        let meeting_id = || {
-            meeting
-                .parse::<i64>()
-                .map_err(|_| self.problem(400, "invalid meeting id"))
-        };
+        let operation = || self.operation();
+        let meeting_id = || self.id_of(meeting, "meeting");
         let compact = |raw: &str| {
             setjoin_http_wire::input::compact_json(raw)
                 .ok_or_else(|| self.problem(500, "request failed"))
@@ -972,18 +994,8 @@ impl Authed<'_> {
             }
             Kind::Knock => {
                 let meeting = meeting_id()?;
-                let not_found = || {
-                    meet_problem(
-                        404,
-                        "meeting not found",
-                        "not-found",
-                        "BZ185",
-                        self.path,
-                        self.scheme,
-                        self.id.clone(),
-                        self.language,
-                    )
-                };
+                let not_found =
+                    || self.meet_problem(404, "meeting not found", "not-found", "BZ185");
                 let (slug, name) = match crate::knock_lookup(factory, user, meeting).await {
                     Ok(Some(found)) => found,
                     Ok(None) => return Err(not_found()),
@@ -1807,7 +1819,7 @@ mod tests {
         let mut calls = Vec::new();
         let result = evict_ended_rooms("main", &Err(crate::invalid_result()), |room| {
             calls.push(room.to_owned());
-            std::future::ready(Ok(()))
+            std::future::ready(Ok::<(), ()>(()))
         })
         .await;
         assert_eq!(calls, ["main"]);

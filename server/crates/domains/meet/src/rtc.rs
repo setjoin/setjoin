@@ -101,11 +101,11 @@ pub fn canonical_check(
     req: &Request<Body>,
     scheme: &str,
     id: &str,
-) -> Result<Vec<u8>, Response<Body>> {
+) -> Result<Vec<u8>, Box<Response<Body>>> {
     let raw = req.uri().path();
     let Some(decoded) = unescape(raw) else {
         // Go rejects a malformed escape while parsing the request line.
-        return Err(empty(StatusCode::BAD_REQUEST, HeaderMap::new()));
+        return Err(Box::new(empty(StatusCode::BAD_REQUEST, HeaderMap::new())));
     };
     let escaped = if valid_encoded(raw) {
         raw.to_owned()
@@ -114,12 +114,12 @@ pub fn canonical_check(
     };
     let cleaned = clean_path(&escaped);
     if cleaned != escaped && req.method() != Method::CONNECT {
-        return Err(redirect(
+        return Err(Box::new(redirect(
             req.method(),
             &cleaned,
             req.uri().query(),
             envelope(scheme, id),
-        ));
+        )));
     }
     Ok(decoded)
 }
@@ -676,6 +676,28 @@ mod tests {
         assert_eq!(h["x-forwarded-for"], "192.0.2.1");
         assert_eq!(h["x-forwarded-host"], "meet.example");
         assert_eq!(h["x-forwarded-proto"], "https");
+    }
+
+    #[test]
+    fn canonical_check_keeps_bad_escapes_distinct_from_redirects() -> Result<(), BoxError> {
+        let check = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .body(empty(StatusCode::OK, HeaderMap::new()).into_body())
+                .map(|request| canonical_check(&request, "https", "rtc-check"))
+        };
+        let bad = check("/rtc/%zz")?.expect_err("invalid percent escape");
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        assert!(bad.headers().is_empty());
+
+        let redirect = check("/rtc//a/../b?protocol=15")?.expect_err("unclean path");
+        assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redirect.headers()["location"], "/rtc/b?protocol=15");
+        assert_eq!(redirect.headers()["x-request-id"], "rtc-check");
+        assert_eq!(redirect.headers()["cache-control"], "no-store");
+
+        assert!(check("/rtc/a%2Fb")?.is_ok_and(|path| path.as_slice() == b"/rtc/a/b"));
+        Ok(())
     }
 
     #[test]

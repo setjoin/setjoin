@@ -288,7 +288,7 @@ impl Lobby {
         }
         let expires_at = now.checked_add(KNOCK_TTL).ok_or(Error::InvalidTime)?;
         let previous = last_knock
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::Capacity)?;
         let knock = Knock {
             id: previous + 1,

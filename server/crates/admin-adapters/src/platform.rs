@@ -220,13 +220,13 @@ pub async fn any_probe_failed(livekit: &crate::meet_livekit::LiveKit) -> bool {
 
 fn probe(
     name: &'static str,
-    result: Result<Result<(), ()>, tokio::time::error::Elapsed>,
+    result: Result<Result<(), crate::meet_livekit::LiveKitError>, tokio::time::error::Elapsed>,
 ) -> health::Probe {
     health::Probe {
         name,
         error: match result {
             Ok(Ok(())) => None,
-            Ok(Err(())) => Some("peripheral unreachable".into()),
+            Ok(Err(_)) => Some("peripheral unreachable".into()),
             Err(_) => Some("context deadline exceeded".into()),
         },
     }

@@ -95,7 +95,9 @@ pub fn pre_admission_check(req: &Request<Body>, c: &RequestContext) -> Option<Re
         req.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
     );
-    setjoin_meet::rtc::canonical_check(req, c.identity.proto, &id).err()
+    setjoin_meet::rtc::canonical_check(req, c.identity.proto, &id)
+        .err()
+        .map(|response| *response)
 }
 
 impl<K: KeySource + 'static> Intercept for RtcRoute<K> {
@@ -128,7 +130,7 @@ impl<K: KeySource + 'static> Intercept for RtcRoute<K> {
             );
             let decoded = match setjoin_meet::rtc::canonical_check(&req, c.identity.proto, &id) {
                 Ok(decoded) => decoded,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             let is_api_mount = req
                 .uri()

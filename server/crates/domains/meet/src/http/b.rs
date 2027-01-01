@@ -3,8 +3,7 @@
 //! decision; LiveKit Egress and the ASR bot are peripherals that only follow a
 //! committed reducer fact, and a failure is reported, never allowed to undo it.
 use super::{
-    bool_field, meet_problem, number_field, optional_field, random_16, text_field, Authed, Body,
-    Fields, Kind,
+    bool_field, number_field, optional_field, text_field, Authed, Body, Fields, Kind, RouteResult,
 };
 use hyper::Request;
 use hyper::Response;
@@ -146,50 +145,31 @@ fn frame(fact: &Fact, kind: &str, payload: Option<String>) -> Option<String> {
 }
 
 impl Authed<'_> {
-    fn flag_off_reply(&self) -> Response<Body> {
-        self.plain(404, "not found")
-    }
-
     /// feature.meet_document_presentation and feature.drive must both be ON.
-    async fn presentation_on(&self) -> Result<(), Response<Body>> {
-        for key in ["feature.meet_document_presentation", "feature.drive"] {
-            match crate::flag(self.factory, key, false).await {
-                Ok(true) => {}
-                Ok(false) => return Err(self.flag_off_reply()),
-                Err(_) => return Err(self.plain(500, "internal error")),
-            }
-        }
-        Ok(())
+    async fn presentation_on(&self) -> RouteResult<()> {
+        self.gate(&["feature.meet_document_presentation", "feature.drive"])
+            .await
     }
 
-    async fn gate(&self, keys: &[&str]) -> Result<(), Response<Body>> {
+    async fn gate(&self, keys: &[&str]) -> RouteResult<()> {
         for key in keys {
             match crate::flag(self.factory, key, false).await {
                 Ok(true) => {}
-                Ok(false) => return Err(self.flag_off_reply()),
+                Ok(false) => return Err(self.plain(404, "not found")),
                 Err(_) => return Err(self.plain(500, "internal error")),
             }
         }
         Ok(())
     }
 
-    fn unconfigured(&self, detail: &str) -> Response<Body> {
-        super::unconfigured_with(
+    fn unconfigured(&self, detail: &str) -> Box<Response<Body>> {
+        Box::new(super::unconfigured_with(
             detail,
             self.path,
             self.scheme,
             self.id.clone(),
             self.language,
-        )
-    }
-
-    fn operation(&self) -> Result<[u8; 16], Response<Body>> {
-        random_16().ok_or_else(|| self.problem(500, "request failed"))
-    }
-
-    fn id_of(&self, text: &str, what: &str) -> Result<i64, Response<Body>> {
-        text.parse::<i64>()
-            .map_err(|_| self.problem(400, &format!("invalid {what} id")))
+        ))
     }
 
     // Cleanup is best effort. The caller still reports the original start failure.
@@ -215,7 +195,8 @@ impl Authed<'_> {
         mut r: Request<Body>,
     ) -> Response<Body> {
         match self.dispatch_b(kind, meeting, pres, &mut r).await {
-            Ok(reply) | Err(reply) => reply,
+            Ok(reply) => reply,
+            Err(reply) => *reply,
         }
     }
 
@@ -225,7 +206,7 @@ impl Authed<'_> {
         meeting: &str,
         pres: Option<&str>,
         r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    ) -> RouteResult<Response<Body>> {
         let (factory, user, livekit) = (self.factory, self.user, self.livekit);
         match kind {
             Kind::RecStart => {
@@ -270,15 +251,11 @@ impl Authed<'_> {
                     }
                     Err(crate::livekit::PeripheralError::Busy) => {
                         self.bind_failed_recording(recording, "egress_busy").await;
-                        Err(meet_problem(
+                        Err(self.meet_problem(
                             503,
                             "recording capacity is in use; try again shortly",
                             "egress-busy",
                             "egressBusy",
-                            self.path,
-                            self.scheme,
-                            self.id.clone(),
-                            self.language,
                         ))
                     }
                     Err(_) => {
@@ -329,13 +306,10 @@ impl Authed<'_> {
                 let Some(spec) = spec else {
                     return Ok(super::empty_reply(204, self.scheme, self.id.clone()));
                 };
-                let spec = match self.grant(&spec) {
-                    Ok(spec) => spec,
-                    Err(reply) => return Err(reply),
-                };
+                let spec = self.grant(&spec)?;
                 let token = match livekit.mint(&spec) {
                     Ok((token, _)) => token,
-                    Err(()) => {
+                    Err(_) => {
                         self.rollback_captions(id).await;
                         return Err(self.plain(500, "internal error"));
                     }
@@ -345,15 +319,11 @@ impl Authed<'_> {
                     Err(error) => {
                         self.rollback_captions(id).await;
                         if error == crate::livekit::PeripheralError::Busy {
-                            Err(meet_problem(
+                            Err(self.meet_problem(
                                 503,
                                 "caption capacity is in use; try again shortly",
                                 "captions-busy",
                                 "captionsBusy",
-                                self.path,
-                                self.scheme,
-                                self.id.clone(),
-                                self.language,
                             ))
                         } else {
                             Err(self.plain(502, "could not start captions"))
@@ -414,15 +384,11 @@ impl Authed<'_> {
                 let pid = self.id_of(pres.unwrap_or(""), "presentation")?;
                 if kind == Kind::Checkpoint {
                     if let Err(wait) = self.throttle.admit(user.user().get()) {
-                        let mut reply = meet_problem(
+                        let mut reply = self.meet_problem(
                             429,
                             "checkpoint refresh throttled; retry after the Retry-After window",
                             "checkpoint-refresh-throttled",
                             "checkpointRefreshThrottled",
-                            self.path,
-                            self.scheme,
-                            self.id.clone(),
-                            self.language,
                         );
                         reply.headers_mut().insert(
                             "retry-after",
@@ -438,13 +404,7 @@ impl Authed<'_> {
                 };
                 match out {
                     Ok(raw) => Ok(self.json(200, &raw)),
-                    Err(e) => Err(super::failure(
-                        &e,
-                        self.path,
-                        self.scheme,
-                        self.id.clone(),
-                        self.language,
-                    )),
+                    Err(e) => Err(self.failure(&e)),
                 }
             }
             _ => self.verb(kind, meeting, pres.unwrap_or(""), r).await,
@@ -458,7 +418,7 @@ impl Authed<'_> {
         meeting: &str,
         pres: &str,
         r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    ) -> RouteResult<Response<Body>> {
         let (factory, user) = (self.factory, self.user);
         // Drain verbs are never flag-gated: a toggle gates new intent only.
         if !matches!(kind, Kind::PresEnd | Kind::Revoke) {
@@ -620,7 +580,7 @@ impl Authed<'_> {
         pid: i64,
         fields: &Fields,
         op: [u8; 16],
-    ) -> Result<Response<Body>, Response<Body>> {
+    ) -> RouteResult<Response<Body>> {
         let invalid = |()| self.problem(400, "invalid JSON");
         let gen = optional_field::<i64>(fields, "presenterGeneration").map_err(invalid)?;
         let seq = optional_field::<i64>(fields, "checkpointSeq").map_err(invalid)?;
@@ -634,15 +594,11 @@ impl Authed<'_> {
         }
         if let Some(text) = &snapshot {
             if text.is_empty() || text.len() > MAX_SNAPSHOT {
-                return Err(meet_problem(
+                return Err(self.meet_problem(
                     403,
                     "annotation snapshot is not an admissible committed shape (empty, or over the stored-object bound)",
                     "annotation-not-admitted",
                     "annotation-not-admitted",
-                    self.path,
-                    self.scheme,
-                    self.id.clone(),
-                    self.language,
                 ));
             }
         }
