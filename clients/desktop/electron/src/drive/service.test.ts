@@ -409,6 +409,115 @@ describe('MirrorService', () => {
 			expect(svc.activeRoot(1)).toBeUndefined();
 		});
 
+		it('never restores a sibling approval while a save overlaps a retiring root', async () => {
+			const sibling = { spaceId: 2, excludes: ['Invoices'], acceptUnmanagedAclRisk: true };
+			await mirror.configure({ serverOrigin, expectedRevision: 1, spaces: [selected, sibling] });
+			fetchFn.mockImplementation(fakeFetch([archive]));
+			const { selectionRevision } = await svc.status(auth);
+			if (selectionRevision === undefined) throw new Error('Missing selection revision');
+			const root = rootOf(svc, 2);
+			const issue = { code: 'quota' as const, relPath: 'Archive/file.txt', detail: 'Quota reached', atMs: 8 };
+			await testMirrorIndex(native).addIssue({ spaceId: 2, ...issue });
+			expect(await mirror.status()).toMatchObject({ issues: [issue] });
+
+			const retiring = deferred<void>();
+			const resume = deferred<void>();
+			const probing = deferred<void>();
+			const approval = deferred<Response>();
+			const stop = FolderMirror.prototype.stop;
+			const spy = vi.spyOn(FolderMirror.prototype, 'stop').mockImplementationOnce(async function (this: FolderMirror, finish) {
+				retiring.resolve();
+				await resume.promise;
+				return stop.call(this, finish);
+			});
+			const remote = fakeFetch([{ ...team, aclMode: 'legacy' }, archive]);
+			fetchFn.mockClear().mockImplementation(remote);
+			const change = { serverOrigin, expectedRevision: selectionRevision, spaces: [
+				{ ...sibling, acceptUnmanagedAclRisk: false },
+			] };
+			try {
+				const handoff = mirror.refreshToken(auth.token, auth.expiresAt);
+				await retiring.promise;
+				expect(await mirror.status()).toMatchObject({ issues: [] });
+				const saved = mirror.configure(change).then(() => true, () => false);
+				resume.resolve();
+				await handoff;
+				expect(await saved).toBe(false);
+				expect(fetchFn).toHaveBeenCalledTimes(1);
+				expect(svc.activeRoot(2)).toBe(root);
+
+				fetchFn.mockImplementationOnce(() => {
+					probing.resolve();
+					return approval.promise;
+				});
+				const retry = mirror.configure(change);
+				await probing.promise;
+				expect(svc.activeRoot(2)).toBe(root);
+				const status = await svc.status();
+				expect(status.perSpace.find(row => row.spaceId === 2)?.aclMode).toBeUndefined();
+				fetchFn.mockClear();
+				await svc.resync(2);
+				expect(fetchFn).not.toHaveBeenCalled();
+				approval.resolve(await remote(serverOrigin + '/api/drive/spaces'));
+				await retry;
+				expect(svc.activeRoot(2)).toBeUndefined();
+				expect(await mirror.status(auth)).toMatchObject({
+					selectionRevision: selectionRevision + 1,
+					perSpace: expect.arrayContaining([expect.objectContaining({
+						spaceId: 2, excludes: ['Invoices'], unmanagedAclRiskAccepted: false,
+					})]),
+				});
+			} finally {
+				resume.resolve();
+				approval.resolve(jsonResponse({}, 403));
+				spy.mockRestore();
+			}
+		});
+
+		it('withholds issue paths when the last of two queued membership reads fails', async () => {
+			const issue = { code: 'quota' as const, relPath: 'Team/stale.txt', detail: 'Quota reached', atMs: 1 };
+			await testMirrorIndex(native).addIssue({ spaceId: 1, ...issue });
+			expect(await mirror.status()).toMatchObject({ issues: [issue] });
+			fetchFn.mockClear()
+				.mockImplementationOnce(fakeFetch([team, archive]))
+				.mockResolvedValueOnce(jsonResponse({}, 403));
+			const handoff = () => mirror.refreshToken(auth.token, auth.expiresAt);
+			await Promise.all([handoff(), handoff()]);
+			expect(fetchFn).toHaveBeenCalledTimes(2);
+			expect(await mirror.status()).toMatchObject({ perSpace: [{ issues: 0 }], issues: [] });
+			await handoff();
+			expect(await mirror.status()).toMatchObject({ issues: [issue] });
+		});
+
+		it('holds legacy writes until the last handoff finishes even when a second bearer fails', async () => {
+			await mirror.configure({ serverOrigin, expectedRevision: 1, spaces: [{ ...selected, excludes: [] }] });
+			const root = rootOf(svc);
+			const entered = deferred<void>();
+			const release = deferred<Response>();
+			fetchFn.mockClear().mockImplementationOnce(() => {
+				entered.resolve();
+				return release.promise;
+			});
+			try {
+				const first = mirror.refreshToken(auth.token, auth.expiresAt);
+				await entered.promise;
+				await expect(mirror.refreshToken(auth.token, new Date(0).toISOString())).rejects.toThrow('bearer');
+				const legacy = { serverOrigin, spaces: [] };
+				const saved = mirror.configure(legacy).then(() => true, () => false);
+				release.resolve(await fakeFetch([team, archive])(serverOrigin + '/api/drive/spaces'));
+				await first;
+				expect(await saved).toBe(false);
+				expect(fetchFn).toHaveBeenCalledTimes(1);
+				expect(svc.activeRoot(1)).toBe(root);
+				expect(await mirror.status(auth)).toMatchObject({ selectionRevision: 2, selectionCount: 1 });
+				await mirror.configure(legacy);
+				expect(svc.activeRoot(1)).toBeUndefined();
+				expect(await mirror.status(auth)).toMatchObject({ selectionRevision: 3, selectionCount: 0 });
+			} finally {
+				release.resolve(jsonResponse({}, 403));
+			}
+		});
+
 		it.each(['duplicate', 'malformed', 'unknown mode', 'denied'])(
 			'keeps a rejected deselection suspended when membership is %s', async kind => {
 				const row = { ...team, classification: 'regular', aclMode: 'acl', role: 'editor', aclEpoch: 0, changeSeq: 0 };
