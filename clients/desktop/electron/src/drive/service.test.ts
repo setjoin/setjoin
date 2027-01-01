@@ -348,6 +348,168 @@ describe('MirrorService', () => {
 		}
 	});
 
+	describe('selection interleavings', () => {
+		const serverOrigin = 'https://drive.example.test';
+		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };
+		const team = { id: 1, name: 'Team' };
+		const archive = { id: 2, name: 'Archive' };
+		const selected = { spaceId: 1, excludes: ['Design'], acceptUnmanagedAclRisk: true };
+		const fetchFn = vi.fn(fakeFetchWithLocks([team, archive], { locks: [] }, []));
+		let native: ReturnType<typeof sqliteBackedNative>;
+		let svc: MirrorService;
+		let mirror: ReturnType<typeof buildBridge>['driveMirror'];
+
+		beforeEach(async () => {
+			fetchFn.mockReset();
+			native = sqliteBackedNative();
+			svc = new MirrorService({
+				native, userDataDir, mirrorBase, fetchFn, deviceLabel: 'd', locale: 'en', openPath: () => {},
+			});
+			const handlers = makeDriveMirrorHandlers(svc);
+			mirror = buildBridge(async (channel, ...args) => handlers[channel](...args)).driveMirror;
+			await mirror.setPaused(true);
+			await mirror.status(auth);
+			await mirror.configure({ serverOrigin, expectedRevision: 0, spaces: [selected] });
+			expect(await mirror.status(auth)).toMatchObject({
+				selectionRevision: 1, perSpace: [{ excludes: ['Design'], unmanagedAclRiskAccepted: true }],
+			});
+			expect(svc.activeRoot(1)).toBeDefined();
+		});
+
+		afterEach(async () => {
+			await svc.stop();
+			native.db.close();
+		});
+
+		it.each([
+			['token', 'save'], ['settings', 'save'], ['token', 'handoff'], ['settings', 'handoff'],
+		])('keeps a save consistent with a simultaneous %s handoff (%s first)', async (kind, first) => {
+			const edited = { spaceId: 1, excludes: ['Drafts'], acceptUnmanagedAclRisk: false };
+			const config = { serverOrigin, expectedRevision: 1, spaces: [edited] };
+			const save = () => mirror.configure(config).then(() => true, () => false);
+			const handoff = () => kind === 'token' ? mirror.refreshToken(auth.token, auth.expiresAt) : mirror.status(auth);
+			const saved = first === 'save'
+				? (await Promise.all([save(), handoff()]))[0]
+				: (await Promise.all([handoff(), save()]))[1];
+			if (saved) {
+				expect(svc.activeRoot(1)).toBeUndefined();
+				expect(await mirror.status(auth)).toMatchObject({
+					selectionRevision: 2, perSpace: [{ excludes: ['Drafts'], unmanagedAclRiskAccepted: false }],
+				});
+			} else {
+				expect(await mirror.status(auth)).toMatchObject({
+					selectionRevision: 1, perSpace: [{ excludes: ['Design'], unmanagedAclRiskAccepted: true }],
+				});
+				await mirror.configure(config);
+			}
+			await mirror.configure({ serverOrigin, expectedRevision: 2, spaces: [{ ...edited, excludes: [] }] });
+			expect(await mirror.status(auth)).toMatchObject({
+				selectionRevision: 3, perSpace: [{ excludes: [], unmanagedAclRiskAccepted: false }],
+			});
+			expect(svc.activeRoot(1)).toBeUndefined();
+		});
+
+		it.each(['duplicate', 'malformed', 'unknown mode', 'denied'])(
+			'keeps a rejected deselection suspended when membership is %s', async kind => {
+				const row = { ...team, classification: 'regular', aclMode: 'acl', role: 'editor', aclEpoch: 0, changeSeq: 0 };
+				const sibling = { ...row, ...archive };
+				const invalid = kind === 'duplicate' ? [row, sibling, sibling]
+					: [row, kind === 'malformed' ? archive : { ...sibling, aclMode: 'unknown' }];
+				fetchFn.mockResolvedValueOnce(kind === 'denied' ? jsonResponse({}, 403) : jsonResponse(invalid));
+				await expect(mirror.configure({ serverOrigin, expectedRevision: 1, spaces: [] })).rejects.toThrow();
+
+				for (const retry of [
+					null, jsonResponse([row, row]), jsonResponse([row, archive]),
+					jsonResponse(invalid), jsonResponse([row], 206),
+				]) {
+					if (retry) {
+						fetchFn.mockResolvedValueOnce(retry);
+						await mirror.refreshToken(auth.token, auth.expiresAt);
+					}
+					const poll = await svc.status();
+					expect(poll.perSpace).toMatchObject([{ spaceId: 1, state: 'auth-expired' }]);
+					expect(poll.perSpace[0].aclMode).toBeUndefined();
+					expect(JSON.stringify(poll)).not.toContain('Design');
+					fetchFn.mockClear();
+					await mirror.resync(1);
+					expect(fetchFn).not.toHaveBeenCalled();
+				}
+
+				await mirror.refreshToken(auth.token, auth.expiresAt);
+				fetchFn.mockClear();
+				await mirror.resync(1);
+				expect(fetchFn.mock.calls.some(([url]) => new URL(url).pathname.endsWith('/access-invalidations'))).toBe(true);
+				expect(await mirror.status(auth)).toMatchObject({
+					perSpace: [{ state: 'idle', aclMode: 'acl', excludes: ['Design'], unmanagedAclRiskAccepted: true }],
+				});
+			},
+		);
+
+		it('suspends a retained root when the membership for its filter edit is ambiguous', async () => {
+			const row = { ...team, classification: 'regular', aclMode: 'acl', role: 'editor', aclEpoch: 0, changeSeq: 0 };
+			fetchFn.mockResolvedValueOnce(jsonResponse([row, row]));
+			await expect(mirror.configure({
+				serverOrigin, expectedRevision: 1, spaces: [{ ...selected, excludes: ['Drafts'] }],
+			})).rejects.toThrow();
+			const status = await svc.status();
+			expect(status.perSpace[0].state).toBe('auth-expired');
+			expect(status.perSpace[0].aclMode).toBeUndefined();
+			fetchFn.mockClear();
+			await mirror.resync(1);
+			expect(fetchFn).not.toHaveBeenCalled();
+			await mirror.refreshToken(auth.token, auth.expiresAt);
+			expect(await mirror.status(auth)).toMatchObject({
+				perSpace: [{ aclMode: 'acl', excludes: ['Design'], unmanagedAclRiskAccepted: true }],
+			});
+		});
+
+		it.each([false, true])('hides issues detached during a settings read (overlapping save=%s)', async overlap => {
+			const spaces = [selected, { spaceId: 2, excludes: [], acceptUnmanagedAclRisk: true }];
+			await mirror.configure({ serverOrigin, expectedRevision: 1, spaces });
+			const index = testMirrorIndex(native);
+			const hidden = { code: 'locked-file' as const, relPath: 'Denied/file.txt', detail: 'Denied detail', atMs: 1 };
+			const visible = { code: 'quota' as const, relPath: 'Allowed/file.txt', detail: 'Allowed detail', atMs: 2 };
+			await index.addIssue({ spaceId: 1, ...hidden });
+			await index.addIssue({ spaceId: 2, ...visible });
+			const status = svc.status.bind(svc);
+			const read = vi.spyOn(svc, 'status');
+			read.mockImplementation(async credentials => {
+				const snapshot = await status(credentials);
+				if (!credentials) {
+					read.mockRestore();
+					expect(snapshot.issues).toMatchObject([hidden, visible]);
+					fetchFn.mockImplementation(fakeFetch([archive]));
+					expect(await mirror.notifyScopeRevoked({ scopeKind: 'space', scopeId: '1' })).toBe(true);
+					await svc.flushSyncCoordinator();
+				}
+				return snapshot;
+			});
+			const saving = overlap ? mirror.configure({ serverOrigin, expectedRevision: 2, spaces }) : Promise.resolve();
+			const [result] = await Promise.all([mirror.status(auth), saving]);
+			expect(svc.activeRoot(1)).toBeUndefined();
+			expect(JSON.stringify(result)).not.toContain('Denied');
+			if (overlap) {
+				expect(result).not.toHaveProperty('selectionRevision');
+				expect(result).toMatchObject({
+					perSpace: [
+						{ spaceId: 1, name: 'space-1', issues: 0 },
+						{ spaceId: 2, name: 'space-2', issues: 0 },
+					],
+					issues: [],
+				});
+			} else {
+				expect(result).toMatchObject({
+					perSpace: expect.arrayContaining([
+						expect.objectContaining({ spaceId: 1, selectionUnavailable: true, issues: 0 }),
+						expect.objectContaining({ spaceId: 2, excludes: [], issues: 1 }),
+					]),
+					issues: [visible],
+				});
+			}
+			expect(await mirror.status()).toMatchObject({ issues: [visible] });
+		});
+	});
+
 	it('filters issue paths by current membership on the selection and the following poll', async () => {
 		const serverOrigin = 'https://drive.example.test';
 		const auth = { token: fakeJwt(11), expiresAt: '2099-01-01T00:00:00Z' };

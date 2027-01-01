@@ -30,7 +30,7 @@ function fakeFetch(spaces: Array<{ id: number; name: string; aclMode?: string }>
 		const url = new URL(input);
 		if (url.pathname === '/api/drive/spaces') {
 			return new Response(
-				JSON.stringify(spaces.map((s) => ({ id: s.id, name: s.name, classification: 'regular', aclMode: s.aclMode ?? 'acl' }))),
+				JSON.stringify(spaces.map((s) => ({ id: s.id, name: s.name, classification: 'regular', role: 'editor', changeSeq: 0, aclEpoch: 0, aclMode: s.aclMode ?? 'acl' }))),
 				{ status: 200 },
 			);
 		}
@@ -158,7 +158,7 @@ describe('Electron MirrorService SyncCoordinator integration (#555)', () => {
 					if (serverMode === 'transient-404') {
 						return new Response(JSON.stringify({ error: 'feature flag lookup failed' }), { status: 404 });
 					}
-					const list = serverMode === 'revoked-403' ? [] : [{ id: 2, name: 'Docs', classification: 'regular', aclMode: 'acl' }];
+					const list = serverMode === 'revoked-403' ? [] : [{ id: 2, name: 'Docs', classification: 'regular', role: 'editor', changeSeq: 0, aclEpoch: 0, aclMode: 'acl' }];
 					return new Response(JSON.stringify(list), { status: 200 });
 				}
 				if (url.pathname.endsWith('/access-invalidations')) {
@@ -279,8 +279,8 @@ describe('Electron MirrorService SyncCoordinator integration (#555)', () => {
 				if (url.pathname === '/api/drive/spaces') {
 					return new Response(
 						JSON.stringify([
-							{ id: 1, name: 'SpaceA', classification: 'regular', aclMode: 'acl' },
-							{ id: 2, name: 'SpaceB', classification: 'regular', aclMode: 'acl' },
+							{ id: 1, name: 'SpaceA', classification: 'regular', role: 'editor', changeSeq: 0, aclEpoch: 0, aclMode: 'acl' },
+							{ id: 2, name: 'SpaceB', classification: 'regular', role: 'editor', changeSeq: 0, aclEpoch: 0, aclMode: 'acl' },
 						]),
 						{ status: 200 },
 					);
