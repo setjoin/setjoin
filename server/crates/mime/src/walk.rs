@@ -15,6 +15,7 @@ pub const MAX_NESTING: usize = 20;
 pub struct WalkError;
 
 type Res<T> = Result<T, WalkError>;
+type LeafVisitor<'a> = dyn FnMut(&[u8], &[u8], &[u8]) + 'a;
 
 struct Walk {
     parts_left: usize,
@@ -198,7 +199,7 @@ pub(super) fn walk_with_id(
     root_id: Option<&[u8]>,
     content_type: &[u8],
     body: &[u8],
-    leaf: &mut dyn FnMut(&[u8], &[u8], &[u8]),
+    leaf: &mut LeafVisitor<'_>,
 ) -> Res<()> {
     if body.len() > MimeLimits::MAX.max_wire_bytes {
         return Err(WalkError);
@@ -308,7 +309,7 @@ pub(super) fn rewrite_with_id(
 fn walk(
     parent: &Multipart,
     body: &[u8],
-    leaf: &mut dyn FnMut(&[u8], &[u8], &[u8]),
+    leaf: &mut LeafVisitor<'_>,
     depth: usize,
     state: &mut Walk,
 ) -> Res<()> {

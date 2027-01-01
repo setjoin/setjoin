@@ -77,25 +77,6 @@ impl Timeouts {
     }
 }
 
-#[cfg(test)]
-mod deadline_env_tests {
-    use super::*;
-
-    #[test]
-    fn default_unless_a_sane_override_is_given() {
-        let d = Timeouts::default();
-        for v in [None, Some(""), Some("x"), Some("0"), Some("120001")] {
-            assert_eq!(Timeouts::widened(v), d);
-        }
-        let w = Timeouts::widened(Some(" 30000 "));
-        assert_eq!(w.pool_wait, Duration::from_secs(30));
-        assert_eq!(w.create, Duration::from_secs(30));
-        assert_eq!(w.statement, Duration::from_secs(30));
-        // Never narrower than the default.
-        assert_eq!(Timeouts::widened(Some("1")), d);
-    }
-}
-
 /// Default per-connection prepared statement LRU capacity when `OptIn` mode is
 /// enabled and `max_prepared_statements - 16 >= 128`.
 pub const DEFAULT_PREPARED_CACHE_CAP: usize = 128;
@@ -592,4 +573,23 @@ pub(crate) fn quarantine_managed_object(
         drop(wrapper);
         drop(permit);
     });
+}
+
+#[cfg(test)]
+mod deadline_env_tests {
+    use super::*;
+
+    #[test]
+    fn default_unless_a_sane_override_is_given() {
+        let d = Timeouts::default();
+        for v in [None, Some(""), Some("x"), Some("0"), Some("120001")] {
+            assert_eq!(Timeouts::widened(v), d);
+        }
+        let w = Timeouts::widened(Some(" 30000 "));
+        assert_eq!(w.pool_wait, Duration::from_secs(30));
+        assert_eq!(w.create, Duration::from_secs(30));
+        assert_eq!(w.statement, Duration::from_secs(30));
+        // Never narrower than the default.
+        assert_eq!(Timeouts::widened(Some("1")), d);
+    }
 }

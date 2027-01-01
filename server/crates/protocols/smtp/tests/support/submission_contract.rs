@@ -257,7 +257,7 @@ async fn run_with_post_locked<F>(
         )
     };
     let mut server = setjoin_smtp::Submission::new(pool)
-        .with_tx_factory(tx_factory(&db))
+        .with_tx_factory(tx_factory(db))
         .with_auth_webhooks(hooks.clone())
         .with_events(hooks.clone());
     if case.cert {
@@ -277,7 +277,7 @@ async fn run_with_post_locked<F>(
             _=>panic!("unknown gate: {kind}"),
         };
         owner.batch_execute(sql).await.unwrap();
-        server = server.with_threat_gate(gate(&db, kind).await);
+        server = server.with_threat_gate(gate(db, kind).await);
     }
     if let Some(max) = case.per_user_max {
         server = server.with_per_user_max(max);
@@ -291,7 +291,7 @@ async fn run_with_post_locked<F>(
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
     let mut sockets: HashMap<u64, (Peer, bool)> = HashMap::new();
     let mut expected = Expected::default();
-    let before = crate::smtp_receipts(&owner, "submission").await;
+    let before = crate::smtp_receipts(owner, "submission").await;
     let mut submissions = 0;
     for (step, exchange) in case.steps.iter().zip(commands) {
         if matches!(exchange, Greeting) {
@@ -382,7 +382,7 @@ async fn run_with_post_locked<F>(
         "{}: each committed submission has exactly one receipt",
         case.name
     );
-    post(&owner).await;
+    post(owner).await;
     })
     .catch_unwind()
     .await;

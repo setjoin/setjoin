@@ -304,21 +304,12 @@ impl IdentitySourceRuntime {
             ..Default::default()
         };
         for row in &rows {
-            let (enabled, id, key, kind, generation, envelope): (
-                bool,
-                Option<i64>,
-                Option<String>,
-                Option<String>,
-                Option<i64>,
-                Option<Vec<u8>>,
-            ) = (
-                row.get(0),
-                row.get(1),
-                row.get(2),
-                row.get(3),
-                row.get(4),
-                row.get(5),
-            );
+            let enabled: bool = row.get(0);
+            let id: Option<i64> = row.get(1);
+            let key: Option<String> = row.get(2);
+            let kind: Option<String> = row.get(3);
+            let generation: Option<i64> = row.get(4);
+            let envelope: Option<Vec<u8>> = row.get(5);
             snapshot.master_enabled = enabled;
             let (Some(id), Some(key), Some(kind), Some(generation)) = (id, key, kind, generation)
             else {

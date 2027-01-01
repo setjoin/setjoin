@@ -45,11 +45,11 @@ use std::{
     },
 };
 
+type ModelLoadFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<(Vec<u8>, bool)>, String>> + Send + 'a>>;
+
 pub trait SpamModelDb: Send + Sync {
-    fn load_model<'a>(
-        &'a self,
-        user: i64,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<(Vec<u8>, bool)>, String>> + Send + 'a>>;
+    fn load_model(&self, user: i64) -> ModelLoadFuture<'_>;
 }
 
 const RESIDENT_BYTES: i64 = 8 + SIZE as i64 * 24;
@@ -183,11 +183,7 @@ mod tests {
 
     struct DummyDb;
     impl SpamModelDb for DummyDb {
-        fn load_model<'a>(
-            &'a self,
-            _user: i64,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<(Vec<u8>, bool)>, String>> + Send + 'a>>
-        {
+        fn load_model(&self, _user: i64) -> ModelLoadFuture<'_> {
             Box::pin(async { Ok(None) })
         }
     }

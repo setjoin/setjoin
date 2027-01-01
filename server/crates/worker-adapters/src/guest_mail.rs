@@ -72,10 +72,7 @@ pub async fn send(
     );
     let mime=format!("From: {from}\r\nTo: <{}>\r\nSubject: {subject}\r\nMessage-ID: {message}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{body}",invite.email,jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).strftime("%a, %d %b %Y %H:%M:%S +0000"));
     use sha2::{Digest, Sha256};
-    let key = format!(
-        "invite/{}.eml",
-        format!("{:x}", Sha256::digest(mime.as_bytes()))
-    );
+    let key = format!("invite/{:x}.eml", Sha256::digest(mime.as_bytes()));
     let stored = put_retrying(store, &key, mime.as_bytes(), "message/rfc822").await;
     if !stored {
         return false;
