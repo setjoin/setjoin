@@ -145,7 +145,7 @@ impl ErpHttpRouter {
         };
         dispatch(handler, contract, gate, binding, request, ctx, request_id)
             .await
-            .unwrap_or_else(reject)
+            .unwrap_or_else(|problem| reject(*problem))
     }
 }
 
@@ -155,7 +155,10 @@ fn unavailable() -> Problem {
 
 // V030 reads its own stream. Keep every request part intact for the handlers
 // that require a complete, bounded entity.
-async fn buffered(mut request: Request<Body>, limit: usize) -> Result<Request<Bytes>, Problem> {
+async fn buffered(
+    mut request: Request<Body>,
+    limit: usize,
+) -> Result<Request<Bytes>, Box<Problem>> {
     let body = read_body(&mut request, limit)
         .await
         .map_err(|status| match status {
@@ -217,15 +220,15 @@ async fn prepare_database(
     session: Session,
     user: Option<CompanyUser>,
     request: Request<Body>,
-) -> Result<DatabaseRequest, Problem> {
+) -> Result<DatabaseRequest, Box<Problem>> {
     let handler = match handler {
         Handler::V030 => {
             if user.is_some_and(|u| u.agent) {
-                return Err(Denial::InvalidSession.problem());
+                return Err(Denial::InvalidSession.problem().into());
             }
             return Ok(DatabaseRequest::V030(request, session));
         }
-        Handler::V032 => return Err(Denial::Forbidden.problem()),
+        Handler::V032 => return Err(Denial::Forbidden.problem().into()),
         Handler::Company(handler) => handler,
     };
     let (
@@ -237,7 +240,7 @@ async fn prepare_database(
         Some(user),
     ) = (session, user)
     else {
-        return Err(Denial::Forbidden.problem());
+        return Err(Denial::Forbidden.problem().into());
     };
     let admission = admit(gate, &request, user, authenticated, live, now_utc_ms);
     let request = match (handler, admission) {
@@ -253,7 +256,7 @@ async fn prepare_database(
         (CompanyHandler::V034, Err(_)) | (CompanyHandler::V033, Err(Denial::InvalidSession)) => {
             request.map(|_| Bytes::new())
         }
-        (_, Err(denial)) => return Err(denial.problem()),
+        (_, Err(denial)) => return Err(denial.problem().into()),
     };
     Ok(DatabaseRequest::Company {
         handler,
@@ -272,7 +275,7 @@ async fn dispatch(
     request: Request<Body>,
     ctx: &RequestContext,
     request_id: &str,
-) -> Result<Response<Body>, Problem> {
+) -> Result<Response<Body>, Box<Problem>> {
     let scheme = ctx.identity.proto;
     let (prepared, execution) = match (handler, binding) {
         (
@@ -309,7 +312,7 @@ async fn dispatch(
                 )
                 .await;
             if let Some(denial) = rejection {
-                return Err(denial.problem());
+                return Err(denial.problem().into());
             }
             response::security_headers(reply.headers_mut(), scheme);
             if let Ok(id) = header::HeaderValue::from_str(request_id) {
@@ -325,7 +328,7 @@ async fn dispatch(
             let prepared = prepare_database(&gate, handler, session, user, request).await?;
             (prepared, execution)
         }
-        _ => return Err(Denial::Forbidden.problem()),
+        _ => return Err(Denial::Forbidden.problem().into()),
     };
 
     let (company, request, authenticated, live, now_utc_ms) = match prepared {
@@ -349,7 +352,7 @@ async fn dispatch(
         deadline,
     } = execution
     else {
-        return Err(Denial::Forbidden.problem());
+        return Err(Denial::Forbidden.problem().into());
     };
     let operation = || response::random_operation().map(OperationId);
     Ok(match company {

@@ -407,7 +407,11 @@ impl<K: KeySource + 'static> HttpPolicyGate for PolicyGateHttpAdapter<K> {
                     Ok(Some(admission))
                 }
                 Err(denial) => {
-                    map_http_gate_denial(&self.gate, req, ctx, denial, requires_session).await
+                    match map_http_gate_denial(&self.gate, req, ctx, denial, requires_session).await
+                    {
+                        Some(response) => Err(response),
+                        None => Ok(None),
+                    }
                 }
             }
         })
@@ -420,13 +424,13 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
     ctx: &RequestContext,
     denial: GateDenial,
     requires_session: bool,
-) -> Result<Option<GateAdmission>, Response<Body>> {
+) -> Option<Response<Body>> {
     match denial {
         GateDenial::InvalidCredential
         | GateDenial::DeviceBoundRefused
         | GateDenial::SpnegoFailed
         | GateDenial::MalformedSyntax(_) => match gate.any_runtime_gate_flag_on().await {
-            Ok(true) => Err(policy_response(
+            Ok(true) => Some(policy_response(
                 req,
                 ctx,
                 hyper::StatusCode::UNAUTHORIZED,
@@ -434,12 +438,12 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
                 false,
             )),
             Ok(false) if requires_session => {
-                Err(unauthorized_challenge(req.headers(), &ctx.identity))
+                Some(unauthorized_challenge(req.headers(), &ctx.identity))
             }
-            Ok(false) => Ok(None),
-            Err(_) => Err(unavailable_gate(req, ctx)),
+            Ok(false) => None,
+            Err(_) => Some(unavailable_gate(req, ctx)),
         },
-        GateDenial::CsrfOrOriginRejected => Err(deny_gate(
+        GateDenial::CsrfOrOriginRejected => Some(deny_gate(
             req,
             ctx,
             hyper::StatusCode::FORBIDDEN,
@@ -447,14 +451,14 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             "CSRF validation failed",
             false,
         )),
-        GateDenial::EdgeRateLimited | GateDenial::ThreatRateLimited => Err(
+        GateDenial::EdgeRateLimited | GateDenial::ThreatRateLimited => Some(
             crate::jmap::limit::rate_limited(req.headers().get("x-request-id")),
         ),
         GateDenial::ThreatRejected { delay } => {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            Err(policy_response(
+            Some(policy_response(
                 req,
                 ctx,
                 hyper::StatusCode::FORBIDDEN,
@@ -462,14 +466,14 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
                 false,
             ))
         }
-        GateDenial::TlsRequired => Err(policy_response(
+        GateDenial::TlsRequired => Some(policy_response(
             req,
             ctx,
             hyper::StatusCode::FORBIDDEN,
             crate::problem::Problem::new(403, "TLS required.").body(),
             false,
         )),
-        GateDenial::AuthMethodDisabled(_) => Err(policy_response(
+        GateDenial::AuthMethodDisabled(_) => Some(policy_response(
             req,
             ctx,
             hyper::StatusCode::FORBIDDEN,
@@ -477,12 +481,12 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             false,
         )),
         GateDenial::GuestNotFound | GateDenial::AgentAccessDisabled | GateDenial::GuestRefused => {
-            Err(not_found(req.headers(), &ctx.identity))
+            Some(not_found(req.headers(), &ctx.identity))
         }
         GateDenial::GuestInactive => {
-            Err(problem(req.headers(), &ctx.identity, 401, "Unauthorized"))
+            Some(problem(req.headers(), &ctx.identity, 401, "Unauthorized"))
         }
-        GateDenial::SessionRevoked => Err(deny_gate(
+        GateDenial::SessionRevoked => Some(deny_gate(
             req,
             ctx,
             hyper::StatusCode::UNAUTHORIZED,
@@ -490,7 +494,7 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             "Session has been revoked. Sign in again.",
             false,
         )),
-        GateDenial::DenylistUnavailable => Err(deny_gate(
+        GateDenial::DenylistUnavailable => Some(deny_gate(
             req,
             ctx,
             hyper::StatusCode::UNAUTHORIZED,
@@ -498,14 +502,14 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             "Session verification unavailable — re-authenticate.",
             false,
         )),
-        GateDenial::TokenBindingFailed => Err(policy_response(
+        GateDenial::TokenBindingFailed => Some(policy_response(
             req,
             ctx,
             hyper::StatusCode::UNAUTHORIZED,
             crate::problem::runtime_binding(),
             false,
         )),
-        GateDenial::SignInFrequencyExpired => Err(deny_gate(
+        GateDenial::SignInFrequencyExpired => Some(deny_gate(
             req,
             ctx,
             hyper::StatusCode::UNAUTHORIZED,
@@ -513,12 +517,12 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             "Session expired — re-authenticate.",
             true,
         )),
-        GateDenial::DeviceComplianceFailed { title, detail } => Err(deny_gate(
+        GateDenial::DeviceComplianceFailed { title, detail } => Some(deny_gate(
             req,
             ctx,
             hyper::StatusCode::FORBIDDEN,
-            &title,
-            &detail,
+            title,
+            detail,
             false,
         )),
         GateDenial::DeviceRevoked => {
@@ -527,7 +531,7 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
                 "This device's access has been revoked. Contact your administrator.",
             )
             .body();
-            Err(policy_response(
+            Some(policy_response(
                 req,
                 ctx,
                 hyper::StatusCode::FORBIDDEN,
@@ -542,7 +546,7 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             )
             .code("BZ095")
             .body();
-            Err(policy_response(
+            Some(policy_response(
                 req,
                 ctx,
                 hyper::StatusCode::FORBIDDEN,
@@ -555,14 +559,14 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             remediation,
             terms_id,
             ..
-        } => Err(policy_response(
+        } => Some(policy_response(
             req,
             ctx,
             hyper::StatusCode::FORBIDDEN,
             crate::problem::runtime_block(&reason, &remediation, terms_id),
             false,
         )),
-        GateDenial::StepUpRequired { reason, .. } => Err(deny_gate(
+        GateDenial::StepUpRequired { reason, .. } => Some(deny_gate(
             req,
             ctx,
             hyper::StatusCode::UNAUTHORIZED,
@@ -570,7 +574,7 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             &reason,
             true,
         )),
-        GateDenial::EntitlementDenied(_) => Err(policy_response(
+        GateDenial::EntitlementDenied(_) => Some(policy_response(
             req,
             ctx,
             hyper::StatusCode::FORBIDDEN,
@@ -582,21 +586,21 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             .body(),
             false,
         )),
-        GateDenial::MailboxBlocked => Err(problem(
+        GateDenial::MailboxBlocked => Some(problem(
             req.headers(),
             &ctx.identity,
             403,
             "mailbox access is suspended",
         )),
-        GateDenial::NoPrimaryMailbox => Err(problem(
+        GateDenial::NoPrimaryMailbox => Some(problem(
             req.headers(),
             &ctx.identity,
             403,
             "no primary mailbox",
         )),
-        GateDenial::TotpRefused => Err(problem(req.headers(), &ctx.identity, 401, "Unauthorized")),
-        GateDenial::ProtocolDisabled(_) => Err(protocol_disabled(req, ctx)),
-        GateDenial::Unavailable(_) => Err(unavailable_gate(req, ctx)),
+        GateDenial::TotpRefused => Some(problem(req.headers(), &ctx.identity, 401, "Unauthorized")),
+        GateDenial::ProtocolDisabled(_) => Some(protocol_disabled(req, ctx)),
+        GateDenial::Unavailable(_) => Some(unavailable_gate(req, ctx)),
     }
 }
 
@@ -769,7 +773,7 @@ mod tests {
     async fn proof_body_preserves_prefix_error_and_remainder_on_read_error() {
         let stream = FrameStream(std::collections::VecDeque::from([
             Ok(Frame::data(Bytes::from_static(b"hello "))),
-            Err(std::io::Error::new(std::io::ErrorKind::Other, "injected read error").into()),
+            Err(std::io::Error::other("injected read error").into()),
             Ok(Frame::data(Bytes::from_static(b"world"))),
         ]));
         let mut req = Request::post("/api/upload").body(stream.boxed()).unwrap();
@@ -944,9 +948,33 @@ mod tests {
             GateDenial::Unavailable("down".into()),
         ] {
             let res = map_http_gate_denial(&gate, &req, &ctx, d, true).await;
-            assert!(res.is_err());
+            assert!(res.is_some());
         }
         let _ = map_http_gate_denial(&gate, &req, &ctx, GateDenial::InvalidCredential, false).await;
+
+        let reauth = Request::get("/api/v1/mail")
+            .header("x-request-id", crate::response_projection::REQUEST_ID)
+            .body(Body::default())
+            .unwrap();
+        let response = map_http_gate_denial(
+            &gate,
+            &reauth,
+            &ctx,
+            GateDenial::SignInFrequencyExpired,
+            true,
+        )
+        .await
+        .expect("expired sessions require reauthentication");
+        assert_eq!(response.headers()["www-authenticate"], "reauth");
+        crate::response_projection::assert_problem(
+            response,
+            401,
+            "Session expired — re-authenticate.",
+            "",
+            None,
+            serde_json::json!({"title": "sign_in_frequency"}),
+        )
+        .await;
 
         use hyper::body::Body as _;
         let mut chained = ChainedBody {

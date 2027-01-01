@@ -385,7 +385,7 @@ async fn put_file(
                     .await
                 {
                     Ok(sha) => manifest.push(serde_json::json!({"sha256":sha,"size":buffer.len()})),
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 }
                 buffer.clear();
             }
@@ -396,7 +396,7 @@ async fn put_file(
         total += buffer.len() as i64;
         match stage_chunk(&factory, &user, &p, &store, &buffer, &path, &c, &request_id).await {
             Ok(sha) => manifest.push(serde_json::json!({"sha256":sha,"size":buffer.len()})),
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         }
     }
     let sha = format!("{:x}", whole.finalize());
@@ -486,14 +486,14 @@ async fn stage_chunk(
     path: &str,
     c: &RequestContext,
     request_id: &str,
-) -> Result<String, Response<Body>> {
+) -> Result<String, Box<Response<Body>>> {
     let Some(operation) = crate::jmap::random() else {
-        return Err(problem(
+        return Err(Box::new(problem(
             500,
             "Office save staging failed",
             c,
             request_id.into(),
-        ));
+        )));
     };
     let key = format!("tmp/upload/{}", crate::jmap::reply::hex(&operation));
     let sha = setjoin_office::token_hash_bytes(bytes);
@@ -502,12 +502,12 @@ async fn stage_chunk(
         .await
         .is_err()
     {
-        return Err(problem(
+        return Err(Box::new(problem(
             500,
             "Office save staging failed",
             c,
             request_id.into(),
-        ));
+        )));
     }
     let from = key.clone();
     let target = store.clone();
@@ -531,7 +531,7 @@ async fn stage_chunk(
     )
     .await;
     let _ = store.remove(&key).await;
-    command_result(outcome, path, c.identity.proto, request_id).map_err(|reply| *reply)?;
+    command_result(outcome, path, c.identity.proto, request_id)?;
     Ok(sha)
 }
 
@@ -683,7 +683,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 .await
                 {
                     Ok(v) => v,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let receipt = body
                     .get("syntheticReceiptId")
@@ -798,7 +798,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 .await
                 {
                     Ok(v) => v,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(qualification) = body
                     .get("qualificationId")
@@ -863,7 +863,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 .await
                 {
                     Ok(v) => v,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(config) = body.get("config") else {
                     return problem(400, "config is required", &c, request_id.clone());
@@ -927,7 +927,7 @@ async fn admin_body(
     allowed: &[&str],
     c: &RequestContext,
     request_id: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>, Response<Body>> {
+) -> Result<serde_json::Map<String, serde_json::Value>, Box<Response<Body>>> {
     use setjoin_http_wire::input::{read_bounded_json, JsonBodyError};
     let fields = read_bounded_json::<serde_json::Map<String, serde_json::Value>>(&mut r, 64 << 10)
         .await
@@ -950,7 +950,12 @@ async fn admin_body(
                     _ => false,
                 })
     }) {
-        return Err(problem(400, "invalid JSON body", c, request_id.to_owned()));
+        return Err(Box::new(problem(
+            400,
+            "invalid JSON body",
+            c,
+            request_id.to_owned(),
+        )));
     }
     Ok(fields)
 }

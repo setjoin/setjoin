@@ -431,7 +431,7 @@ async fn process<'a>(
     } else {
         header(&request, "x-ms-policykey")
             .and_then(|s| provision::parse_policy_key(s).ok())
-            .map_or(PolicyKey(0), |key| key)
+            .unwrap_or(PolicyKey(0))
     };
     let device = session.provisioner;
     let evidence = &session.evidence;

@@ -378,7 +378,7 @@ fn redirect(location: &str, code: u16, method: &Method) -> Option<Reply<'static>
 }
 
 enum ReplyRejection {
-    Response(Response<Body>),
+    Unauthorized,
     Refusal(crate::deny::Refusal),
 }
 
@@ -463,10 +463,7 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                 if !allowed {
                     let Ok(_actor_id) = setjoin_contracts::ids::ActorId::new(actor.user_id())
                     else {
-                        return Err(ReplyRejection::Response(crate::deny::unauthorized(
-                            r.headers(),
-                            c,
-                        )));
+                        return Err(ReplyRejection::Unauthorized);
                     };
                     if let (Some(operation), Ok(user_principal)) = (
                         crate::jmap::random(),
@@ -737,7 +734,7 @@ impl<K: KeySource + 'static> Intercept for SurfaceRoute<K> {
             }
             match this.reply(kind, &r, &c).await {
                 Ok(reply) => reply.build(&c, id),
-                Err(ReplyRejection::Response(resp)) => resp,
+                Err(ReplyRejection::Unauthorized) => crate::deny::unauthorized(r.headers(), &c),
                 Err(ReplyRejection::Refusal(refusal)) => crate::deny::answer(refusal, r, &c).await,
             }
         })

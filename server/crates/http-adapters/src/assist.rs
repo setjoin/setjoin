@@ -38,47 +38,35 @@ pub(crate) async fn feature_on(exec: &AppPool, key: &str) -> Option<bool> {
     Some(rows[0].get::<_, bool>(0))
 }
 
-/// Localized Assist failures carry a typed Problem Details URI.
-pub(crate) fn typed_problem(
-    status: u16,
-    slug: &str,
-    title: &str,
-    detail: &str,
-    instance: &str,
-    language: &str,
-    c: &RequestContext,
-    id: String,
-) -> Response<Body> {
-    let mut response = crate::chat::problem(status, detail, instance, c, id);
-    let kind = format!("https://setjoin.com/errors/{slug}");
-    let body = crate::problem::Problem::new(status, detail)
-        .kind(&kind)
-        .title(title)
-        .instance(instance)
-        .body();
-    *response.body_mut() = Full::new(Bytes::from(body)).map_err(|n| match n {}).boxed();
-    if let Ok(value) = language.parse() {
-        response.headers_mut().insert("content-language", value);
-    }
-    response
+pub(crate) struct AssistReply<'a> {
+    pub instance: &'a str,
+    pub language: &'a str,
+    pub context: &'a RequestContext,
 }
 
-pub(crate) fn bad_gateway(
-    instance: &str,
-    language: &str,
-    c: &RequestContext,
-    id: String,
-) -> Response<Body> {
-    typed_problem(
-        502,
-        "internal-error",
-        "Bad Gateway",
-        "The AI assist provider returned an error. Please try again.",
-        instance,
-        language,
-        c,
-        id,
-    )
+impl AssistReply<'_> {
+    /// Localized Assist failures carry a typed Problem Details URI.
+    pub(crate) fn typed_problem(
+        &self,
+        status: u16,
+        slug: &str,
+        title: &str,
+        detail: &str,
+        id: String,
+    ) -> Response<Body> {
+        let mut response = crate::chat::problem(status, detail, self.instance, self.context, id);
+        let kind = format!("https://setjoin.com/errors/{slug}");
+        let body = crate::problem::Problem::new(status, detail)
+            .kind(&kind)
+            .title(title)
+            .instance(self.instance)
+            .body();
+        *response.body_mut() = Full::new(Bytes::from(body)).map_err(|n| match n {}).boxed();
+        if let Ok(value) = self.language.parse() {
+            response.headers_mut().insert("content-language", value);
+        }
+        response
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -146,14 +134,16 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
         Box::pin(async move {
             let mut nonce = [0; 16];
             if getrandom::getrandom(&mut nonce).is_err() {
-                return typed_problem(
+                return AssistReply {
+                    instance: "",
+                    language: &language,
+                    context: &c,
+                }
+                .typed_problem(
                     503,
                     "service-unavailable",
                     "Service Unavailable",
                     "AI assist is temporarily unavailable.",
-                    "",
-                    &language,
-                    &c,
                     String::new(),
                 );
             }
@@ -179,61 +169,48 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
             if let Err(refusal) = verdict {
                 return crate::deny::answer(refusal, r, &c).await;
             }
+            let reply = AssistReply {
+                instance: &instance,
+                language: &language,
+                context: &c,
+            };
             if instance == "/assist/stream" {
-                return typed_problem(
+                return reply.typed_problem(
                     501,
                     "not-implemented",
                     "Not Implemented",
                     "Streaming is not yet available. Use POST /assist/complete instead.",
-                    &instance,
-                    &language,
-                    &c,
                     id,
                 );
             }
             // feature.assist retired in V311 (#762): assist is always enabled.
-            let invalid = |c: &RequestContext, id: String, detail: &str| {
-                typed_problem(
-                    422,
-                    "validation-failed",
-                    "Validation Failed",
-                    detail,
-                    &instance,
-                    &language,
-                    c,
-                    id,
-                )
+            let invalid = |id: String, detail: &str| {
+                reply.typed_problem(422, "validation-failed", "Validation Failed", detail, id)
             };
             let Ok(envelope) = read_json_object::<Completion>(&mut r, 1 << 20).await else {
-                return invalid(&c, id, "Invalid JSON in request body.");
+                return invalid(id, "Invalid JSON in request body.");
             };
             let request = logic::Request::from(envelope);
             if let Err(why) = logic::validate(&request) {
-                return invalid(&c, id, why.detail());
+                return invalid(id, why.detail());
             }
             let config = match logic::load_config(&factory).await {
                 Ok(config) => config,
                 Err(logic::ConfigError::NotConfigured) => {
-                    return typed_problem(
+                    return reply.typed_problem(
                         503,
                         "service-unavailable",
                         "Service Unavailable",
                         "AI assist is not configured. An administrator must set assist.provider_url and assist.model.",
-                        &instance,
-                        &language,
-                        &c,
                         id,
                     )
                 }
                 Err(logic::ConfigError::Unavailable) => {
-                    return typed_problem(
+                    return reply.typed_problem(
                         503,
                         "service-unavailable",
                         "Service Unavailable",
                         "AI assist is temporarily unavailable.",
-                        &instance,
-                        &language,
-                        &c,
                         id,
                     )
                 }
@@ -243,7 +220,13 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
                     let body = format!("{{\"content\":{}}}\n", json_string(&content));
                     crate::jmap::reply::response(body, c.identity.proto, id)
                 }
-                Err(logic::UpstreamError) => bad_gateway(&instance, &language, &c, id),
+                Err(logic::UpstreamError) => reply.typed_problem(
+                    502,
+                    "internal-error",
+                    "Bad Gateway",
+                    "The AI assist provider returned an error. Please try again.",
+                    id,
+                ),
             }
         })
     }

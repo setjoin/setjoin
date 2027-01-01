@@ -3120,7 +3120,7 @@ mod tests {
                 let requests = rop::decode_requests(FOLDER).map_err(|_| BAD)?;
                 assert_eq!(
                     rop::decode_responses(list, &requests).map_err(|_| BAD)?,
-                    [ghost.clone()]
+                    std::slice::from_ref(&ghost)
                 );
             } else {
                 assert_eq!(result, Err(INVALID_REPLY));

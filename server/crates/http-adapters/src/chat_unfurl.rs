@@ -113,7 +113,7 @@ impl Unfurl {
                 let image = if image_url.is_empty() {
                     None
                 } else {
-                    tokio::time::timeout_at(deadline, self.fetch_image(&factory, user, &image_url))
+                    tokio::time::timeout_at(deadline, self.fetch_image(factory, user, &image_url))
                         .await
                         .ok()
                         .and_then(Result::ok)
@@ -136,11 +136,11 @@ impl Unfurl {
             return;
         };
         if matches!(
-            members::unfurl_write(&factory, user, &hash, &preview, operation).await,
+            members::unfurl_write(factory, user, &hash, &preview, operation).await,
             CommandOutcome::Committed(_)
         ) && preview.ok
         {
-            self.apply(&factory, user, message, &hash).await;
+            self.apply(factory, user, message, &hash).await;
         }
     }
     async fn apply(

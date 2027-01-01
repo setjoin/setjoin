@@ -233,7 +233,7 @@ mod tests {
         }
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         let env = |version: &str, prev: bool| {
-            let pairs = vec![
+            let pairs = [
                 (
                     "SMTP_LINK_PROTECT_KEY".to_owned(),
                     hex(&TokenKeys::derive(master, 2)),

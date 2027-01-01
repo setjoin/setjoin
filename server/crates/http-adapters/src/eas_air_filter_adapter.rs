@@ -222,7 +222,7 @@ async fn process<'a>(
     // discover a wipe from trusted telemetry before denying access.
     let key = header(&request, "x-ms-policykey")
         .and_then(|s| provision::parse_policy_key(s).ok())
-        .map_or(PolicyKey(0), |key| key);
+        .unwrap_or(PolicyKey(0));
     let device = session.provisioner;
     match device.verify(key, &session.evidence) {
         Ok(()) => {}
