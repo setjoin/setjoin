@@ -8,7 +8,7 @@
 	import { GUEST_APPS, RAIL_APPS } from '$lib/nav/navConfig';
 	import type { AdminConsoleId } from '$lib/nav/navConfig';
 	import { t } from '$lib/i18n';
-	import { adminPermissions, user } from '$lib/stores/auth';
+	import { adminPermissions, scopedAgentAudit, user } from '$lib/stores/auth';
 
 	interface Props {
 		enabledApps: AppId[];
@@ -51,7 +51,7 @@
 				(!guestSession || GUEST_APPS.includes(a.id))
 		)
 	);
-	let visibleAdmin = $derived(guestSession ? [] : adminNavigation(adminConsoles, $adminPermissions).destinations);
+	let visibleAdmin = $derived(guestSession ? [] : adminNavigation(adminConsoles, $adminPermissions, $scopedAgentAudit).destinations);
 	let themeLabel = $derived(theme === 'light' ? t('shell.dark_mode') : t('shell.light_mode'));
 	let themeIcon: IconName = $derived(theme === 'light' ? 'Moon' : 'Sun');
 

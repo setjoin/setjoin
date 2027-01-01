@@ -10,6 +10,10 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - **Reviewing acceptance evidence** — Keep synthetic models and fixtures separate from live qualification. Follow [scenario requests](DOX.md#controlled-acceptance-requests-by-scenario-j06-1056) for current runs and independent sign-off. Rollout stays OFF.
 - **Children**: [src/lib/components/ui/AGENTS.md](src/lib/components/ui/AGENTS.md) and [e2e/AGENTS.md](e2e/AGENTS.md).
 
+[Scoped Agent audit](DOX.md#scoped-agent-audit) uses a typed session hint
+for navigation. Check that a scoped-only reader cannot enter unrelated
+Access pages or export data without the separate export permission.
+
 ## DOX sections
 
 For [personal compose](src/lib/components/ComposeScreen.svelte), show the staged sender and attachment names and sizes only on a queued submission. Keep the summary in its originating editor. A queued draft has no send receipt. The hosted command queue and [native A02 store](../clients/AGENTS.md#a02-offline-send) remain separate.

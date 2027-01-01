@@ -173,28 +173,45 @@ registerDraftRecoveryAuthContext(() => {
 	};
 });
 
+function vendorAdmin(mailCaps: unknown): Record<string, unknown> {
+	if (!mailCaps || typeof mailCaps !== 'object' || !('admin' in mailCaps)) return {};
+	const admin = mailCaps.admin;
+	return admin && typeof admin === 'object' ? admin as Record<string, unknown> : {};
+}
+
 export const adminConsoles = derived(jmapSession, ($session): ConsoleId[] => {
-	const mailCaps = $session?.capabilities?.['urn:setjoin:params:jmap:mail'];
-	if (mailCaps && typeof mailCaps === 'object' && mailCaps !== null) {
-		const admin = (mailCaps as Record<string, unknown>).admin;
-		if (admin && typeof admin === 'object' && admin !== null) {
-			const consoles = (admin as Record<string, unknown>).consoles;
-			if (Array.isArray(consoles)) return consoles as ConsoleId[];
-		}
-	}
-	return [];
+	const { consoles } = vendorAdmin($session?.capabilities?.['urn:setjoin:params:jmap:mail']);
+	return Array.isArray(consoles) ? consoles as ConsoleId[] : [];
 });
 
 export const adminPermissions = derived(jmapSession, ($session): string[] => {
-	const mailCaps = $session?.capabilities?.['urn:setjoin:params:jmap:mail'];
-	if (mailCaps && typeof mailCaps === 'object' && mailCaps !== null) {
-		const admin = (mailCaps as Record<string, unknown>).admin;
-		if (admin && typeof admin === 'object' && admin !== null) {
-			const perms = (admin as Record<string, unknown>).permissions;
-			if (Array.isArray(perms)) return perms as string[];
-		}
+	const { permissions } = vendorAdmin($session?.capabilities?.['urn:setjoin:params:jmap:mail']);
+	if (!Array.isArray(permissions)) return [];
+	return permissions.filter((key): key is string =>
+		typeof key === 'string' && key !== 'agent.audit.query' &&
+		key !== 'agent.audit.export' && key !== 'agent.audit.accessOnly'
+	);
+});
+
+export interface ScopedAgentAudit {
+	query: boolean;
+	export: boolean;
+	accessOnly: boolean;
+}
+
+export const scopedAgentAudit = derived(jmapSession, ($session): ScopedAgentAudit | null => {
+	const { agentAudit } = vendorAdmin($session?.capabilities?.['urn:setjoin:params:jmap:mail']);
+	if (agentAudit === undefined || $session?.isGuest) return null;
+	if (!agentAudit || typeof agentAudit !== 'object' ||
+		!('query' in agentAudit) || agentAudit.query !== true ||
+		!('export' in agentAudit) || typeof agentAudit.export !== 'boolean') {
+		return { query: false, export: false, accessOnly: true };
 	}
-	return [];
+	return {
+		query: true,
+		export: agentAudit.export,
+		accessOnly: !('accessOnly' in agentAudit) || agentAudit.accessOnly !== false
+	};
 });
 
 export function hasPermission(perms: string[], perm: string): boolean {

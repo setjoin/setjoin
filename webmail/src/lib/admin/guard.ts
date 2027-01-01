@@ -1,4 +1,5 @@
 import { RAIL_ADMIN } from '$lib/nav/navConfig';
+import type { ScopedAgentAudit } from '$lib/stores/auth';
 import { CONSOLES, hasItemPermission, type ConsoleId, type ConsoleNavItem } from './consoles';
 
 // Deep links have page grants but are not sidebar entries or landing pages.
@@ -68,11 +69,23 @@ export function consoleForPath(pathname: string): ConsoleId | null {
 
 // Only explicit grants are safe landing pages. Unannotated sidebar items
 // retain their existing console-level visibility.
-export function adminNavigation(ids: readonly ConsoleId[], permissions: readonly string[]) {
+export function adminNavigation(
+	ids: readonly ConsoleId[],
+	permissions: readonly string[],
+	agentAudit: ScopedAgentAudit | null = null
+) {
+	function canOpen(id: ConsoleId, item: AdminRoute['item']) {
+		if (id === 'access' && agentAudit) {
+			if (item.path === '/admin/agent-access' && agentAudit.query) return true;
+			if (agentAudit.accessOnly && item.path !== '/admin/my-roles') return false;
+		}
+		return hasItemPermission(item.perm, permissions);
+	}
+
 	const consoles = RAIL_ADMIN.flatMap(({ id, path }) => {
 		const def = CONSOLES.find(c => c.id === id);
 		if (!def || !ids.includes(id)) return [];
-		const items = def.items.filter(item => hasItemPermission(item.perm, permissions));
+		const items = def.items.filter(item => canOpen(id, item));
 		const granted = items.filter(item => item.perm);
 		const landing = granted.find(item => item.path === path) ?? granted[0];
 		return [{ ...def, items, path: landing?.path ?? null }];
@@ -86,7 +99,7 @@ export function adminNavigation(ids: readonly ConsoleId[], permissions: readonly
 			const route = routeForPath(pathname);
 			return route !== null && ids.includes(route.id)
 				&& (!route.alsoRequires || ids.includes(route.alsoRequires))
-				&& hasItemPermission(route.item.perm, permissions);
+				&& canOpen(route.id, route.item);
 		}
 	};
 }

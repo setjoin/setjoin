@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { adminConsoles, adminPermissions, authIdentity, authResolution, user, logout } from '$lib/stores/auth';
+	import { adminConsoles, adminPermissions, scopedAgentAudit, authIdentity, authResolution, user, logout } from '$lib/stores/auth';
 	import { jmapSession, sessionResolved, effectiveCaps, loadSessionStore } from '$lib/stores/session';
 	import { captureMailOwner, mailLoginGeneration } from '$lib/offline/personalSession';
 	import { onMount } from 'svelte';
@@ -88,7 +88,7 @@
 	const isEnabled = (id: AppId) => $effectiveCaps.enabledApps.includes(id) && (!guest || GUEST_APPS.includes(id));
 	// With no active console, /admin handles dormant role activation.
 	const adminPath = $derived($adminConsoles.length
-		? adminNavigation($adminConsoles, $adminPermissions).firstPath
+		? adminNavigation($adminConsoles, $adminPermissions, $scopedAgentAudit).firstPath
 		: '/admin');
 	let apps = $derived<AppTile[]>([
 		...RAIL_APPS.map((a) => ({

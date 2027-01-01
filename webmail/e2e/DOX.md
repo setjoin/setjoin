@@ -265,6 +265,14 @@ from `webmail/` after installing dependencies, building the SPA and provisioning
 Chromium. The new namespace has its own loopback device. Use the normal
 supported runner for live stack checks and qualification.
 
+## Scoped Agent audit
+
+The [Agent Access browser tests](admin-agent-access.spec.ts) use mocked
+discovery and responses. Open Admin from Apps and confirm a scoped reader
+lands on Audit without fetching governance data. The exporter case checks
+the reason and downloaded CSV bytes. Live [gateway checks](../../server/bins/setjoind/tests/agent_admin_governance.rs)
+verify scope and role enforcement separately.
+
 ## Evidence review
 
 [Two admin cases](admin-evidence.spec.ts) run against the local SPA with empty storage and intercepted requests. Test selection, cancellation, a partial hold and the exact downloaded bytes at 390 pixels. At 320 pixels check the three purge outcomes and the refreshed held row. The cases use synthetic data, block live actions and leave server policy unchanged. The PR browser project runs both cases without a seeded login.

@@ -3174,6 +3174,21 @@ durable dismissals, UI and Playwright E2E verification remain pending.
 
 ### Admin console (`src/routes/admin/`)
 
+#### Scoped Agent audit
+
+[Discovery](../server/crates/domains/jmap/DOX.md#scoped-agent-audit-discovery)
+reports scoped Agent audit separately from role permissions. When Access
+appears solely for this purpose, [navigation](src/lib/admin/guard.ts)
+keeps Agent Access and My Roles. Check direct links as well as the sidebar.
+A pure scoped reader opens [Audit](src/routes/admin/(access)/agent-access/+page.svelte)
+without loading the organization overview. Both download formats require
+export access and must honor the current reason policy.
+
+A change of identity or discovery revision retires pending reads, rows,
+counts and downloads. A denied query clears the previous results. A denied
+export preserves a still-authorized query. Keep a transient refresh error
+distinct from a scope denial. See the [browser cases](e2e/DOX.md#scoped-agent-audit).
+
 The Exchange protocols page reads the [status report](../server/bins/setjoind/DOX.md#exchange-http) through `adminEdgeClient` with the current mail scope abort signal.
 
 The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.

@@ -41,7 +41,9 @@ import {
 	POSSESSION_WEBAUTHN_BEGIN_PATH,
 	POSSESSION_WEBAUTHN_FINISH_PATH,
 	bufferToBase64url,
+	adminConsoles,
 	adminPermissions,
+	scopedAgentAudit,
 	hasPermission,
 	registerAuthSessionTeardown,
 	reset,
@@ -83,10 +85,12 @@ const FAKE_DPOP_JWK = { kty: 'EC', crv: 'P-256', x: 'fake-x', y: 'fake-y' } as J
 
 // Helper: build a /jmap/session payload whose vendor admin block carries the
 // caller's own resolved permissions (the real wire shape adminPermissions reads).
-function sessionWithAdminPerms(perms: string[]): JmapSession {
+function sessionWithAdminPerms(perms: string[], agentAudit?: unknown, consoles: string[] = []): JmapSession {
 	return {
 		capabilities: {
-			'urn:setjoin:params:jmap:mail': { admin: { consoles: [], permissions: perms } }
+			'urn:setjoin:params:jmap:mail': {
+				admin: { consoles, permissions: perms, agentAudit }
+			}
 		}
 	} as unknown as JmapSession;
 }
@@ -122,6 +126,54 @@ describe('auth store', () => {
 		it('adminPermissions parses the vendor admin block from the session', () => {
 			jmapSession.set(sessionWithAdminPerms(['queue.write', 'domains.read']));
 			expect(get(adminPermissions)).toEqual(['queue.write', 'domains.read']);
+		});
+
+		it('replaces Agent audit visibility on each discovery without changing global grants', () => {
+			const hint = { query: true, export: true, accessOnly: true };
+			jmapSession.set(sessionWithAdminPerms(['audit.read'], hint, ['logs', 'access']));
+			expect(get(adminConsoles)).toEqual(['logs', 'access']);
+			expect(get(adminPermissions)).toEqual(['audit.read']);
+			expect(get(scopedAgentAudit)).toEqual({ query: true, export: true, accessOnly: true });
+			jmapSession.set(sessionWithAdminPerms([], { ...hint, export: false }, ['access']));
+			expect(get(adminConsoles)).toEqual(['access']);
+			expect(get(adminPermissions)).toEqual([]);
+			expect(get(scopedAgentAudit)).toEqual({ query: true, export: false, accessOnly: true });
+			jmapSession.set(sessionWithAdminPerms([]));
+			expect(get(adminPermissions)).toEqual([]);
+			expect(get(adminConsoles)).toEqual([]);
+			expect(get(scopedAgentAudit)).toBeNull();
+		});
+
+		it('ignores raw Agent audit markers and preserves independent Access grants', () => {
+			const raw = ['roles.manage', 'agent.audit.query', 'agent.audit.export', 'agent.audit.accessOnly'];
+			jmapSession.set(sessionWithAdminPerms(raw));
+			expect(get(adminPermissions)).toEqual(['roles.manage']);
+			expect(get(scopedAgentAudit)).toBeNull();
+			jmapSession.set(sessionWithAdminPerms(raw, { query: true, export: false, accessOnly: false }, ['access']));
+			expect(get(adminPermissions)).toEqual(['roles.manage']);
+			expect(get(scopedAgentAudit)).toEqual({ query: true, export: false, accessOnly: false });
+		});
+
+		it.each([undefined, 'false', 0])('restricts scoped Access when accessOnly is %j', accessOnly => {
+			jmapSession.set(sessionWithAdminPerms(['users.read'], { query: true, export: true, accessOnly }, ['auth', 'access']));
+			expect(get(adminPermissions)).toEqual(['users.read']);
+			expect(get(scopedAgentAudit)).toEqual({ query: true, export: true, accessOnly: true });
+		});
+
+		it.each([
+			null, 'true', { export: true }, { query: false, export: true },
+			{ query: 'true', export: true }, { query: true, export: 1 }, { query: true, accessOnly: false }
+		])('rejects malformed or denied Agent audit visibility %j', hint => {
+			jmapSession.set(sessionWithAdminPerms(['users.read'], hint, ['auth', 'access']));
+			expect(get(adminPermissions)).toEqual(['users.read']);
+			expect(get(scopedAgentAudit)).toEqual({ query: false, export: false, accessOnly: true });
+		});
+
+		it('ignores Agent audit visibility for a guest session', () => {
+			const session = sessionWithAdminPerms([], { query: true, export: true, accessOnly: true });
+			jmapSession.set({ ...session, isGuest: true });
+			expect(get(adminPermissions)).toEqual([]);
+			expect(get(scopedAgentAudit)).toBeNull();
 		});
 
 		it('adminPermissions falls back to [] when the session or admin block is absent', () => {

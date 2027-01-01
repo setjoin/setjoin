@@ -63,6 +63,67 @@ describe('consoleForPath', () => {
 });
 
 describe('adminNavigation', () => {
+	it('lands scoped Agent auditors on Agent Access without opening global audit routes', () => {
+		const hint = { query: true, export: false, accessOnly: true };
+		const nav = adminNavigation(['access'], [], hint);
+		expect(nav.destinations.map(c => c.path)).toEqual(['/admin/agent-access']);
+		expect(nav.allowedPath('/admin/agent-access')).toBe(true);
+		expect(nav.allowedPath('/admin/my-roles')).toBe(true);
+		expect(adminNavigation([], [], hint).allowedPath('/admin/agent-access')).toBe(false);
+		const withLogs = adminNavigation(['logs', 'access'], [], { ...hint, export: true });
+		expect(withLogs.allowedPath('/admin/audit')).toBe(false);
+		expect(withLogs.allowedPath('/admin/security/audit-log')).toBe(false);
+		expect(withLogs.firstPath).toBe('/admin/agent-access');
+	});
+
+	it('keeps unrelated Access pages and deep links closed when only Agent audit added the console', () => {
+		const grants = [
+			'users.read', 'access.policy_read', 'guests.view', 'approvals.view', 'scope_sets.manage',
+			'audit.read'
+		];
+		const hint = { query: true, export: true, accessOnly: true };
+		const nav = adminNavigation(['auth', 'logs', 'access'], grants, hint);
+		expect(nav.consoles.find(c => c.id === 'access')?.items.map(item => item.path))
+			.toEqual(['/admin/my-roles', '/admin/agent-access']);
+		for (const path of ['/admin/guests', '/admin/directory/guests', '/admin/security/agent-grants',
+			'/admin/approvals', '/admin/user-risk', '/admin/scope-sets', '/admin/roles']) {
+			expect(nav.allowedPath(path), path).toBe(false);
+		}
+		expect(nav.allowedPath('/admin/users/42')).toBe(true);
+		expect(nav.allowedPath('/admin/conditional-access')).toBe(true);
+		expect(nav.allowedPath('/admin/security/audit-log')).toBe(true);
+		expect(nav.firstPath).toBe('/admin/audit');
+	});
+
+	it('preserves independently granted Access routes for scoped Agent auditors', () => {
+		const hint = { query: true, export: false, accessOnly: false };
+		const nav = adminNavigation(['access'], ['roles.manage', 'guests.view'], hint);
+		expect(nav.firstPath).toBe('/admin/roles');
+		expect(nav.allowedPath('/admin/security/agent-grants')).toBe(true);
+		expect(nav.allowedPath('/admin/directory/guests')).toBe(true);
+		expect(nav.allowedPath('/admin/agent-access')).toBe(true);
+		expect(nav.allowedPath('/admin/approvals')).toBe(false);
+		const sharing = adminNavigation(['access'], ['sharing.read'], hint);
+		expect(sharing.allowedPath('/admin/agent-access')).toBe(true);
+		expect(sharing.firstPath).toBe('/admin/sharing');
+		expect(adminNavigation(['access'], ['sharing.read'], null).allowedPath('/admin/agent-access')).toBe(false);
+	});
+
+	it('keeps a restricted Access console closed without a valid Agent audit query hint', () => {
+		const hint = { query: false, export: false, accessOnly: true };
+		const nav = adminNavigation(['access', 'auth'], ['access.policy_read'], hint);
+		expect(nav.allowedPath('/admin/agent-access')).toBe(false);
+		expect(nav.allowedPath('/admin/security/agent-grants')).toBe(false);
+		expect(nav.allowedPath('/admin/my-roles')).toBe(true);
+		expect(nav.destinations.map(c => c.path)).toEqual(['/admin/conditional-access']);
+	});
+
+	it('does not accept a scoped hint as a list of permissions', () => {
+		const nav = adminNavigation(['access'], ['agent.audit.query', 'agent.audit.export']);
+		expect(nav.allowedPath('/admin/agent-access')).toBe(false);
+		expect(nav.firstPath).toBeNull();
+	});
+
 	it('requires both the console and the page grant, including on child paths', () => {
 		const nav = adminNavigation(['auth'], ['identity.write', 'queue.read']);
 		expect(nav.allowedPath('/admin')).toBe(false);

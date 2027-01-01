@@ -10,7 +10,7 @@
 	import { getDelegatedAccounts } from '$lib/jmap/client';
 	import { replayTour } from '$lib/onboarding/replay';
 	import { focusTrap } from '$lib/actions/focusTrap';
-	import { adminConsoles as adminConsolesStore, adminPermissions, user } from '$lib/stores/auth';
+	import { adminConsoles as adminConsolesStore, adminPermissions, scopedAgentAudit, user } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
 	import { composeStore, MAX_COMPOSE_SESSIONS, type ComposeOpts } from '$lib/stores/compose';
 	import { showToast } from '$lib/components/ui';
@@ -276,7 +276,7 @@
 			action: () => onShowShortcuts?.(),
 		});
 
-		for (const admin of adminNavigation(resolvedAdminConsoles, $adminPermissions).destinations) {
+		for (const admin of adminNavigation(resolvedAdminConsoles, $adminPermissions, $scopedAgentAudit).destinations) {
 			list.push({
 				label: t(`admin.console.${admin.id}`),
 				icon: admin.icon,

@@ -3,7 +3,10 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { authenticated, authGeneration, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions } from '$lib/stores/auth';
+	import {
+		authenticated, authGeneration, authIdentity, user, logout, authInitializing,
+		adminConsoles, adminPermissions, scopedAgentAudit
+	} from '$lib/stores/auth';
 	import { isGuestSession, jmapSession, loadSessionStore, sessionResolved } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
 	import { adminNavigation, routeForPath } from '$lib/admin/guard';
@@ -15,7 +18,7 @@
 	let { children } = $props();
 
 	let mobileOpen = $state(false);
-	const navigation = $derived(adminNavigation($adminConsoles, $adminPermissions));
+	const navigation = $derived(adminNavigation($adminConsoles, $adminPermissions, $scopedAgentAudit));
 	const route = $derived(routeForPath(page.url.pathname));
 	const activeConsole = $derived(navigation.consoles.find(c => c.id === route?.id) ?? navigation.consoles[0]);
 	const sidebarItems = $derived(activeConsole?.items ?? []);
