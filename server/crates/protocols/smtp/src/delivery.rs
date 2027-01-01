@@ -1816,7 +1816,7 @@ impl Delivery {
          "p_to_addrs":addresses(&headers.to)?,"p_cc_addrs":addresses(&headers.cc)?,"p_bcc_addrs":addresses(&headers.bcc)?,
          "p_subject":headers.subject,"p_in_reply_to":headers.in_reply_to,"p_references_hdr":headers.references,
          "p_body_text":body_text,"p_body_html":body_html,
-         "p_size_bytes":data.len(),"p_has_attachments":message.windows(31).any(|w|w==b"Content-Disposition: attachment"),"p_sent_at":now.timestamp().to_string(),
+         "p_size_bytes":data.len(),"p_has_attachments":crate::message::has_attachments(&data),"p_sent_at":now.timestamp().to_string(),
          "p_spf_result":self.spf,"p_dkim_result":dkim.result,"p_dmarc_result":dmarc.result,"p_spam_score":spam_score,"p_spam_headers":if spam_symbols.is_empty(){Value::Null}else{json!(spam_symbols)},
          "p_vote_response":headers.vote,"p_crypto_type":crypto_type(&headers.content_type),
          "p_is_external":external,"p_sender_display_name":sender_name,"p_is_name_spoof":spoof,"p_depth":0,

@@ -8,6 +8,10 @@ detached signatures and link rewriting.
 
 ## Message fields
 
+`header_split` provides the bounded header length and separator length for body
+extraction and [inbound attachment detection](../protocols/smtp/src/inbound/DOX.md#attachment-detection).
+An absent or out-of-budget separator yields no split.
+
 `header_value` reads the first matching ASCII field name, unfolds continuations
 and leaves the value encoded. Read transfer and media declarations this way.
 `extract_header` decodes a single RFC 2047 word in UTF-8, US-ASCII or ISO-8859-1

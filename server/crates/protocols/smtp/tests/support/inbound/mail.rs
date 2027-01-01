@@ -32,6 +32,7 @@ pub(super) struct Policy {
     pub report_pct: Option<u8>,
     pub external: bool,
     pub spoof: bool,
+    pub attachment_flags: &'static [(&'static str, bool, bool)],
 }
 pub(super) const ACCEPT: Policy = Policy {
     status: OK,
@@ -56,6 +57,7 @@ pub(super) const ACCEPT: Policy = Policy {
     report_pct: None,
     external: false,
     spoof: false,
+    attachment_flags: &[],
 };
 
 #[derive(Default)]
@@ -244,6 +246,22 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
         assert!(quit && !reading && deliveries > 0);
         peer.closed().await;
         expected.check(&owner, &blobs).await;
+        if !policy.attachment_flags.is_empty() {
+            let rows = owner
+                .query(
+                    "SELECT m.message_id, m.has_attachments,
+                            (message_to_jmap_email(m)->'hasAttachment')::boolean
+                     FROM messages m WHERE m.mailbox_id = 9348021 ORDER BY m.message_id",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let flags: Vec<(&str, bool, bool)> = rows
+                .iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .collect();
+            assert_eq!(flags, policy.attachment_flags, "Message-ID, stored, JMAP");
+        }
         let accepted = if matches!(policy.status, Code(250, _)) {
             deliveries as i64
         } else {
@@ -329,6 +347,53 @@ async fn data_size_counts_original_octets_across_envelopes() {
         ]
     });
     run(&case, ACCEPT, false).await;
+}
+
+#[tokio::test]
+async fn attachment_flags_distinguish_nested_winmail_dat_from_quoted_text() {
+    // RFC 2183 §2.2 applies to the MIME part's disposition header.
+    let headers = concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Date: Tue, 10 Nov 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n"
+    );
+    let nested = concat!(
+        "Message-Id: <nested@remote.test>\r\nSubject: Enclosed file\r\n",
+        "Content-Type: multipart/mixed; boundary=outer\r\n\r\n",
+        "--outer\r\nContent-Type: text/plain\r\n\r\nSee enclosed file.\r\n",
+        "--outer\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n",
+        "--inner\r\nContent-Type: application/ms-tnef\r\n",
+        "content-disposition:\r\n\tAtTaChMeNt; filename=\"winmail.dat\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAEC/w==\r\n",
+        "--inner--\r\n--outer--\r\n"
+    );
+    let quoted = concat!(
+        "Message-Id: <quoted@remote.test>\r\nSubject: Header example\r\n",
+        "Content-Type: text/plain\r\n\r\n> Content-Disposition: attachment\r\n"
+    );
+    let case = json!({
+        "name": "attachment-flags",
+        "steps": [
+            {"send": ""},
+            {"send": "EHLO remote.test\r\n"},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{headers}{nested}.\r\n")},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{headers}{quoted}.\r\n")},
+            {"send": "QUIT\r\n"}
+        ]
+    });
+    let policy = Policy {
+        attachment_flags: &[
+            ("<nested@remote.test>", true, true),
+            ("<quoted@remote.test>", false, false),
+        ],
+        ..ACCEPT
+    };
+    run(&case, policy, false).await;
 }
 
 #[tokio::test]

@@ -8,7 +8,8 @@ at startup. Disabled sockets accept and close. An SMTP configuration error
 is logged independently of HTTPS. `smtp.env` is empty unless `SMTP_FRONT_ENABLED`.
 
 - [Inbound delivery](src/inbound/DOX.md) owns scoring, quarantine, recipient
-  trust, link protection and calendar processing.
+  trust, [attachment detection](src/inbound/DOX.md#attachment-detection),
+  link protection and calendar processing.
 - [Outbound transport](src/outbound/DOX.md) owns queue processing, delivery,
   DANE, MTA-STS, [TLS report evidence](src/outbound/DOX.md#transport-policy)
   and [settlement receipts](src/outbound/DOX.md#commit-and-retry).

@@ -377,8 +377,9 @@ pub fn parse_address_list(s: &[u8]) -> String {
     serde_json::Value::Array(recipients).to_string()
 }
 
-/// The header block end and separator length the body extractors use.
-fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
+/// Return the header length and separator length without scanning past the header budget.
+/// Missing or oversized header blocks have no usable separator.
+pub fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
     let window = msg.get(..MAX_HEADER_BYTES + 2).unwrap_or(msg);
     let mut offset = 0;
     for wire in window.split_inclusive(|&b| b == b'\n') {

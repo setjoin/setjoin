@@ -33,6 +33,23 @@ can escalate warnings to rejection. A rejection returns 550 and prevents
 every recipient write. Warning injection supports CRLF and LF and updates the
 stored message. Indexed text retains the pre-warning body.
 
+## Attachment detection
+
+[Delivery](../delivery.rs) sets `p_has_attachments` from the raw message after
+authorized rewrites. This changes which newly received messages match rules
+on `has_attachments` and JMAP filters on `hasAttachment`. Existing messages
+keep their stored flag.
+
+The [classifier](../message.rs) reads unfolded MIME headers. An explicit
+`attachment` disposition counts even without a filename. A nonempty
+`Content-Disposition` filename or `Content-Type` name also counts, including
+on inline parts. A Content-ID alone and quoted headers in body text do not
+count. The classifier never decodes payloads.
+
+For multipart mail, only leaf parts count after a complete MIME walk. If the
+walk fails, discard all leaf matches and check only the top-level headers,
+as for single-part mail. A missing header separator yields false.
+
 ## Scanning and quarantine
 
 ClamAV serializes exchanges over cached TCP or Unix sockets. Dial, exchange

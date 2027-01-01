@@ -182,7 +182,8 @@ fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
     crlf.into_iter().chain(lf).min()
 }
 
-fn push_attachment_if_present(headers: &[u8], part_body: &[u8], out: &mut Vec<serde_json::Value>) {
+/// An explicit attachment without a usable name has an empty filename.
+fn attachment_filename(headers: &[u8]) -> Option<String> {
     let cd = mime::header_value(headers, "Content-Disposition");
     let (is_cd_attachment, cd_filename) = match mime::parse_content_disposition(&cd) {
         Ok((cd_kind, cd_params)) => (
@@ -205,17 +206,38 @@ fn push_attachment_if_present(headers: &[u8], part_body: &[u8], out: &mut Vec<se
         })
         .filter(|s| !s.is_empty() && !s.contains('\0'));
 
-    let is_attachment = is_cd_attachment || cd_filename.is_some();
-    let filename = cd_filename.or(ct_name);
-    if !is_attachment && filename.is_none() {
-        return;
+    cd_filename
+        .or(ct_name)
+        .or_else(|| is_cd_attachment.then(String::new))
+}
+
+/// Classify the stored message without decoding part bodies.
+pub(crate) fn has_attachments(message: &[u8]) -> bool {
+    let Some((end, separator)) = mime::header_split(message) else {
+        return false;
+    };
+    let headers = &message[..end];
+    let body = &message[end + separator..];
+    let content_type = mime::header_value(headers, "Content-Type");
+    let mut found = false;
+    match mime::walk_parts(&content_type, body, &mut |part, _| {
+        found = found || attachment_filename(part).is_some();
+    }) {
+        Ok(()) => found,
+        Err(_) => attachment_filename(headers).is_some(),
     }
+}
+
+fn push_attachment_if_present(headers: &[u8], part_body: &[u8], out: &mut Vec<serde_json::Value>) {
+    let Some(filename) = attachment_filename(headers) else {
+        return;
+    };
 
     let encoding = mime::header_value(headers, "Content-Transfer-Encoding");
     let size_bytes = mime::decode_transfer_encoding(part_body, &encoding)
         .map_or(part_body.len(), |decoded| decoded.len()) as i64;
     out.push(serde_json::json!({
-        "filename": filename.unwrap_or_default(),
+        "filename": filename,
         "size_bytes": size_bytes,
     }));
 }
@@ -248,7 +270,96 @@ pub(crate) fn attachments(message: &[u8]) -> Vec<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{attachments, strip_bcc_headers};
+    use super::{attachments, has_attachments, strip_bcc_headers};
+
+    #[test]
+    fn has_attachments_recognizes_folded_nested_disposition() {
+        let message = concat!(
+            "Content-Type: multipart/mixed; boundary=outer\r\n\r\n",
+            "--outer\r\nContent-Type: multipart/related; boundary=inner\r\n\r\n",
+            "--inner\r\nContent-Type: application/ms-tnef\r\n",
+            "content-disposition:\r\n\tAtTaChMeNt\r\n\r\n",
+            "opaque\r\n--inner--\r\n--outer--\r\n"
+        );
+        assert!(has_attachments(message.as_bytes()));
+    }
+
+    #[test]
+    fn has_attachments_recognizes_named_parts_and_preserves_dlp_filename() {
+        let named = concat!(
+            "Content-Type: image/png; name=fallback.png\r\n",
+            "Content-Disposition: inline; filename*=UTF-8''logo%202.png\r\n",
+            "Content-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+            "YWJj"
+        );
+        assert!(has_attachments(named.as_bytes()));
+        assert_eq!(
+            attachments(named.as_bytes()),
+            vec![serde_json::json!({"filename": "logo 2.png", "size_bytes": 3})]
+        );
+        let inline = b"Content-Disposition: inline; filename=logo.png\r\n\r\n\xff";
+        let tnef = b"Content-Type: application/ms-tnef;\n name=winmail.dat\n\n\xff";
+        assert!(has_attachments(inline));
+        assert!(has_attachments(tnef));
+    }
+
+    #[test]
+    fn has_attachments_ignores_unnamed_cid_preamble_and_quoted_headers() {
+        let message = concat!(
+            "Content-Type: multipart/related; boundary=x; name=container\r\n\r\n",
+            "Content-Disposition: attachment\r\n",
+            "--x\r\nContent-Type: image/png\r\n",
+            "Content-Disposition: inline\r\nContent-ID: <logo>\r\n\r\n",
+            "image\r\n--x\r\nContent-Type: text/plain\r\n\r\n",
+            "Content-Disposition: attachment\r\n--x--\r\n"
+        );
+        assert!(!has_attachments(message.as_bytes()));
+        let quoted = b"Content-Type: text/plain\r\n\r\nContent-Disposition: attachment\r\n";
+        let unnamed = b"Content-Disposition: inline; filename=\"\"\r\n\r\ntext";
+        assert!(!has_attachments(quoted));
+        assert!(!has_attachments(unnamed));
+        assert!(!has_attachments(b"Content-Disposition: attachment\r\n"));
+        assert!(!has_attachments(
+            b"\r\nContent-Disposition: attachment\r\n\r\n"
+        ));
+    }
+
+    #[test]
+    fn has_attachments_obeys_the_shared_header_budget() {
+        use setjoin_mime::header_folding_abuse_guard::MAX_HEADER_BYTES;
+        let mut wire = b"Content-Disposition: attachment\n".to_vec();
+        let mut rows = 0;
+        while wire.len() + 1000 < MAX_HEADER_BYTES {
+            let prefix: &[u8] = if rows % 8 == 0 {
+                b"X-Pad: "
+            } else {
+                b"       "
+            };
+            wire.extend_from_slice(prefix);
+            rows += 1;
+            wire.extend([b'x'; 990]);
+            wire.push(b'\n');
+        }
+        wire.extend_from_slice(b"X-Last: ");
+        wire.resize(MAX_HEADER_BYTES - 1, b'x');
+        wire.extend_from_slice(b"\n\npayload");
+        assert!(has_attachments(&wire));
+        wire.insert(MAX_HEADER_BYTES - 1, b'x');
+        assert!(!has_attachments(&wire));
+    }
+
+    #[test]
+    fn has_attachments_discards_matches_before_a_malformed_sibling() {
+        let broken = concat!(
+            "Content-Type: multipart/mixed; boundary=x\r\n\r\n",
+            "--x\r\nContent-Disposition: attachment\r\n\r\nfirst\r\n",
+            "--x\r\nContent-Type: multipart/mixed; boundary=y\r\n\r\n",
+            "--y\r\nContent-Type: text/plain\r\n\r\nmissing inner close\r\n--x--\r\n"
+        );
+        assert!(!has_attachments(broken.as_bytes()));
+        let named = format!("Content-Disposition: inline; filename=archive.mime\r\n{broken}");
+        assert!(has_attachments(named.as_bytes()));
+    }
 
     #[test]
     fn strip_bcc_headers_covers_positions_folding_obs_and_endings() {
