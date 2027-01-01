@@ -317,6 +317,10 @@ fn failed_wipe_stays_incomplete_until_store_and_sidecars_are_absent() {
     };
     open("standard").unwrap();
     for profile_flip in [false, true] {
+        if profile_flip {
+            c.exec("mail".into(), "BEGIN IMMEDIATE".into(), "[]".into())
+                .expect("start the profile read before blocking journal access");
+        }
         std::fs::create_dir(&journal).unwrap();
         if profile_flip {
             assert!(open("").is_err());
