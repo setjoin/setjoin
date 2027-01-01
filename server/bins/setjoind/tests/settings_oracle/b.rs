@@ -698,11 +698,9 @@ pub(super) fn sync(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxE
             return Ok(Reply::Problem(404, "not found"))
         }
         "bad-json" | "array-body" | "empty-body" | "unknown-field" | "trailing"
-        | "negative-window" | "bad-network" | "bad-prefetch" | "wrong-type" | "float-window"
-        | "too-big" | "fold" | "null-body" | "null-window" | "null-background" | "over-limit" => {
-            return Ok(Reply::Problem(400, "invalid sync preferences"))
-        }
-        "int-overflow" => return Ok(Reply::Problem(500, "sync preferences update failed")),
+        | "int-overflow" | "negative-window" | "bad-network" | "bad-prefetch" | "wrong-type"
+        | "float-window" | "too-big" | "fold" | "null-body" | "null-window" | "null-background"
+        | "over-limit" => return Ok(Reply::Problem(400, "invalid sync preferences")),
         "success" | "mode-off" | "repeat" | "no-policy" | "no-background" | "at-limit"
         | "refresh-error" => (true, 10, false, "unmetered", "never"),
         "clamp" => (true, 14, true, "any", "always"),
