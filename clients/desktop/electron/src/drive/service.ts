@@ -151,6 +151,11 @@ interface SpaceRuntime {
 	unmanagedAclRiskAccepted: boolean;
 }
 
+interface SelectionEdit {
+	expectedRevision: number;
+	previous: MirrorSpaceConfig[];
+}
+
 interface BlockedSpace {
 	spaceId: number;
 	name: string;
@@ -200,7 +205,7 @@ export class MirrorService {
 	private selectionRevision = 0;
 	private regularMembers?: Set<number>;
 	private selectionScope?: { revision?: number; unavailable: Set<number>; members?: Set<number> };
-	private applyingSelection?: { expectedRevision?: number; previous: MirrorSpaceConfig[] };
+	private applyingSelection?: Promise<Set<number> | undefined>;
 	private rootQueue = Promise.resolve();
 	private spaces = new Map<number, SpaceRuntime>();
 	private blockedSpaces = new Map<number, BlockedSpace>();
@@ -274,7 +279,6 @@ export class MirrorService {
 		const expiry = paired ? this.checkBearerAndBindAccount(paired.token, paired.expiresAt) : null;
 		this.serverOrigin = cfg.serverOrigin;
 		const previous = this.pendingSpaces;
-		this.applyingSelection = { expectedRevision: cfg.expectedRevision, previous };
 		this.pendingSpaces = next;
 		// The SPA hands off a freshly minted Drive bearer immediately after
 		// configure. Never open a new Windows root using a previous login.
@@ -285,7 +289,10 @@ export class MirrorService {
 		}
 		try {
 			const rechecking = !!this.token;
-			const members = await this.refreshConfiguredSpaces();
+			const edit = cfg.expectedRevision !== undefined && rechecking && !this.deps.windowsRoots
+				? { expectedRevision: cfg.expectedRevision, previous } : undefined;
+			this.applyingSelection = this.refreshConfiguredSpaces(edit);
+			const members = await this.applyingSelection;
 			const scope = this.selectionScope;
 			if (cfg.expectedRevision !== undefined &&
 				(scope?.revision !== cfg.expectedRevision || (rechecking && !members))) {
@@ -307,8 +314,9 @@ export class MirrorService {
 				const saved = previous.find(space => space.spaceId === id);
 				if (saved) rt.excludes = saved.excludes;
 				if (saved?.acceptUnmanagedAclRisk !== true) rt.mirror.aclMode = undefined;
-				else if (cfg.expectedRevision !== undefined && !this.deps.windowsRoots &&
-					!this.regularMembers && !rt.mirror.aclMode) {
+				else if (cfg.expectedRevision !== undefined && !this.deps.windowsRoots && !this.regularMembers) {
+					if (rt.mirror.aclMode) rt.aclGeneration++;
+					rt.mirror.aclMode = undefined;
 					rt.awaitingMembership = true;
 				}
 			}
@@ -381,16 +389,21 @@ export class MirrorService {
 		// Startup polling may precede configuration. The renderer sends a
 		// fresh bearer after configure. Never attach an unbound one later.
 		if (!this.serverOrigin) return;
+		// The writer commits or rolls back its selection before a handoff can reconcile it.
+		while (this.applyingSelection && !this.deps.windowsRoots) {
+			await Promise.allSettled([this.applyingSelection]);
+			this.shutdown.signal.throwIfAborted();
+		}
 		const expiry = this.checkBearerAndBindAccount(token, expiresAt);
 		this.replaceToken(token, expiry);
 		return this.refreshConfiguredSpaces();
 	}
 
-	private async refreshConfiguredSpaces(): Promise<Set<number> | undefined> {
+	private async refreshConfiguredSpaces(edit?: SelectionEdit): Promise<Set<number> | undefined> {
 		this.regularMembers = undefined;
 		let members: Set<number> | undefined;
 		if (await this.ensureReady(true)) {
-			members = await this.reconcileSpaces();
+			members = await this.reconcileSpaces(edit);
 			this.startPollLoop();
 		}
 		// A locked store, a paused restart or deselecting the last space can
@@ -524,36 +537,45 @@ export class MirrorService {
 		}
 		const members = await this.handoff(auth.token, auth.expiresAt);
 		const status = await this.status();
+		// An overlapping write or revoked root can invalidate names and issue paths together.
+		const withheld = (row: DriveMirrorSpaceStatus): DriveMirrorSpaceStatus => ({
+			spaceId: row.spaceId, name: `space-${row.spaceId}`,
+			state: row.state === 'vault-locked' ? row.state : 'policy-blocked',
+			lastSyncMs: null, pendingUploads: 0, issues: 0, unmanagedAclRiskAccepted: false,
+		});
+		const unconfirmed = (): DriveMirrorStatus => ({ ...status, perSpace: status.perSpace.map(withheld), issues: [] });
 		if (this.shutdown.signal.aborted || this.applyingSelection || revision !== this.selectionRevision ||
 			origin !== this.serverOrigin || this.vaultLocked || !this.deps.native.vaultIsUnlocked() ||
-			status.perSpace.length !== this.pendingSpaces.length) return status;
+			status.perSpace.length !== this.pendingSpaces.length) return unconfirmed();
 
 		if (origin) {
 			if (generation + 1 !== this.tokenGeneration || this.token !== auth.token || !this.tokenExpiresAt ||
-				Date.now() >= this.tokenExpiresAt || !members || members !== this.regularMembers) return status;
+				Date.now() >= this.tokenExpiresAt || !members || members !== this.regularMembers) return unconfirmed();
 		} else if (generation !== this.tokenGeneration || this.pendingSpaces.length || Date.now() >= Date.parse(auth.expiresAt)) {
-			return status;
+			return unconfirmed();
 		}
 
 		const configured = new Map(this.pendingSpaces.map(s => [s.spaceId, s]));
 		const unavailable = new Set<number>();
 		const perSpace: DriveMirrorSpaceStatus[] = [];
+		const issues: DriveMirrorStatus['issues'] = [];
+		let end = 0;
 		for (const row of status.perSpace) {
+			// Polls flatten issue slices in perSpace order. A root may detach after the poll.
+			const start = end;
+			end += row.issues;
 			const cfg = configured.get(row.spaceId);
-			if (!cfg || row.state === 'vault-locked') return status;
+			if (!cfg || row.state === 'vault-locked') return unconfirmed();
 			configured.delete(row.spaceId);
 			if (!members?.has(row.spaceId) || this.detachedSelections.has(row.spaceId) ||
 				(row.state === 'policy-blocked' && cfg.acceptUnmanagedAclRisk === true)) {
 				unavailable.add(row.spaceId);
-				perSpace.push({
-					spaceId: row.spaceId, name: `space-${row.spaceId}`, state: 'policy-blocked',
-					lastSyncMs: null, pendingUploads: 0, issues: 0, unmanagedAclRiskAccepted: false,
-					selectionUnavailable: true,
-				});
+				perSpace.push({ ...withheld(row), selectionUnavailable: true });
 				continue;
 			}
 			const needsSignIn = row.state === 'auth-expired' && !status.paused;
-			if (row.aclMode !== 'acl' || needsSignIn) return status;
+			if (row.aclMode !== 'acl' || needsSignIn) return unconfirmed();
+			issues.push(...status.issues.slice(start, end));
 			perSpace.push({ ...row, excludes: [...cfg.excludes] });
 		}
 		const previous = this.selectionScope;
@@ -562,7 +584,7 @@ export class MirrorService {
 			this.selectionRevision++;
 		}
 		this.selectionScope = { revision: this.selectionRevision, unavailable, members };
-		return { ...status, perSpace, selectionRevision: this.selectionRevision, selectionCount: this.pendingSpaces.length };
+		return { ...status, perSpace, issues, selectionRevision: this.selectionRevision, selectionCount: this.pendingSpaces.length };
 	}
 
 	async status(auth?: { token: string; expiresAt: string }): Promise<DriveMirrorStatus> {
@@ -1038,10 +1060,10 @@ export class MirrorService {
 		return root;
 	}
 
-	private reconcileSpaces(): Promise<Set<number> | undefined> {
+	private reconcileSpaces(edit?: SelectionEdit): Promise<Set<number> | undefined> {
 		if (this.deps.windowsRoots) return this.applySpaces();
 		// Concurrent configure/token handoffs must not race binding and watcher registration.
-		const pending = this.rootQueue.then(() => this.applySpaces());
+		const pending = this.rootQueue.then(() => this.applySpaces(edit));
 		this.rootQueue = pending.then(() => {}, () => {});
 		return pending;
 	}
@@ -1076,11 +1098,9 @@ export class MirrorService {
 		}
 	}
 
-	private async applySpaces(): Promise<Set<number> | undefined> {
+	private async applySpaces(edit?: SelectionEdit): Promise<Set<number> | undefined> {
 		if (!this.index || this.shutdown.signal.aborted) return;
-		const edit = this.applyingSelection;
-		const rechecking = edit?.expectedRevision !== undefined && !!this.token && !this.deps.windowsRoots;
-		if (!rechecking) await this.updateExistingMirrors();
+		if (!edit) await this.updateExistingMirrors();
 		if (!this.token || !this.serverOrigin) return; // can't resolve space names / auth engines yet
 
 		const checkedToken = this.token;
@@ -1108,16 +1128,16 @@ export class MirrorService {
 			if (changed) scope.revision = undefined;
 			scope.members = members;
 		}
-		if (rechecking) {
-			if (!members || scope?.revision !== edit.expectedRevision) {
+		if (edit) {
+			if (!members) return;
+			if (scope?.revision !== edit.expectedRevision) {
 				this.pendingSpaces = edit.previous;
 			} else {
 				await this.updateExistingMirrors();
 				if (!sessionCurrent()) return;
 			}
 		}
-		const invalidWindowsList = this.deps.windowsRoots && !members;
-		if (this.deps.windowsRoots && !invalidWindowsList) {
+		if (this.deps.windowsRoots && members) {
 			await this.reconcileWindowsMembership(checkedOrigin, checkedToken, remote);
 			if (!sessionCurrent()) return;
 		}
@@ -1136,25 +1156,23 @@ export class MirrorService {
 			const name = remoteSpace?.name ?? `space-${cfg.spaceId}`;
 			const aclMode = remoteSpace?.aclMode === 'acl' ? remoteSpace.aclMode : undefined;
 			const invalidMode = remoteSpace !== undefined && (!aclMode || remoteSpace?.classification !== 'regular');
-			// An incomplete Windows list cannot admit or revoke a root, but an
-			// invalid mode for this space must still stop its uploads.
-			if (invalidWindowsList && !invalidMode) continue;
+			const existing = this.spaces.get(cfg.spaceId);
+			// An incomplete list can block an invalid target, never open a root
+			// or clear a suspended root's request for a fresh membership check.
+			if (!members && (!invalidMode || existing?.awaitingMembership)) continue;
 			if (cfg.acceptUnmanagedAclRisk !== true || invalidMode || (this.deps.windowsRoots && !remoteSpace)) {
-				const active = this.spaces.get(cfg.spaceId);
-				if (active) {
-					active.mirror.aclMode = undefined;
+				if (existing) {
+					existing.mirror.aclMode = undefined;
 					this.adapterUnsubs.get(cfg.spaceId)?.();
 					this.adapterUnsubs.delete(cfg.spaceId);
-					await active.mirror.stop();
+					await existing.mirror.stop();
 					this.spaces.delete(cfg.spaceId);
 				}
 				this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name, aclMode });
 				continue;
 			}
 			this.blockedSpaces.delete(cfg.spaceId);
-			const existing = this.spaces.get(cfg.spaceId);
 			if (existing) {
-				if (existing.awaitingMembership && !members) continue;
 				existing.awaitingMembership = false;
 				if (existing.mirror.aclMode !== aclMode) {
 					existing.aclGeneration++;
