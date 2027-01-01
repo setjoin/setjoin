@@ -6654,9 +6654,12 @@ pub enum RuleConditionNode {
 wire_string_enum! {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum RuleConditionOperator {
-    AND,
-    OR,
-    NOT,
+    #[serde(rename = "AND")]
+    And,
+    #[serde(rename = "OR")]
+    Or,
+    #[serde(rename = "NOT")]
+    Not,
 }
 }
 

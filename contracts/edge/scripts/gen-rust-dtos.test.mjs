@@ -21,6 +21,16 @@ function generate(t, doc) {
   return { status, stderr, output };
 }
 
+test('uppercase wire values retain their spelling on idiomatic Rust variants', (t) => {
+  const { status, stderr, output } = generate(t, baseline);
+  assert.equal(status, 0, stderr);
+  const rust = fs.readFileSync(output, 'utf8');
+  const variants = rust.slice(rust.indexOf('pub enum RuleConditionOperator {')).split('\n}')[0];
+  for (const [wire, name] of [['AND', 'And'], ['OR', 'Or'], ['NOT', 'Not']]) {
+    assert.ok(variants.includes(`#[serde(rename = "${wire}")]\n    ${name},`), variants);
+  }
+});
+
 test('each scalar union serializes only finite floating-point values', (t) => {
   const doc = structuredClone(baseline);
   doc.components.schemas['Rules.AnotherValue'] = structuredClone(doc.components.schemas['Rules.RuleConditionValue']);
@@ -95,6 +105,7 @@ for (const [key, change] of [
   ['Rules.TemplateBindings', (schema) => delete schema.additionalProperties],
   ['Offline.ViewPreferences', (schema) => delete schema.additionalProperties],
   ['Health.ReadyVerdict', (schema) => schema.enum.push('failed')],
+  ['Rules.RuleConditionOperator', (schema) => schema.enum.push('And')],
   ['Rules.RuleConditionValue', (schema) => schema.anyOf.push({ type: 'number', format: 'double' })],
 ]) {
   test('generator refuses a changed wire contract for ' + key + ' before writing', (t) => {

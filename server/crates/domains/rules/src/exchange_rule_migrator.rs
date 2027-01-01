@@ -377,9 +377,9 @@ fn predicate(clause: &Clause, kind: RuleKind) -> Result<Node, &'static str> {
     }
     Ok(Node::RuleConditionGroup(RuleConditionGroup {
         operator: Some(if exception.is_some() {
-            Operator::NOT
+            Operator::Not
         } else {
-            Operator::OR
+            Operator::Or
         }),
         conditions: nodes,
     }))

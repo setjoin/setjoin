@@ -211,7 +211,7 @@ impl<'a> Conjunction<'a> {
     }
 
     fn group(&mut self, group: &'a RuleConditionGroup) {
-        if matches!(group.operator, None | Some(RuleConditionOperator::AND)) {
+        if matches!(group.operator, None | Some(RuleConditionOperator::And)) {
             self.collect(&group.conditions);
         } else {
             self.has_other_conditions = true;

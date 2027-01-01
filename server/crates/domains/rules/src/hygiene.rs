@@ -497,7 +497,7 @@ fn complete<'a>(
     }
     if let Some(group) = &result.suggested_exception {
         if result.hurt_count == 0
-            || group.operator != Some(RuleConditionOperator::NOT)
+            || group.operator != Some(RuleConditionOperator::Not)
             || !matches!(group.conditions.as_slice(), [RuleConditionNode::RuleConditionLeaf(leaf)]
                 if leaf.field == "protected" && leaf.op == "is_true" && leaf.value.is_none())
         {

@@ -145,7 +145,7 @@ fn result(hurt: bool) -> RuleReplayResult {
         hurt_count: i32::from(hurt),
         hurt_matches: if hurt { vec![collision] } else { vec![] },
         suggested_exception: hurt.then(|| RuleConditionGroup {
-            operator: Some(RuleConditionOperator::NOT),
+            operator: Some(RuleConditionOperator::Not),
             conditions: vec![
                 setjoin_edge_contract::generated::RuleConditionNode::RuleConditionLeaf(
                     RuleConditionLeaf {

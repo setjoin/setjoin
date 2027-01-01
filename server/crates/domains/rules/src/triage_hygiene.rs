@@ -408,7 +408,7 @@ mod tests {
             hurt_count: i32::from(hurt),
             hurt_matches,
             suggested_exception: hurt.then(|| RuleConditionGroup {
-                operator: Some(RuleConditionOperator::NOT),
+                operator: Some(RuleConditionOperator::Not),
                 conditions: vec![RuleConditionNode::RuleConditionLeaf(RuleConditionLeaf {
                     field: "protected".into(),
                     op: "is_true".into(),

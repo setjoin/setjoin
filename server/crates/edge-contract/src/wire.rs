@@ -332,7 +332,12 @@ mod tests {
         check(MfaReauthOperation::TotpEnroll, "totp.enroll")?;
         check(RetroWindowInput::Empty, "")?;
         check(OfflineWindow::V7d, "7d")?;
-        check(RuleConditionOperator::AND, "AND")?;
+        check(RuleConditionOperator::And, "AND")?;
+        check(RuleConditionOperator::Or, "OR")?;
+        check(RuleConditionOperator::Not, "NOT")?;
+        for invalid in ["And", "or", "Not"] {
+            assert!(serde_json::from_value::<RuleConditionOperator>(json!(invalid)).is_err());
+        }
         check(SwitchSidecarName::FunASR, "FunASR")
     }
 

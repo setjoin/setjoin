@@ -89,7 +89,7 @@ function enumVariantName(wireValue) {
   if (/^[0-9]/.test(wireValue)) {
     variant = `V${toPascalCase(wireValue).replace(/^V/, '')}`;
   } else {
-    variant = toPascalCase(wireValue);
+    variant = toPascalCase(/^[A-Z]{2,}$/.test(wireValue) ? wireValue.toLowerCase() : wireValue);
   }
   if (RUST_KEYWORDS.has(variant)) {
     return `${variant}Value`;
@@ -430,8 +430,11 @@ for (const { key, rustName, schema } of orderedEntries) {
       bodyLines.push('wire_string_enum! {', ...docs, '#[derive(Debug, Clone, PartialEq, Eq, Serialize)]');
     }
     bodyLines.push(`pub enum ${rustName} {`);
+    const variants = new Set();
     for (const val of schema.enum) {
       const variant = enumVariantName(String(val));
+      if (variants.has(variant)) throw new Error(`Duplicate Rust variant ${variant} in ${key}`);
+      variants.add(variant);
       if (variant !== String(val)) {
         bodyLines.push(`    #[serde(rename = ${JSON.stringify(String(val))})]`);
       }
