@@ -595,11 +595,16 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         let app = std::env::var("DB_APP_DSN")?;
         let worker = std::env::var("CA351_GATE_WORKER")?;
         let case = std::env::var("CA351_WORKER_CASE")?;
-        // In both negative cases the pre-auth fallback could append a row.
+        check!(std::env::var_os("TEST_DB_DSN").is_none());
+        check!(std::env::var_os("CA351_AMBIENT_PROBE").is_none());
+        // In negative cases the supplied connection can append a row.
         let dsn = if case == "environment" { &app } else { &worker };
         let mut cfg = load_config(master_secret(), dsn, ip);
         if case == "missing" {
             check!(cfg.worker_dsn.is_none());
+        } else if case == "padded" {
+            cfg.dsn = format!("  {worker} ");
+            cfg.worker_dsn = Some(worker.clone());
         } else {
             cfg.worker_dsn = Some(" \t ".into());
         }
@@ -705,12 +710,15 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
 
         for (case, env_worker, expected_logs) in [
             ("missing", None, 1),
+            ("padded", None, 1),
             ("environment", Some(worker), 2),
             ("blank", Some(" \t "), 2),
         ] {
             let mut cmd = std::process::Command::new(std::env::current_exe()?);
-            cmd.args(["--exact", "ca_351::ca_351_password_decisions_session_controls_refresh_and_threat_gate"])
-                .env_remove("DB_WORKER_DSN")
+            cmd.env_clear()
+                .envs(setjoin_conformance::coverage_env())
+                .args(["--exact", "ca_351::ca_351_password_decisions_session_controls_refresh_and_threat_gate"])
+                .env("DB_APP_DSN", app)
                 .env("CA351_GATE_WORKER", worker)
                 .env("CA351_WORKER_LOGIN", &email)
                 .env("CA351_WORKER_CASE", case);

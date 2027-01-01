@@ -503,6 +503,7 @@ mod tests {
         ] {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.env_clear()
+                .envs(setjoin_conformance::coverage_env())
                 .args(["--exact", NAME])
                 .env("AUTH_WORKER_CONFIG_CASE", case)
                 .env("DB_DSN", "user=app")
