@@ -13,7 +13,7 @@ async fn proof(
 ) -> Result<setjoin_identity::session::Session, Err> {
     let secret = flows::fixture()["secret"].as_str().unwrap().to_owned();
     let keys = setjoin_authz::signing_keys::KeySet::load(
-        &exec,
+        exec,
         secret.as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )

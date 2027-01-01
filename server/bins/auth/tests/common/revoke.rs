@@ -2,7 +2,6 @@
 //! `restore` undoes it through the test's owner connection (a Result for its cleanup), and the
 //! guard repeats the idempotent undo on drop from its own thread, runtime and owner connection,
 //! so a panic between fault and restore cannot leave the database revoked.
-#![allow(dead_code)]
 pub type Err = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct Revoked {

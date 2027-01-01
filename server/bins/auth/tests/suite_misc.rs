@@ -8,7 +8,6 @@ pub mod common;
 #[allow(dead_code)]
 #[path = "common/revoke.rs"]
 pub mod revoke;
-#[allow(dead_code)]
 #[path = "../../../crates/domains/identity/tests/saml_acs/support.rs"]
 pub mod saml_support;
 #[allow(dead_code)]
@@ -23,6 +22,10 @@ mod commit_faults;
 mod delete_gate;
 #[path = "device_faults.rs"]
 mod device_faults;
+#[path = "ex13_04_live_revocation_pg_e2e.rs"]
+mod ex13_04_live_revocation_pg_e2e;
+#[path = "exchange_revocation_e2e.rs"]
+mod exchange_revocation_e2e;
 #[path = "fail_closed.rs"]
 mod fail_closed;
 #[path = "guest_scope.rs"]
@@ -35,9 +38,6 @@ mod http_recorded;
 mod identity_fail_closed_454;
 #[path = "mfa_faults.rs"]
 mod mfa_faults;
-#[allow(dead_code)]
-#[path = "oidc_oracle/harness.rs"]
-pub mod provider;
 #[path = "oidc_config.rs"]
 mod oidc_config;
 #[path = "oidc_faults.rs"]
@@ -52,6 +52,9 @@ mod oidc_swap;
 mod policy_runtime;
 #[path = "policy_runtime_db.rs"]
 mod policy_runtime_db;
+#[allow(dead_code)]
+#[path = "oidc_oracle/harness.rs"]
+pub mod provider;
 #[path = "push_delivery.rs"]
 mod push_delivery;
 #[path = "rp_secrets.rs"]
@@ -79,7 +82,3 @@ mod token_recorded;
 mod wave5b_auth_identity;
 #[path = "webauthn_faults.rs"]
 mod webauthn_faults;
-#[path = "exchange_revocation_e2e.rs"]
-mod exchange_revocation_e2e;
-#[path = "ex13_04_live_revocation_pg_e2e.rs"]
-mod ex13_04_live_revocation_pg_e2e;

@@ -2,11 +2,7 @@
 use super::*;
 use setjoin_identity::{possession, session::Session};
 impl AuthServer {
-    fn possession_token(
-        &self,
-        req: &Request<Body>,
-        pending: &str,
-    ) -> Result<Session, Response<Body>> {
+    fn possession_token(&self, req: &Request<Body>, pending: &str) -> AuthResult<Session> {
         let headers = req.headers();
         let mut cookies = headers.clone();
         cookies.remove("authorization");
@@ -26,17 +22,17 @@ impl AuthServer {
         if let Some(session) = self.totp_pending(pending) {
             return Ok(session);
         }
-        Err(Self::push_problem(
+        Err(Box::new(Self::push_problem(
             401,
             "invalid MFA token",
             Some("dpop_admission"),
             req.uri().path(),
-        ))
+        )))
     }
-    fn possession_media(req: &Request<Body>) -> Result<(), Response<Body>> {
+    fn possession_media(req: &Request<Body>) -> AuthResult<()> {
         let (headers, scheme) = Self::csrf_context(req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Err(finish_response(
+            return Err(Box::new(finish_response(
                 Response::builder()
                     .status(403)
                     .header("content-type", "application/problem+json"),
@@ -45,7 +41,7 @@ impl AuthServer {
                     "csrf_failed",
                     "CSRF validation failed",
                 )),
-            ));
+            )));
         }
         let content = req
             .headers()
@@ -57,7 +53,7 @@ impl AuthServer {
             .unwrap_or("")
             .trim();
         if !content.eq_ignore_ascii_case("application/json") {
-            return Err(finish_response(
+            return Err(Box::new(finish_response(
                 Response::builder()
                     .status(415)
                     .header("content-type", "application/problem+json")
@@ -73,7 +69,7 @@ impl AuthServer {
                     .instance(req.uri().path())
                     .body(),
                 ),
-            ));
+            )));
         }
         Ok(())
     }
@@ -82,51 +78,51 @@ impl AuthServer {
         operation: &str,
         target: &str,
         path: &str,
-    ) -> Result<Option<String>, Response<Body>> {
+    ) -> AuthResult<Option<String>> {
         if session.text("typ") == "mfa_pending" {
             if operation != "bootstrap.totp.enroll" {
-                return Err(Self::push_problem(
+                return Err(Box::new(Self::push_problem(
                     400,
                     "this admission authorizes only bootstrap.totp.enroll",
                     Some("invalid_operation"),
                     path,
-                ));
+                )));
             }
             if !target.is_empty() {
-                return Err(Self::push_problem(
+                return Err(Box::new(Self::push_problem(
                     400,
                     "target_ref is only valid for webauthn.revoke",
                     Some("invalid_target"),
                     path,
-                ));
+                )));
             }
             return Ok(None);
         }
         if operation == "bootstrap.totp.enroll" {
-            return Err(Self::push_problem(
+            return Err(Box::new(Self::push_problem(
                 400,
                 "bootstrap.totp.enroll requires an mfa_pending admission",
                 Some("invalid_operation"),
                 path,
-            ));
+            )));
         }
         Self::possession_target(operation, target, path)
     }
     pub(super) async fn possession_webauthn_begin(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = self.possession_webauthn_begin_admitted(req).await;
         self.threat_tail(admitted, reply).await
     }
     async fn possession_webauthn_begin_admitted(&self, req: Request<Body>) -> Response<Body> {
         if let Err(reply) = Self::possession_media(&req) {
-            return reply;
+            return *reply;
         }
         let Some(rp) = &self.webauthn else {
             return Self::not_found();
@@ -145,7 +141,7 @@ impl AuthServer {
         let get = |key| fields.get(key).map_or("", String::as_str);
         let session = match self.possession_token(&req, get("mfa_token")) {
             Ok(s) => s,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             return Self::push_problem(
@@ -162,7 +158,7 @@ impl AuthServer {
             &path,
         ) {
             Ok(t) => t,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         match possession::begin(&self.auth_db, &session, rp, get("operation"), target).await {
             setjoin_pg::CommandOutcome::Committed(value) => match value["status"].as_str() {
@@ -221,18 +217,18 @@ impl AuthServer {
     pub(super) async fn possession_webauthn_finish(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = self.possession_webauthn_finish_admitted(req).await;
         self.threat_tail(admitted, reply).await
     }
     async fn possession_webauthn_finish_admitted(&self, req: Request<Body>) -> Response<Body> {
         if let Err(reply) = Self::possession_media(&req) {
-            return reply;
+            return *reply;
         }
         let Some(rp) = &self.webauthn else {
             return Self::not_found();
@@ -254,7 +250,7 @@ impl AuthServer {
         let get = |key| fields.get(key).map_or("", String::as_str);
         let session = match self.possession_token(&req, get("mfa_token")) {
             Ok(s) => s,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let ceremony = match possession::peek(&self.auth_db, &session).await {
             Ok(Some(c)) => c,

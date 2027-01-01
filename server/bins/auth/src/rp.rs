@@ -261,23 +261,21 @@ impl AuthServer {
             return self.rp_clear(reply, &req, true);
         }
         let worker = self.recovery_worker.as_ref().unwrap_or(&self.auth_db);
+        let login = RpLogin {
+            assertion: &assertion,
+            provider: &*provider,
+            worker,
+            ca_enabled,
+            dt_enabled,
+            auth_method: "oidc",
+        };
         let response = match assertion.resolve(&self.auth_db, worker).await {
             Ok(setjoin_identity::rp::Lookup::Missing(miss)) => {
                 if provider.jit() || self.config.jit_enabled {
                     match miss.create(&self.auth_db, worker).await {
                         Ok(resolution) => {
                             boxed(|| {
-                                self.rp_complete(
-                                    &req,
-                                    raw_body.as_deref(),
-                                    &assertion,
-                                    &*provider,
-                                    &resolution,
-                                    worker,
-                                    ca_enabled,
-                                    dt_enabled,
-                                    "oidc",
-                                )
+                                self.rp_complete(&req, raw_body.as_deref(), &resolution, login)
                             })
                             .await
                         }
@@ -302,20 +300,7 @@ impl AuthServer {
                 req.uri().path(),
             ),
             Ok(setjoin_identity::rp::Lookup::Existing(resolution)) => {
-                boxed(|| {
-                    self.rp_complete(
-                        &req,
-                        raw_body.as_deref(),
-                        &assertion,
-                        &*provider,
-                        &resolution,
-                        worker,
-                        ca_enabled,
-                        dt_enabled,
-                        "oidc",
-                    )
-                })
-                .await
+                boxed(|| self.rp_complete(&req, raw_body.as_deref(), &resolution, login)).await
             }
         };
         let response = if response.status() == 200 {
@@ -425,19 +410,31 @@ fn rp_mint_result(rows: &[setjoin_pg::Row]) -> Result<Value, setjoin_pg::Stateme
     serde_json::from_str(raw).map_err(|_| invalid())
 }
 
+pub(super) struct RpLogin<'a> {
+    pub(super) assertion: &'a setjoin_identity::rp::Assertion,
+    pub(super) provider: &'a dyn setjoin_identity::rp::Federated,
+    pub(super) worker: &'a setjoin_pg::AuthDb,
+    pub(super) ca_enabled: bool,
+    pub(super) dt_enabled: bool,
+    pub(super) auth_method: &'static str,
+}
+
 impl AuthServer {
     pub(super) async fn rp_complete(
         &self,
         req: &Request<Body>,
         raw_body: Option<&[u8]>,
-        assertion: &setjoin_identity::rp::Assertion,
-        provider: &dyn setjoin_identity::rp::Federated,
         resolution: &setjoin_identity::rp::Resolution,
-        worker: &setjoin_pg::AuthDb,
-        ca_enabled: bool,
-        dt_enabled: bool,
-        auth_method: &str,
+        login: RpLogin<'_>,
     ) -> Response<Body> {
+        let RpLogin {
+            assertion,
+            provider,
+            worker,
+            ca_enabled,
+            dt_enabled,
+            auth_method,
+        } = login;
         let path = req.uri().path();
         let user = match assertion
             .settle(
@@ -517,7 +514,7 @@ impl AuthServer {
         .await
         {
             Ok(id) => id,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let prepared = std::sync::Mutex::new(None::<super::totp::MfaTokens>);
         let refusal = std::sync::Mutex::new(None::<Response<Body>>);
@@ -596,7 +593,7 @@ impl AuthServer {
                                 *refusal
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(reply);
+                                    Some(*reply);
                                 let status = json!({"status":"prepare_failed"}).to_string();
                                 Ok(ProvenContract::new(&ECHO_TEXT).bind(status, Type::TEXT))
                             }
@@ -651,7 +648,7 @@ impl AuthServer {
             .await
             {
                 Ok(t) => t,
-                Err(r) => return r,
+                Err(r) => return *r,
             };
             let result = resolution
                 .mint(
@@ -744,7 +741,7 @@ impl AuthServer {
     pub(super) async fn rp_link(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {

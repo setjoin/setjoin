@@ -34,6 +34,7 @@ use setjoin_identity::login;
 use std::sync::Arc;
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = BoxBody<Bytes, std::io::Error>;
+type AuthResult<T> = Result<T, Box<Response<Body>>>;
 /// Heap-allocates an async future inside its own non-inlined stack frame so
 /// debug builds (`opt-level=0`) never accumulate sibling branch futures onto
 /// the caller's stack (keeps `setjoin-auth` within 2 MiB Linux thread stacks).
@@ -994,11 +995,11 @@ impl AuthServer {
         };
         let staged = match self.threat_stage(req, route).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = match flow {
             LoginFlow::WebauthnBegin => {
@@ -1275,7 +1276,7 @@ impl AuthServer {
         if req.method() == Method::POST && req.uri().path() == "/auth/webauthn/register/finish" {
             let req = match boxed(|| self.webauthn_ingress(req)).await {
                 Ok(r) => r,
-                Err(r) => return r,
+                Err(r) => return *r,
             };
             return boxed(|| self.webauthn_register_finish(req)).await;
         }
@@ -1513,11 +1514,11 @@ impl AuthServer {
         }
         let staged = match self.threat_stage(req, http_threat::Route::Reset).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.reset_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -1582,11 +1583,11 @@ impl AuthServer {
     async fn refresh(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Refresh).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.refresh_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -1680,7 +1681,7 @@ impl AuthServer {
             claims["jti"] = json!(refresh_jti);
             let refresh = match self.sign_rotated_token(&claims, &path) {
                 Ok(t) => t,
-                Err(reply) => return reply,
+                Err(reply) => return *reply,
             };
             let new_hash = Sha256::digest(refresh.as_bytes()).to_vec();
             claims["jti"] = json!(Self::access_jti(&new_hash));
@@ -1697,7 +1698,7 @@ impl AuthServer {
             }
             let access = match self.sign_rotated_token(&claims, &path) {
                 Ok(t) => t,
-                Err(reply) => return reply,
+                Err(reply) => return *reply,
             };
             match session
                 .refresh(
@@ -1723,9 +1724,9 @@ impl AuthServer {
         }
         Self::failure(401, "invalid or revoked refresh token", &path)
     }
-    fn sign_rotated_token(&self, claims: &Value, path: &str) -> Result<String, Response<Body>> {
+    fn sign_rotated_token(&self, claims: &Value, path: &str) -> AuthResult<String> {
         self.sign(claims)
-            .map_err(|_| Self::failure(500, "token issue failed", path))
+            .map_err(|_| Box::new(Self::failure(500, "token issue failed", path)))
     }
     fn refresh_auth_time(claims: &serde_json::Map<String, Value>) -> Option<i64> {
         // Pin the original iat fallback before rotation advances iat for both tokens.
@@ -2118,11 +2119,11 @@ impl AuthServer {
         };
         let staged = match self.threat_stage(req, http_threat::Route::Login).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.login_admitted(req, ca_enabled, dt_enabled)).await;
         self.threat_tail(admitted, reply).await
@@ -2216,7 +2217,7 @@ impl AuthServer {
         .await
         {
             Ok(id) => id,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let Ok((now, _, _)) = self.config.session_times() else {
             return Self::failure(500, "token issue failed", &path);
@@ -2285,7 +2286,7 @@ impl AuthServer {
         };
         let dpop_jkt = match self.resolve_dpop_cnf(Some(&input.dpop), &path).await {
             Ok(jkt) => jkt,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let family = uuid::Uuid::new_v4().to_string();
         let Ok(refresh_jti) = login::random_jti() else {

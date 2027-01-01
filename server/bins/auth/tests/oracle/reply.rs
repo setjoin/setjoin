@@ -151,7 +151,7 @@ impl Scenario<'_> {
                 if access["fam"] != refresh["fam"]
                     || access["iat"] != refresh["iat"]
                     || access["jti"] == refresh["jti"]
-                    || access["jti"] != &expected_jti[..32]
+                    || access["jti"] != expected_jti[..32]
                 {
                     return Err("inconsistent token pair".into());
                 }

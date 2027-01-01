@@ -5,7 +5,7 @@ impl AuthServer {
     pub(super) async fn webauthn_list(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let mut response = match webauthn::list(&self.auth_db, &session).await {
             Ok(raw) => finish_response(
@@ -29,7 +29,7 @@ impl AuthServer {
     pub(super) async fn webauthn_name(&self, req: Request<Body>, id: String) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
@@ -165,7 +165,7 @@ impl AuthServer {
         };
         let dpop_jkt = match self.resolve_dpop_cnf(dpop_jwk.as_ref(), &path).await {
             Ok(jkt) => jkt,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let proof = match rp.finish_login(&self.auth_db, &transport, &raw).await {
             Ok(p) => p,
@@ -200,7 +200,7 @@ impl AuthServer {
         // guest scope after the assertion and credential snapshot, before any CA/token.
         let is_guest = match self.completion_guest_scope(user.user(), &path).await {
             Ok(g) => g,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let device_binding = self
@@ -240,7 +240,7 @@ impl AuthServer {
         .await
         {
             Ok(id) => id,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         if totp || push {
             let now = std::time::SystemTime::now()
@@ -423,11 +423,11 @@ impl AuthServer {
     pub(super) async fn webauthn_register_begin(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.webauthn_register_begin_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -435,7 +435,7 @@ impl AuthServer {
     async fn webauthn_register_begin_admitted(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let Some(rp) = &self.webauthn else {
             return Self::not_found();
@@ -547,11 +547,11 @@ impl AuthServer {
     pub(super) async fn webauthn_register_finish(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.webauthn_register_finish_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -559,7 +559,7 @@ impl AuthServer {
     async fn webauthn_register_finish_admitted(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let Some(rp) = &self.webauthn else {
             return Self::not_found();
@@ -661,7 +661,7 @@ impl AuthServer {
     pub(super) async fn webauthn_revoke(&self, req: Request<Body>, id: String) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         if self.webauthn.is_none() {
             return Self::not_found();
@@ -748,10 +748,7 @@ impl AuthServer {
 }
 
 impl AuthServer {
-    pub(super) async fn webauthn_ingress(
-        &self,
-        req: Request<Body>,
-    ) -> Result<Request<Body>, Response<Body>> {
+    pub(super) async fn webauthn_ingress(&self, req: Request<Body>) -> AuthResult<Request<Body>> {
         let (parts, input) = req.into_parts();
         match Limited::new(input, 64 << 10).collect().await {
             Ok(bytes) => Ok(Request::from_parts(parts, body(bytes.to_bytes()))),
@@ -761,13 +758,13 @@ impl AuthServer {
                 } else {
                     (400, "invalid request body\n")
                 };
-                Err(finish_response(
+                Err(Box::new(finish_response(
                     Response::builder()
                         .status(status)
                         .header("content-type", "text/plain; charset=utf-8")
                         .header("x-content-type-options", "nosniff"),
                     body(text),
-                ))
+                )))
             }
         }
     }

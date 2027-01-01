@@ -200,11 +200,11 @@ impl AuthServer {
     async fn oidc_oauth_with_admission(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.oidc_oauth_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -462,27 +462,31 @@ impl AuthServer {
     }
     fn oidc_consent_request<E>(
         lookup: Result<Option<oidc::Authorization>, E>,
-    ) -> Result<oidc::Authorization, Response<Body>> {
+    ) -> AuthResult<oidc::Authorization> {
         match lookup {
             Ok(Some(r)) if r.user().is_none() && !r.done() => Ok(r),
-            Ok(_) => Err(Self::failure(400, "Invalid authorization request", "")),
-            Err(_) => Err(Self::failure(
+            Ok(_) => Err(Box::new(Self::failure(
+                400,
+                "Invalid authorization request",
+                "",
+            ))),
+            Err(_) => Err(Box::new(Self::failure(
                 503,
                 "unable to verify authorization request",
                 "",
-            )),
+            ))),
         }
     }
     fn oidc_callback_request<E>(
         lookup: Result<Option<oidc::Authorization>, E>,
-    ) -> Result<oidc::Authorization, Response<Body>> {
+    ) -> AuthResult<oidc::Authorization> {
         match lookup {
             Ok(Some(r)) => Ok(r),
-            Ok(None) => Err(Self::oidc_plain(400, "auth request not found")),
-            Err(_) => Err(Self::oidc_plain(
+            Ok(None) => Err(Box::new(Self::oidc_plain(400, "auth request not found"))),
+            Err(_) => Err(Box::new(Self::oidc_plain(
                 503,
                 "unable to verify authorization request",
-            )),
+            ))),
         }
     }
     fn oidc_callback_error(
@@ -515,11 +519,11 @@ impl AuthServer {
         }
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.oidc_callback_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -532,7 +536,7 @@ impl AuthServer {
         // method, OPTIONS included, must present the bound user's session.
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let Ok(fields) = form(req.uri().query().unwrap_or("").as_bytes()) else {
             return self.oidc_cors(
@@ -546,7 +550,7 @@ impl AuthServer {
             let lookup = oidc::request(&self.auth_db, id).await;
             let request = match Self::oidc_callback_request(lookup) {
                 Ok(r) => r,
-                Err(reply) => return reply,
+                Err(reply) => return *reply,
             };
             if request.user()!=Some(session.user()){return Self::oidc_plain(400,"auth request not found");}
             if !request.done(){return Self::oidc_callback_error(req.method(),&request,"interaction_required","Unfortunately, the user may be not logged in and/or additional interaction is required.");}
@@ -613,7 +617,7 @@ impl AuthServer {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
             Err(r) if r.status() == 401 && browse => return login(),
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         // Go decodes these into typed Claims before middleware accepts them.
         if session
@@ -662,7 +666,7 @@ impl AuthServer {
             let lookup = oidc::request(&self.auth_db, id).await;
             let pending = match Self::oidc_consent_request(lookup) {
                 Ok(r) => r,
-                Err(reply) => return reply,
+                Err(reply) => return *reply,
             };
             if Self::oidc_reauth_required(&session, &pending).is_some() {
                 return login();
@@ -781,7 +785,7 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
         let lookup = oidc::request(&self.auth_db, id).await;
         let pending = match Self::oidc_consent_request(lookup) {
             Ok(r) => r,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         if let Some(detail) = Self::oidc_reauth_required(&session, &pending) {
             return Self::failure(401, detail, "");
@@ -862,11 +866,11 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
         }
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.oidc_authorize_admitted(req)).await;
         self.threat_tail(admitted, reply).await

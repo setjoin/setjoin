@@ -1415,7 +1415,7 @@ async fn setup(c: &Client, setup: &Setup, ip: &str, fx: &Fx) -> Result<(), Err> 
             .await?;
         }
         Setup::Escalated => {
-            for key in keys_for(&[ip.to_owned()], &[fx.email.clone()]) {
+            for key in keys_for(&[ip.to_owned()], std::slice::from_ref(&fx.email)) {
                 c.execute("SELECT lockout_escalate($1)", &[&key]).await?;
             }
         }
@@ -2644,7 +2644,7 @@ async fn native_refusal_floods_write_bounded_rows() {
         server.close().await;
         let replies: Vec<(u16, String)> = statuses.into_iter().collect::<Result<_, _>>()?;
         let mut want_kinds = vec!["failure".to_owned(); 3];
-        want_kinds.extend(std::iter::repeat("captcha_needed".to_owned()).take(30));
+        want_kinds.extend(std::iter::repeat_n("captcha_needed".to_owned(), 30));
         let kinds: Vec<String> = outcomes(&n.c, "127.0.0.140")
             .await?
             .into_iter()

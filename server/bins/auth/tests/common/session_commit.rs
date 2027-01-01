@@ -110,9 +110,7 @@ async fn connection(
                     || data.starts_with(b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 {
                     in_read_only = true;
-                } else if data.starts_with(b"BEGIN") {
-                    in_read_only = false;
-                } else if data.eq_ignore_ascii_case(b"ROLLBACK\0") {
+                } else if data.starts_with(b"BEGIN") || data.eq_ignore_ascii_case(b"ROLLBACK\0") {
                     in_read_only = false;
                 } else if data.eq_ignore_ascii_case(b"COMMIT\0") {
                     if in_read_only {

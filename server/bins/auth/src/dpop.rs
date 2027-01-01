@@ -228,7 +228,7 @@ impl AuthServer {
         &self,
         dpop_jwk: Option<&Value>,
         path: &str,
-    ) -> Result<Option<String>, Response<Body>> {
+    ) -> AuthResult<Option<String>> {
         let Some(jwk) =
             dpop_jwk.filter(|v| !matches!(v, Value::Object(m) if m.is_empty()) && !v.is_null())
         else {
@@ -236,7 +236,7 @@ impl AuthServer {
         };
         let enabled = match login::enabled(&self.app_db, "feature.token_binding").await {
             Ok(v) => v,
-            Err(_) => return Err(Self::failure(500, "internal error", path)),
+            Err(_) => return Err(Box::new(Self::failure(500, "internal error", path))),
         };
         if !enabled {
             return Ok(None);

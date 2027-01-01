@@ -128,7 +128,7 @@ impl Browser {
         let (mut status, mut location, mut body) = self.send(self.http.get(start)).await;
         let mut at = start.to_owned();
         for _ in 0..8 {
-            if !matches!(status, 301 | 302 | 303) {
+            if !matches!(status, 301..=303) {
                 break;
             }
             at = reqwest::Url::parse(&at)
@@ -159,7 +159,7 @@ impl Browser {
             self.send(self.http.post(action.clone()).form(&form)).await;
         let mut at = action.to_string();
         for _ in 0..8 {
-            if !matches!(status, 301 | 302 | 303) {
+            if !matches!(status, 301..=303) {
                 break;
             }
             at = reqwest::Url::parse(&at)

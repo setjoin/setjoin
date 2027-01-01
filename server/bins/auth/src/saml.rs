@@ -127,7 +127,7 @@ impl AuthServer {
     pub(super) async fn saml_links(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         match setjoin_identity::identity_links::list(
             self.recovery_worker.as_ref().unwrap_or(&self.auth_db),
@@ -142,7 +142,7 @@ impl AuthServer {
     async fn saml_link(&self, req: Request<Body>, idp: &str) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
@@ -212,7 +212,7 @@ impl AuthServer {
     pub(super) async fn identity_unlink(&self, mut req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
@@ -719,20 +719,15 @@ impl AuthServer {
             }
         };
         let actor = resolution.user().user();
-        let reply = boxed(|| {
-            self.rp_complete(
-                req,
-                Some(raw_body),
-                assertion,
-                &**reg,
-                &resolution,
-                worker,
-                ca_enabled,
-                dt_enabled,
-                "saml",
-            )
-        })
-        .await;
+        let login = rp::RpLogin {
+            assertion,
+            provider: &**reg,
+            worker,
+            ca_enabled,
+            dt_enabled,
+            auth_method: "saml",
+        };
+        let reply = boxed(|| self.rp_complete(req, Some(raw_body), &resolution, login)).await;
         if reply.status() != 200 {
             return (reply, None);
         }

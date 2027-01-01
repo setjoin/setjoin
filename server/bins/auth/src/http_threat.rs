@@ -79,18 +79,18 @@ impl AuthServer {
         &self,
         req: Request<Body>,
         route: Route,
-    ) -> Result<Staged, Response<Body>> {
+    ) -> AuthResult<Staged> {
         let Some(gate) = self
             .gate
             .as_ref()
             .or(self.local_http_gate.as_ref())
             .cloned()
         else {
-            return Err(Self::failure(
+            return Err(Box::new(Self::failure(
                 503,
                 "threat admission unavailable",
                 req.uri().path(),
-            ));
+            )));
         };
         let Some(limit) = route.body_limit(req.method()) else {
             let (parts, input) = req.into_parts();
@@ -113,24 +113,28 @@ impl AuthServer {
             {
                 Ok(Ok(collected)) => collected.to_bytes(),
                 Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
-                    return Err(threat_reply(
-                        413,
-                        "body_too_large",
-                        "request body exceeds the security limit",
-                        None,
-                        Duration::ZERO,
-                    )
-                    .await);
+                    return Err(Box::new(
+                        threat_reply(
+                            413,
+                            "body_too_large",
+                            "request body exceeds the security limit",
+                            None,
+                            Duration::ZERO,
+                        )
+                        .await,
+                    ));
                 }
                 _ => {
-                    return Err(threat_reply(
-                        400,
-                        "invalid_body",
-                        "request body could not be read",
-                        None,
-                        Duration::ZERO,
-                    )
-                    .await);
+                    return Err(Box::new(
+                        threat_reply(
+                            400,
+                            "invalid_body",
+                            "request body could not be read",
+                            None,
+                            Duration::ZERO,
+                        )
+                        .await,
+                    ));
                 }
             };
         let meta = setjoin_threat::ConnectionMeta {
@@ -191,7 +195,7 @@ impl AuthServer {
     pub(super) async fn threat_admit(
         &self,
         staged: Staged,
-    ) -> Result<(Request<Body>, Admitted), Response<Body>> {
+    ) -> AuthResult<(Request<Body>, Admitted)> {
         let Staged { parts, stage } = staged;
         let (raw, gate, meta) = match stage {
             Stage::Pass(input) => {
@@ -241,14 +245,16 @@ impl AuthServer {
             let solved = decision.action != ThreatAction::Allow || claimed;
             if !solved {
                 gate.refusal(&meta, "captcha_needed").await;
-                return Err(threat_reply(
-                    403,
-                    "captcha",
-                    "CAPTCHA verification failed",
-                    None,
-                    Duration::ZERO,
-                )
-                .await);
+                return Err(Box::new(
+                    threat_reply(
+                        403,
+                        "captcha",
+                        "CAPTCHA verification failed",
+                        None,
+                        Duration::ZERO,
+                    )
+                    .await,
+                ));
             }
             decision
         };
@@ -264,7 +270,7 @@ impl AuthServer {
                 &decision.reason
             };
             gate.refusal(&meta, reason).await;
-            return Err(threat_result(secret, &binding, &decision).await);
+            return Err(Box::new(threat_result(secret, &binding, &decision).await));
         }
         Ok((
             Request::from_parts(parts, body(raw)),

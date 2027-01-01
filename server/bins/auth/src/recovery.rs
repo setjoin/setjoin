@@ -43,11 +43,11 @@ impl AuthServer {
         }
         let staged = match self.threat_stage(req, http_threat::Route::Begin).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         // Divergence forgot-begin-success-keeps-lockout: the decoy 200 proves nothing.
         let reply = Self::threat_unproven(self.recovery_begin_admitted(req).await);
@@ -125,11 +125,11 @@ impl AuthServer {
         }
         let staged = match self.threat_stage(req, http_threat::Route::Verify).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = self.recovery_verify_admitted(req).await;
         self.threat_tail(admitted, reply).await

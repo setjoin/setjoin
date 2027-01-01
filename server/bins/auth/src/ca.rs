@@ -238,7 +238,7 @@ impl AuthServer {
         step_up_in_progress: bool,
         pending_spec: Option<&PendingMint<'_>>,
         path: &str,
-    ) -> Result<i64, Response<Body>> {
+    ) -> AuthResult<i64> {
         if !ca_enabled {
             return Ok(0);
         }
@@ -256,7 +256,7 @@ impl AuthServer {
                     reply.headers_mut().insert("x-ca-correlation-id", hv);
                 }
             }
-            return Err(reply);
+            return Err(Box::new(reply));
         }
 
         if result.decision == "step_up" && !step_up_in_progress {
@@ -270,12 +270,12 @@ impl AuthServer {
             let Some(spec) = pending_spec else {
                 let mut reply = Self::failure(500, "token issue failed", path);
                 attach_cid(&mut reply);
-                return Err(reply);
+                return Err(Box::new(reply));
             };
             let Ok(mfa_token) = self.mint_mfa_pending(spec) else {
                 let mut reply = Self::failure(500, "token issue failed", path);
                 attach_cid(&mut reply);
-                return Err(reply);
+                return Err(Box::new(reply));
             };
             let mut reply = Self::json(
                 202,
@@ -290,7 +290,7 @@ impl AuthServer {
                 }),
             );
             attach_cid(&mut reply);
-            return Err(Self::threat_no_outcome(reply));
+            return Err(Box::new(Self::threat_no_outcome(reply)));
         }
 
         Ok(result.policy_id)

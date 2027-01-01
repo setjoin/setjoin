@@ -44,7 +44,7 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
         let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
-            .with_threat_gate(db.worker_dsn())
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
             .await?;
         // Conditional access is enabled for this login.
         let ca_raw = json!({"email": email, "password": "Password1!"}).to_string();

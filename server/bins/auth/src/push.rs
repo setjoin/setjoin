@@ -5,11 +5,11 @@ impl AuthServer {
     pub(super) async fn password_grant(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.password_grant_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -17,7 +17,7 @@ impl AuthServer {
     async fn password_grant_admitted(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let path = req.uri().path().to_owned();
         let ip = self.client_ip(&req).to_string();
@@ -116,7 +116,7 @@ impl AuthServer {
                     "invalid operation/target at re-auth issuance",
                 )
                 .await;
-                return r;
+                return *r;
             }
         };
         match push::password_grant(
@@ -195,11 +195,11 @@ impl AuthServer {
     pub(super) async fn possession_totp(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.possession_totp_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -207,7 +207,7 @@ impl AuthServer {
     async fn possession_totp_admitted(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
@@ -270,7 +270,7 @@ impl AuthServer {
         let target = match Self::possession_target(get("operation"), get("target_ref"), &path) {
             Ok(t) => t,
             Err(r) => {
-                return r;
+                return *r;
             }
         };
         if get("code").is_empty() {
@@ -316,11 +316,11 @@ impl AuthServer {
     pub(super) async fn generate_backups(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.generate_backups_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -328,7 +328,7 @@ impl AuthServer {
     async fn generate_backups_admitted(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let path = req.uri().path().to_owned();
         let ip = self.client_ip(&req).to_string();
@@ -455,11 +455,11 @@ impl AuthServer {
     pub(super) async fn push_verify(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.push_verify_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -532,7 +532,7 @@ impl AuthServer {
         operation: &str,
         target: &str,
         path: &str,
-    ) -> Result<Option<String>, Response<Body>> {
+    ) -> AuthResult<Option<String>> {
         if !matches!(
             operation,
             "totp.enroll"
@@ -544,21 +544,21 @@ impl AuthServer {
                 | "agent.grant.create"
                 | "agent.grant.widen"
         ) {
-            return Err(Self::push_problem(
+            return Err(Box::new(Self::push_problem(
                 400,
                 "unknown operation",
                 Some("invalid_operation"),
                 path,
-            ));
+            )));
         }
         if operation == "webauthn.revoke" {
             if target.is_empty() {
-                return Err(Self::push_problem(
+                return Err(Box::new(Self::push_problem(
                     400,
                     "target_ref is required for webauthn.revoke",
                     Some("invalid_target"),
                     path,
-                ));
+                )));
             }
             use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
             let bytes = URL_SAFE_NO_PAD
@@ -568,16 +568,21 @@ impl AuthServer {
             return bytes
                 .map(|b| Some(URL_SAFE_NO_PAD.encode(b)))
                 .ok_or_else(|| {
-                    Self::push_problem(400, "invalid target_ref", Some("invalid_target"), path)
+                    Box::new(Self::push_problem(
+                        400,
+                        "invalid target_ref",
+                        Some("invalid_target"),
+                        path,
+                    ))
                 });
         }
         if !target.is_empty() {
-            return Err(Self::push_problem(
+            return Err(Box::new(Self::push_problem(
                 400,
                 "target_ref is only valid for webauthn.revoke",
                 Some("invalid_target"),
                 path,
-            ));
+            )));
         }
         Ok(None)
     }
@@ -630,7 +635,7 @@ impl AuthServer {
         };
         let dpop_jkt = match self.resolve_dpop_cnf(fields.get("dpop_jwk"), &path).await {
             Ok(jkt) => jkt,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         // #454 (Q4): read the risk claim before the factor is consumed; a failed read refuses
         // here, so no factor is spent and no token is signed or stored.
@@ -677,11 +682,11 @@ impl AuthServer {
     pub(super) async fn push_approve(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.push_approve_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -754,11 +759,11 @@ impl AuthServer {
     pub(super) async fn push_send(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.push_send_admitted(req)).await;
         self.threat_tail(admitted, reply).await

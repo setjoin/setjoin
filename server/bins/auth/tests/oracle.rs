@@ -722,9 +722,9 @@ async fn login_success() {
     run("login-success").await.unwrap();
 }
 
-fn case<'a>(
+fn case(
     id: &str,
-    s: &'a Seed,
+    s: &Seed,
 ) -> (
     String,
     String,

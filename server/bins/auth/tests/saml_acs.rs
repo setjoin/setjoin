@@ -650,11 +650,6 @@ async fn every_failure_class_is_audited_without_a_session() {
                     &spec,
                 ),
             };
-            let xml = if matches!(label, "unsigned" | "badsig") || label == "wrongirt" {
-                xml
-            } else {
-                xml
-            };
             let r = acs(&w, &xml, &s.relay, &[tracking(&s)]).await?;
             assert_eq!(r.0, 401, "{label}: {}", r.2);
             assert!(r.2.contains("SAML authentication failed"), "{label}");

@@ -131,10 +131,7 @@ async fn cleanup(e: &Env, a: &fixture::Account) -> Result<(), Err> {
                 .map_err(Into::into);
         outcome = settle(outcome, step);
     }
-    let removed: Result<(), Err> = fixture::remove(&e.c, a)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
+    let removed = fixture::remove(&e.c, a).await;
     settle(outcome, removed)
 }
 /// Creates and seeds an account; a seeding error removes it before returning.
@@ -204,10 +201,10 @@ fn config(e: &Env) -> Config {
     cfg
 }
 async fn server(e: &Env) -> Result<AuthServer, Err> {
-    Ok(AuthServer::load(e.exec.clone(), config(e))
+    AuthServer::load(e.exec.clone(), config(e))
         .await?
         .with_threat_gate(&e.db.dsn)
-        .await?)
+        .await
 }
 async fn send(s: &AuthServer, r: Request<setjoin_auth::Body>) -> Result<Reply, Err> {
     let r = s.handle(r).await;
@@ -656,7 +653,7 @@ async fn refresh_risk_lookup_error_is_a_retryable_503() {
     }
     .await;
     let cleaned = async {
-        let residue = login_residue(&e, a.user, &[email.clone()]).await;
+        let residue = login_residue(&e, a.user, std::slice::from_ref(&email)).await;
         settle(
             settle(restore_flags(&e.c, &saved).await, residue),
             cleanup(&e, &a).await,
@@ -879,7 +876,7 @@ async fn refresh_authority_decides_before_the_risk_read() {
     }
     .await;
     let cleaned = async {
-        let residue = login_residue(&e, a.user, &[email.clone()]).await;
+        let residue = login_residue(&e, a.user, std::slice::from_ref(&email)).await;
         settle(
             settle(restore_flags(&e.c, &saved).await, residue),
             cleanup(&e, &a).await,
@@ -993,7 +990,7 @@ async fn server_error_does_not_increment_threat_attempts() {
             .await
             .map(|_| ())
             .map_err(Into::into);
-        let residue = login_residue(&e, a.user, &[email.clone()]).await;
+        let residue = login_residue(&e, a.user, std::slice::from_ref(&email)).await;
         settle(
             settle(
                 settle(

@@ -487,7 +487,7 @@ async fn n7_sso_guest_scope() -> Result<(), Err> {
     let closed = env.close().await;
     let cleanup = pristine
         .and(identity)
-        .and(removed.map_err(|e| -> Err { e.into() }))
+        .and(removed)
         .and(receipt_check)
         .and(closed);
     settle(result, cleanup)
@@ -583,10 +583,7 @@ async fn failclosed_sso_risk() -> Result<(), Err> {
         cleanup = settle(cleanup, settlement::cleanup_identity(&env.c, a.user).await);
     }
     if let Some(a) = &account {
-        let removed: Result<(), Err> = fixture::remove(&env.c, a)
-            .await
-            .map(|_| ())
-            .map_err(Into::into);
+        let removed = fixture::remove(&env.c, a).await;
         cleanup = settle(cleanup, removed);
     }
     // Residue rows (identity sources and their evidence, login events) are left
