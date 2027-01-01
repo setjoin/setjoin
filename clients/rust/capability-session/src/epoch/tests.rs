@@ -224,6 +224,7 @@ fn wiped_guard_cannot_keep_an_offline_capability_alive() {
     let mut session = CapabilitySession::default();
     let old = cached(&mut session);
     session.scoped_guard(FIRST).unwrap().mark_wiped().unwrap();
+    assert!(!session.unscoped_vault_is_wiped());
     assert_denied(&mut session, FIRST);
     assert_retired(old);
 }

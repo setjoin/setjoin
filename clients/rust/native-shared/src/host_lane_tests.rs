@@ -66,9 +66,6 @@ fn expect_reason<T>(result: napi::Result<T>, fragment: &str, what: &str) {
     }
 }
 
-/// One ordered pass over the boundary contract the shared wrappers owe the
-/// shells: locked fail-closed matrix → unlock semantics → per-plane
-/// round-trips → drive AsyncTask denial delegation. See the phase fns.
 #[test]
 fn napi_boundary_delegation_contract() {
     let _lane = lane_guard();
@@ -78,11 +75,11 @@ fn napi_boundary_delegation_contract() {
     unlock_is_fail_closed_replacing(&format!("{}/guard.db", dir.path()));
     secure_store_round_trip();
     vault_surfaces_on_fresh_vault();
-    mam_projection_and_wipe_latch();
     db_plane_allows_and_refuses(&format!("{}/cache.db", dir.path()));
     batch_and_migration_plane(&dir);
     attachment_cache_plane(&format!("{}/blob.db", dir.path()));
     drive_tasks_delegate_to_the_floor(&dir);
+    mam_projection_and_wipe_latch();
 }
 
 /// Before any unlock, every session-guarded export must throw "vault locked";
@@ -276,9 +273,6 @@ fn vault_surfaces_on_fresh_vault() {
     assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
 }
 
-/// MAM value cache through the wrappers: DTO-shaped JSON round-trips,
-/// malformed policy is refused at the boundary, and the durable wipe latch
-/// cycles mark → is → clear.
 fn mam_projection_and_wipe_latch() {
     mam_store_device_id("device-lane-1".into()).unwrap();
     mam_store_policy(
@@ -306,11 +300,22 @@ fn mam_projection_and_wipe_latch() {
         assert_eq!(mam_get_policy().unwrap().as_deref(), Some(policy.as_str()));
     }
 
+    assert!(db_is_open("mail".into()).unwrap());
+    secure_store_set("wipe-probe".into(), "live".into()).unwrap();
+    assert_eq!(
+        secure_store_get("wipe-probe".into()).unwrap().as_deref(),
+        Some("live")
+    );
+    mam_clear_wiped().unwrap();
     assert!(!mam_is_wiped().unwrap());
     mam_mark_wiped().unwrap();
     assert!(mam_is_wiped().unwrap());
-    mam_clear_wiped().unwrap();
-    assert!(!mam_is_wiped().unwrap());
+    assert!(!vault_is_unlocked().unwrap());
+    assert!(mam_get_policy().unwrap().is_none());
+    assert!(secure_store_get("wipe-probe".into()).unwrap().is_none());
+    expect_reason(db_is_open("mail".into()), "vault locked", "wiped store");
+    expect_reason(mam_clear_wiped(), "vault locked", "wiped device");
+    assert!(mam_is_wiped().unwrap());
 }
 
 /// The SQL plane's native floor as the wrappers surface it: single allowlisted

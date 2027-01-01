@@ -26,6 +26,7 @@ fn unlock_matrix_is_fail_closed_and_replaces_derived_engine() {
         .open_keystore(guard_path.clone(), &wrong_store, "open")
         .is_err());
     assert!(!session.is_unlocked());
+    assert!(!session.unscoped_vault_is_wiped());
     assert_eq!(session.secure_get("missing".into()).unwrap(), None);
     assert!(matches!(
         session.secure_set("key".into(), "value".into()),
@@ -47,6 +48,7 @@ fn unlock_matrix_is_fail_closed_and_replaces_derived_engine() {
         .open_keystore(guard_path, &wrong_store, "open")
         .is_err());
     assert!(!session.is_unlocked());
+    assert!(!session.unscoped_vault_is_wiped());
     assert_eq!(session.secure_get("missing".into()).unwrap(), None);
 }
 
@@ -58,16 +60,24 @@ fn wiping_an_open_vault_blocks_guard_and_offline_access() {
             .open_keystore(":memory:".into(), &FakeSecureStore::new(), "open")
             .unwrap();
         assert!(session.is_unlocked());
+        assert!(!session.unscoped_vault_is_wiped());
         if cache_offline {
             session.offline_core().unwrap();
         }
         session.guard_core().unwrap().mark_wiped().unwrap();
 
+        assert!(session.unscoped_vault_is_wiped());
         assert!(!session.is_unlocked());
         assert!(session.guard_core_if_unlocked().is_none());
         assert!(matches!(session.guard_core(), Err(SessionError::Locked)));
         assert_eq!(session.secure_get("k".into()).unwrap(), None);
         assert!(matches!(session.offline_core(), Err(SessionError::Locked)));
+
+        session
+            .open_keystore(":memory:".into(), &FakeSecureStore::new(), "replace")
+            .unwrap();
+        assert!(session.is_unlocked());
+        assert!(!session.unscoped_vault_is_wiped());
     }
 }
 

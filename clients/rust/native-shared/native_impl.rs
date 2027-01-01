@@ -461,24 +461,15 @@ pub fn mam_mark_wiped() -> napi::Result<()> {
         .map_err(|e| napi::Error::from_reason(e.to_string()))
 }
 
-/// Whether a remote wipe has been latched. Returns `false` when locked
-/// (mirrors `mam.rs::mam_is_wiped`).
-///
-/// State semantics (SEC-STATE-FAILOPEN, v1 shape kept — shell parity is
-/// contractual): when locked, `false` means UNKNOWN, not "verified not wiped".
-/// Consult this only after unlock (enforcement paths throw "vault locked" via
-/// `session_guard`; `mam_mark_wiped` itself throws when locked).
+/// A wiped vault reports true even though it can no longer grant access.
+/// Without an unscoped vault, false means unknown.
 #[napi]
 pub fn mam_is_wiped() -> napi::Result<bool> {
     let session = session_slot().lock().map_err(|_| poisoned())?;
-    Ok(session
-        .guard_core_if_unlocked()
-        .map(|core| core.is_wiped())
-        .unwrap_or(false))
+    Ok(session.unscoped_vault_is_wiped())
 }
 
-/// Clear the wipe latch after a successful re-enrolment (guard-core
-/// `clear_wiped`). Throws when locked.
+/// Requires an unlocked vault. This cannot re-arm a wiped session.
 #[napi]
 pub fn mam_clear_wiped() -> napi::Result<()> {
     let core = session_guard()?;

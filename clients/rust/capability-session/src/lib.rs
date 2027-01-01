@@ -92,6 +92,11 @@ impl CapabilitySession {
         self.unlocked_guard().is_some()
     }
 
+    /// An absent or scoped vault exposes no wipe status to the desktop bridge.
+    pub fn unscoped_vault_is_wiped(&self) -> bool {
+        !self.fence.is_scoped() && self.guard.as_ref().is_some_and(|guard| guard.is_wiped())
+    }
+
     fn unlocked_guard(&self) -> Option<&Arc<GuardCore>> {
         self.guard
             .as_ref()
