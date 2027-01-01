@@ -479,13 +479,20 @@ mod tests {
             let host = HostConfig::parse_ordered("", &[]).unwrap();
             let cfg = Config::from_host(&host, true).unwrap();
             assert!(cfg.worker_dsn.as_deref() == expected);
-            if case == "missing" {
-                for (setting, expected) in [("   ", None), (WORKER, Some(WORKER))] {
-                    let yaml = format!("db:\n  worker_dsn: '{setting}'");
-                    let host = HostConfig::parse_ordered(&yaml, &[]).unwrap();
-                    let cfg = Config::from_host(&host, true).unwrap();
-                    assert!(cfg.worker_dsn.as_deref() == expected);
-                }
+            for (setting, fallback) in [
+                ("   ", None),
+                (WORKER, Some(WORKER)),
+                ("user=file", Some("user=file")),
+            ] {
+                let yaml = format!("db:\n  worker_dsn: '{setting}'");
+                let host = HostConfig::parse_ordered(&yaml, &[]).unwrap();
+                let cfg = Config::from_host(&host, true).unwrap();
+                let selected = if case == "missing" {
+                    fallback
+                } else {
+                    expected
+                };
+                assert!(cfg.worker_dsn.as_deref() == selected);
             }
             return;
         }
