@@ -164,7 +164,13 @@ async fn approval_orphans(
         .await?;
     tx.execute(
         insert,
-        &[&"mail.group_moderation", &user, &unrelated, &false, &"pending"],
+        &[
+            &"mail.group_moderation",
+            &user,
+            &unrelated,
+            &false,
+            &"pending",
+        ],
     )
     .await?;
     deleted.push(unrelated);

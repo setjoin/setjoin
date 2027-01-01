@@ -714,7 +714,11 @@ impl Orchestrator {
 
     /// `StartJob`: begin a job on a background task.
     pub fn start_job(&self, id: i64) -> Result<(), String> {
-        let mut active = self.0.active.lock().map_err(|_| "active jobs unavailable")?;
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .map_err(|_| "active jobs unavailable")?;
         self.start_job_locked(&mut active, id)
     }
 
@@ -776,7 +780,11 @@ impl Orchestrator {
     /// resume before it leaves `active`; if it is already running normally, acknowledge;
     /// if its task already exited (e.g. paused), start it again (#229, #317).
     pub fn resume_job(&self, id: i64) -> Result<(), String> {
-        let mut active = self.0.active.lock().map_err(|_| "active jobs unavailable")?;
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .map_err(|_| "active jobs unavailable")?;
         match active.get(&id).cloned() {
             Some(js) => {
                 if js.paused() {
@@ -2181,7 +2189,10 @@ mod tests {
             }
         }
         let error = "ERROR: BZ048 in message (SQLSTATE 40001)".to_owned();
-        assert_eq!(pause_action(3, Err(error.clone())), PauseAction::Fail(error));
+        assert_eq!(
+            pause_action(3, Err(error.clone())),
+            PauseAction::Fail(error)
+        );
     }
 
     fn item(uid: u32, version: &str) -> SourceItem {

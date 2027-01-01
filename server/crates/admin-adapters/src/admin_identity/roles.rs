@@ -361,9 +361,11 @@ pub(super) async fn serve(
             )
             .await
             {
-                CommandOutcome::Committed(reply) => {
-                    created("id", reply.id.unwrap_or_default(), hyper::StatusCode::CREATED)
-                }
+                CommandOutcome::Committed(reply) => created(
+                    "id",
+                    reply.id.unwrap_or_default(),
+                    hyper::StatusCode::CREATED,
+                ),
                 CommandOutcome::RolledBack(e) => {
                     failed(
                         factory,
@@ -473,7 +475,9 @@ pub(super) async fn serve(
                 eligible: assign && body.eligible.unwrap_or(false),
             };
             match db::enqueue_bulk(factory, user_principal, admin_proof, &job, operation).await {
-                CommandOutcome::Committed(job) => created("jobId", job, hyper::StatusCode::ACCEPTED),
+                CommandOutcome::Committed(job) => {
+                    created("jobId", job, hyper::StatusCode::ACCEPTED)
+                }
                 CommandOutcome::RolledBack(e) => {
                     failed(
                         factory,

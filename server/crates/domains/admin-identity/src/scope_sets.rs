@@ -341,7 +341,10 @@ mod tests {
         assert!(created_with_members(r#"{"status":201}"#, true).is_err());
         let refusal = r#"{"status":403,"detail":"domain denied"}"#;
         let err = created_with_members(refusal, false).unwrap_err();
-        assert_eq!(problem_of(&Rejection::Body(err)).map(|p| p.status), Some(403));
+        assert_eq!(
+            problem_of(&Rejection::Body(err)).map(|p| p.status),
+            Some(403)
+        );
     }
 
     #[test]
