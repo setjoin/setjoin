@@ -206,6 +206,7 @@ export class MirrorService {
 	private regularMembers?: Set<number>;
 	private selectionScope?: { revision?: number; unavailable: Set<number>; members?: Set<number> };
 	private applyingSelection?: Promise<Set<number> | undefined>;
+	private handoffsInProgress = 0;
 	private rootQueue = Promise.resolve();
 	private spaces = new Map<number, SpaceRuntime>();
 	private blockedSpaces = new Map<number, BlockedSpace>();
@@ -268,7 +269,9 @@ export class MirrorService {
 		if (this.serverOrigin && this.serverOrigin !== cfg.serverOrigin) {
 			throw new Error('Drive origin changed');
 		}
-		if (this.applyingSelection) throw new Error('Drive configuration in progress');
+		if (this.applyingSelection || (!this.deps.windowsRoots && this.handoffsInProgress > 0)) {
+			throw new Error('Drive configuration in progress');
+		}
 		const next = cfg.spaces.map(space => ({ ...space, excludes: [...space.excludes] }));
 		const selected = new Map(next.map(space => [space.spaceId, space]));
 		if (selected.size !== cfg.spaces.length) throw new Error('Duplicate Drive space');
@@ -394,18 +397,27 @@ export class MirrorService {
 			await Promise.allSettled([this.applyingSelection]);
 			this.shutdown.signal.throwIfAborted();
 		}
-		const expiry = this.checkBearerAndBindAccount(token, expiresAt);
-		this.replaceToken(token, expiry);
-		return this.refreshConfiguredSpaces();
+		// Handoffs can supersede each other while an earlier watcher is stopping.
+		this.handoffsInProgress++;
+		try {
+			const expiry = this.checkBearerAndBindAccount(token, expiresAt);
+			this.replaceToken(token, expiry);
+			return await this.refreshConfiguredSpaces();
+		} finally {
+			this.handoffsInProgress--;
+		}
 	}
 
 	private async refreshConfiguredSpaces(edit?: SelectionEdit): Promise<Set<number> | undefined> {
+		const generation = this.tokenGeneration;
 		this.regularMembers = undefined;
 		let members: Set<number> | undefined;
 		if (await this.ensureReady(true)) {
 			members = await this.reconcileSpaces(edit);
 			this.startPollLoop();
 		}
+		// Reads queued before a newer handoff cannot publish its membership.
+		if (!this.deps.windowsRoots && generation === this.tokenGeneration) this.regularMembers = members;
 		// A locked store, a paused restart or deselecting the last space can
 		// leave the tray without a subsequent sync pass to publish the change.
 		if (!this.shutdown.signal.aborted) this.notify();
@@ -1119,7 +1131,7 @@ export class MirrorService {
 		const userId = this.selfUserId();
 		const members = validMembership(remote, !this.deps.windowsRoots)
 			? new Set(remote.filter(s => s.classification === 'regular' && s.aclMode === 'acl').map(s => s.id)) : undefined;
-		this.regularMembers = members;
+		if (this.deps.windowsRoots) this.regularMembers = members;
 		const scope = this.selectionScope;
 		if (scope && members) {
 			const changed = scope.members
@@ -1282,6 +1294,7 @@ export class MirrorService {
 				this.syncCoordinator.trigger({ kind: 'space', id: String(cfg.spaceId) }, { immediate: true });
 			}
 		}
+		if (!this.deps.windowsRoots && !sessionCurrent()) return;
 		if (this.running) {
 			this.reschedulePollTimer();
 		}

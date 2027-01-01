@@ -176,6 +176,9 @@ replacement cannot recheck membership, the original selection stays in
 place. A suspended root requests a fresh token through `auth-expired`
 before it resumes sync. A partial or ambiguous list leaves that root
 suspended. A token handoff waits for a pending hosted save to finish.
+Hosted saves refuse changes while any handoff is still updating mirrors.
+Only the latest handoff can publish membership to polls after its watchers
+have settled. A failed read withholds issue paths until the next valid list.
 A stale selection read retains only placeholder rows without a revision,
 folder names or issue paths. The sheet requires a fresh read before editing.
 The selection lasts for the life of the service. See the
