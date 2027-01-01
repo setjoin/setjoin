@@ -718,6 +718,14 @@ pub async fn authorize_issue(
     })
 }
 
+pub struct CodeExchangeParams<'a> {
+    pub code: &'a str,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub resource: &'a str,
+    pub code_verifier: &'a str,
+}
+
 pub async fn exchange_code(
     tx: &TxFactory,
     authority: &dyn AuthAuthority,
@@ -725,12 +733,15 @@ pub async fn exchange_code(
     email: &str,
     client_ip: &str,
     expected_mcp_resource: &str,
-    code: &str,
-    client_id: &str,
-    redirect_uri: &str,
-    resource: &str,
-    code_verifier: &str,
+    params: CodeExchangeParams<'_>,
 ) -> Result<TokenExchangeResponse, OAuthError> {
+    let CodeExchangeParams {
+        code,
+        client_id,
+        redirect_uri,
+        resource,
+        code_verifier,
+    } = params;
     if !is_valid_code_verifier(code_verifier) {
         return Err(OAuthError::invalid_grant(
             "missing or malformed PKCE code_verifier",
@@ -773,6 +784,13 @@ pub async fn exchange_code(
     finish_token_minting(authority, email, res, new_refresh).await
 }
 
+pub struct RefreshTokenParams<'a> {
+    pub refresh_token: &'a str,
+    pub client_id: &'a str,
+    pub resource: Option<&'a str>,
+    pub scope: Option<&'a str>,
+}
+
 pub async fn rotate_refresh_token(
     tx: &TxFactory,
     authority: &dyn AuthAuthority,
@@ -780,11 +798,14 @@ pub async fn rotate_refresh_token(
     email: &str,
     client_ip: &str,
     expected_mcp_resource: &str,
-    refresh_token: &str,
-    client_id: &str,
-    resource: Option<&str>,
-    scope: Option<&str>,
+    params: RefreshTokenParams<'_>,
 ) -> Result<TokenExchangeResponse, OAuthError> {
+    let RefreshTokenParams {
+        refresh_token,
+        client_id,
+        resource,
+        scope,
+    } = params;
     let res_param = refresh_resource(resource, expected_mcp_resource)?;
     let scopes_opt: Option<Vec<String>> = match scope.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {

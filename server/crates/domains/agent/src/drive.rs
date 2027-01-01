@@ -12,7 +12,7 @@ use crate::{
         MAX_RESPONSE_BYTES,
     },
     parse_reducer_json, parse_reducer_json_owned, record_agent_audit, sha256_hex, sql,
-    unwrap_user_outcome, user_envelope, AgentError,
+    unwrap_user_outcome, user_envelope, AgentError, AuditTarget,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::principals::{AgentPrincipal, TxFactory};
@@ -26,18 +26,20 @@ use tokio::sync::mpsc;
 
 pub const MAX_DRIVE_DRAFT_BYTES: usize = 256 * 1024;
 
+pub type OpenChunkStream<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::Receiver<Result<Vec<u8>, String>>, AgentError>>
+            + Send
+            + 'a,
+    >,
+>;
+
 pub trait DriveBlobReader: Send + Sync {
     fn open_chunk_stream<'a>(
         &'a self,
         storage_ref: &'a str,
         size_bytes: u64,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<mpsc::Receiver<Result<Vec<u8>, String>>, AgentError>>
-                + Send
-                + 'a,
-        >,
-    >;
+    ) -> OpenChunkStream<'a>;
 }
 
 pub trait DriveBlobWriter: Send + Sync {
@@ -96,8 +98,7 @@ async fn require_drive_read_scope(
         tx,
         agent,
         tool_name,
-        Some("drive"),
-        &[],
+        AuditTarget(Some("drive"), &[]),
         "denied",
         &json!({
             "reason": "missing_scope",
@@ -159,8 +160,7 @@ pub async fn drive_search(
                 tx,
                 agent,
                 "drive_search",
-                Some("drive_space"),
-                &ids,
+                AuditTarget(Some("drive_space"), &ids),
                 "error",
                 &json!({"reason": "not_found", "transport": transport}),
                 client_ip,
@@ -177,8 +177,7 @@ pub async fn drive_search(
                 tx,
                 agent,
                 "drive_search",
-                Some("drive_space"),
-                &ids,
+                AuditTarget(Some("drive_space"), &ids),
                 "denied",
                 &json!({"reason": "excluded_space", "transport": transport}),
                 client_ip,
@@ -270,7 +269,7 @@ pub async fn drive_search(
         truncated: false,
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
+    while serde_json::to_vec(&resp).is_ok_and(|b| b.len() > MAX_RESPONSE_BYTES)
         && !resp.items.is_empty()
     {
         resp.items.pop();
@@ -283,8 +282,7 @@ pub async fn drive_search(
         tx,
         agent,
         "drive_search",
-        Some("drive_node"),
-        &target_ids,
+        AuditTarget(Some("drive_node"), &target_ids),
         "ok",
         &json!({
             "space_id": req.space_id,
@@ -339,8 +337,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_file"),
-                &[node_str],
+                AuditTarget(Some("drive_file"), &[node_str]),
                 "error",
                 &json!({"reason": "not_found", "transport": transport}),
                 client_ip,
@@ -353,8 +350,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_file"),
-                &[node_str],
+                AuditTarget(Some("drive_file"), &[node_str]),
                 "denied",
                 &json!({"reason": "excluded_space", "transport": transport}),
                 client_ip,
@@ -369,8 +365,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_node"),
-                &[node_str],
+                AuditTarget(Some("drive_node"), &[node_str]),
                 "error",
                 &json!({"reason": "not_file", "transport": transport}),
                 client_ip,
@@ -385,8 +380,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_file"),
-                &[node_str],
+                AuditTarget(Some("drive_file"), &[node_str]),
                 "denied",
                 &json!({"reason": "download_forbidden", "transport": transport}),
                 client_ip,
@@ -432,8 +426,7 @@ pub async fn drive_read_text(
             tx,
             agent,
             "drive_read_text",
-            Some("drive_file"),
-            &[node_str, ver_id_str],
+            AuditTarget(Some("drive_file"), &[node_str, ver_id_str]),
             "denied",
             &json!({
                 "reason": "unsupported_or_binary_type",
@@ -471,8 +464,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_file"),
-                &[node_str, ver_id_str],
+                AuditTarget(Some("drive_file"), &[node_str, ver_id_str]),
                 "error",
                 &json!({"reason": "stream_or_binary_rejected", "transport": transport}),
                 client_ip,
@@ -505,8 +497,7 @@ pub async fn drive_read_text(
         tx,
         agent,
         "drive_read_text",
-        Some("drive_file"),
-        &[node_str.clone(), ver_id_str.clone()],
+        AuditTarget(Some("drive_file"), &[node_str.clone(), ver_id_str.clone()]),
         "ok",
         &json!({
             "space_id": space_id,
@@ -610,9 +601,14 @@ async fn stream_and_frame_drive_text(
     Ok(env)
 }
 
-fn validate_drive_draft_input(
-    req: &AgentDriveWriteDraftRequest,
-) -> Result<(Option<i64>, Option<i64>, Option<String>, Option<String>), AgentError> {
+struct DriveDraft {
+    node_id: Option<i64>,
+    base_version: Option<i64>,
+    name: Option<String>,
+    content_type: Option<String>,
+}
+
+fn validate_drive_draft_input(req: &AgentDriveWriteDraftRequest) -> Result<DriveDraft, AgentError> {
     let bytes = req.content.as_bytes();
     if bytes.len() > MAX_DRIVE_DRAFT_BYTES {
         return Err(AgentError::InvalidArgument(
@@ -679,7 +675,12 @@ fn validate_drive_draft_input(
     }
 
     let content_type_opt = non_empty_opt(req.content_type.as_deref());
-    Ok((node_id_opt, base_version_opt, name_opt, content_type_opt))
+    Ok(DriveDraft {
+        node_id: node_id_opt,
+        base_version: base_version_opt,
+        name: name_opt,
+        content_type: content_type_opt,
+    })
 }
 
 pub async fn drive_write_draft(
@@ -695,8 +696,7 @@ pub async fn drive_write_draft(
             tx,
             agent,
             "drive_write_draft",
-            Some("drive_node"),
-            &[],
+            AuditTarget(Some("drive_node"), &[]),
             "denied",
             &json!({
                 "reason": "missing_scope",
@@ -711,8 +711,12 @@ pub async fn drive_write_draft(
         ));
     }
 
-    let (node_id_opt, base_version_opt, name_opt, content_type_opt) =
-        validate_drive_draft_input(&req)?;
+    let DriveDraft {
+        node_id: node_id_opt,
+        base_version: base_version_opt,
+        name: name_opt,
+        content_type: content_type_opt,
+    } = validate_drive_draft_input(&req)?;
 
     let uid = agent.user().get();
     let preflight_rows = tx
@@ -737,8 +741,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": "excluded_space", "space_id": req.space_id, "transport": transport}),
                 client_ip,
@@ -753,8 +756,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": "forbidden", "space_id": req.space_id, "transport": transport}),
                 client_ip,
@@ -784,8 +786,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "error",
                 &json!({"reason": other, "transport": transport}),
                 client_ip,
@@ -814,8 +815,7 @@ pub async fn drive_write_draft(
             tx,
             agent,
             "drive_write_draft",
-            Some("drive_node"),
-            &audit_targets,
+            AuditTarget(Some("drive_node"), &audit_targets),
             "denied",
             &json!({"reason": "disallowed_file_type", "transport": transport}),
             client_ip,
@@ -913,8 +913,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                std::slice::from_ref(&node_id),
+                AuditTarget(Some("drive_node"), std::slice::from_ref(&node_id)),
                 "ok",
                 &json!({
                     "space_id": space_id,
@@ -944,8 +943,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": "excluded_space", "transport": transport}),
                 client_ip,
@@ -980,8 +978,7 @@ async fn require_drive_act_scope(
         tx,
         agent,
         tool_name,
-        Some(target_type),
-        &[],
+        AuditTarget(Some(target_type), &[]),
         "denied",
         &json!({
             "reason": "missing_scope",
@@ -994,9 +991,14 @@ async fn require_drive_act_scope(
     Err(AgentError::Forbidden("missing drive:act scope".into()))
 }
 
-fn validate_drive_share_input(
-    req: &AgentDriveShareRequest,
-) -> Result<(Option<i64>, String, Option<String>, Option<i64>), AgentError> {
+struct DriveShare {
+    folder_id: Option<i64>,
+    role: String,
+    grantee_email: Option<String>,
+    grantee_user_id: Option<i64>,
+}
+
+fn validate_drive_share_input(req: &AgentDriveShareRequest) -> Result<DriveShare, AgentError> {
     if req.space_id <= 0 {
         return Err(AgentError::InvalidArgument(
             "spaceId must be a positive integer".into(),
@@ -1039,7 +1041,12 @@ fn validate_drive_share_input(
             "granteeEmail or granteeUserId is required".into(),
         ));
     }
-    Ok((folder_id_opt, role, grantee_email_opt, req.grantee_user_id))
+    Ok(DriveShare {
+        folder_id: folder_id_opt,
+        role,
+        grantee_email: grantee_email_opt,
+        grantee_user_id: req.grantee_user_id,
+    })
 }
 
 fn checked_share_folder(
@@ -1106,8 +1113,12 @@ pub async fn drive_share(
         transport,
     )
     .await?;
-    let (folder_id_opt, role, grantee_email_opt, grantee_uid_opt) =
-        validate_drive_share_input(&req)?;
+    let DriveShare {
+        folder_id: folder_id_opt,
+        role,
+        grantee_email: grantee_email_opt,
+        grantee_user_id: grantee_uid_opt,
+    } = validate_drive_share_input(&req)?;
 
     let uid = agent.user().get();
     let rows = tx
@@ -1135,8 +1146,7 @@ pub async fn drive_share(
                 tx,
                 agent,
                 "drive_share",
-                Some("drive_space"),
-                &audit_targets,
+                AuditTarget(Some("drive_space"), &audit_targets),
                 "denied",
                 &json!({"reason": "excluded_space", "space_id": req.space_id, "transport": transport}),
                 client_ip,
@@ -1155,8 +1165,7 @@ pub async fn drive_share(
                 tx,
                 agent,
                 "drive_share",
-                Some("drive_space"),
-                &audit_targets,
+                AuditTarget(Some("drive_space"), &audit_targets),
                 "denied",
                 &json!({"reason": reason, "space_id": req.space_id, "transport": transport}),
                 client_ip,
@@ -1337,8 +1346,7 @@ pub async fn drive_delete(
                 tx,
                 agent,
                 "drive_delete",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": "excluded_space", "node_id": node_id, "transport": transport}),
                 client_ip,
@@ -1357,8 +1365,7 @@ pub async fn drive_delete(
                 tx,
                 agent,
                 "drive_delete",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": reason, "node_id": node_id, "transport": transport}),
                 client_ip,
@@ -1457,13 +1464,7 @@ mod tests {
             &'a self,
             _storage_ref: &'a str,
             _size_bytes: u64,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<mpsc::Receiver<Result<Vec<u8>, String>>, AgentError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
+        ) -> OpenChunkStream<'a> {
             let opened = self.chunks_opened.clone();
             let payload = self.chunk_bytes.clone();
             Box::pin(async move {
@@ -1621,7 +1622,7 @@ mod tests {
             base_version_id: None,
             note: None,
         };
-        assert_eq!(validate_drive_draft_input(&req).unwrap().3, None);
+        assert_eq!(validate_drive_draft_input(&req).unwrap().content_type, None);
         for mime in ["", "  ", "\r\n", "\ntext/plain", "text/plain\r\n"] {
             req.content_type = Some(mime.into());
             assert!(matches!(
@@ -1631,7 +1632,10 @@ mod tests {
         }
         req.content_type = Some(" text/plain ".into());
         assert_eq!(
-            validate_drive_draft_input(&req).unwrap().3.as_deref(),
+            validate_drive_draft_input(&req)
+                .unwrap()
+                .content_type
+                .as_deref(),
             Some("text/plain")
         );
     }
@@ -1721,11 +1725,11 @@ mod tests {
             role: "Editor".into(),
             ttl_seconds: Some(300),
         };
-        let (folder_id, role, email, uid) = validate_drive_share_input(&ok_share).unwrap();
-        assert_eq!(folder_id, None);
-        assert_eq!(role, "editor");
-        assert_eq!(email.as_deref(), Some("bob@example.com"));
-        assert_eq!(uid, None);
+        let share = validate_drive_share_input(&ok_share).unwrap();
+        assert_eq!(share.folder_id, None);
+        assert_eq!(share.role, "editor");
+        assert_eq!(share.grantee_email.as_deref(), Some("bob@example.com"));
+        assert_eq!(share.grantee_user_id, None);
 
         let mut folder_share = ok_share;
         for blank in ["", "  "] {
@@ -1737,7 +1741,7 @@ mod tests {
         }
         folder_share.folder_node_id = Some("99".into());
         assert_eq!(
-            validate_drive_share_input(&folder_share).unwrap().0,
+            validate_drive_share_input(&folder_share).unwrap().folder_id,
             Some(99)
         );
 

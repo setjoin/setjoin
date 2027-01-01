@@ -28,13 +28,13 @@ use serde_json::{json, Value};
 use setjoin_agent::cimd::CimdClient;
 use setjoin_agent::oauth::{
     canonical_mcp_resource, check_no_token_passthrough, exchange_code, redirect_uri_matches,
-    rotate_refresh_token, validate_resource_indicator, AuthorizeError, AuthorizeParams, OAuthError,
-    ALL_SUPPORTED_SCOPES,
+    rotate_refresh_token, validate_resource_indicator, AuthorizeError, AuthorizeParams,
+    CodeExchangeParams, OAuthError, RefreshTokenParams, ALL_SUPPORTED_SCOPES,
 };
 use setjoin_agent::{
-    calendar::{AgentCalendarMutateOutcome, CalendarListQuery},
+    calendar::{AgentCalendarMutateOutcome, CalendarGetQuery, CalendarListQuery},
     chat::{ChatChannelListQuery, ChatReadMessagesQuery},
-    drive::{DriveBlobReader, DriveBlobWriter},
+    drive::{DriveBlobReader, DriveBlobWriter, OpenChunkStream},
     AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentChatPostMessageRequest,
     AgentConfirmDecisionRequest, AgentDriveDeleteRequest, AgentDriveSearchRequest,
     AgentDriveShareRequest, AgentDriveWriteDraftRequest, AgentError, AgentMailOrganizeRequest,
@@ -86,17 +86,7 @@ impl DriveBlobReader for GatewayDriveBlobReader {
         &'a self,
         storage_ref: &'a str,
         size_bytes: u64,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<
-                        tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
-                        AgentError,
-                    >,
-                > + Send
-                + 'a,
-        >,
-    > {
+    ) -> OpenChunkStream<'a> {
         Box::pin(async move {
             let mut body = self
                 .0
@@ -337,9 +327,9 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     }
                     if method == Method::POST {
                         let payload: AgentConfirmDecisionRequest =
-                            match read_agent_json(&mut req, problems).await {
+                            match read_agent_json(&mut req).await {
                                 Ok(p) => p,
-                                Err(resp) => return resp,
+                                Err(err) => return problems.body_error(err),
                             };
                         let outcome = match setjoin_agent::actions::confirm_decide(
                             &tx,
@@ -434,12 +424,14 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             if path == "/api/v1/agent/oauth/authorize" {
                 return handle_oauth_authorize(
                     &tx,
-                    &user,
-                    &session_claims,
+                    AuthorizeSession {
+                        user: &user,
+                        session_claims: &session_claims,
+                        client_ip: &client_ip,
+                    },
                     reauth_header,
                     req,
                     &method,
-                    &client_ip,
                     &origin,
                     problems,
                 )
@@ -453,11 +445,10 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 };
             }
             if path == "/api/v1/agent/grants" && method == Method::POST {
-                let payload: CreateAgentGrantRequest =
-                    match read_agent_json(&mut req, problems).await {
-                        Ok(p) => p,
-                        Err(resp) => return resp,
-                    };
+                let payload: CreateAgentGrantRequest = match read_agent_json(&mut req).await {
+                    Ok(p) => p,
+                    Err(err) => return problems.body_error(err),
+                };
                 let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
                 return match setjoin_agent::grants::create_grant(
                     &tx,
@@ -477,11 +468,11 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 if !grant_id.is_empty() && !grant_id.contains('/') {
                     let grant_id = grant_id.to_owned();
                     if method == Method::PATCH {
-                        let payload: UpdateAgentGrantRequest =
-                            match read_agent_json(&mut req, problems).await {
-                                Ok(p) => p,
-                                Err(resp) => return resp,
-                            };
+                        let payload: UpdateAgentGrantRequest = match read_agent_json(&mut req).await
+                        {
+                            Ok(p) => p,
+                            Err(err) => return problems.body_error(err),
+                        };
                         let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
                         return match setjoin_agent::grants::update_grant(
                             &tx,
@@ -637,17 +628,26 @@ async fn handle_oauth_discovery(
     res
 }
 
+struct AuthorizeSession<'a> {
+    user: &'a setjoin_authz::principals::UserPrincipal,
+    session_claims: &'a str,
+    client_ip: &'a str,
+}
+
 async fn handle_oauth_authorize(
     tx: &setjoin_authz::principals::TxFactory,
-    user: &setjoin_authz::principals::UserPrincipal,
-    session_claims: &str,
+    session: AuthorizeSession<'_>,
     reauth_header: Option<String>,
     mut req: Request<Body>,
     method: &Method,
-    client_ip: &str,
     origin: &str,
     problems: AgentProblems<'_>,
 ) -> Response<Body> {
+    let AuthorizeSession {
+        user,
+        session_claims,
+        client_ip,
+    } = session;
     let proto = problems.scheme;
     let Ok(cimd) = shared_cimd_client() else {
         return oauth_error_response(
@@ -994,11 +994,13 @@ async fn handle_oauth_token(
                 &email,
                 client_ip,
                 &expected_resource,
-                &code,
-                &client_id,
-                &redirect_uri,
-                &resource,
-                &code_verifier,
+                CodeExchangeParams {
+                    code: &code,
+                    client_id: &client_id,
+                    redirect_uri: &redirect_uri,
+                    resource: &resource,
+                    code_verifier: &code_verifier,
+                },
             )
             .await
             {
@@ -1053,10 +1055,12 @@ async fn handle_oauth_token(
                 &email,
                 client_ip,
                 &expected_resource,
-                &refresh_token,
-                &client_id,
-                resource.as_deref(),
-                scope.as_deref(),
+                RefreshTokenParams {
+                    refresh_token: &refresh_token,
+                    client_id: &client_id,
+                    resource: resource.as_deref(),
+                    scope: scope.as_deref(),
+                },
             )
             .await
             {
@@ -1168,9 +1172,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/mail/search" && *method == Method::POST {
-        let payload: AgentMailSearchRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentMailSearchRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::mail::mail_search(
             &tx, &admission, &agent, client_ip, "rest", payload,
@@ -1201,9 +1205,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/mail/drafts" && *method == Method::POST {
-        let payload: AgentMailUpsertDraftRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentMailUpsertDraftRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::mail::mail_upsert_draft(
             &tx, &admission, &agent, client_ip, "rest", payload,
@@ -1216,9 +1220,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/mail/organize" && *method == Method::POST {
-        let payload: AgentMailOrganizeRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentMailOrganizeRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::mail::mail_organize(
             &tx, &admission, &agent, client_ip, "rest", payload,
@@ -1231,9 +1235,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/mail/send" && *method == Method::POST {
-        let payload: AgentMailSendRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentMailSendRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::mail::mail_send(
             &tx, &admission, &agent, client_ip, "rest", origin, payload,
@@ -1246,9 +1250,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/mail/trash" && *method == Method::POST {
-        let payload: AgentMailTrashRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentMailTrashRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::mail::mail_trash(
             &tx, &admission, &agent, client_ip, "rest", origin, payload,
@@ -1296,9 +1300,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/calendar/events" && *method == Method::POST {
-        let payload: AgentCalendarMutateRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentCalendarMutateRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::calendar::calendar_propose_mutate(
             &tx, &admission, &agent, client_ip, "rest", origin, payload,
@@ -1328,9 +1332,11 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 &agent,
                 client_ip,
                 "rest",
-                event_id,
-                owner_email.as_deref(),
-                mailbox_id,
+                CalendarGetQuery {
+                    event_id,
+                    owner_email: owner_email.as_deref(),
+                    mailbox_id,
+                },
             )
             .await
             {
@@ -1341,10 +1347,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/calendar/freebusy" && *method == Method::POST {
-        let payload: AgentCalendarFreeBusyRequest = match read_agent_json(&mut req, problems).await
-        {
+        let payload: AgentCalendarFreeBusyRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::calendar::calendar_freebusy(
             &tx, &admission, &agent, client_ip, "rest", payload,
@@ -1363,9 +1368,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         drive_reader.as_ref().map(|r| r as &dyn DriveBlobWriter);
 
     if path == "/api/v1/agent/drive/drafts" && *method == Method::POST {
-        let payload: AgentDriveWriteDraftRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentDriveWriteDraftRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::drive::drive_write_draft(
             &tx,
@@ -1383,9 +1388,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/drive/share" && *method == Method::POST {
-        let payload: AgentDriveShareRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentDriveShareRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::drive::drive_share(
             &tx, &agent, client_ip, "rest", origin, payload,
@@ -1398,9 +1403,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/drive/delete" && *method == Method::POST {
-        let payload: AgentDriveDeleteRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentDriveDeleteRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::drive::drive_delete(
             &tx, &agent, client_ip, "rest", origin, payload,
@@ -1413,9 +1418,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/drive/search" && *method == Method::POST {
-        let payload: AgentDriveSearchRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentDriveSearchRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::drive::drive_search(&tx, &agent, client_ip, "rest", payload)
             .await
@@ -1472,9 +1477,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/chat/messages" && *method == Method::POST {
-        let payload: AgentChatPostMessageRequest = match read_agent_json(&mut req, problems).await {
+        let payload: AgentChatPostMessageRequest = match read_agent_json(&mut req).await {
             Ok(p) => p,
-            Err(resp) => return resp,
+            Err(err) => return problems.body_error(err),
         };
         return match setjoin_agent::chat::chat_post_message(
             &tx, &agent, client_ip, "rest", origin, payload,
@@ -1645,19 +1650,18 @@ fn extract_bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
     }
 }
 
+enum AgentBodyError {
+    Unreadable,
+    InvalidJson,
+}
+
 async fn read_agent_json<T: serde::de::DeserializeOwned>(
     req: &mut Request<Body>,
-    problems: AgentProblems<'_>,
-) -> Result<T, Response<Body>> {
-    let Ok(body_bytes) = input::read_body(req, MAX_BODY_BYTES).await else {
-        return Err(problems.error(
-            400,
-            "invalid_request",
-            "Request body too large or unreadable",
-        ));
-    };
-    let invalid = || problems.error(400, "invalid_json", "Invalid JSON payload");
-    let value: Value = input::parse_json(&body_bytes).map_err(|_| invalid())?;
+) -> Result<T, AgentBodyError> {
+    let body_bytes = input::read_body(req, MAX_BODY_BYTES)
+        .await
+        .map_err(|_| AgentBodyError::Unreadable)?;
+    let value: Value = input::parse_json(&body_bytes).map_err(|_| AgentBodyError::InvalidJson)?;
     // Generated address and attendee structs also accept positional arrays.
     // Require named rows while keeping optional lists nullable.
     for key in ["to", "cc", "bcc", "attendees"] {
@@ -1666,12 +1670,12 @@ async fn read_agent_json<T: serde::de::DeserializeOwned>(
             .and_then(Value::as_array)
             .is_some_and(|rows| rows.iter().any(|row| !row.is_object()))
         {
-            return Err(invalid());
+            return Err(AgentBodyError::InvalidJson);
         }
     }
     serde_json::from_value::<input::Object<T>>(value)
         .map(|object| object.0)
-        .map_err(|_| invalid())
+        .map_err(|_| AgentBodyError::InvalidJson)
 }
 
 fn full_body(bytes: Vec<u8>) -> Body {
@@ -1755,6 +1759,17 @@ pub(crate) fn rest_error(
 }
 
 impl AgentProblems<'_> {
+    fn body_error(self, err: AgentBodyError) -> Response<Body> {
+        match err {
+            AgentBodyError::Unreadable => self.error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+            ),
+            AgentBodyError::InvalidJson => self.error(400, "invalid_json", "Invalid JSON payload"),
+        }
+    }
+
     fn invalid_query(self) -> Response<Body> {
         self.error(400, "invalid_arguments", "Invalid query parameters")
     }
@@ -1907,6 +1922,38 @@ mod tests {
             error,
             json!({"error":"server_error","error_description":"operation outcome unknown"})
         );
+    }
+
+    #[tokio::test]
+    async fn agent_body_limit_distinguishes_malformed_and_oversized_requests() {
+        let problems = AgentProblems {
+            instance: "/api/v1/agent/grants",
+            scheme: "https",
+            request_id: "body-limit",
+        };
+        for (size, code, detail) in [
+            (1 << 20, "invalid_json", "Invalid JSON payload"),
+            (
+                (1 << 20) + 1,
+                "invalid_request",
+                "Request body too large or unreadable",
+            ),
+        ] {
+            let mut req = Request::post(problems.instance)
+                .body(full_body(vec![b' '; size]))
+                .unwrap();
+            let error = read_agent_json::<Value>(&mut req).await.unwrap_err();
+            let response = problems.body_error(error);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
+            assert_eq!(response.headers()["x-request-id"], "body-limit");
+            assert!(!response.headers().contains_key("x-operation-id"));
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let problem: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(problem["code"], code);
+            assert_eq!(problem["detail"], detail);
+            assert_eq!(problem["instance"], problems.instance);
+        }
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use crate::{
         MAX_ITEM_CONTENT_BYTES, MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
     mailbox_envelope, map_principal_error, parse_reducer_json_owned, parse_strict_utc_secs,
-    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError,
+    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError, AuditTarget,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::{
@@ -51,8 +51,7 @@ pub(crate) async fn resolve_calendar_cap(
             tx,
             agent,
             tool_name,
-            Some("calendar"),
-            &[],
+            AuditTarget(Some("calendar"), &[]),
             "denied",
             &json!({"reason": "missing_scope", "required_scope": "calendar:read", "transport": transport}),
             client_ip,
@@ -74,8 +73,7 @@ pub(crate) async fn resolve_calendar_cap(
                     tx,
                     agent,
                     tool_name,
-                    Some("calendar"),
-                    &[raw_id.to_string()],
+                    AuditTarget(Some("calendar"), &[raw_id.to_string()]),
                     "denied",
                     &json!({"reason": "delegated_mailboxes_disabled", "transport": transport}),
                     client_ip,
@@ -182,17 +180,29 @@ fn shared_event_title(
     Some((title, redacted))
 }
 
+struct SharedCalendarQuery<'a> {
+    calendar_id: Option<i64>,
+    after: Option<&'a str>,
+    before: Option<&'a str>,
+    query: Option<&'a str>,
+    limit: i32,
+    offset: i32,
+}
+
 async fn shared_calendar_list(
     tx: &TxFactory,
     agent: &AgentPrincipal,
     owner_email: &str,
-    calendar_id: Option<i64>,
-    after: Option<&str>,
-    before: Option<&str>,
-    query: Option<&str>,
-    limit: i32,
-    offset: i32,
+    params: SharedCalendarQuery<'_>,
 ) -> Result<AgentCalendarListResponse, AgentError> {
+    let SharedCalendarQuery {
+        calendar_id,
+        after,
+        before,
+        query,
+        limit,
+        offset,
+    } = params;
     let uid = agent.user().get();
     let owner_owned = owner_email.to_owned();
 
@@ -360,20 +370,17 @@ pub async fn calendar_list(
         .as_deref()
         .is_some_and(|e| !e.eq_ignore_ascii_case(caller_email));
 
+    let shared_query = SharedCalendarQuery {
+        calendar_id: params.calendar_id,
+        after: after.as_deref(),
+        before: before.as_deref(),
+        query: query.as_deref(),
+        limit,
+        offset,
+    };
     let mut resp = if is_foreign_owner {
         let target_owner = owner_email_opt.as_deref().unwrap_or("");
-        shared_calendar_list(
-            tx,
-            agent,
-            target_owner,
-            params.calendar_id,
-            after.as_deref(),
-            before.as_deref(),
-            query.as_deref(),
-            limit,
-            offset,
-        )
-        .await?
+        shared_calendar_list(tx, agent, target_owner, shared_query).await?
     } else {
         let cal_rows = tx
             .run_calendar_read_contract(
@@ -422,18 +429,8 @@ pub async fn calendar_list(
                     .first()
                     .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten());
                 if let Some(target_owner) = shared_owner {
-                    let mut shared_resp = shared_calendar_list(
-                        tx,
-                        agent,
-                        &target_owner,
-                        Some(cid),
-                        after.as_deref(),
-                        before.as_deref(),
-                        query.as_deref(),
-                        limit,
-                        offset,
-                    )
-                    .await?;
+                    let mut shared_resp =
+                        shared_calendar_list(tx, agent, &target_owner, shared_query).await?;
                     cap_calendar_list(&mut shared_resp)?;
                     let target_ids: Vec<String> =
                         shared_resp.events.iter().map(|e| e.id.clone()).collect();
@@ -441,8 +438,7 @@ pub async fn calendar_list(
                         tx,
                         agent,
                         "calendar_list",
-                        Some("calendar"),
-                        &target_ids,
+                        AuditTarget(Some("calendar"), &target_ids),
                         "ok",
                         &json!({
                             "shared": true,
@@ -459,8 +455,7 @@ pub async fn calendar_list(
                         tx,
                         agent,
                         "calendar_list",
-                        Some("calendar"),
-                        &[cid.to_string()],
+                        AuditTarget(Some("calendar"), &[cid.to_string()]),
                         "error",
                         &json!({"reason": "not_found", "transport": transport}),
                         client_ip,
@@ -545,8 +540,7 @@ pub async fn calendar_list(
         tx,
         agent,
         "calendar_list",
-        Some("calendar"),
-        &target_ids,
+        AuditTarget(Some("calendar"), &target_ids),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -563,16 +557,25 @@ pub async fn calendar_list(
     Ok(resp)
 }
 
+pub struct CalendarGetQuery<'a> {
+    pub event_id: &'a str,
+    pub owner_email: Option<&'a str>,
+    pub mailbox_id: Option<i64>,
+}
+
 pub async fn calendar_get(
     tx: &TxFactory,
     admission: &GateAdmission,
     agent: &AgentPrincipal,
     client_ip: &str,
     transport: &str,
-    event_id_raw: &str,
-    owner_email: Option<&str>,
-    mailbox_id: Option<i64>,
+    params: CalendarGetQuery<'_>,
 ) -> Result<AgentCalendarEventResponse, AgentError> {
+    let CalendarGetQuery {
+        event_id: event_id_raw,
+        owner_email,
+        mailbox_id,
+    } = params;
     let cal_cap = resolve_calendar_cap(
         tx,
         admission,
@@ -629,8 +632,7 @@ pub async fn calendar_get(
                 tx,
                 agent,
                 "calendar_get",
-                Some("calendar_event"),
-                &[event_id.to_string()],
+                AuditTarget(Some("calendar_event"), &[event_id.to_string()]),
                 "error",
                 &json!({"reason": "not_found", "transport": transport}),
                 client_ip,
@@ -683,8 +685,7 @@ pub async fn calendar_get(
                 tx,
                 agent,
                 "calendar_get",
-                Some("calendar_event"),
-                &[event_id.to_string()],
+                AuditTarget(Some("calendar_event"), &[event_id.to_string()]),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -882,8 +883,7 @@ pub async fn calendar_get(
         tx,
         agent,
         "calendar_get",
-        Some("calendar_event"),
-        &[id],
+        AuditTarget(Some("calendar_event"), &[id]),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -1118,7 +1118,7 @@ pub async fn calendar_freebusy(
         truncated,
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
+    while serde_json::to_vec(&resp).is_ok_and(|b| b.len() > MAX_RESPONSE_BYTES)
         && !resp.entries.is_empty()
     {
         resp.entries.pop();
@@ -1130,8 +1130,7 @@ pub async fn calendar_freebusy(
         tx,
         agent,
         "calendar_freebusy",
-        Some("calendar_freebusy"),
-        &target_ids,
+        AuditTarget(Some("calendar_freebusy"), &target_ids),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -1355,8 +1354,7 @@ pub async fn calendar_propose_mutate(
             tx,
             agent,
             "calendar_propose_mutate",
-            Some("calendar_event"),
-            &[],
+            AuditTarget(Some("calendar_event"), &[]),
             "denied",
             &json!({"reason": "missing_scope", "required_scope": "calendar:write_local", "transport": transport}),
             client_ip,
@@ -1377,8 +1375,7 @@ pub async fn calendar_propose_mutate(
                     tx,
                     agent,
                     "calendar_propose_mutate",
-                    Some("calendar_event"),
-                    &[],
+                    AuditTarget(Some("calendar_event"), &[]),
                     "denied",
                     &json!({"mailbox_id": requested_mb, "reason": "delegated_mailboxes_disabled", "transport": transport}),
                     client_ip,
@@ -1483,8 +1480,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &target_ids,
+                AuditTarget(Some("calendar_event"), &target_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
                 client_ip,
@@ -1497,8 +1493,7 @@ pub async fn calendar_propose_mutate(
             tx,
             agent,
             "calendar_propose_mutate",
-            Some("calendar_event"),
-            &[],
+            AuditTarget(Some("calendar_event"), &[]),
             "denied",
             &json!({"reason": "missing_scope", "required_scope": "calendar:write_local", "transport": transport}),
             client_ip,
@@ -1664,8 +1659,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                std::slice::from_ref(&event_id),
+                AuditTarget(Some("calendar_event"), std::slice::from_ref(&event_id)),
                 "ok",
                 &json!({
                     "mailbox_id": mb_id,
@@ -1690,8 +1684,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "attendees_forbidden", "transport": transport}),
                 client_ip,
@@ -1707,8 +1700,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "shared_calendar_forbidden", "transport": transport}),
                 client_ip,
@@ -1723,8 +1715,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "delete_requires_act", "transport": transport}),
                 client_ip,
@@ -1739,8 +1730,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -1759,8 +1749,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
                 client_ip,

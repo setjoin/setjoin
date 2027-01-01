@@ -11,7 +11,7 @@ use crate::{
         ResponseBudget, MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
     mailbox_envelope, map_principal_error, parse_positive_id_str, parse_reducer_json_owned,
-    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError,
+    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError, AuditTarget,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::{
@@ -31,23 +31,30 @@ use setjoin_edge_contract::generated::{
 };
 use std::collections::BTreeMap;
 
+struct MailTool<'a> {
+    name: &'a str,
+    required_scope: &'static str,
+}
+
 async fn resolve_mail_principal(
     tx: &TxFactory,
     admission: &GateAdmission,
     agent: &AgentPrincipal,
     mailbox_id: Option<i64>,
-    required_scope: &str,
-    tool_name: &str,
+    tool: MailTool<'_>,
     client_ip: &str,
     transport: &str,
 ) -> Result<MailboxPrincipal, AgentError> {
+    let MailTool {
+        name: tool_name,
+        required_scope,
+    } = tool;
     if !agent.has_scope(required_scope) {
         let _ = record_agent_audit(
             tx,
             agent,
             tool_name,
-            Some("mailbox"),
-            &[],
+            AuditTarget(Some("mailbox"), &[]),
             "denied",
             &json!({"reason": "missing_scope", "required_scope": required_scope, "transport": transport}),
             client_ip,
@@ -71,8 +78,7 @@ async fn resolve_mail_principal(
                     tx,
                     agent,
                     tool_name,
-                    Some("mailbox"),
-                    &[raw_id.to_string()],
+                    AuditTarget(Some("mailbox"), &[raw_id.to_string()]),
                     "denied",
                     &json!({"reason": "delegated_mailboxes_disabled", "transport": transport}),
                     client_ip,
@@ -105,8 +111,10 @@ pub(crate) async fn resolve_mail_read_cap(
         admission,
         agent,
         mailbox_id,
-        "mail:read",
-        tool_name,
+        MailTool {
+            name: tool_name,
+            required_scope: "mail:read",
+        },
         client_ip,
         transport,
     )
@@ -131,8 +139,10 @@ async fn resolve_mail_collaborate_cap(
         admission,
         agent,
         mailbox_id,
-        "mail:write_local",
-        tool_name,
+        MailTool {
+            name: tool_name,
+            required_scope: "mail:write_local",
+        },
         client_ip,
         transport,
     )
@@ -157,8 +167,10 @@ async fn resolve_mail_mutate_cap(
         admission,
         agent,
         mailbox_id,
-        "mail:write_local",
-        tool_name,
+        MailTool {
+            name: tool_name,
+            required_scope: "mail:write_local",
+        },
         client_ip,
         transport,
     )
@@ -329,7 +341,7 @@ pub async fn mail_search(
         truncated,
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
+    while serde_json::to_vec(&resp).is_ok_and(|b| b.len() > MAX_RESPONSE_BYTES)
         && !resp.items.is_empty()
     {
         resp.items.pop();
@@ -342,8 +354,7 @@ pub async fn mail_search(
         tx,
         agent,
         "mail_search",
-        Some("mailbox"),
-        &target_ids,
+        AuditTarget(Some("mailbox"), &target_ids),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -400,8 +411,7 @@ pub async fn mail_get_thread(
             tx,
             agent,
             "mail_get_thread",
-            Some("mail_thread"),
-            &[thread_owned],
+            AuditTarget(Some("mail_thread"), &[thread_owned]),
             "error",
             &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
             client_ip,
@@ -553,8 +563,7 @@ pub async fn mail_get_thread(
         tx,
         agent,
         "mail_get_thread",
-        Some("mail_thread"),
-        &audit_ids,
+        AuditTarget(Some("mail_thread"), &audit_ids),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -768,8 +777,7 @@ pub async fn mail_upsert_draft(
                 tx,
                 agent,
                 "mail_upsert_draft",
-                Some("mail_draft"),
-                std::slice::from_ref(&draft_id),
+                AuditTarget(Some("mail_draft"), std::slice::from_ref(&draft_id)),
                 "ok",
                 &json!({
                     "mailbox_id": mb_id,
@@ -793,11 +801,13 @@ pub async fn mail_upsert_draft(
                 tx,
                 agent,
                 "mail_upsert_draft",
-                Some("mail_draft"),
-                &draft_id_opt
-                    .into_iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>(),
+                AuditTarget(
+                    Some("mail_draft"),
+                    &draft_id_opt
+                        .into_iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>(),
+                ),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -810,11 +820,13 @@ pub async fn mail_upsert_draft(
                 tx,
                 agent,
                 "mail_upsert_draft",
-                Some("mail_draft"),
-                &draft_id_opt
-                    .into_iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>(),
+                AuditTarget(
+                    Some("mail_draft"),
+                    &draft_id_opt
+                        .into_iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>(),
+                ),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "not_a_draft", "transport": transport}),
                 client_ip,
@@ -835,8 +847,7 @@ pub async fn mail_upsert_draft(
                 tx,
                 agent,
                 "mail_upsert_draft",
-                Some("mail_draft"),
-                &[],
+                AuditTarget(Some("mail_draft"), &[]),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
                 client_ip,
@@ -886,8 +897,7 @@ pub async fn mail_organize(
             tx,
             agent,
             "mail_organize",
-            Some("mail_message"),
-            &audit_ids,
+            AuditTarget(Some("mail_message"), &audit_ids),
             "denied",
             &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
             client_ip,
@@ -991,8 +1001,7 @@ pub async fn mail_organize(
                 tx,
                 agent,
                 "mail_organize",
-                Some("mail_message"),
-                &updated_ids,
+                AuditTarget(Some("mail_message"), &updated_ids),
                 "ok",
                 &json!({
                     "mailbox_id": mb_id,
@@ -1018,8 +1027,7 @@ pub async fn mail_organize(
                 tx,
                 agent,
                 "mail_organize",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
                 client_ip,
@@ -1037,8 +1045,7 @@ pub async fn mail_organize(
                 tx,
                 agent,
                 "mail_organize",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -1058,8 +1065,7 @@ pub async fn mail_organize(
                 tx,
                 agent,
                 "mail_organize",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
                 client_ip,
@@ -1134,8 +1140,10 @@ pub async fn mail_send(
         admission,
         agent,
         req.mailbox_id,
-        "mail:act",
-        "mail_send",
+        MailTool {
+            name: "mail_send",
+            required_scope: "mail:act",
+        },
         client_ip,
         transport,
     )
@@ -1166,8 +1174,7 @@ pub async fn mail_send(
                     tx,
                     agent,
                     "mail_send",
-                    Some("mail_draft"),
-                    &[draft_id.to_string()],
+                    AuditTarget(Some("mail_draft"), &[draft_id.to_string()]),
                     "error",
                     &json!({"mailbox_id": mb_id, "reason": "draft_not_found", "transport": transport}),
                     client_ip,
@@ -1180,8 +1187,7 @@ pub async fn mail_send(
                     tx,
                     agent,
                     "mail_send",
-                    Some("mail_draft"),
-                    &[draft_id.to_string()],
+                    AuditTarget(Some("mail_draft"), &[draft_id.to_string()]),
                     "denied",
                     &json!({"mailbox_id": mb_id, "reason": "spam_or_quarantined_excluded", "transport": transport}),
                     client_ip,
@@ -1334,8 +1340,10 @@ pub async fn mail_trash(
         admission,
         agent,
         req.mailbox_id,
-        "mail:act",
-        "mail_trash",
+        MailTool {
+            name: "mail_trash",
+            required_scope: "mail:act",
+        },
         client_ip,
         transport,
     )
@@ -1379,8 +1387,7 @@ pub async fn mail_trash(
                 tx,
                 agent,
                 "mail_trash",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "spam_or_quarantined_excluded", "transport": transport}),
                 client_ip,
@@ -1395,8 +1402,7 @@ pub async fn mail_trash(
                 tx,
                 agent,
                 "mail_trash",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,

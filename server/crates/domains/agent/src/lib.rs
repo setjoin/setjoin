@@ -232,12 +232,13 @@ pub fn parse_reducer_json_owned(rows: Vec<setjoin_pg::Row>) -> Result<Value, Sta
     parse_reducer_json(&rows)
 }
 
+pub struct AuditTarget<'a>(pub Option<&'a str>, pub &'a [String]);
+
 pub async fn record_agent_audit(
     tx: &TxFactory,
     agent: &AgentPrincipal,
     tool_or_action: &str,
-    target_type: Option<&str>,
-    target_ids: &[String],
+    AuditTarget(target_type, target_ids): AuditTarget<'_>,
     outcome_label: &str,
     metadata: &Value,
     client_ip: &str,

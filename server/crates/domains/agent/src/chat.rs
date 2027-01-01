@@ -13,6 +13,7 @@ use crate::{
         UntrustedContentEnvelope, MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
     parse_optional_positive_id, parse_reducer_json, record_agent_audit, sql, AgentError,
+    AuditTarget,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::principals::{AgentPrincipal, TxFactory};
@@ -53,8 +54,7 @@ async fn require_chat_read_scope(
         tx,
         agent,
         tool_name,
-        Some("chat"),
-        &[],
+        AuditTarget(Some("chat"), &[]),
         "denied",
         &json!({
             "reason": "missing_scope",
@@ -250,7 +250,7 @@ pub async fn chat_list_channels(
         truncated: false,
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
+    while serde_json::to_vec(&resp).is_ok_and(|b| b.len() > MAX_RESPONSE_BYTES)
         && !resp.channels.is_empty()
     {
         resp.channels.pop();
@@ -263,8 +263,7 @@ pub async fn chat_list_channels(
         tx,
         agent,
         "chat_list_channels",
-        Some("chat_channel"),
-        &target_ids,
+        AuditTarget(Some("chat_channel"), &target_ids),
         "ok",
         &json!({
             "result_count": resp.channels.len(),
@@ -319,8 +318,7 @@ pub async fn chat_read_messages(
                 tx,
                 agent,
                 "chat_read_messages",
-                Some("chat_channel"),
-                &[channel_id_str],
+                AuditTarget(Some("chat_channel"), &[channel_id_str]),
                 "denied",
                 &json!({"reason": "not_channel_member", "transport": transport}),
                 client_ip,
@@ -533,8 +531,7 @@ pub async fn chat_read_messages(
         tx,
         agent,
         "chat_read_messages",
-        Some("chat_channel"),
-        &audit_ids,
+        AuditTarget(Some("chat_channel"), &audit_ids),
         "ok",
         &json!({
             "channel_id": query.channel_id,
@@ -551,18 +548,15 @@ pub async fn chat_read_messages(
     Ok(resp)
 }
 
-fn validate_chat_post_input(
-    req: &AgentChatPostMessageRequest,
-) -> Result<
-    (
-        String,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-    ),
-    AgentError,
-> {
+struct ChatPost {
+    action: String,
+    channel_id: Option<i64>,
+    message_id: Option<i64>,
+    parent_id: Option<i64>,
+    body: Option<String>,
+}
+
+fn validate_chat_post_input(req: &AgentChatPostMessageRequest) -> Result<ChatPost, AgentError> {
     let action = req
         .action
         .as_deref()
@@ -650,7 +644,13 @@ fn validate_chat_post_input(
         }
     }
 
-    Ok((action, channel_id, message_id, parent_id, body_opt))
+    Ok(ChatPost {
+        action,
+        channel_id,
+        message_id,
+        parent_id,
+        body: body_opt,
+    })
 }
 
 fn build_chat_post_summary(
@@ -720,8 +720,7 @@ pub async fn chat_post_message(
             tx,
             agent,
             "chat_post_message",
-            Some("chat_channel"),
-            &[],
+            AuditTarget(Some("chat_channel"), &[]),
             "denied",
             &json!({
                 "reason": "missing_scope",
@@ -734,7 +733,13 @@ pub async fn chat_post_message(
         return Err(AgentError::Forbidden("missing chat:act scope".into()));
     }
 
-    let (action, channel_id, message_id, parent_id, body_opt) = validate_chat_post_input(&req)?;
+    let ChatPost {
+        action,
+        channel_id,
+        message_id,
+        parent_id,
+        body: body_opt,
+    } = validate_chat_post_input(&req)?;
     let uid = agent.user().get();
 
     let rows = tx
@@ -769,8 +774,7 @@ pub async fn chat_post_message(
                 tx,
                 agent,
                 "chat_post_message",
-                Some("chat_channel"),
-                &target_id_vec,
+                AuditTarget(Some("chat_channel"), &target_id_vec),
                 "denied",
                 &json!({"reason": reason, "action": action, "transport": transport}),
                 client_ip,
@@ -989,12 +993,12 @@ mod tests {
             body: Some("Hello federated world".into()),
             ttl_seconds: Some(300),
         };
-        let (act, cid, mid, pid, body) = validate_chat_post_input(&post_req).unwrap();
-        assert_eq!(act, "post");
-        assert_eq!(cid, Some(101));
-        assert_eq!(mid, None);
-        assert_eq!(pid, Some(55));
-        assert_eq!(body.as_deref(), Some("Hello federated world"));
+        let post = validate_chat_post_input(&post_req).unwrap();
+        assert_eq!(post.action, "post");
+        assert_eq!(post.channel_id, Some(101));
+        assert_eq!(post.message_id, None);
+        assert_eq!(post.parent_id, Some(55));
+        assert_eq!(post.body.as_deref(), Some("Hello federated world"));
 
         let edit_req = AgentChatPostMessageRequest {
             action: Some("edit".into()),
