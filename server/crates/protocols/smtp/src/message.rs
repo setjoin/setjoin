@@ -393,6 +393,16 @@ mod tests {
     }
 
     #[test]
+    fn has_attachments_keeps_a_match_before_a_plain_text_sibling() {
+        let message = concat!(
+            "Content-Type: multipart/mixed; boundary=x\r\n\r\n",
+            "--x\r\nContent-Disposition: attachment\r\n\r\nfirst\r\n",
+            "--x\r\nContent-Type: text/plain\r\n\r\nsecond\r\n--x--\r\n"
+        );
+        assert!(has_attachments(message.as_bytes()));
+    }
+
+    #[test]
     fn has_attachments_discards_matches_before_a_malformed_sibling() {
         let broken = concat!(
             "Content-Type: multipart/mixed; boundary=x\r\n\r\n",

@@ -1030,21 +1030,22 @@ async fn check_scheduled_oof(
         ));
         ews_post(client, base, token, &xml)
     };
-    let schedule = |start: &str, end: &str| {
+    let schedule = |start: &str, end: &str, replies: (&str, &str, &str)| {
+        let (audience, internal, external) = replies;
         format!(
             "<t:UserOofSettings><t:OofState>Scheduled</t:OofState>\
-             <t:ExternalAudience>Known</t:ExternalAudience>\
+             <t:ExternalAudience>{audience}</t:ExternalAudience>\
              <t:Duration><t:StartTime>{start}</t:StartTime>\
              <t:EndTime>{end}</t:EndTime></t:Duration>\
-             <t:InternalReply><t:Message>Back on Friday</t:Message></t:InternalReply>\
-             <t:ExternalReply><t:Message>Away</t:Message></t:ExternalReply></t:UserOofSettings>"
+             <t:InternalReply><t:Message>{internal}</t:Message></t:InternalReply>\
+             <t:ExternalReply><t:Message>{external}</t:Message></t:ExternalReply></t:UserOofSettings>"
         )
     };
     let (_, audits) = vacation_snapshot(owner, own).await?;
     let untouched = vacation_snapshot(owner, foreign).await?;
     let start = "2024-02-28T00:00:00.000Z";
     let end = "2024-03-01T00:00:00.0000000Z";
-    let settings = schedule(start, end);
+    let settings = schedule(start, end, ("Known", "Back on Friday", "Away"));
     let set = operation_reply(
         post(SetUserOofSettings, address, &settings),
         StatusCode::OK,
@@ -1085,6 +1086,7 @@ async fn check_scheduled_oof(
 
     let invalid = (StatusCode::BAD_REQUEST, "ErrorInvalidRequest");
     let partial = (StatusCode::SERVICE_UNAVAILABLE, "ErrorInternalServerError");
+    let rejected = ("All", "Back on Monday", "On leave");
     for (first, last, (status, code)) in [
         ("2024-02-28T00:00:00.000000001Z", end, partial),
         (start, "2024-03-01T00:00:00.000000001Z", partial),
@@ -1097,19 +1099,26 @@ async fn check_scheduled_oof(
         (start, "2024-02-28T00:00:00Z", invalid),
         (end, start, invalid),
     ] {
-        let request = post(SetUserOofSettings, address, &schedule(first, last));
+        let request = post(
+            SetUserOofSettings,
+            address,
+            &schedule(first, last, rejected),
+        );
         let fault = operation_reply(request, status, SetUserOofSettings).await?;
         assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
         assert!(!fault.contains("Back on Friday") && !fault.contains("Away"));
+        assert!(!fault.contains("Back on Monday") && !fault.contains("On leave"));
         assert_eq!(vacation_snapshot(owner, own).await?, saved);
     }
+    let foreign_settings = schedule(start, end, rejected);
     for (op, fields) in [
-        (SetUserOofSettings, settings.as_str()),
+        (SetUserOofSettings, foreign_settings.as_str()),
         (GetUserOofSettings, ""),
     ] {
         let fault = operation_reply(post(op, other, fields), StatusCode::FORBIDDEN, op).await?;
         assert!(fault.contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
         assert!(!fault.contains("Back on Friday") && !fault.contains("Away"));
+        assert!(!fault.contains("Back on Monday") && !fault.contains("On leave"));
         assert_eq!(vacation_snapshot(owner, own).await?, saved);
         assert_eq!(vacation_snapshot(owner, foreign).await?, untouched);
     }
