@@ -1171,7 +1171,7 @@ mod lifecycle_tests {
             }
             let resp = match req.call() {
                 Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
-                Err(e) => return Err(e),
+                Err(e) => panic!("loopback request failed: {e}"),
             };
             assert_eq!(resp.status(), status);
             assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
@@ -1179,12 +1179,12 @@ mod lifecycle_tests {
                 resp.header("Content-Security-Policy"),
                 Some("default-src 'none'; sandbox")
             );
-            Ok(resp.header("Content-Type").map(str::to_owned))
+            resp
         };
-        get("/missing", None, 404).unwrap();
-        get("/t/unknown", None, 404).unwrap();
-        get(&path, Some("bytes=5-"), 416).unwrap();
-        get(&path, Some("bytes=0-0"), 206).unwrap();
+        get("/missing", None, 404);
+        get("/t/unknown", None, 404);
+        get(&path, Some("bytes=5-"), 416);
+        get(&path, Some("bytes=0-0"), 206);
         for (input, expected) in [
             ("audio/ogg", "audio/ogg"),
             ("video/mp4", "video/mp4"),
@@ -1200,7 +1200,7 @@ mod lifecycle_tests {
             let path = core
                 .drive_serve_grant("drive".into(), manifest.to_string())
                 .unwrap();
-            assert_eq!(get(&path, None, 200).unwrap().as_deref(), Some(expected));
+            assert_eq!(get(&path, None, 200).header("Content-Type"), Some(expected));
         }
     }
 

@@ -55,7 +55,7 @@ impl Mirror {
             root,
             grant: Grant {
                 scope: SCOPE,
-                editor: Editor::LibreOffice,
+                editor: Editor::Libre,
                 family: Family::Word,
                 name: "Minutes.docx",
                 size: bytes.len() as u64,
@@ -87,10 +87,10 @@ impl Drop for Mirror {
 #[test]
 fn only_the_exact_granted_editor_can_open_the_file() {
     let editors = [
-        ("microsoft-office", Editor::MicrosoftOffice),
-        ("wps-office", Editor::WpsOffice),
-        ("libreoffice", Editor::LibreOffice),
-        ("collabora-office", Editor::CollaboraOffice),
+        ("microsoft-office", Editor::Microsoft),
+        ("wps-office", Editor::Wps),
+        ("libreoffice", Editor::Libre),
+        ("collabora-office", Editor::Collabora),
     ];
     let mut mirror = Mirror::new();
     let now = mirror.grant.issued_at;
