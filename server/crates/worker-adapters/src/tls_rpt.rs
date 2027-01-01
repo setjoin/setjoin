@@ -685,11 +685,12 @@ mod tests {
         assert_eq!(retained.fence, snapshot.fence);
         assert_eq!(retained.sessions, snapshot.sessions);
 
-        // Occupy the next queue ID in this transaction. The INSERT can reach
+        // Both queues use this sequence. The INSERT can reach
         // its unique constraint only after the DELETE returned every version.
         let mut tx = first.0.begin_read_write().await.unwrap();
         tx.execute(
-            "LOCK TABLE public.outbound_queue IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE public.outbound_queue_hot, public.outbound_queue
+             IN SHARE ROW EXCLUSIVE MODE",
             &[],
         )
         .await
