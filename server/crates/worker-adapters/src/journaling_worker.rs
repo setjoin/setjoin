@@ -108,11 +108,13 @@ pub struct DeliveryReceipt {
 impl DeliveryReceipt {
     /// Bind the transport before the policy checks the tenant, mailbox and digest.
     pub fn for_transport(&self, transport_id: &str) -> Option<PolicyReceipt> {
-        (self.transport_id == transport_id).then_some(PolicyReceipt {
-            tenant_id: self.tenant_id,
-            journal_mailbox_id: self.journal_mailbox_id,
-            report_sha256: self.report_sha256,
-        })
+        (!transport_id.trim().is_empty() && self.transport_id == transport_id).then_some(
+            PolicyReceipt {
+                tenant_id: self.tenant_id,
+                journal_mailbox_id: self.journal_mailbox_id,
+                report_sha256: self.report_sha256,
+            },
+        )
     }
 }
 
@@ -231,7 +233,7 @@ fn prepare<'a>(
     if selection.rule_id <= 0 || selection.rule_id != policy.rule_id {
         return Err(Rejection::Policy(Denial::InvalidRule));
     }
-    if selection.copy.message_id.is_empty()
+    if selection.copy.message_id.trim().is_empty()
         || selection.copy.message_id != message.transport_id
         || selection.copy.journal_mailbox_id != policy.journal_mailbox_id
         || selection.copy.journal_mailbox_id != routes.journal.mailbox_id
@@ -838,6 +840,23 @@ mod tests {
             prepare(selected, Some(settings()), message, fixture_wrap).err(),
             Some(envelope_error(JournalError::UnexpectedJournalHeader))
         );
+    }
+
+    #[test]
+    fn blank_transports_never_identify_a_delivery() {
+        for id in ["", " ", " \t\r\n"] {
+            let receipt = DeliveryReceipt {
+                tenant_id: 1,
+                journal_mailbox_id: 2,
+                transport_id: id.to_owned(),
+                report_sha256: [3; 32],
+            };
+            assert!(receipt.for_transport(id).is_none());
+            assert!(matches!(
+                prepared_for(id),
+                Err(Rejection::SelectionMismatch)
+            ));
+        }
     }
 
     #[test]

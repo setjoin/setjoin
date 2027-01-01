@@ -53,7 +53,15 @@ impl Policy {
         })
     }
     pub(super) fn report_fields(&self) -> (Vec<String>, Vec<&str>) {
-        let hosts: Vec<_> = self.mx.iter().map(|mx| mx.trim_end_matches('.')).collect();
+        // Keep repeated dots intact so the report parser rejects the whole policy.
+        let hosts: Vec<_> = self
+            .mx
+            .iter()
+            .map(|mx| match mx.strip_suffix('.') {
+                Some(bare) if !bare.ends_with('.') => bare,
+                _ => mx.as_str(),
+            })
+            .collect();
         let mut lines = vec![
             format!("version: {}", self.version),
             format!("mode: {}", self.mode),

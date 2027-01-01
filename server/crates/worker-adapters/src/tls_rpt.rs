@@ -21,7 +21,7 @@ pub async fn enabled(pool: &WorkerPool) -> bool {
     };
     let res = tx
         .query(
-            "SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.tls_rpt'), true)",
+            "SELECT COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.tls_rpt'), true)",
             &[],
         )
         .await;
@@ -67,7 +67,7 @@ async fn read_snapshots(
             "SELECT id::text || ':' || xmin::text || ':' || ctid::text, policy_type,
                     mx_host, COALESCE(mx_ip, ''), result, COALESCE(failure_reason, ''),
                     session_count, policy_evidence::text
-             FROM tls_rpt_sessions
+             FROM public.tls_rpt_sessions
              WHERE policy_domain = $1 AND report_date = $2::text::date AND report_uri = $3
              ORDER BY id",
             &[
@@ -152,12 +152,12 @@ async fn settle_snapshot(
     let rows = tx
         .query(
             "WITH retired AS (
-                 DELETE FROM tls_rpt_sessions
+                 DELETE FROM public.tls_rpt_sessions
                  WHERE policy_domain = $1 AND report_date = $2::text::date AND report_uri = $3
                    AND (id::text || ':' || xmin::text || ':' || ctid::text) = ANY($4)
                  RETURNING 1
              ), queued AS (
-                 INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status)
+                 INSERT INTO public.outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status)
                  SELECT $5, $6, $7, $8, 'pending'
                  WHERE $5 IS NOT NULL AND (SELECT count(*) FROM retired) = cardinality($4)
                  RETURNING 1
@@ -200,7 +200,7 @@ impl TlsRptStore for GatewayTlsRptStore {
                 .map_err(|e| e.message)?;
             let rows = match tx
                 .query(
-                    "SELECT DISTINCT policy_domain, COALESCE(report_uri, '') FROM tls_rpt_sessions \
+                    "SELECT DISTINCT policy_domain, COALESCE(report_uri, '') FROM public.tls_rpt_sessions \
                      WHERE report_date = $1::text::date",
                     &[(&date, Type::TEXT)],
                 )
@@ -339,46 +339,81 @@ mod tests {
             eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=tls_rpt_snapshot");
             return;
         };
-        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
-        let mut tx = pool.begin_read_write().await.unwrap();
+        let store = GatewayTlsRptStore(WorkerPool::from_dsn(&dsn, 1).unwrap());
+        let domain = format!("tls-scope-{}.test", jiff::Timestamp::now().as_nanosecond());
+        let message_id = format!("<report@{domain}>");
+        let domain = domain.as_str();
+        let date = "2026-11-28";
+        let uri = "mailto:a@remote.test";
+
+        // Keep the lookalikes on this one backend across the worker's read transactions.
+        let mut tx = store.0.begin_read_write().await.unwrap();
         tx.execute(
-            "CREATE TEMP TABLE pg_temp.tls_rpt_sessions ON COMMIT DROP AS
-             SELECT id, 'remote.test'::text AS policy_domain, date '2026-11-28' AS report_date,
-                    'mx.remote.test'::text AS mx_host, NULL::text AS mx_ip,
-                    'success'::text AS result, NULL::text AS failure_reason,
-                    1 AS session_count, report_uri, policy_type, '{}'::jsonb AS policy_evidence
-             FROM (VALUES (1, 'mailto:a@remote.test', 'no-policy-found'),
-                          (2, 'https://remote.test/report', 'no-policy-found'),
-                          (3, 'mailto:b@remote.test', 'sts'),
-                          (5, 'mailto:bad@remote.test', 'unknown')) s(id, report_uri, policy_type)",
+            "CREATE TEMP TABLE pg_temp.feature_toggles AS
+             SELECT 'feature.tls_rpt'::text AS key, NOT COALESCE(
+               (SELECT enabled FROM public.feature_toggles WHERE key='feature.tls_rpt'), true
+             ) AS enabled",
             &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "CREATE TEMP TABLE pg_temp.tls_rpt_sessions AS
+             SELECT 1::bigint AS id, $1 AS policy_domain, date '2026-11-28' AS report_date,
+                    'shadow.test'::text AS mx_host, NULL::text AS mx_ip,
+                    'success'::text AS result, NULL::text AS failure_reason,
+                    99 AS session_count, $2 AS report_uri,
+                    'sts'::text AS policy_type, '{}'::jsonb AS policy_evidence",
+            &[(&domain, Type::TEXT), (&uri, Type::TEXT)],
         )
         .await
         .unwrap();
         tx.execute(
             "CREATE TEMP TABLE pg_temp.outbound_queue (message_id text, from_addr text,
-             rcpt_addrs text[], raw_ref text, status text) ON COMMIT DROP",
+             rcpt_addrs text[], raw_ref text, status text)",
             &[],
         )
         .await
         .unwrap();
-        // The production statements must resolve both names to our fixtures.
         let tables = tx
             .query(
                 "SELECT 'tls_rpt_sessions'::regclass = 'pg_temp.tls_rpt_sessions'::regclass
-                    AND 'outbound_queue'::regclass = 'pg_temp.outbound_queue'::regclass",
+                    AND 'outbound_queue'::regclass = 'pg_temp.outbound_queue'::regclass
+                    AND 'feature_toggles'::regclass = 'pg_temp.feature_toggles'::regclass,
+                    NOT enabled FROM pg_temp.feature_toggles",
                 &[],
             )
             .await
             .unwrap();
         assert!(tables[0].get::<_, bool>(0));
-        let domain = "remote.test";
-        let date = "2026-11-28";
-        let uri = "mailto:a@remote.test";
+        tx.commit().await.unwrap();
+        assert_eq!(store.enabled().await, tables[0].get::<_, bool>(1));
+        assert!(!store
+            .due_domains(date)
+            .await
+            .unwrap()
+            .contains(&(domain.to_owned(), uri.to_owned())));
+
+        let mut tx = store.0.begin_read_write().await.unwrap();
+        assert_eq!(
+            tx.execute(
+                "INSERT INTO public.tls_rpt_sessions
+                    (policy_domain, report_date, mx_host, mx_ip, result, report_uri, policy_type)
+                 SELECT $1, date '2026-11-28', host, '192.0.2.1', 'success', uri, kind
+                 FROM (VALUES ('a.test', 'mailto:a@remote.test', 'no-policy-found'),
+                              ('https.test', 'https://remote.test/report', 'no-policy-found'),
+                              ('b.test', 'mailto:b@remote.test', 'sts'),
+                              ('bad.test', 'mailto:bad@remote.test', 'unknown')) s(host, uri, kind)",
+                &[(&domain, Type::TEXT)],
+            )
+            .await
+            .unwrap(),
+            4
+        );
         let rcpts = ["a@remote.test".to_owned()];
         let mail = || {
             Some(ReportMail {
-                message_id: "<report@sender.test>",
+                message_id: &message_id,
                 from: "tls-rpt@sender.test",
                 rcpts: &rcpts,
                 raw: "report",
@@ -433,12 +468,20 @@ mod tests {
                 serde_json::json!({"policy_string":vec!["x";129],"mx_host":[]}),
             ),
         ] {
-            tx.execute(
-                "UPDATE pg_temp.tls_rpt_sessions SET policy_type=$1, policy_evidence=$2::jsonb WHERE id=3",
-                &[(&kind, Type::TEXT), (&evidence.to_string(), Type::TEXT)],
-            )
-            .await
-            .unwrap();
+            assert_eq!(
+                tx.execute(
+                    "UPDATE public.tls_rpt_sessions SET policy_type=$1, policy_evidence=$2::jsonb
+                     WHERE policy_domain=$3 AND mx_host='b.test'",
+                    &[
+                        (&kind, Type::TEXT),
+                        (&evidence.to_string(), Type::TEXT),
+                        (&domain, Type::TEXT),
+                    ],
+                )
+                .await
+                .unwrap(),
+                1
+            );
             assert!(
                 read_snapshots(&mut tx, domain, date, "mailto:b@remote.test")
                     .await
@@ -452,24 +495,44 @@ mod tests {
             stale.sessions[0].result.policy.policy_type,
             "no-policy-found"
         );
-        tx.execute(
-            "UPDATE pg_temp.tls_rpt_sessions SET session_count = 2 WHERE id = 1",
-            &[],
-        )
-        .await
-        .unwrap();
+        assert_eq!(stale.sessions[0].mx_host, "a.test");
+        assert_eq!(stale.sessions[0].mx_ip, "192.0.2.1");
+        assert_eq!(stale.sessions[0].session_count, 1);
+        assert_eq!(
+            tx.execute(
+                "UPDATE public.tls_rpt_sessions SET session_count = 2
+                 WHERE policy_domain=$1 AND mx_host='a.test'",
+                &[(&domain, Type::TEXT)],
+            )
+            .await
+            .unwrap(),
+            1
+        );
         assert!(settle_snapshot(&mut tx, &stale, mail()).await.is_err());
         let current = only_snapshot(read_snapshots(&mut tx, domain, date, uri).await.unwrap());
         assert_eq!(current.sessions[0].session_count, 2);
-        tx.execute(
-            "INSERT INTO pg_temp.tls_rpt_sessions
-             SELECT 4, policy_domain, report_date, 'late.remote.test',
-                    mx_ip, result, failure_reason, 1, report_uri, policy_type, policy_evidence
-             FROM pg_temp.tls_rpt_sessions WHERE id = 1",
-            &[],
-        )
-        .await
-        .unwrap();
+        assert_ne!(stale.fence, current.fence);
+        assert_eq!(
+            tx.execute(
+                "INSERT INTO public.tls_rpt_sessions
+                    (policy_domain, report_date, mx_host, mx_ip, result, report_uri, policy_type)
+                 SELECT policy_domain, report_date, 'late.test', mx_ip, result, report_uri, policy_type
+                 FROM public.tls_rpt_sessions WHERE policy_domain=$1 AND mx_host='a.test'",
+                &[(&domain, Type::TEXT)],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let survivors = tx
+            .query(
+                "SELECT id FROM public.tls_rpt_sessions
+                 WHERE policy_domain=$1 AND mx_host IN ('b.test','bad.test','late.test')
+                 ORDER BY mx_host",
+                &[(&domain, Type::TEXT)],
+            )
+            .await
+            .unwrap();
         settle_snapshot(&mut tx, &current, mail()).await.unwrap();
         assert!(settle_snapshot(&mut tx, &current, mail()).await.is_err());
         let https = only_snapshot(
@@ -479,18 +542,43 @@ mod tests {
         );
         settle_snapshot(&mut tx, &https, None).await.unwrap();
         let remaining = tx
-            .query("SELECT id FROM pg_temp.tls_rpt_sessions ORDER BY id", &[])
+            .query(
+                "SELECT mx_host, id FROM public.tls_rpt_sessions
+                 WHERE policy_domain=$1 ORDER BY mx_host",
+                &[(&domain, Type::TEXT)],
+            )
             .await
             .unwrap();
-        let ids: Vec<i32> = remaining.iter().map(|row| row.get(0)).collect();
-        assert_eq!(ids, [3, 4, 5]);
+        let hosts: Vec<&str> = remaining.iter().map(|row| row.get(0)).collect();
+        assert_eq!(hosts, ["b.test", "bad.test", "late.test"]);
+        let expected: Vec<i64> = survivors.iter().map(|row| row.get(0)).collect();
+        let ids: Vec<i64> = remaining.iter().map(|row| row.get(1)).collect();
+        assert_eq!(ids, expected);
         let queued = tx
-            .query("SELECT rcpt_addrs, status FROM pg_temp.outbound_queue", &[])
+            .query(
+                "SELECT rcpt_addrs, status, from_addr, raw_ref FROM public.outbound_queue
+                 WHERE message_id=$1",
+                &[(&message_id, Type::TEXT)],
+            )
             .await
             .unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].get::<_, Vec<String>>(0), rcpts);
         assert_eq!(queued[0].get::<_, &str>(1), "pending");
+        assert_eq!(queued[0].get::<_, &str>(2), "tls-rpt@sender.test");
+        assert_eq!(queued[0].get::<_, &str>(3), "report");
+        let shadows = tx
+            .query(
+                "SELECT (SELECT count(*) FROM pg_temp.outbound_queue),
+                        (SELECT array_agg(session_count) FROM pg_temp.tls_rpt_sessions),
+                        (SELECT enabled FROM pg_temp.feature_toggles)",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(shadows[0].get::<_, i64>(0), 0);
+        assert_eq!(shadows[0].get::<_, Vec<i32>>(1), [99]);
+        assert_ne!(shadows[0].get::<_, bool>(2), tables[0].get::<_, bool>(1));
         tx.rollback().await.unwrap();
     }
 
@@ -530,6 +618,11 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
+        assert!(first
+            .due_domains(date)
+            .await
+            .unwrap()
+            .contains(&(domain.clone(), uri.to_owned())));
         let mut snapshot = only_snapshot(first.load_snapshots(&domain, date, uri).await.unwrap());
         assert_eq!(snapshot.sessions.len(), 2);
         let original = snapshot.fence.clone();
@@ -567,25 +660,59 @@ mod tests {
         assert_eq!(state().await, initial);
         snapshot.uri = uri.into();
 
-        // Only this backend sees the queue constraint. The DELETE must roll
-        // back even though both versions match and the INSERT is attempted.
+        // Deny the queue's INSERT lock only while this isolated worker tries to settle.
+        let bounded = if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+            let sep = if dsn.contains('?') { '&' } else { '?' };
+            format!("{dsn}{sep}options=-c%20lock_timeout%3D100ms")
+        } else {
+            format!("{dsn} options='-c lock_timeout=100ms'")
+        };
+        let blocked = GatewayTlsRptStore(WorkerPool::from_dsn(&bounded, 1).unwrap());
+        let mut blocker = second.0.begin_read_write().await.unwrap();
+        blocker
+            .execute("LOCK TABLE public.outbound_queue IN SHARE MODE", &[])
+            .await
+            .unwrap();
+        let result = blocked.retire_snapshot(&snapshot, mail()).await;
+        blocker.rollback().await.unwrap();
+        drop(blocked);
+        assert_eq!(
+            result.unwrap_err(),
+            "canceling statement due to lock timeout"
+        );
+        assert_eq!(state().await, initial);
+        let retained = only_snapshot(second.load_snapshots(&domain, date, uri).await.unwrap());
+        assert_eq!(retained.fence, snapshot.fence);
+        assert_eq!(retained.sessions, snapshot.sessions);
+
+        // Occupy the next queue ID in this transaction. The INSERT can reach
+        // its unique constraint only after the DELETE returned every version.
         let mut tx = first.0.begin_read_write().await.unwrap();
         tx.execute(
-            "CREATE TEMP TABLE pg_temp.outbound_queue (
-               message_id text, from_addr text, rcpt_addrs text[], status text,
-               raw_ref text CONSTRAINT test_queue_full CHECK (raw_ref <> 'report'))",
+            "LOCK TABLE public.outbound_queue IN SHARE ROW EXCLUSIVE MODE",
             &[],
         )
         .await
         .unwrap();
-        tx.commit().await.unwrap();
-        assert!(first
-            .retire_snapshot(&snapshot, mail())
-            .await
-            .unwrap_err()
-            .contains("test_queue_full"));
+        tx.execute(
+            "INSERT INTO public.outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,status)
+             VALUES (nextval('public.outbound_queue_id_seq')+1,$1,$2,$3,$4,'pending')",
+            &[
+                (&message_id, Type::TEXT),
+                (&"tls-rpt@sender.test", Type::TEXT),
+                (&rcpts.as_slice(), Type::TEXT_ARRAY),
+                (&"occupied", Type::TEXT),
+            ],
+        )
+        .await
+        .unwrap();
+        let refused = settle_snapshot(&mut tx, &snapshot, mail()).await;
+        tx.rollback().await.unwrap();
+        assert!(refused.unwrap_err().contains("outbound_queue_pkey"));
         assert_eq!(state().await, initial);
-        let first = store();
+        let retained = only_snapshot(second.load_snapshots(&domain, date, uri).await.unwrap());
+        assert_eq!(retained.fence, snapshot.fence);
+        assert_eq!(retained.sessions, snapshot.sessions);
 
         // The report fields stay the same but the tuple version changes.
         let mut tx = second.0.begin_read_write().await.unwrap();
@@ -606,6 +733,8 @@ mod tests {
         assert_eq!(state().await, initial);
 
         let current = only_snapshot(first.load_snapshots(&domain, date, uri).await.unwrap());
+        assert_ne!(current.fence, snapshot.fence);
+        assert_eq!(current.sessions, snapshot.sessions);
         let rival = only_snapshot(second.load_snapshots(&domain, date, uri).await.unwrap());
         let mut tx = second.0.begin_read_write().await.unwrap();
         tx.execute(

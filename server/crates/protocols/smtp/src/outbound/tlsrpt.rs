@@ -57,13 +57,15 @@ impl Reporter {
             }
             _ => ("no-policy-found", Vec::new(), Vec::new()),
         };
-        if crate::tls_rpt_parse_guard::validate_policy_fields(kind, &lines, &hosts).is_err() {
+        if host.ends_with("..")
+            || crate::tls_rpt_parse_guard::validate_policy_fields(kind, &lines, &hosts).is_err()
+        {
             eprintln!("tls-rpt: skipping session with unrepresentable policy evidence");
             return;
         }
         let evidence = serde_json::json!({"policy_string": lines, "mx_host": hosts}).to_string();
         let domain = domain.to_ascii_lowercase();
-        let host = host.trim_end_matches('.');
+        let host = host.strip_suffix('.').unwrap_or(host);
         let result = classify_tls_error(error);
         let date = jiff::Timestamp::now()
             .to_zoned(jiff::tz::TimeZone::UTC)
