@@ -18,8 +18,7 @@
 //! nothing is retried.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bench_mark_read::http::{post_request, Client};
@@ -186,21 +185,21 @@ fn run(o: &Opts) -> Result<(), String> {
         }
     }
     let before: Vec<Option<procfs::Reading>> = pids.iter().map(|(_, p)| procfs::read(*p)).collect();
-    let peak = Arc::new(Mutex::new(vec![0u64; pids.len()]));
-    let stop = Arc::new(AtomicBool::new(false));
+    let (stop, stopped) = mpsc::channel::<()>();
     let sampler = {
-        let (peak, stop, pids) = (peak.clone(), stop.clone(), pids.clone());
+        let pids = pids.clone();
         std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let mut pk = peak.lock().unwrap();
+            let mut peak = vec![0u64; pids.len()];
+            let mut interval = Duration::ZERO;
+            while stopped.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
                 for (i, (_, p)) in pids.iter().enumerate() {
                     if let Some(r) = procfs::read(*p) {
-                        pk[i] = pk[i].max(r.rss_kb);
+                        peak[i] = peak[i].max(r.rss_kb);
                     }
                 }
-                drop(pk);
-                std::thread::sleep(Duration::from_millis(100));
+                interval = Duration::from_millis(100);
             }
+            peak
         })
     };
 
@@ -240,7 +239,12 @@ fn run(o: &Opts) -> Result<(), String> {
                         });
                         if outcome == Outcome::Transport {
                             // Do not spin on a refused port.
-                            std::thread::sleep(Duration::from_millis(20));
+                            let resume = Instant::now() + Duration::from_millis(20);
+                            while let Some(remaining) =
+                                resume.checked_duration_since(Instant::now())
+                            {
+                                std::thread::park_timeout(remaining);
+                            }
                         }
                         i += 1;
                     }
@@ -251,8 +255,8 @@ fn run(o: &Opts) -> Result<(), String> {
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     let wall = t0.elapsed().as_secs_f64();
-    stop.store(true, Ordering::Relaxed);
-    sampler.join().ok();
+    drop(stop);
+    let peak = sampler.join().map_err(|_| "resource sampler panicked")?;
     let after: Vec<Option<procfs::Reading>> = pids.iter().map(|(_, p)| procfs::read(*p)).collect();
 
     let mut csv = String::from("start_us,latency_us,outcome\n");
@@ -282,7 +286,7 @@ fn run(o: &Opts) -> Result<(), String> {
         let hwm = after[i].map_or("null".into(), |a| a.hwm_kb.to_string());
         procs.push(format!(
             r#"{{"name":"{name}","pid":{pid},"cpu_s":{cpu},"peak_rss_kb_sampled":{},"vmhwm_kb":{hwm}}}"#,
-            peak.lock().unwrap()[i]
+            peak[i]
         ));
     }
     let json = summary_json(label, workers, wall, &all, &procs);

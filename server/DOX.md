@@ -87,8 +87,11 @@ unmirrored toggles. Current `jmap_db` retains the unconfigured-key forwarding ca
 [bench-mark-read](tools/bench-mark-read/) is a standalone package with its
 own lockfile outside the Rust workspace. Its std-only HTTP/1.1 driver uses
 keep-alive, a fixed request sequence and [fixture](tools/bench-mark-read/fixture.sql).
-It reads process CPU and RSS from `/proc`. The Rust guard tests this package
-separately. Historical comparison results are recorded under
+It reads process CPU and RSS from `/proc`. The sampler owns its peak
+readings and wakes when measurement ends. The final CPU reading follows
+the sampler join, so it no longer includes a wait for the next 100 ms
+sample. Transport failures retain a 20 ms backoff. The Rust guard tests
+this package separately. Historical comparison results are recorded under
 `retired-docs:verification/2026-10-29-rp07-rust-vs-go-mark-read.md`.
 
 ## Shared format vectors
