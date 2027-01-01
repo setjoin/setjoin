@@ -2652,6 +2652,118 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn flat_table_checks_inbox_rows_and_forbids_snapshot_or_session_changes() {
+        use futures_util::FutureExt;
+        use setjoin_conformance::{fixture, harness};
+        use std::panic::{resume_unwind, AssertUnwindSafe};
+
+        let Some(db) = harness::Db::for_case("mapi-flat") else {
+            return;
+        };
+        let tx = harness::request_tx(db.app_dsn(), 2).unwrap();
+        let owner = db.connect().await.unwrap();
+        let account = fixture::account(&owner, "mapi-flat").await.unwrap();
+        let result = AssertUnwindSafe(async {
+            let principal = tx
+                .mint_capability_mailbox(
+                    ActorId::new(account.user).unwrap(),
+                    MailboxId::new(account.mailbox).unwrap(),
+                    "owner@example.test",
+                    "192.0.2.23",
+                )
+                .await
+                .unwrap();
+            let directory = nspi::SessionContext::new(account.domain, "staff", [1; 16]).unwrap();
+            let scope = |session_id| {
+                let mailbox = notify::Session {
+                    mailbox_id: account.mailbox,
+                    session_id,
+                };
+                SessionScope::new(directory, mailbox, "/o=Example/cn=Owner", [2; 16]).unwrap()
+            };
+            let lease = Arc::new(());
+            let open = |flags, folder_id, rows: &[InboxRow]| {
+                let binding = ContentsBinding {
+                    principal: &principal,
+                    directory,
+                    folder_id,
+                    flags,
+                    logon: 4,
+                    handle: 43,
+                    live: Arc::downgrade(&lease),
+                };
+                FlatTable::open(binding, scope(1), rows)
+            };
+            let fid = u64::try_from(account.inbox).unwrap();
+            let rows: Vec<_> = (1..=17)
+                .map(|message_id| InboxRow {
+                    tenant_id: account.domain,
+                    mailbox_id: account.mailbox,
+                    folder_id: fid,
+                    message_id,
+                    is_read: false,
+                })
+                .collect();
+            let row = rows[0];
+            let no_folder = InboxRow {
+                folder_id: 0,
+                ..row
+            };
+            let no_message = InboxRow {
+                message_id: 0,
+                ..row
+            };
+            assert_eq!(open(0x10, fid, &[row]).err(), Some(DENIED));
+            assert_eq!(open(0, 0, &[no_folder]).err(), Some(DENIED));
+            assert_eq!(open(0, fid, &[no_message]).err(), Some(DENIED));
+            assert_eq!(open(0, fid + 1, &[row]).err(), Some(DENIED));
+            assert_eq!(open(0, fid, &[row, row]).err(), Some(DENIED));
+            assert_eq!(open(0, fid, &rows).err(), Some(DENIED));
+
+            let snapshot = &rows[..16];
+            let (mut table, contents) = open(0, fid, snapshot).unwrap();
+            assert_eq!(contents.rows, 16);
+            let mut changed = snapshot.to_vec();
+            changed[15].is_read = true;
+            let columns = [SET_COLUMNS, 4, 0, 0, 1, 0, 0x0b, 0, 0x69, 0x0e];
+            let mut set_columns = async |current, rows: &[InboxRow]| {
+                let mut response = None;
+                let request = TableRequest {
+                    principal: &principal,
+                    directory,
+                    target: TableTarget {
+                        handle: 43,
+                        live: Arc::downgrade(&lease),
+                        command: TableCommand::parse(SET_COLUMNS, &columns[3..]).unwrap(),
+                    },
+                    request: execute_list(&columns, &[43], 512).unwrap(),
+                    response: &mut response,
+                };
+                let outcome = request.execute_flat(current, &mut table, rows).await;
+                (outcome, response.as_ref().map(Response::status))
+            };
+            assert!(matches!(
+                set_columns(scope(1), &changed).await,
+                (Err(DispatchError::Forbidden), None)
+            ));
+            assert!(matches!(
+                set_columns(scope(2), snapshot).await,
+                (Err(DispatchError::Forbidden), Some(StatusCode::FORBIDDEN))
+            ));
+            assert!(matches!(
+                set_columns(scope(1), snapshot).await,
+                (Ok(()), Some(StatusCode::OK))
+            ));
+        })
+        .catch_unwind()
+        .await;
+        fixture::remove(&owner, &account).await.unwrap();
+        if let Err(panic) = result {
+            resume_unwind(panic);
+        }
+    }
+
     #[test]
     fn full_access_opens_folder_contents_and_message_and_release_expires_table() -> Result<()> {
         let mut session = logged_on()?;

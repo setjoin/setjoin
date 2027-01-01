@@ -668,6 +668,121 @@ async fn rechecks_off_page_rows_before_dispatch_and_delivery() -> Result<(), Box
     .await
 }
 
+async fn dispatch_without_pool(
+    fx: &Fixture<'_>,
+    t: &mut RetainedMapiTransport<'_>,
+    user: &setjoin_authz::principals::UserPrincipal,
+    request: Request<Body>,
+) -> Result<Response<Body>, BoxError> {
+    use futures_util::{future::join_all, stream};
+    use tokio::sync::oneshot;
+
+    // The transport authenticates before polling Execute. If it refuses the
+    // request earlier, dropping the body closes the first channel.
+    let (poll, polled) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    let request = request.map(|body| {
+        http_body_util::StreamBody::new(stream::once(async move {
+            poll.send(()).unwrap();
+            resumed.await?;
+            Ok(hyper::body::Frame::data(body.collect().await?.to_bytes()))
+        }))
+        .boxed()
+    });
+    let mut delivered = false;
+    let (reply, (reads, sent)) = tokio::join!(
+        t.dispatch(request, &fx.ctx, async { delivered = true }),
+        async {
+            polled.await.expect("Execute did not reach the body");
+            // Hold all four connections of with_fixture's private app pool.
+            let reads = join_all((0..4).map(|_| fx.factory.begin_user_read(user))).await;
+            (reads, resume.send(()))
+        }
+    );
+    // Finish every acquired read even if another checkout or finish failed.
+    for result in join_all(
+        reads
+            .into_iter()
+            .map(|read| async move { read?.finish().await }),
+    )
+    .await
+    {
+        result.map_err(|e| e.message)?;
+    }
+    sent.expect("Execute abandoned the body");
+    assert!(!delivered);
+    Ok(reply)
+}
+
+#[tokio::test]
+async fn table_read_unavailability_takes_precedence_over_auth_refresh() -> Result<(), BoxError> {
+    use setjoin_authz::policy_gate::ProtocolSurface;
+
+    with_fixture("ex13_07_contents_unavailable", async |fx| {
+        let before = baseline(fx).await?;
+        let store = fx.store();
+        let user = fx
+            .gate
+            .admit_http(
+                &mut connect(fx.ticket(), fx.own),
+                &fx.ctx,
+                ProtocolSurface::Http,
+                true,
+            )
+            .await
+            .map_err(|_| "fixture admission denied")?
+            .ok_or("missing fixture admission")?
+            .mint_user(&fx.factory)
+            .await?;
+
+        let mut healthy = store.transport();
+        let (_, folder) = fx.inbox(&mut healthy).await;
+        let handle = table(fx, &mut healthy, folder, 2).await;
+        columns(fx, &mut healthy, handle, COLUMNS).await;
+        assert_eq!(
+            rows(fx, &mut healthy, handle, ONE, 41, 1, 1).await,
+            expected_row(fx.own, fx.own.two_labels, false)
+        );
+        reject(fx, &mut healthy, ONE, &[folder], 41, DENIED).await;
+
+        enum Case {
+            Open,
+            Query,
+            WrongHandle,
+        }
+        for case in [Case::Open, Case::Query, Case::WrongHandle] {
+            let mut t = store.transport();
+            let (_, folder) = fx.inbox(&mut t).await;
+            let (request, status) = match case {
+                Case::Open => (
+                    execute(fx.ticket(), CONTENTS, &[folder, EMPTY_HANDLE], 28),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ),
+                Case::Query => {
+                    let handle = table(fx, &mut t, folder, 2).await;
+                    columns(fx, &mut t, handle, COLUMNS).await;
+                    (
+                        execute(fx.ticket(), ONE, &[handle], 41),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )
+                }
+                // A folder fails handle validation before any table read.
+                // Only the subsequent authority refresh needs a connection.
+                Case::WrongHandle => (
+                    execute(fx.ticket(), ONE, &[folder], 41),
+                    StatusCode::UNAUTHORIZED,
+                ),
+            };
+            let reply = dispatch_without_pool(fx, &mut t, &user, request).await?;
+            refused(reply, status).await;
+            refused(fx.post(&mut t, fx.read(folder)).await, DENIED).await;
+            assert_eq!(baseline(fx).await?, before);
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn cancelled_page_drops_the_binding() -> Result<(), BoxError> {
     with_fixture("ex13_07_contents_cancel", async |fx| {
