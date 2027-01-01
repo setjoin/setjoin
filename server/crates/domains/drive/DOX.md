@@ -282,6 +282,11 @@ and the Drive dispatch and stream tests in `suite_misc`. The executable
 tests require native responses, no unexpected upstream traffic and startup
 refusal for invalid listener settings.
 
+For `suite_misc::drive_core_dispatch` and `suite_drive::drive_b_recorded`,
+supply a separate, idle, schema-loaded `LANE_TEMPLATE_DB` and matching
+owner, direct, application and worker URLs. The wrapper drops each fresh
+clone with the file versions and their parent nodes intact.
+
 The mounted requests use the constrained application connection. Compare
 complete responses with independent fixture expectations and observe both
 accounts' committed rows, audit chains, ordered notifications and storage

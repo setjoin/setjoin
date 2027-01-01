@@ -125,6 +125,9 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
         name if name.starts_with("drive_b_recorded::") => {
             ("drive3-http", "SETJOIN_DRIVE_B_CLONE_CASE")
         }
+        name if name.starts_with("drive_core_dispatch::") => {
+            ("drive2-executable", "SETJOIN_DRIVE_CORE_CLONE_CASE")
+        }
         _ => return Err("unexpected clone test name".into()),
     };
     // Reuse a fresh nextest clone. Leave pooled slots untouched and give them
@@ -162,6 +165,8 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
         "DYLD_FALLBACK_LIBRARY_PATH",
         "TZ",
         "PGTZ",
+        "TMPDIR",
+        "GOFREE_RESOURCE_PREFIX",
         "GOFREE_RESOURCE_LEDGER",
         "LANE_LEAK_LOG",
     ] {

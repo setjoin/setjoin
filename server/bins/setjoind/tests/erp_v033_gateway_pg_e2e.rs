@@ -172,7 +172,14 @@ impl ErpHost for RevokedCompany {
             .expect_err("revoked membership entered CompanyTx");
         assert_eq!(error.sqlstate.as_deref(), Some("42501"));
         assert_eq!(error.message, "ERP access denied");
-        tx.finish().await.expect("close refused read");
+        assert_eq!(
+            tx.finish().await,
+            Err(StatementFailure {
+                sqlstate: None,
+                message: "refused by executor: incomplete read statement".into(),
+                hint: None,
+            })
+        );
         None
     }
 }

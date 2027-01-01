@@ -642,6 +642,12 @@ async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atom
 
         // A grant for an already bound selection cannot authorize discovery
         // or target APPEND, even while the attachment remains readable.
+        assert_eq!(say(&mut peer, "l LIST \"\" \"*\"\r\n", "l ").await, "l NO Server error\r\n");
+        owner.batch_execute(
+            "INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary,enabled)
+             VALUES (9345025,9345011,9345001,'replacement@imap3.test','Replacement','personal',true,true);
+             UPDATE tags SET imap_expose=false WHERE mailbox_id=9345025"
+        ).await.unwrap();
         assert_eq!(say(&mut peer, "l LIST \"\" \"*\"\r\n", "l ").await, "l OK LIST completed\r\n");
         assert_eq!(say(&mut peer, "t STATUS Empty (MESSAGES)\r\n", "t ").await, "t NO No such mailbox\r\n");
         assert_eq!(say(&mut peer, "a APPEND Empty {4}\r\n", "+ ").await, "+ Ready for literal data\r\n");

@@ -1,4 +1,6 @@
 //! Exercise the compiled routes and fail closed on invalid listener settings.
+#[path = "common/drive_b_isolation.rs"]
+mod isolation;
 use crate::common;
 use crate::common::boot::CommandBootExt;
 use crate::common::boot::{Child, HttpStartup};
@@ -7,8 +9,9 @@ use common::BoxError;
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
+use isolation::ledger;
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
+use setjoin_conformance::fixture;
 use std::{
     process::{Command, Stdio},
     sync::{
@@ -73,19 +76,13 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     use sha2::{Digest, Sha256};
     use std::os::unix::process::CommandExt;
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("drive2-executable") else {
-        return Ok(());
+    let db = match isolation::dispatch()? {
+        isolation::Execution::Here(db) => db,
+        isolation::Execution::Reaped => return Ok(()),
     };
     let c = db.connect().await?;
     let a = fixture::account(&c, "drive2-exec-owner").await?;
     let b = fixture::account(&c, "drive2-exec-grantee").await?;
-    let enabled: bool = c
-        .query_one(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.drive'",
-            &[],
-        )
-        .await?
-        .get(0);
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../../test-results/{}",
         std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-drive2".into())
@@ -93,7 +90,7 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     std::fs::create_dir_all(&directory)?;
 
     let result = std::panic::AssertUnwindSafe(async {
-        c.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.drive'", &[]).await?;
+        assert_eq!(c.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.drive'", &[]).await?, 1);
         let space: i64 = c.query_one("SELECT drive_space_create($1,'Executable project','regular')", &[&a.user]).await?.get(0);
         let node: i64 = c.query_one("SELECT drive_node_create($1,$2,NULL,'folder','Documents')", &[&a.user, &space]).await?.get(0);
         let file: i64 = c.query_one("SELECT drive_node_create($1,$2,NULL,'file','Preview.docx')", &[&a.user, &space]).await?.get(0);
@@ -383,66 +380,8 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     })
     .catch_unwind()
     .await;
-    let chunks = c.query("SELECT scope_key,sha256 FROM drive_chunks t WHERE EXISTS(SELECT 1 FROM drive_upload_claims c WHERE c.scope_key=t.scope_key AND c.sha256=t.sha256 AND c.user_id=$1) OR EXISTS(SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id JOIN drive_spaces s ON s.id=v.space_id WHERE vc.scope_key=t.scope_key AND vc.chunk_sha256=t.sha256 AND s.owner_user_id=$1)", &[&a.user]).await?;
-    c.execute(
-        "DELETE FROM drive_nodes WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
-        &[&a.user],
-    )
-    .await?;
-    c.batch_execute(&format!(
-        "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id={0}); DELETE FROM admin_audit_log WHERE user_id IN({0},{1}); COMMIT;",
-        a.user, b.user
-    ))
-    .await?;
-    c.execute(
-        "DELETE FROM drive_spaces WHERE owner_user_id=$1",
-        &[&a.user],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_upload_claims WHERE user_id=$1",
-        &[&a.user],
-    )
-    .await?;
-    for row in chunks {
-        let scope: String = row.get(0);
-        let sha: String = row.get(1);
-        c.execute(
-            "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
-            &[&scope, &sha],
-        )
-        .await?;
-        c.execute(
-            "DELETE FROM drive_chunks WHERE scope_key=$1 AND sha256=$2 AND ref_count=0 AND NOT EXISTS(SELECT 1 FROM drive_upload_claims c WHERE c.scope_key=$1 AND c.sha256=$2)",
-            &[&scope, &sha],
-        )
-        .await?;
-    }
-    c.execute(
-        "DELETE FROM rate_limit_counters WHERE key='drive:name-mutation:'||$1::bigint::text",
-        &[&a.user],
-    )
-    .await?;
-    c.execute(
-        "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.drive'",
-        &[&enabled],
-    )
-    .await?;
-    fixture::remove(&c, &a).await?;
-    fixture::remove(&c, &b).await?;
-
     match result {
         Ok(r) => r,
         Err(p) => std::panic::resume_unwind(p),
     }
-}
-fn ledger(line: &str) -> Result<(), BoxError> {
-    use std::io::Write;
-    if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(path)?,
-            "{line}"
-        )?;
-    }
-    Ok(())
 }

@@ -693,7 +693,19 @@ impl<'a> Member<'a> {
             tx.query(sql, &params).await
         }
         .await;
-        tx.finish().await.expect("finish user read");
+        let finish = tx.finish().await;
+        if matches!(&result, Err(e) if entered && e.sqlstate.as_deref() == Some("42501")) {
+            assert_eq!(
+                finish,
+                Err(StatementFailure {
+                    sqlstate: None,
+                    message: "refused by executor: incomplete read statement".into(),
+                    hint: None,
+                })
+            );
+        } else {
+            finish.expect("finish user read");
+        }
         assert!(entered, "failed to enter CompanyTx before read");
         result.map_err(|error| error.sqlstate.expect("read SQLSTATE"))
     }

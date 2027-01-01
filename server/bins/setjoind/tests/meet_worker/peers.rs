@@ -267,10 +267,13 @@ async fn serve_s3(
                 .strip_prefix("bytes=")
                 .and_then(|r| r.split_once('-'))
                 .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
-            let Some(requested) = bounds.and_then(|(a, b)| data.get(a..=b)) else {
+            let total = data.len();
+            let Some((start, end)) = bounds.filter(|&(a, b)| a <= b && b < total) else {
                 return xml(416, "<Error><Code>InvalidRange</Code></Error>".into());
             };
+            let requested = &data[start..=end];
             res.status(206)
+                .header("content-range", format!("bytes {start}-{end}/{total}"))
                 .header("content-length", requested.len().to_string())
                 .body(common::full(requested.to_vec()))
                 .unwrap()

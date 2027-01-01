@@ -24,7 +24,7 @@ pub fn message(a: &Account, e: &Effects, id: i64, projection: bool) -> Result<Va
             "deliveryReceiptRequested":false,"voteOptions":null,"scheduledAt":null,"pinnedAt":null,
             "preview":null,"bodyText":null,"bodyHTML":null,"from":[{"name":null,"email":"oracle@example.test"}],
             "to":[],"cc":[],"bcc":[],"replyTo":null,"messageId":[row["message_id"]],"isExternal":false,
-            "senderDisplayName":null,"isNameSpoof":false,"isFirstTime":true,"flagDueAt":null,"flagReminderAt":null,
+            "sender":null,"senderDisplayName":null,"isNameSpoof":false,"isFirstTime":true,"flagDueAt":null,"flagReminderAt":null,
             "cryptoType":null,"smimeStatus":null,"smimeSignerEmail":null,"smimeSignerCn":null,"smimeIssuerCn":null,
             "inlineImages":null,"attachments":[]
         });

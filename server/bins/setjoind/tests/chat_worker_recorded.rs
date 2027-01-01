@@ -460,9 +460,19 @@ async fn unfurl_reaper_waits_for_hourly_tick() -> Result<(), BoxError> {
     let reaper = setjoin_worker_adapters::chat_workers::UnfurlReaper::new(
         setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?,
     );
-    let task = tokio::spawn(reaper.run_until(async move {
+    let mut run = Box::pin(reaper.run_until(async move {
         let _ = stopped.await;
     }));
+    // Arm the hourly timer on the paused clock. PostgreSQL uses wall-clock
+    // deadlines, which would already be expired after the simulated hour.
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    let task = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(run);
+        Ok::<_, std::io::Error>(())
+    });
     let result = async {
         tokio::task::yield_now().await;
         if !preview_exists(&owner, &expired).await? {
@@ -499,7 +509,7 @@ async fn unfurl_reaper_waits_for_hourly_tick() -> Result<(), BoxError> {
             &[&vec![expired, fresh]],
         )
         .await?;
-    joined?;
+    joined??;
     result
 }
 async fn preview_exists(c: &tokio_postgres::Client, hash: &str) -> Result<bool, BoxError> {

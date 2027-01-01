@@ -1,13 +1,6 @@
 use super::*;
 
 impl Step<'_> {
-    fn full_message(&self, e: &Effects, id: i64) -> Result<Value> {
-        let mut msg = mail::message(&self.fx.a, e, id, false)?;
-        // The fixtures set From but have no separate Sender address.
-        msg["sender"] = Value::Null;
-        Ok(msg)
-    }
-
     pub(super) fn email_read(&self, e: &mut Effects) -> Result<Answer<'static>> {
         let a = &self.fx.a;
         let account = a.mailbox.to_string();
@@ -68,8 +61,8 @@ impl Step<'_> {
             ),
             "email-get" => get(
                 json!([
-                    self.full_message(e, a.inbox_only)?,
-                    self.full_message(e, a.two_labels)?
+                    mail::message(a, e, a.inbox_only, false)?,
+                    mail::message(a, e, a.two_labels, false)?
                 ]),
                 Value::Null,
             ),
@@ -134,7 +127,7 @@ impl Step<'_> {
             }
             "email-deleted-query" | "email-deleted-query-clamped" => {
                 let (position, ids, list) = if case == "email-deleted-query" {
-                    let mut msg = self.full_message(e, a.inbox_only)?;
+                    let mut msg = mail::message(a, e, a.inbox_only, false)?;
                     let fields = msg.as_object_mut().unwrap();
                     fields.remove("inlineImages");
                     fields.remove("attachments");
