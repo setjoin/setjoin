@@ -2242,6 +2242,20 @@ impl WorkerTx {
         Ok(())
     }
 
+    /// Disable JIT for SMTP route expansion and the rest of this write transaction.
+    pub async fn disable_smtp_route_jit(&mut self) -> Result<(), StatementFailure> {
+        if self.read_only {
+            return Err(StatementFailure::refused(
+                "worker read-only transaction refuses disable_smtp_route_jit",
+            ));
+        }
+        let mut stream = self
+            .worker_rows("SELECT pg_catalog.set_config('jit','off',true)", &[])
+            .await?;
+        while stream.try_next().await?.is_some() {}
+        Ok(())
+    }
+
     /// Set the transaction-local SMTP outbound DLP attachment metadata GUC
     /// (`app.smtp_dlp_attachments`) for `smtp_submission_send` -> `send()`.
     pub async fn set_smtp_dlp_attachments(

@@ -146,6 +146,13 @@ and refuses read-only transactions or a second pending proof. The fixed setting
 uses transaction-local scope. Caller SQL cannot set it. The
 [single-connection tests](tests/db_scope.rs) check both commit and rollback.
 
+[Inbound SMTP routing](../protocols/smtp/src/delivery.rs) calls
+`WorkerTx::disable_smtp_route_jit` only when direct lookup needs expansion.
+The method refuses read-only transactions. It sets `jit` to `off` for the
+rest of the worker write transaction, including later checks and delivery
+reducers. Repeated calls leave JIT off. Commit and rollback restore the
+session setting. Caller SQL still cannot use `SET` or `set_config`.
+
 ## Disaster recovery (#355)
 
 The operator restore connection accepts the already separated password in driver

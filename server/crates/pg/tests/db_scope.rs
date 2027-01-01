@@ -196,6 +196,124 @@ fn submission_pool() -> WorkerPool {
     WorkerPool::from_dsn(&std::env::var("DB_WORKER_DSN").expect("worker fixture"), 1).unwrap()
 }
 
+async fn smtp_route_tx(pool: &WorkerPool) -> WorkerTx {
+    pool.begin_read_committed_write_bounded_with(
+        Duration::from_secs(30),
+        Some(Duration::from_secs(30)),
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    .unwrap()
+}
+
+async fn worker_session_jit(pool: &WorkerPool) -> (i32, String) {
+    let rows = pool
+        .query_statement("SELECT pg_backend_pid(), current_setting('jit')", &[])
+        .await
+        .unwrap();
+    (rows[0].get(0), rows[0].get(1))
+}
+
+async fn assert_smtp_route_settings(tx: &mut WorkerTx, pid: i32, jit: &str) {
+    let rows = tx
+        .query(
+            "SELECT pg_backend_pid(), current_setting('jit'),
+                    session_user::text, current_user::text,
+                    current_setting('transaction_isolation'),
+                    current_setting('transaction_read_only'),
+                    current_setting('statement_timeout'),
+                    current_setting('idle_in_transaction_session_timeout'),
+                    current_setting('lock_timeout'),
+                    current_setting('app.current_tenant_id'),
+                    current_setting('app.current_user_id'),
+                    current_setting('app.current_mailbox_id'),
+                    current_setting('app.current_agent_grant_id')",
+            &[],
+        )
+        .await
+        .unwrap();
+    let row = &rows[0];
+    assert_eq!(row.get::<_, i32>(0), pid);
+    assert_eq!(row.get::<_, &str>(1), jit);
+    assert_eq!(row.get::<_, &str>(2), "setjoin_worker");
+    assert_eq!(row.get::<_, &str>(3), "setjoin_worker");
+    assert_eq!(row.get::<_, &str>(4), "read committed");
+    assert_eq!(row.get::<_, &str>(5), "off");
+    assert_eq!(row.get::<_, &str>(6), "30s");
+    assert_eq!(row.get::<_, &str>(7), "30s");
+    assert_eq!(row.get::<_, &str>(8), "3s");
+    for column in 9..=12 {
+        assert_eq!(row.get::<_, &str>(column), "");
+    }
+}
+
+#[tokio::test]
+async fn smtp_route_jit_is_local_to_worker_writes() {
+    with_env("smtp_route_jit", async |_: &Env| {
+        let pool = submission_pool();
+        let initial = worker_session_jit(&pool).await;
+        let mut read = pool.begin_repeatable_read_only().await.unwrap();
+        let refusal = read.disable_smtp_route_jit().await.unwrap_err();
+        assert_eq!(refusal.sqlstate, None);
+        let rows = read
+            .query("SELECT current_setting('jit')", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows[0].get::<_, &str>(0), initial.1);
+        read.rollback().await.unwrap();
+
+        for commit in [false, true] {
+            let mut tx = smtp_route_tx(&pool).await;
+            for sql in [
+                "SET LOCAL jit = off",
+                "SELECT set_config('jit','off',true)",
+                "SELECT pg_catalog.set_config('jit','off',true)",
+            ] {
+                let refusal = tx
+                    .query(sql, &[])
+                    .await
+                    .expect_err("caller SQL cannot set jit");
+                assert_eq!(refusal.sqlstate, None);
+            }
+            assert_smtp_route_settings(&mut tx, initial.0, &initial.1).await;
+            for _ in 0..2 {
+                tx.disable_smtp_route_jit().await.unwrap();
+                assert_smtp_route_settings(&mut tx, initial.0, "off").await;
+            }
+            if commit {
+                tx.commit().await.unwrap();
+            } else {
+                tx.rollback().await.unwrap();
+            }
+            assert_eq!(worker_session_jit(&pool).await, initial);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn smtp_route_jit_cannot_clear_an_incomplete_statement() {
+    use futures_util::TryStreamExt;
+
+    with_env("smtp_route_jit_interrupted", async |_: &Env| {
+        let pool = submission_pool();
+        let (pid, initial) = worker_session_jit(&pool).await;
+        let mut tx = smtp_route_tx(&pool).await;
+        tx.disable_smtp_route_jit().await.unwrap();
+        assert_smtp_route_settings(&mut tx, pid, "off").await;
+        let mut stream = tx.query_stream("SELECT 1", &[]).await.unwrap();
+        assert!(stream.try_next().await.unwrap().is_some());
+        drop(stream);
+        let refusal = tx.disable_smtp_route_jit().await.unwrap_err();
+        assert_eq!(refusal.sqlstate, None);
+        assert!(tx.commit().await.is_err());
+        let (next_pid, next_jit) = worker_session_jit(&pool).await;
+        assert_ne!(next_pid, pid);
+        assert_eq!(next_jit, initial);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn read_only_submission_refuses_dlp_attachment_metadata() {
     with_env("read_only_submission_dlp", async |_: &Env| {

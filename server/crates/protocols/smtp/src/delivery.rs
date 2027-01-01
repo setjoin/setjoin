@@ -525,10 +525,14 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
     // root is missing, re-read the whole envelope in one fresh snapshot.
     let rows = match direct.len().cmp(&prepared.len()) {
         std::cmp::Ordering::Equal => direct,
-        std::cmp::Ordering::Less => tx
-            .query(EXPANDED_ROUTES, params)
-            .await
-            .map_err(Failure::Database)?,
+        std::cmp::Ordering::Less => {
+            tx.disable_smtp_route_jit()
+                .await
+                .map_err(Failure::Database)?;
+            tx.query(EXPANDED_ROUTES, params)
+                .await
+                .map_err(Failure::Database)?
+        }
         std::cmp::Ordering::Greater => return Err(Failure::Changed),
     };
     let mut plan = Plan::default();
@@ -2044,12 +2048,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(failure(&ambiguous).starts_with("451 "));
-            let mut tx = pool
-                .begin_read_committed_write_bounded(std::time::Duration::from_secs(30))
-                .await
-                .unwrap();
-            check_routing_snapshots(&mut tx, &owner).await;
-            tx.rollback().await.unwrap();
+            check_routing_snapshots(&pool, &owner).await;
         })
         .catch_unwind()
         .await;
@@ -2085,7 +2084,15 @@ mod tests {
         rows[0].get(0)
     }
 
-    async fn check_routing_snapshots(tx: &mut WorkerTx, owner: &tokio_postgres::Client) {
+    async fn current_jit(tx: &mut WorkerTx) -> String {
+        let rows = tx
+            .query("SELECT pg_catalog.current_setting('jit')", &[])
+            .await
+            .unwrap();
+        rows[0].get(0)
+    }
+
+    async fn check_routing_snapshots(pool: &WorkerPool, owner: &tokio_postgres::Client) {
         const A: i64 = 9348021;
         const B: i64 = 9348022;
         const C: i64 = 9348023;
@@ -2130,6 +2137,13 @@ mod tests {
         let ids: Vec<_> = roots.iter().map(|r| r.mailbox_id).collect();
         let addresses: Vec<_> = roots.iter().map(|r| r.to.as_str()).collect();
         let senders = vec![closed.email.as_str(); roots.len()];
+        let timeout = std::time::Duration::from_secs(30);
+        let mut first = pool
+            .begin_read_committed_write_bounded(timeout)
+            .await
+            .unwrap();
+        let tx = &mut first;
+        let initial_jit = current_jit(tx).await;
         let direct = tx
             .query(
                 DIRECT_ROUTES,
@@ -2150,11 +2164,13 @@ mod tests {
         };
         assert_eq!(plan(tx, &roots, true).await.unwrap(), ordinary);
         assert!(!holds_rules_read_lock(tx).await);
+        assert_eq!(current_jit(tx).await, initial_jit);
         roots[3].user_id = bob.user;
         assert!(matches!(
             plan(tx, &roots, true).await,
             Err(Failure::Changed)
         ));
+        assert_eq!(current_jit(tx).await, initial_jit);
         roots[3].user_id = alice.user;
         roots[3].mailbox_id = 0;
         assert!(matches!(
@@ -2162,6 +2178,7 @@ mod tests {
             Err(Failure::Changed)
         ));
         assert!(holds_rules_read_lock(tx).await);
+        assert_eq!(current_jit(tx).await, "off");
         roots[3].mailbox_id = A;
 
         // A stale alias now points to C, then to no mailbox. A valid
@@ -2188,14 +2205,26 @@ mod tests {
             .batch_execute("INSERT INTO vacation_settings(mailbox_id,enabled) VALUES(9348022,true)")
             .await
             .unwrap();
-        assert_eq!(plan(tx, roots, false).await.unwrap(), ordinary);
         roots[1].suppress_vacation = true;
         assert_eq!(plan(tx, roots, true).await.unwrap(), ordinary);
         roots[1].suppress_vacation = false;
+        first.rollback().await.unwrap();
+
+        let mut second = pool
+            .begin_read_committed_write_bounded(timeout)
+            .await
+            .unwrap();
+        let tx = &mut second;
+        assert_eq!(current_jit(tx).await, initial_jit);
+        assert_eq!(plan(tx, roots, false).await.unwrap(), ordinary);
+        assert!(!holds_rules_read_lock(tx).await);
+        assert_eq!(current_jit(tx).await, initial_jit);
         let mut expanded = ordinary;
         expanded.targets.insert(C, closed.clone());
         expanded.vacation_targets.insert((B, C));
         assert_eq!(plan(tx, roots, true).await.unwrap(), expanded);
+        assert!(holds_rules_read_lock(tx).await);
+        assert_eq!(current_jit(tx).await, "off");
 
         // The same B now expands through group C to A. A is both a
         // direct recipient and a member, with no vacation edge from B.
@@ -2275,6 +2304,7 @@ mod tests {
                 );
             }
         }
+        second.rollback().await.unwrap();
     }
 
     #[test]

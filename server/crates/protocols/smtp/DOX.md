@@ -159,6 +159,15 @@ allows one retry after confirmed rollback. Keep the initial 30-second
 statement and idle timeouts, three-second lock timeout and one-second
 statement timeout set by the [rule engine](../../../../sql/reducers/rule_engine_or.sql).
 
+If `DIRECT_ROUTES` returns fewer rows than recipients, the worker calls
+[`WorkerTx::disable_smtp_route_jit`](../../pg/DOX.md#existing-executor-and-worker-contract)
+before `EXPANDED_ROUTES`. This keeps PostgreSQL from spending the statement
+budget compiling the recursive query. Earlier queries and direct-only
+envelopes retain the original JIT setting. JIT stays off for the rest of
+the inbound write transaction, including later route checks and recipient
+reducers. Commit or rollback restores the previous setting. A failure to
+disable JIT aborts delivery.
+
 Each accepted DATA or BDAT LAST transaction records one opaque operation in
 `rust_operation_receipts`. The worker validates one complete result from
 each recipient reducer, then records `smtp/inbound` once for the envelope.
@@ -325,7 +334,11 @@ original dots but excluding transparency dots and the terminator.
 
 Run `routing_rechecks_each_address_and_expands_the_whole_envelope` with
 `REQUIRE_DB=1` for stale aliases, duplicate recipients, nested groups and
-vacation suppression. In `suite_misc`, [reducer faults](tests/support/inbound/rejections.rs)
+vacation suppression. Check that direct routes preserve the initial JIT
+setting. A missing root and a successful vacation expansion must each
+disable JIT in separate worker transactions.
+
+In `suite_misc`, [reducer faults](tests/support/inbound/rejections.rs)
 check SQLSTATE mapping, mailbox order, malformed results and missing receipts.
 Verify the exact reply within the [eight-second peer timeout](tests/support/smtp_peer.rs)
 and no committed mailbox changes, publications, notification intents or
