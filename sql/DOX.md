@@ -18,9 +18,10 @@ the partition and retention key. [COPY](reducers/imap_batch_copy.sql)
 carries each pair from its locked source. A move or restoration that keeps
 the row also keeps its date. Other deliveries continue to omit these fields.
 
-The migration installs COPY before the ledger advances. Both provisioning
-paths check the installed version, columns, inherited constraint and
-function body. See the [upgrade sequence](../docs/guides/UPGRADE.md#imap-dates-in-v037)
+The migration installs COPY before the ledger advances. Role provisioning
+and read-only operator inspection both check the installed version,
+columns, inherited constraint and function body. See the
+[upgrade sequence](../docs/guides/UPGRADE.md#imap-dates-in-v037)
 and [database cases](tests/imap_internal_date.pg).
 
 ## Mail integrity and upgrade V036

@@ -147,10 +147,12 @@ with empty evidence.
 ## IMAP dates in V037
 
 Use the V037 migration, role checks and listener from the same package.
-Schedule a quiet window for IMAP writes. Drain APPEND and COPY before
-the change and keep them paused until schema apply and grant verification
-succeed. A V036 listener discards a supplied date, and a V036 role checker
-expects the previous COPY body. Do not replay an old reducer catalog.
+Drain readers and writers of `messages`, including background jobs and
+IMAP APPEND, COPY, FETCH and SEARCH. Keep traffic paused until schema
+apply and grant verification succeed and the matching listener passes its
+checks. A V036 listener discards a supplied date and a V036 role checker
+expects the previous COPY body. A V037 listener needs the new fields even
+for reads. Do not replay an old reducer catalog.
 
 The operator takes an exclusive lock on `messages` and its partitions.
 V037 limits each wait for those locks to five seconds or the shorter

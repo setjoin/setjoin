@@ -251,8 +251,6 @@ def exercise_refusals(dsn, owner, run):
             "SET LOCAL lock_timeout='150ms'; SET LOCAL statement_timeout='1s';\n" + ddl,
         )
     require(snapshot(dsn) == before, "leaf contention changed the predecessor")
-    exercise_drift(dsn, owner, run, installed=False)
-    require(snapshot(dsn) == before, "preimage probes changed the predecessor")
 
     sql(
         owner,
@@ -305,6 +303,13 @@ def check_partition(owner, worker):
             leaf oid;
             violation text;
         BEGIN
+            IF NOT EXISTS (
+                SELECT FROM pg_constraint p JOIN pg_constraint c ON c.conname=p.conname
+                 WHERE p.conrelid='public.messages'::regclass AND p.conname='{CHECK}'
+                   AND c.conrelid='public.messages_2199_03'::regclass
+                   AND NOT p.convalidated AND c.convalidated AND c.coninhcount=1
+                   AND pg_get_expr(c.conbin,c.conrelid)=pg_get_expr(p.conbin,p.conrelid)
+            ) THEN RAISE EXCEPTION 'new partition changed the inherited date check'; END IF;
             INSERT INTO public.messages
                 (id,mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,received_at,
                  imap_internal_date,imap_internal_zone)
@@ -349,7 +354,7 @@ def copy_suite(dsn):
     )
 
 
-def rehearse(binary, dsn, owner, app, worker):
+def rehearse(binary, dsn, owner, app, worker, grants):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -379,11 +384,25 @@ def rehearse(binary, dsn, owner, app, worker):
             require(result.returncode == 0, result.stderr)
         return result.stdout
 
-    sql(dsn, SEED)
-    check_catalog(dsn, CATALOG[:36])
-    inspect_target(owner, True)
-    check_runtime(app, worker)
-    before = snapshot(dsn)
+    def predecessor():
+        load_owned_catalog(dsn, CATALOG[:36], local_grants=grants)
+        sql(dsn, SEED)
+        check_catalog(dsn, CATALOG[:36])
+        inspect_target(owner, True)
+        check_runtime(app, worker)
+        return snapshot(dsn)
+
+    probed = predecessor()
+    exercise_drift(dsn, owner, run, installed=False)
+    require(snapshot(dsn) == probed, "drift probes changed visible V036 state")
+
+    # DROP COLUMN leaves attribute slots. Run the upgrade on rebuilt V036 tables.
+    before = predecessor()
+    probed_oids = {row[0] for row in probed["tables"]}
+    require(
+        probed_oids.isdisjoint(row[0] for row in before["tables"]),
+        "upgrade would reuse tables from collision probes",
+    )
     require(
         before["body"] == OLD_BODY
         and before["columns"] is None
@@ -478,8 +497,7 @@ def main(binary):
             app = runtime_dsn(dsn, "DB_APP_DSN", "setjoin_app")
             worker = runtime_dsn(dsn, "DB_WORKER_DSN", "setjoin_worker")
             with migration_owner(dsn) as owner, preserve_database(dsn, Path(tmp)):
-                load_owned_catalog(dsn, CATALOG[:36], local_grants=grants)
-                rehearse(binary, dsn, owner, app, worker)
+                rehearse(binary, dsn, owner, app, worker, grants)
 
 
 if __name__ == "__main__":
