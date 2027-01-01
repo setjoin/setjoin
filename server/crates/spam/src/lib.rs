@@ -45,7 +45,7 @@ use std::{
     },
 };
 
-type ModelLoadFuture<'a> =
+pub type ModelLoadFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<(Vec<u8>, bool)>, String>> + Send + 'a>>;
 
 pub trait SpamModelDb: Send + Sync {

@@ -239,11 +239,11 @@ fn run(o: &Opts) -> Result<(), String> {
                         });
                         if outcome == Outcome::Transport {
                             // Do not spin on a refused port.
-                            let resume = Instant::now() + Duration::from_millis(20);
-                            while let Some(remaining) =
-                                resume.checked_duration_since(Instant::now())
-                            {
-                                std::thread::park_timeout(remaining);
+                            let mut now = Instant::now();
+                            let resume = now + Duration::from_millis(20);
+                            while now < resume {
+                                std::thread::park_timeout(resume - now);
+                                now = Instant::now();
                             }
                         }
                         i += 1;

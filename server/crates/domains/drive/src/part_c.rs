@@ -124,7 +124,8 @@ pub fn parse_subjects(rows: &[Row]) -> Result<Vec<[String; 4]>, StatementFailure
         .collect()
 }
 
-type FolderAdminRow = (i64, String, i64, String);
+/// User ID, display name, grantor ID and grant timestamp.
+pub type FolderAdminRow = (i64, String, i64, String);
 
 /// Parse rows returned by [`sql::FOLDER_ADMINS`].
 pub fn parse_folder_admins(rows: &[Row]) -> Result<Option<Vec<FolderAdminRow>>, StatementFailure> {
