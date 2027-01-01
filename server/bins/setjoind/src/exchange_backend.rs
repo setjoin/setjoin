@@ -141,6 +141,10 @@ impl ProductionExchangeBackend {
         })
     }
 
+    pub(crate) fn published_protocols(&self) -> Option<PublishedProtocols> {
+        self.discovery.as_ref().map(|discovery| discovery.published)
+    }
+
     pub(crate) async fn dispatch(
         &self,
         gate: &dyn HttpPolicyGate,

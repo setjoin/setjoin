@@ -879,7 +879,12 @@ async fn handle(
         if req.method() != Method::GET {
             return crate::exchange_protocols_admin_http::method_not_allowed(&req, identity.proto);
         }
-        req.extensions_mut().insert(shared.exchange_router.flags);
+        crate::exchange_protocols_admin_http::bind_listener(
+            &mut req,
+            shared.exchange_router.flags,
+            shared.exchange_host.as_ref(),
+            secure,
+        );
     }
     if shared.routes.catchall && shared.routes.has_root() {
         let ctx = request_context(identity.clone());
@@ -1186,6 +1191,7 @@ mod exchange_report_tests {
 
     #[tokio::test]
     async fn report_challenges_anonymous_reads_and_rejects_writes() {
+        let flags = crate::parse_exchange_protocols(Some("autodiscover,ews")).unwrap();
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("").unwrap(),
@@ -1196,7 +1202,9 @@ mod exchange_report_tests {
             },
             RouteTable::default().with_catchall(catchall::CatchallRoute::new()),
         )
-        .unwrap();
+        .unwrap()
+        .with_exchange_protocols(flags)
+        .with_bound_exchange(exchange_protocols::tests::mailbox(Some(flags)));
         for method in [
             Method::GET,
             Method::POST,
@@ -1255,6 +1263,7 @@ mod exchange_report_tests {
                 assert_eq!(problem["status"], status.as_u16());
                 assert_eq!(problem["instance"], "/admin/exchange-protocols");
                 assert!(problem.get("surfaces").is_none());
+                assert!(problem.get("implementation").is_none());
             }
         }
         // Allow for a minute rollover. Even split across two windows, at least

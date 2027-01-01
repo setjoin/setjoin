@@ -1013,12 +1013,117 @@ async fn check_oof_headers(
     Ok(())
 }
 
+const REPORT: &str = "/api/admin/exchange-protocols";
+
+async fn report_denied(request: RequestBuilder, status: StatusCode) -> Result<(), BoxError> {
+    let reply = request.send().await?;
+    assert_eq!(reply.status(), status);
+    assert_eq!(reply.headers()["cache-control"], "no-store");
+    assert_eq!(reply.headers()["content-type"], "application/problem+json");
+    if status == StatusCode::UNAUTHORIZED {
+        assert_eq!(
+            reply.headers()["www-authenticate"],
+            "Negotiate, Bearer realm=\"mailserver\""
+        );
+    }
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        assert_eq!(reply.headers()["allow"], "GET");
+    }
+    let problem: Value = serde_json::from_slice(&reply.bytes().await?)?;
+    assert_eq!(problem["status"].as_u64(), Some(u64::from(status.as_u16())));
+    let body = problem.to_string();
+    for detail in [
+        "surfaces",
+        "implementation",
+        "discovery-only",
+        "discovery-with-ews",
+        "ews-subset",
+        "qualification-only",
+        "mapi-no-support",
+    ] {
+        assert!(!body.contains(detail), "report denial disclosed {detail}");
+    }
+    Ok(())
+}
+
+// The two boots in this test publish different discovery answers. Compare
+// their wire reports to the Exchange HTTP contract in setjoind/DOX.md.
+async fn check_protocol_reports(
+    client: &Client,
+    base: &str,
+    discovery_only: &str,
+    owner: &Pg,
+    own: &Account,
+    role: i64,
+    admin: &str,
+) -> Result<(), BoxError> {
+    let url = format!("{base}{REPORT}");
+    report_denied(client.get(&url), StatusCode::UNAUTHORIZED).await?;
+    let read = || client.get(&url).bearer_auth(admin);
+    report_denied(read(), StatusCode::FORBIDDEN).await?;
+    assert_eq!(
+        owner
+            .execute(
+                "INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by, domain_override)
+                 VALUES ($1, $2, $1, $3)",
+                &[&own.user, &role, &own.domain],
+            )
+            .await?,
+        1
+    );
+    report_denied(read(), StatusCode::FORBIDDEN).await?;
+    assert_eq!(
+        owner
+            .execute(
+                "UPDATE admin_role_assignments SET domain_override = NULL
+                  WHERE user_id = $1 AND role_group_id = $2",
+                &[&own.user, &role],
+            )
+            .await?,
+        1
+    );
+    report_denied(
+        client.post(&url).bearer_auth(admin),
+        StatusCode::METHOD_NOT_ALLOWED,
+    )
+    .await?;
+    let full = json!({"surfaces": [
+        {"id":"autodiscover","enabled":true,"health":"unknown","implementation":"discovery-with-ews"},
+        {"id":"ews","enabled":true,"health":"unknown","implementation":"ews-subset"},
+        {"id":"activesync","enabled":true,"health":"unknown","implementation":"qualification-only"},
+        {"id":"mapi-http","enabled":true,"health":"unknown","implementation":"mapi-no-support"},
+        {"id":"oab-v4","enabled":true,"health":"unknown","implementation":"qualification-only"},
+        {"id":"drive-git","enabled":false,"health":"disabled"}
+    ]});
+    let discovery = json!({"surfaces": [
+        {"id":"autodiscover","enabled":true,"health":"unknown","implementation":"discovery-only"},
+        {"id":"ews","enabled":false,"health":"disabled"},
+        {"id":"activesync","enabled":false,"health":"disabled"},
+        {"id":"mapi-http","enabled":false,"health":"disabled"},
+        {"id":"oab-v4","enabled":false,"health":"disabled"},
+        {"id":"drive-git","enabled":false,"health":"disabled"}
+    ]});
+    for (listener, expected) in [(base, &full), (discovery_only, &discovery), (base, &full)] {
+        let reply = client
+            .get(format!("{listener}{REPORT}"))
+            .bearer_auth(admin)
+            .send()
+            .await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        assert_eq!(reply.headers()["content-type"], "application/json");
+        let body: Value = serde_json::from_slice(&reply.bytes().await?)?;
+        assert!(&body == expected, "wrong protocol report on {listener}");
+    }
+    Ok(())
+}
+
 async fn exercise(
     client: &Client,
     base: &str,
     listeners: (SocketAddr, SocketAddr),
     cert: &rustls::pki_types::CertificateDer<'static>,
-    (db, owner): (&Db, &Pg),
+    (db, owner, report_role): (&Db, &Pg, i64),
     own: &Account,
     foreign: &Account,
 ) -> Result<(), BoxError> {
@@ -1400,6 +1505,20 @@ async fn exercise(
         );
         assert_eq!(authorized().send().await?.status(), StatusCode::OK);
     }
+    let sign_admin = |email: &str| {
+        common::recovery_token_with(
+            own.user,
+            json!({
+                "email": email, "admin": true, "perms": ["reports.read"], "fam": family, "jti": jti
+            }),
+        )
+    };
+    let admin = sign_admin(&address);
+    check_protocol_reports(client, base, &disabled, owner, own, report_role, &admin).await?;
+    let report = |bearer: &str| client.get(format!("{base}{REPORT}")).bearer_auth(bearer);
+    report_denied(report(&token), StatusCode::FORBIDDEN).await?;
+    report_denied(report(&sign_admin(&other)), StatusCode::FORBIDDEN).await?;
+
     let xml = autodiscover::build_get_user_settings_request(
         &address,
         "https://mail.exchange.test/autodiscover/autodiscover.svc",
@@ -1434,6 +1553,7 @@ async fn exercise(
     )
     .await??;
     assert_eq!(revoked, 1);
+    report_denied(report(&admin), StatusCode::FORBIDDEN).await?;
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
     denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
     denied(read_text(), StatusCode::UNAUTHORIZED).await?;
@@ -1590,13 +1710,22 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     let task = tokio::spawn(boot.serve_until(gateway, stop.clone().cancelled_owned()));
     let own = fixture::account(&owner, "exchange-owner").await?;
     let foreign = fixture::account(&owner, "exchange-foreign").await?;
+    let report_role: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups(name, permissions)
+             VALUES ('exchange-https-' || gen_random_uuid()::text, ARRAY['reports.read'])
+             RETURNING id",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
     let base = format!("https://localhost:{}", addr.port());
     let result = AssertUnwindSafe(exercise(
         &client,
         &base,
         (addr, discovery_only),
         pair.cert.der(),
-        (&db, &owner),
+        (&db, &owner, report_role),
         &own,
         &foreign,
     ))
@@ -1606,6 +1735,12 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     stop.cancel();
     task.await?;
     discovery_task.await?;
+    owner
+        .execute(
+            "DELETE FROM admin_role_groups WHERE id = $1",
+            &[&report_role],
+        )
+        .await?;
     fixture::remove(&owner, &foreign).await?;
     fixture::remove(&owner, &own).await?;
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))

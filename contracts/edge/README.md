@@ -23,6 +23,20 @@ Schema-first TypeSpec definitions that compile to the committed OpenAPI 3.1 base
 - `scripts/gen-rust-dtos.mjs` — deterministic OpenAPI 3.1 → plain `serde` Rust DTO generator.
 - `approved-breaking.json` — explicit sunset waiver ledger for planned breaking changes.
 
+## Exchange protocol report
+
+[`GET /api/admin/exchange-protocols`](modules/admin.tsp) reports route selection in `enabled`. The optional `implementation` field describes the built-in mailbox provider on this listener. A missing or unrecognized value makes no claim about support. An enabled route without current probe evidence retains `health: "unknown"` regardless of its implementation.
+
+| Route ID | `implementation` | Meaning |
+| --- | --- | --- |
+| `autodiscover` | `discovery-only` | Autodiscover publishes no EWS URL. |
+| `autodiscover` | `discovery-with-ews` | Autodiscover publishes the EWS URL. |
+| `ews` | `ews-subset` | EWS supports selected operations. It excludes `SendItem`. |
+| `activesync`, `oab-v4` | `qualification-only` | Admitted requests return HTTP 501. |
+| `mapi-http` | `mapi-no-support` | MAPI Connect and NSPI return `MAPI_E_NO_SUPPORT`. |
+
+The report omits `implementation` for disabled routes, custom or unknown providers, and `drive-git`. It also omits the field for Autodiscover when discovery settings are missing or inconsistent.
+
 ## Unknown outcomes
 
 An ordinary 503 response for administration, sharing, or authentication carries no recoverable operation ID. Guest invitation and reinvitation may return the delivery-unconfirmed JSON body alongside the Problem Details alternative. Refresh the relevant state before retrying. Only an operation that durably records a recoverable effect may declare an `X-Operation-ID` response header on its own envelope.

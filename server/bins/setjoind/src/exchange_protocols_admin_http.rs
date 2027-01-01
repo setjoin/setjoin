@@ -8,15 +8,69 @@ use setjoin_admin_adapters::exchange_protocols_admin::{self, BackendHealth, Post
 use setjoin_authz::policy_gate::{BoxFuture as GateFuture, GateAdmission, ProtocolSurface};
 use setjoin_authz::principals::TxFactory;
 use setjoin_contracts::ids::{ActorId, Generation};
+use setjoin_edge_contract::{
+    ExchangeProtocolImplementation as Implementation, ExchangeProtocolReport,
+    ExchangeProtocolStatus,
+};
 use setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags;
 use setjoin_http_adapters::{http_gate, BoxFuture, ClientIdentity, Intercept, RequestContext};
-use setjoin_http_wire::{json_line, response, response::Body};
+use setjoin_http_wire::{autodiscover::PublishedProtocols, json_line, response, response::Body};
 use setjoin_pg::Type;
 use std::sync::{Arc, Weak};
+
+use crate::exchange_protocols::BoundProvider;
 
 pub(crate) const ENDPOINT: &str = "/admin/exchange-protocols";
 
 pub(crate) type HealthProbe = dyn Fn(Surface) -> BackendHealth + Send + Sync;
+
+#[derive(Clone, Copy)]
+struct MailboxReport {
+    published: Option<PublishedProtocols>,
+}
+
+impl MailboxReport {
+    fn implementation(
+        &self,
+        surface: Surface,
+        flags: ProtocolSurfaceFlags,
+    ) -> Option<Implementation> {
+        Some(match surface {
+            Surface::Autodiscover => {
+                let published = self.published?;
+                if published.ews != flags.ews || published.oab || published.mapi_http {
+                    return None;
+                }
+                if published.ews {
+                    Implementation::DiscoveryWithEws
+                } else {
+                    Implementation::DiscoveryOnly
+                }
+            }
+            Surface::Ews => Implementation::EwsSubset,
+            Surface::MapiHttp => Implementation::MapiNoSupport,
+            Surface::ActiveSync | Surface::OabV4 => Implementation::QualificationOnly,
+            Surface::DriveGit => return None,
+        })
+    }
+}
+
+pub(crate) fn bind_listener<B>(
+    req: &mut Request<B>,
+    flags: ProtocolSurfaceFlags,
+    provider: Option<&BoundProvider>,
+    secure: bool,
+) {
+    let extensions = req.extensions_mut();
+    extensions.insert(flags);
+    extensions.remove::<Weak<HealthProbe>>();
+    extensions.remove::<MailboxReport>();
+    if let (true, Some(BoundProvider::Mailbox(backend))) = (secure, provider) {
+        extensions.insert(MailboxReport {
+            published: backend.published_protocols(),
+        });
+    }
+}
 
 struct ReportBinding {
     flags: ProtocolSurfaceFlags,
@@ -293,6 +347,7 @@ pub(crate) fn handle_get_exchange_protocols<B>(
         return forbidden(scheme, &id);
     }
 
+    let mailbox = request.extensions().get::<MailboxReport>();
     let surfaces =
         exchange_protocols_admin::project_status(flags, health).map(|(surface, posture)| {
             let id = match surface {
@@ -309,19 +364,25 @@ pub(crate) fn handle_get_exchange_protocols<B>(
                 Posture::Unhealthy => (true, "unhealthy"),
                 Posture::Healthy => (true, "healthy"),
             };
-            json!({ "id": id, "enabled": enabled, "health": health })
+            ExchangeProtocolStatus {
+                id: id.into(),
+                enabled,
+                health: health.into(),
+                implementation: mailbox
+                    .filter(|_| enabled)
+                    .and_then(|report| report.implementation(surface, flags)),
+            }
         });
-    response::json_response(
-        json_line(&json!({ "surfaces": surfaces })),
-        StatusCode::OK,
-        scheme,
-        &id,
-    )
+    let report = ExchangeProtocolReport {
+        surfaces: surfaces.into(),
+    };
+    response::json_response(json_line(&json!(report)), StatusCode::OK, scheme, &id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange_protocols::tests::{mailbox, Service};
     use http_body_util::BodyExt;
     use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
     use serde_json::Value;
@@ -369,6 +430,98 @@ mod tests {
         panic!("unexpected health lookup for {surface:?}")
     }
 
+    fn mailbox_request(method: Method, flags: ProtocolSurfaceFlags) -> Request<()> {
+        let mut req = request(method);
+        let provider = mailbox(flags.autodiscover.then_some(flags));
+        bind_listener(&mut req, flags, Some(&provider), true);
+        req
+    }
+
+    async fn read(req: &Request<()>) -> Value {
+        let reply = handle_get_exchange_protocols(
+            req,
+            "https",
+            Some(session(binding())),
+            Some(binding()),
+            *req.extensions().get::<ProtocolSurfaceFlags>().unwrap(),
+            |surface| backend_health(req, surface),
+        );
+        body(reply, StatusCode::OK).await
+    }
+
+    #[tokio::test]
+    async fn mailbox_reports_only_the_selected_protocol_without_claiming_health() {
+        for (name, id, detail) in [
+            ("autodiscover", "autodiscover", Some("discovery-only")),
+            ("ews", "ews", Some("ews-subset")),
+            ("eas", "activesync", Some("qualification-only")),
+            ("mapi_http", "mapi-http", Some("mapi-no-support")),
+            ("oab", "oab-v4", Some("qualification-only")),
+            ("drive_git", "drive-git", None),
+        ] {
+            let flags = crate::parse_exchange_protocols(Some(name)).unwrap();
+            let report = read(&mailbox_request(Method::GET, flags)).await;
+            let rows = report["surfaces"].as_array().unwrap();
+            assert_eq!(rows.len(), 6);
+            assert!(rows.iter().any(|row| row["id"] == id));
+            for row in rows {
+                let enabled = row["id"] == id;
+                assert_eq!(row["enabled"], enabled);
+                assert_eq!(row["health"], if enabled { "unknown" } else { "disabled" });
+                assert_eq!(
+                    row.get("implementation"),
+                    detail.filter(|_| enabled).map(Value::from).as_ref()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_needs_matching_publication_on_this_listener() {
+        let both = crate::parse_exchange_protocols(Some("autodiscover,ews")).unwrap();
+        let only = crate::parse_exchange_protocols(Some("autodiscover")).unwrap();
+        let mut req = mailbox_request(Method::GET, both);
+        assert_eq!(
+            read(&req).await["surfaces"][0]["implementation"],
+            "discovery-with-ews"
+        );
+        for (flags, discovery) in [(both, None), (both, Some(only)), (only, Some(both))] {
+            bind_listener(&mut req, flags, Some(&mailbox(discovery)), true);
+            let report = read(&req).await;
+            assert!(report["surfaces"][0].get("implementation").is_none());
+            if flags.ews {
+                assert_eq!(report["surfaces"][1]["implementation"], "ews-subset");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_listeners_drops_stale_implementation_and_probe() {
+        let flags = crate::parse_exchange_protocols(Some("ews")).unwrap();
+        let stock = mailbox(None);
+        let explicit =
+            BoundProvider::Explicit(Arc::new(crate::AuthAuthorityProtocolHost::new(None)));
+        let service = BoundProvider::Service(Arc::new(Service::Unauthorized));
+        let probe: Arc<HealthProbe> = Arc::new(|_| BackendHealth::Healthy);
+        let mut req = request(Method::GET);
+        req.headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        for (secure, provider) in [
+            (false, Some(&stock)),
+            (true, None),
+            (true, Some(&explicit)),
+            (true, Some(&service)),
+        ] {
+            bind_listener(&mut req, flags, Some(&stock), true);
+            req.extensions_mut().insert(Arc::downgrade(&probe));
+            bind_listener(&mut req, flags, provider, secure);
+            assert_eq!(
+                read(&req).await["surfaces"][1],
+                json!({"id": "ews", "enabled": true, "health": "unknown"})
+            );
+        }
+    }
+
     #[tokio::test]
     async fn live_report_tracks_only_the_bound_surface_and_expires_with_the_host() {
         // A service channel exposes both a live receiver and a stopped one.
@@ -395,34 +548,26 @@ mod tests {
             backend_health(&req, Surface::Ews),
             BackendHealth::Unavailable
         );
-        req.extensions_mut().insert(flags);
-        let read = |req: &Request<()>| {
-            handle_get_exchange_protocols(
-                req,
-                "https",
-                Some(session(binding())),
-                Some(binding()),
-                flags,
-                |surface| backend_health(req, surface),
-            )
-        };
-        let missing = body(read(&req), StatusCode::OK).await;
+        let service = BoundProvider::Service(Arc::new(Service::Unauthorized));
+        bind_listener(&mut req, flags, Some(&service), true);
+        let missing = read(&req).await;
         assert_eq!(missing["surfaces"][1]["health"], "unknown");
         report.attach(&mut req);
-        let live = body(read(&req), StatusCode::OK).await;
+        let live = read(&req).await;
         assert_eq!(live["surfaces"][1]["health"], "healthy");
+        assert!(live["surfaces"][1].get("implementation").is_none());
         assert_eq!(live["surfaces"][3]["health"], "unknown");
         drop(receiver);
-        let stopped = body(read(&req), StatusCode::OK).await;
+        let stopped = read(&req).await;
         assert_eq!(stopped["surfaces"][1]["health"], "unhealthy");
         drop(probe);
-        assert_eq!(body(read(&req), StatusCode::OK).await, missing);
+        assert_eq!(read(&req).await, missing);
     }
 
     #[tokio::test]
     async fn default_off_reports_all_six_without_health_lookups() {
         let reply = handle_get_exchange_protocols(
-            &request(Method::GET),
+            &mailbox_request(Method::GET, ProtocolSurfaceFlags::default()),
             "https",
             Some(session(binding())),
             Some(binding()),
@@ -484,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_session_challenges_even_with_forged_identity_headers() {
-        let mut req = request(Method::GET);
+        let mut req = mailbox_request(Method::GET, ProtocolSurfaceFlags::ALL);
         req.headers_mut()
             .insert("x-admin", HeaderValue::from_static("true"));
         let reply = handle_get_exchange_protocols(
@@ -548,7 +693,7 @@ mod tests {
             (session(invalid_generation), Some(invalid_generation)),
         ] {
             let reply = handle_get_exchange_protocols(
-                &request(Method::GET),
+                &mailbox_request(Method::GET, ProtocolSurfaceFlags::ALL),
                 "https",
                 Some(caller),
                 current,
@@ -601,7 +746,7 @@ mod tests {
         ] {
             let is_head = method == Method::HEAD;
             let reply = handle_get_exchange_protocols(
-                &request(method),
+                &mailbox_request(method, ProtocolSurfaceFlags::ALL),
                 "https",
                 Some(session(binding())),
                 Some(binding()),

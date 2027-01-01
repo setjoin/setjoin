@@ -3194,7 +3194,21 @@ counts and downloads. A denied query clears the previous results. A denied
 export preserves a still-authorized query. Keep a transient refresh error
 distinct from a scope denial. See the [browser cases](e2e/DOX.md#scoped-agent-audit).
 
-The Exchange protocols page reads the [status report](../server/bins/setjoind/DOX.md#exchange-http) through `adminEdgeClient` with the current mail scope abort signal.
+#### Exchange protocols
+
+The [read-only page](src/routes/admin/(mail)/exchange-protocols/+page.svelte)
+uses `adminEdgeClient` to get the [status report](../server/bins/setjoind/DOX.md#exchange-http).
+The Mail console lists it for `reports.read` or `mail.security`. The server
+requires a current global grant. A change of mail scope aborts the request
+and clears the report.
+
+Each protocol shows the route setting, implementation limits and health
+separately. A missing or duplicate row has no usable readings. An older
+server can omit `implementation`. Show unknown for missing details or
+values that conflict with the protocol or route. A healthy probe alone
+does not establish which operations work.
+
+#### Mail administration
 
 The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
 

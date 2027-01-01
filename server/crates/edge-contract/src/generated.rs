@@ -4418,6 +4418,23 @@ pub struct EffectivePerms {
 }
 }
 
+wire_string_enum! {
+/// Implementation limits of the listener's built-in mailbox provider, independent of health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ExchangeProtocolImplementation {
+    #[serde(rename = "discovery-only")]
+    DiscoveryOnly,
+    #[serde(rename = "discovery-with-ews")]
+    DiscoveryWithEws,
+    #[serde(rename = "ews-subset")]
+    EwsSubset,
+    #[serde(rename = "qualification-only")]
+    QualificationOnly,
+    #[serde(rename = "mapi-no-support")]
+    MapiNoSupport,
+}
+}
+
 wire_object! {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExchangeProtocolReport {
@@ -4431,6 +4448,8 @@ pub struct ExchangeProtocolStatus {
     pub id: String,
     pub enabled: bool,
     pub health: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<ExchangeProtocolImplementation>,
 }
 }
 

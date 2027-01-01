@@ -184,6 +184,18 @@ row and verify its [access JTI](../auth/DOX.md#listener-and-token-checks).
 Older unbound access tokens need refresh or sign-in. Unsupported methods
 share the Admin budget and return a 405 problem with `Allow: GET`.
 
+The report keeps route selection (`enabled`) separate from `health`. Missing
+or expired health evidence yields `unknown` for an enabled route. Only the
+stock HTTPS mailbox backend supplies `implementation` on enabled rows.
+Disabled rows, Drive Git, and custom providers omit it.
+
+- Autodiscover reports `discovery-only` or `discovery-with-ews` according to
+  the backend's published EWS setting. Missing or inconsistent publication
+  settings omit the field.
+- EWS reports `ews-subset`. The backend does not support `SendItem`.
+- MAPI reports `mapi-no-support` for the Connect and NSPI refusals.
+- ActiveSync and OAB report `qualification-only` and return 501 after admission.
+
 ### Exchange PostgreSQL fixtures
 
 The `route-tests` exports below are unmounted. They leave the production

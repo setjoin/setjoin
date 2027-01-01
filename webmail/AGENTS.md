@@ -78,6 +78,7 @@ For [personal compose](src/lib/components/ComposeScreen.svelte), show the staged
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
   - [Admin console, user and mailbox edits, configuration import, Mail Rules / DLP, S/MIME and TLS (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
     - [Assessment scope](DOX.md#exchange-replacement-assessment) and [mailbox transfers](DOX.md#mailbox-transfers-and-folders) cover receipts and confirmations.
+    - [Exchange protocols](DOX.md#exchange-protocols) shows route configuration, implementation limits and health in a read-only report.
     - [Admin migration](DOX.md#admin-console-srcroutesadmin) covers source credentials, CSV validation and cancellation receipts.
     - [Health, deployment and backups](DOX.md#recovery-912) covers job tracking and branding confirmation.
     - [Outbound queue](DOX.md#admin-console-srcroutesadmin) covers retry, confirmed bounce and uncertain receipts.

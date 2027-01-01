@@ -3721,6 +3721,11 @@ export interface components {
             sources: components["schemas"]["Admin.EffectivePermSource"][];
             consoles: string[] | null;
         };
+        /**
+         * @description Implementation limits of the listener's built-in mailbox provider, independent of health.
+         * @enum {string}
+         */
+        "Admin.ExchangeProtocolImplementation": "discovery-only" | "discovery-with-ews" | "ews-subset" | "qualification-only" | "mapi-no-support";
         "Admin.ExchangeProtocolReport": {
             surfaces: components["schemas"]["Admin.ExchangeProtocolStatus"][];
         };
@@ -3730,6 +3735,11 @@ export interface components {
             enabled: boolean;
             /** @enum {string} */
             health: "disabled" | "unknown" | "unhealthy" | "healthy";
+            /**
+             * @description Omitted for disabled routes and custom or unknown providers.
+             *     Autodiscover also omits this field when discovery settings are missing or inconsistent.
+             */
+            implementation?: components["schemas"]["Admin.ExchangeProtocolImplementation"];
         };
         "Admin.GuestAssignProfileRequest": {
             profileId: number | null;

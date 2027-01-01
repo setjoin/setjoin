@@ -66,7 +66,7 @@ pub(super) async fn dispatch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::gateway::dispatch_id;
     use super::*;
     use crate::exchange_service_host::ExchangeService;
@@ -107,7 +107,7 @@ mod tests {
             .unwrap()
     }
 
-    enum Service {
+    pub(crate) enum Service {
         Reply(StatusCode),
         Unauthorized,
         Forbidden,
@@ -240,15 +240,20 @@ mod tests {
         assert!(!reply.headers().contains_key("x-responsecode"));
     }
 
-    #[tokio::test]
-    async fn missing_mailbox_gate_returns_correlated_service_unavailable() {
+    pub(crate) fn mailbox(discovery: Option<ProtocolSurfaceFlags>) -> BoundProvider {
         let pool = setjoin_pg::AppPool::from_dsn("application_name=setjoin_exchange", 1).unwrap();
         let factory = setjoin_authz::principals::TxFactory::new(pool);
+        let settings = discovery.map(|flags| ("mail.example.org".into(), flags));
         let backend =
-            crate::exchange_backend::ProductionExchangeBackend::new(&factory, None).unwrap();
+            crate::exchange_backend::ProductionExchangeBackend::new(&factory, settings).unwrap();
+        BoundProvider::Mailbox(Arc::new(backend))
+    }
+
+    #[tokio::test]
+    async fn missing_mailbox_gate_returns_correlated_service_unavailable() {
         let reply = dispatch(
             &ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL),
-            &BoundProvider::Mailbox(Arc::new(backend)),
+            &mailbox(None),
             None,
             request(),
             &context(),
