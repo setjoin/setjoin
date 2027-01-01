@@ -247,22 +247,10 @@ mod tests {
 
     #[tokio::test]
     async fn eviction_settlement_requires_current_attempt_and_guest() {
-        let Some(dsn) = std::env::var("DB_WORKER_DSN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            assert!(
-                std::env::var("REQUIRE_DB").as_deref() != Ok("1"),
-                "eviction settlement test requires DB_WORKER_DSN"
-            );
-            eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=eviction_settlement");
+        let Some(pool) = crate::settlement_fixture::pool("eviction_settlement").await else {
             return;
         };
-        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
         let mut tx = pool.begin_read_write().await.unwrap();
-        tx.execute("SET LOCAL search_path = pg_temp", &[])
-            .await
-            .unwrap();
         tx.execute(
             "CREATE TEMP TABLE guest_live_eviction_intents ON COMMIT DROP AS
              SELECT id::bigint, 17::bigint AS guest_user_id, attempt_count,
@@ -272,6 +260,8 @@ mod tests {
         )
         .await
         .unwrap();
+        crate::settlement_fixture::assert_temp_tables(&mut tx, &["guest_live_eviction_intents"])
+            .await;
         settle_eviction(&mut tx, 1, 17, 60, None, Some("failed"))
             .await
             .unwrap();
@@ -297,7 +287,7 @@ mod tests {
             .unwrap();
         let rows = tx
             .query(
-                "SELECT id FROM guest_live_eviction_intents WHERE
+                "SELECT id FROM pg_temp.guest_live_eviction_intents WHERE
                  (id=1 AND completed_at IS NULL AND next_attempt_at='infinity' AND last_error='failed')
                  OR (id=2 AND completed_at=now() AND next_attempt_at=now() AND last_error IS NULL)
                  OR (id=3 AND completed_at IS NULL AND next_attempt_at=now()+interval '8 seconds'

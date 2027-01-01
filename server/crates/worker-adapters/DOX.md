@@ -202,6 +202,12 @@ the schema owner. Request and worker processes run without the owner login.
 Worker tests verify schedule registration, the exact credential for each task,
 the lease fence, transaction rollback and callback effects.
 
+For the admin, session, guest and push settlement tests, set `REQUIRE_DB=1`
+and supply a disposable `DB_WORKER_DSN`. Run `cargo test --locked -p
+setjoin-worker-adapters --lib` from `server/`. The tests verify the worker role
+and check that each target resolves to the transaction's temporary table
+before running the settlement SQL. The executor owns the session settings.
+
 Drive maintenance and Chat purge use bounded READ COMMITTED transactions.
 Each Drive tick evaluates alarms and logs the count in a separate step
 before cleanup. Each step commits independently and a failure still allows

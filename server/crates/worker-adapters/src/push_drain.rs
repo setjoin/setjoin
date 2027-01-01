@@ -1259,21 +1259,11 @@ mod tests {
 
     #[tokio::test]
     async fn push_settlement_requires_current_attempt_and_device_owner() {
-        let Some(dsn) = std::env::var("DB_WORKER_DSN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            assert!(
-                std::env::var("REQUIRE_DB").as_deref() != Ok("1"),
-                "push settlement test requires DB_WORKER_DSN"
-            );
-            eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=push_settlement");
+        let Some(pool) = crate::settlement_fixture::pool("push_settlement").await else {
             return;
         };
-        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
         let mut tx = pool.begin_read_write().await.unwrap();
         for sql in [
-            "SET LOCAL search_path = pg_temp",
             "CREATE TEMP TABLE push_devices ON COMMIT DROP AS
              SELECT id::bigint, user_id::bigint, NULL::timestamptz AS revoked_at
              FROM (VALUES (1,10), (2,20)) v(id,user_id)",
@@ -1286,6 +1276,11 @@ mod tests {
         ] {
             tx.execute(sql, &[]).await.unwrap();
         }
+        crate::settlement_fixture::assert_temp_tables(
+            &mut tx,
+            &["push_devices", PUSH_INTENTS, CHAT_INTENTS],
+        )
+        .await;
         for (user, ids, expected) in [
             (10_i64, vec![2_i64], 0),
             (10, vec![1, 2], 1),

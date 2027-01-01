@@ -1239,21 +1239,11 @@ mod tests {
 
     #[tokio::test]
     async fn post_rollback_error_only_marks_the_still_queued_job() {
-        let Some(dsn) = std::env::var("DB_WORKER_DSN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            assert!(
-                std::env::var("REQUIRE_DB").as_deref() != Ok("1"),
-                "admin job settlement test requires DB_WORKER_DSN"
-            );
-            eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=admin_job_settlement");
+        let Some(pool) = crate::settlement_fixture::pool("admin_job_settlement").await else {
             return;
         };
-        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
         let mut tx = pool.begin_read_write().await.unwrap();
         for sql in [
-            "SET LOCAL search_path = pg_temp",
             "CREATE TEMP TABLE bulk_role_jobs ON COMMIT DROP AS
              SELECT id::bigint, status, now() AS updated_at, NULL::text AS error
              FROM (VALUES (1,'queued'), (2,'running'), (3,'done'), (4,'error')) v(id,status)",
@@ -1261,6 +1251,11 @@ mod tests {
         ] {
             tx.execute(sql, &[]).await.unwrap();
         }
+        crate::settlement_fixture::assert_temp_tables(
+            &mut tx,
+            &["bulk_role_jobs", "eap_apply_jobs"],
+        )
+        .await;
         for sql in [MARK_BULK_ERROR, MARK_EAP_ERROR] {
             for (id, expected) in [(2_i64, 0), (3, 0), (4, 0), (1, 1), (1, 0)] {
                 let changed = tx
@@ -1275,29 +1270,25 @@ mod tests {
 
     #[tokio::test]
     async fn session_eviction_rejects_stale_or_mismatched_settlement() {
-        let Some(dsn) = std::env::var("DB_WORKER_DSN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            assert!(
-                std::env::var("REQUIRE_DB").as_deref() != Ok("1"),
-                "session eviction test requires DB_WORKER_DSN"
-            );
-            eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=session_eviction");
+        let Some(pool) = crate::settlement_fixture::pool("session_eviction").await else {
             return;
         };
-        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
         let mut tx = pool.begin_read_write().await.unwrap();
-        for sql in [
-            "SET LOCAL search_path = pg_temp",
+        tx.execute(
             "CREATE TEMP TABLE identity_session_eviction_intents ON COMMIT DROP AS
              SELECT id::bigint, 61 AS attempt_count, 'room'::text AS room_name,
                     'member'::text AS identity, NULL::timestamptz AS completed_at,
                     now() AS next_attempt_at, NULL::text AS last_error
              FROM (VALUES (1), (2), (3)) v(id)",
-        ] {
-            tx.execute(sql, &[]).await.unwrap();
-        }
+            &[],
+        )
+        .await
+        .unwrap();
+        crate::settlement_fixture::assert_temp_tables(
+            &mut tx,
+            &["identity_session_eviction_intents"],
+        )
+        .await;
         for (id, attempt, room, identity, done, delay, expected) in [
             (1_i64, 60_i32, "room", "member", false, None, 0),
             (1, 61, "other", "member", true, None, 0),
@@ -1329,7 +1320,7 @@ mod tests {
         }
         let rows = tx
             .query(
-                "SELECT id FROM identity_session_eviction_intents WHERE
+                "SELECT id FROM pg_temp.identity_session_eviction_intents WHERE
                  (id=1 AND completed_at IS NULL AND next_attempt_at='infinity' AND last_error='failed')
                  OR (id=2 AND completed_at IS NOT NULL AND last_error IS NULL)
                  OR (id=3 AND completed_at IS NULL AND last_error IS NULL
