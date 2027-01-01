@@ -1,10 +1,8 @@
 //! EX13-02 (#1550). Compare the boot snapshot with dispatch, then exercise
 //! the production mailbox backend over HTTPS with a committed session.
 
-#[path = "exchange_tls.rs"]
-mod exchange_tls;
-
 use crate::common::{self, BoxError};
+use crate::exchange_tls;
 use futures_util::FutureExt;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::json;

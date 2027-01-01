@@ -56,6 +56,9 @@ pub mod exchange_protocols_admin_http;
 pub mod exchange_runtime_boot;
 pub mod exchange_service_host;
 pub mod exchange_service_wiring;
+#[cfg(test)]
+#[path = "../tests/exchange_tls.rs"]
+mod exchange_tls;
 pub mod http_limits;
 pub mod imap_runtime;
 pub mod jmap_admission_hook;
@@ -84,6 +87,32 @@ use setjoin_boot::Subsystems;
 use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+
+use setjoin_http_adapters::{
+    acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels,
+    chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive,
+    drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap,
+    link_protect, mailboxes, meet, meet_livekit, notes, proxy, retention_audit, rtc, search_facade,
+    setup_control, subscription_sync, surface, Body, BoxError, BoxFuture, Intercept,
+    RequestContext, TrustedProxies,
+};
+
+use setjoin_admin_adapters::{
+    admin_access_reviews, admin_agent, admin_identity, admin_identity_v2,
+    admin_identity_v2_upgrade, admin_org_policies, admin_scope_sets, admin_sod,
+    admin_users_lifecycle, agent, approvals, auth_admin, conditional_access, devices,
+    directory_sync, guests, identity_self_service, mail_security, mail_security_tls,
+    mail_security_trace, mailbox_io, migration, migration_runner, offline, platform, platform_jobs,
+    platform_storage, platform_terms, platform_updates, platform_webhooks, rules, scim,
+    smime_trust, user_settings,
+};
+
+use setjoin_worker_adapters::{
+    admin_job_workers, blob_cleanup, blob_store, booking_worker, cron_catalog,
+    directory_sync_workers, dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers,
+    mdm_notify, meet_worker, notify_drain, push_drain, secevents, smtp_events, smtp_outbound,
+    spam_trainer, supervisor, switch_observer, tls_rpt, user_risk_worker, webhook,
+};
 
 /// Exit code for invalid/conflicting CLI flags or subsystem specifications.
 pub const EXIT_USAGE: u8 = 2;
@@ -949,29 +978,3 @@ mod tests {
         assert!(parse_cli(["setjoind"], Some("invalid_subsystem")).is_err());
     }
 }
-
-use setjoin_http_adapters::{
-    acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels,
-    chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive,
-    drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap,
-    link_protect, mailboxes, meet, meet_livekit, notes, proxy, retention_audit, rtc, search_facade,
-    setup_control, subscription_sync, surface, Body, BoxError, BoxFuture, Intercept,
-    RequestContext, TrustedProxies,
-};
-
-use setjoin_admin_adapters::{
-    admin_access_reviews, admin_agent, admin_identity, admin_identity_v2,
-    admin_identity_v2_upgrade, admin_org_policies, admin_scope_sets, admin_sod,
-    admin_users_lifecycle, agent, approvals, auth_admin, conditional_access, devices,
-    directory_sync, guests, identity_self_service, mail_security, mail_security_tls,
-    mail_security_trace, mailbox_io, migration, migration_runner, offline, platform, platform_jobs,
-    platform_storage, platform_terms, platform_updates, platform_webhooks, rules, scim,
-    smime_trust, user_settings,
-};
-
-use setjoin_worker_adapters::{
-    admin_job_workers, blob_cleanup, blob_store, booking_worker, cron_catalog,
-    directory_sync_workers, dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers,
-    mdm_notify, meet_worker, notify_drain, push_drain, secevents, smtp_events, smtp_outbound,
-    spam_trainer, supervisor, switch_observer, tls_rpt, user_risk_worker, webhook,
-};

@@ -40,7 +40,7 @@ static GW_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn next_tag() -> i64 {
     let seq = SEED_SEQ.fetch_add(1, Ordering::SeqCst);
-    ((Timestamp::now().as_microsecond() as i64) & 0x0FFF_FFFF).saturating_add(seq)
+    (Timestamp::now().as_microsecond() & 0x0FFF_FFFF).saturating_add(seq)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

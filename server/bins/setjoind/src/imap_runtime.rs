@@ -236,7 +236,7 @@ async fn refresh_imap_switch(
         ),
     )
     .await
-    .and_then(|r| Ok(r.ok()))
+    .map(|r| r.ok())
     {
         if let Some(enabled) =
             rows.and_then(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()))

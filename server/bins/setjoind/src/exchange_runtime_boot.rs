@@ -248,13 +248,10 @@ impl ExchangeRuntimeBoot {
 }
 
 #[cfg(test)]
-#[path = "../tests/exchange_tls.rs"]
-mod exchange_tls;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::exchange_service_host::ServiceGrant;
+    use crate::exchange_tls;
     use setjoin_authz::{
         auth_authority::{AuthFuture, AuthKeySource, RemoteAuthAuthority},
         policy_gate::PolicyGate,

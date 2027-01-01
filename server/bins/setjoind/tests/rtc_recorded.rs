@@ -1,8 +1,6 @@
 //! The signal proxy must preserve both ends of each HTTP or WebSocket session.
 //! The loopback SFU owns room admission, frame responses and server closes.
-use crate::common;
-#[path = "common/meet_fixture.rs"]
-mod meet_fixture;
+use crate::{common, meet_fixture};
 use common::BoxError;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};

@@ -144,17 +144,9 @@ impl<'a> ValidatedVersion<'a> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "Share the synthetic deck with the private PPTX and desktop handoff test modules"
-)]
-#[path = "../tests/support/deck.rs"]
-mod fixture;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token_hash_bytes;
+    use crate::{pptx_fixture as fixture, token_hash_bytes};
 
     fn version(id: i64) -> VersionId {
         VersionId::new(id).unwrap()

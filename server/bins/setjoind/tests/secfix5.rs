@@ -677,7 +677,7 @@ async fn quarantine_admin_actions_are_confined_to_the_callers_reach() -> Result<
         }
         let released = resolve_admin(&scoped_write, own, false).await?;
         assert!(released, "own-domain release refused");
-        assert_eq!(state(own).await?.0, true);
+        assert!(state(own).await?.0);
         let rejected = resolve_admin(&global_write, foreign, true).await?;
         assert!(rejected, "org-wide reject refused");
         assert_eq!(state(foreign).await?, (false, true, 0));

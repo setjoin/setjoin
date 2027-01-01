@@ -257,12 +257,9 @@ impl<'a> Inventory<'a> {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod support;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::docx_fixture as support;
     use setjoin_office_docx::complex_objects::ObjectDocument;
     use Editability::*;
     use ObjectKind::*;

@@ -510,11 +510,8 @@ fn model_schema_and_measure_limits_are_inclusive() {
         .collect();
     let model = data.validate().unwrap();
     let mut filters = dm::Context::new();
-    for i in 0..dm::MAX_FILTERS {
-        filters.insert(
-            dm::Field::new("T1", &format!("C{i}")),
-            data.tables[1].rows[0][i].clone(),
-        );
+    for (i, value) in data.tables[1].rows[0][..dm::MAX_FILTERS].iter().enumerate() {
+        filters.insert(dm::Field::new("T1", &format!("C{i}")), value.clone());
     }
     assert_eq!(model.visible_rows("T1", &filters).unwrap(), [0]);
     filters.insert(

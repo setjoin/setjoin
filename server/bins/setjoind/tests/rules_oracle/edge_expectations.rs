@@ -314,8 +314,7 @@ impl Call<'_> {
             window,
             changes,
             self.owner.mailbox,
-            action,
-            details,
+            (action, details),
         )
     }
 
@@ -326,8 +325,7 @@ impl Call<'_> {
         window: &Window,
         changes: &mut Changes,
         mailbox: i64,
-        action: &str,
-        details: Value,
+        (action, details): (&str, Value),
     ) -> Result<(), BoxError> {
         let state = row_mut(&mut s["states"], "mailbox_id", &json!(mailbox))?;
         increment(&mut state["rule_seq"])?;
@@ -464,11 +462,11 @@ impl Call<'_> {
         let details = json!({"rule_id":id});
         if creating {
             if let Some(mb) = new_mailbox {
-                self.mailbox_mutation(s, after, window, changes, mb, "rule.create", details)?;
+                self.mailbox_mutation(s, after, window, changes, mb, ("rule.create", details))?;
             }
         } else if deleting {
             if let Some(old_mb) = old_mailbox {
-                self.mailbox_mutation(s, after, window, changes, old_mb, "rule.delete", details)?;
+                self.mailbox_mutation(s, after, window, changes, old_mb, ("rule.delete", details))?;
             }
         } else {
             if let Some(mb) = new_mailbox {
@@ -478,8 +476,7 @@ impl Call<'_> {
                     window,
                     changes,
                     mb,
-                    "rule.update",
-                    details.clone(),
+                    ("rule.update", details.clone()),
                 )?;
             }
             if let Some(old_mb) = old_mailbox {
@@ -490,8 +487,7 @@ impl Call<'_> {
                         window,
                         changes,
                         old_mb,
-                        "rule.delete",
-                        details,
+                        ("rule.delete", details),
                     )?;
                 }
             }

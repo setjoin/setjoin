@@ -1,7 +1,5 @@
 //! The SMTP batch store's load, cache and memory gauges reach the real authenticated dashboard.
-#[path = "../../../crates/protocols/smtp/tests/support/inbound_host.rs"]
-mod incoming;
-use crate::common;
+use crate::{common, incoming};
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use hyper::Request;

@@ -1,9 +1,7 @@
 //! EX13 dispatch and mail console boundaries on the public gateway.
 #![forbid(unsafe_code)]
 
-#[path = "exchange_tls.rs"]
-mod exchange_tls;
-
+use crate::exchange_tls;
 use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
 use hyper::{Method, Request, Response, StatusCode};
 use reqwest::Client;

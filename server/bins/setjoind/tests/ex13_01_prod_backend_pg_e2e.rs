@@ -1,8 +1,5 @@
 //! EX13-01 (#1549) through the production HTTPS listener and PostgreSQL.
 
-#[path = "exchange_tls.rs"]
-mod exchange_tls;
-
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -11,6 +8,7 @@ use std::sync::{
 use std::time::Duration;
 
 use crate::common::{self, BoxError};
+use crate::exchange_tls;
 use futures_util::FutureExt;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::json;

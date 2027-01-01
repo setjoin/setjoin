@@ -1,10 +1,7 @@
 //! P09-W01 and V013 wire shapes from sql/tests/office_version_handoff.pg.
 use super::*;
+use crate::docx_fixture::{self as support, package, package_xml, BODY, WML};
 use sha2::{Digest, Sha256};
-
-#[path = "../../tests/support/mod.rs"]
-mod support;
-use support::{package, package_xml, BODY, WML};
 
 fn launch(bytes: &[u8], actor: i64) -> Launch {
     Launch(json!({

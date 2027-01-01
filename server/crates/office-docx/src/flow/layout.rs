@@ -1341,7 +1341,7 @@ mod tests {
             assert_eq!(row.continued, i == 1);
             assert_eq!(row.rect.height_twips, 200);
             assert_eq!(line.rect.y_twips, 0);
-            assert_eq!(row.cells[0].lines, [line.clone()]);
+            assert_eq!(row.cells[0].lines, std::slice::from_ref(line));
         }
         Ok(())
     }

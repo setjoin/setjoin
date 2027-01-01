@@ -1,20 +1,17 @@
 //! Recording, caption, presentation and annotation routes on the mounted gateway.
 use crate::common;
 use crate::meet_checks::*;
-use setjoin_conformance::check;
-use sha2::{Digest, Sha256};
-#[path = "common/meet_fixture.rs"]
-mod meet_fixture;
+use crate::meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use crate::peripherals;
 use common::BoxError;
 use futures_util::FutureExt;
 use hyper::Request;
-use meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use peripherals::{Asr, Fake, ASR_TOKEN, FAKE_EGRESS, KEY, SECRET};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
+use sha2::{Digest, Sha256};
 
 macro_rules! cases {
     ($($name:ident = $route:literal, $case:literal;)*) => {$(

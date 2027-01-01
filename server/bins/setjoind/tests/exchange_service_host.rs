@@ -6,13 +6,11 @@
 mod exchange_auth;
 #[path = "exchange_nspi.rs"]
 mod exchange_nspi;
-#[path = "exchange_tls.rs"]
-mod exchange_tls;
 #[path = "mapi_gateway.rs"]
 mod mapi_gateway;
 
 use super::*;
-use crate::{Config, Gateway, RouteTable};
+use crate::{exchange_tls, Config, Gateway, RouteTable};
 use exchange_nspi::{scope, PATH as NSPI};
 use hyper::{
     header::{CONTENT_TYPE, WWW_AUTHENTICATE},

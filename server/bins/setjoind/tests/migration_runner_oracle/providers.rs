@@ -1,7 +1,6 @@
 //! The real connectors use a TLS peer pinned to an ephemeral loopback socket.
 use super::*;
-#[path = "../common/fake_microsoft.rs"]
-pub mod fake;
+pub use crate::fake_microsoft as fake;
 
 pub struct Providers {
     pub peer: fake::Peer,

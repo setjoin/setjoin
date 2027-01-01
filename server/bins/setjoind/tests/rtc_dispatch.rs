@@ -2,12 +2,10 @@
 use crate::common;
 use crate::common::boot::CommandBootExt;
 use crate::common::boot::{Child, HttpStartup};
-#[path = "common/meet_fixture.rs"]
-mod meet_fixture;
+use crate::meet_fixture::ledger;
 use common::BoxError;
 use futures_util::FutureExt;
 use hyper::{Request, Response};
-use meet_fixture::ledger;
 use setjoin_conformance::harness::Db;
 use std::{
     process::{Command, Stdio},

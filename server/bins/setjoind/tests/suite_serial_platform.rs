@@ -2,7 +2,6 @@
 
 #[allow(dead_code)]
 pub mod ad_oracle;
-#[allow(dead_code)]
 pub mod common;
 #[allow(dead_code)]
 #[path = "common/fake_microsoft.rs"]

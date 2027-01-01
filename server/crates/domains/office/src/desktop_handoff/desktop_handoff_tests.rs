@@ -2,17 +2,11 @@
 
 use super::return_plan::{ConfirmationError, ReturnPlan, SavedVersion};
 use super::*;
+use crate::{docx_fixture as word, pptx_fixture as slides};
 use serde_json::json;
 use setjoin_spreadsheet::Workbook;
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, UNIX_EPOCH};
-
-#[allow(clippy::duplicate_mod)]
-#[path = "../../tests/support/deck.rs"]
-mod slides;
-#[allow(clippy::duplicate_mod)]
-#[path = "../../tests/support/mod.rs"]
-mod word;
 
 fn now() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_718_409_600) // 2024-06-15 UTC

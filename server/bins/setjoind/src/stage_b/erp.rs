@@ -154,8 +154,10 @@ mod tests {
         selected_role: String,
     }
 
+    type CompanyLookup<A, P> = fn(&A, ReducerContract) -> Option<(Session, P, String)>;
+
     struct CompanyHost<A, P> {
-        lookup: fn(&A, ReducerContract) -> Option<(Session, P, String)>,
+        lookup: CompanyLookup<A, P>,
     }
 
     impl<A, P> CompanyHost<A, P> {

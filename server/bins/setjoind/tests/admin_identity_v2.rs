@@ -789,10 +789,7 @@ async fn cut_authority_proxy(
                 let c2s = async {
                     let mut buf = [0u8; 8192];
                     let mut tail = Vec::with_capacity(MARKER.len());
-                    loop {
-                        let Ok(n) = cr.read(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(n) = cr.read(&mut buf).await {
                         if n == 0 {
                             break;
                         }

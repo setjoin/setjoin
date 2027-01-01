@@ -6,12 +6,8 @@ use setjoin_spreadsheet::CellAddr;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 use super::*;
+use crate::{docx_fixture as word, pptx_fixture as slides};
 use OfficeFamily::{Presentation, Sheet, Word};
-
-#[path = "../../tests/support/deck.rs"]
-mod slides;
-#[path = "../../tests/support/mod.rs"]
-mod word;
 
 fn docx() -> Vec<u8> {
     word::package(word::BODY, None)

@@ -1563,7 +1563,7 @@ impl AccountHost {
             return Err(unavailable);
         };
         let intervals = match owner["state"].as_str() {
-            Some("known") if owner["userId"] == mailbox.to_string() => {
+            Some("known") if matches_mailbox_id(&owner["userId"], mailbox) => {
                 Some(owner["intervals"].as_array().ok_or(unavailable)?.as_slice())
             }
             Some("unknown") => None,
@@ -1952,8 +1952,8 @@ impl AccountHost {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GetItemShape {
     IdOnly,
-    IdAndSubject,
-    IdAndTextBody,
+    WithSubject,
+    WithTextBody,
 }
 
 enum ItemRead {
@@ -1967,6 +1967,10 @@ enum ItemRead {
         limit: i32,
         state: Option<String>,
     },
+}
+
+fn matches_mailbox_id(value: &Value, mailbox: i64) -> bool {
+    value.as_str() == Some(mailbox.to_string().as_str())
 }
 
 fn positive_id(text: &str) -> Option<i64> {
@@ -2059,11 +2063,11 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
                     }
                     (
                         next.next_sibling_element()?,
-                        GetItemShape::IdAndTextBody,
+                        GetItemShape::WithTextBody,
                         "item:Body",
                     )
                 } else {
-                    (next, GetItemShape::IdAndSubject, "item:Subject")
+                    (next, GetItemShape::WithSubject, "item:Subject")
                 };
                 let field = extra.first_element_child()?;
                 if !extra.has_tag_name((T, "AdditionalProperties"))
@@ -2214,8 +2218,8 @@ impl GetItemShape {
     fn properties(self) -> Vec<String> {
         match self {
             Self::IdOnly => vec!["id".to_owned()],
-            Self::IdAndSubject => vec!["id".to_owned(), "subject".to_owned()],
-            Self::IdAndTextBody => vec![
+            Self::WithSubject => vec!["id".to_owned(), "subject".to_owned()],
+            Self::WithTextBody => vec![
                 "id".to_owned(),
                 "bodyText".to_owned(),
                 "cryptoType".to_owned(),
@@ -2227,8 +2231,8 @@ impl GetItemShape {
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
         match self {
             Self::IdOnly => Ok(None),
-            Self::IdAndSubject => Self::subject(row).map(|s| s.map(MessageField::Subject)),
-            Self::IdAndTextBody => {
+            Self::WithSubject => Self::subject(row).map(|s| s.map(MessageField::Subject)),
+            Self::WithTextBody => {
                 // Stay below the reducer's 1 MiB truncation point even with
                 // multibyte text. Worst-case XML escaping takes five bytes per byte.
                 const MAX_TEXT_BYTES: usize = 128 * 1024;
@@ -2292,8 +2296,8 @@ impl GetItemShape {
         // Bound host decoding after the audited read. The smaller limit still
         // covers 100 decimal IDs or one JSON-escaped subject plus framing.
         let limit = match self {
-            Self::IdAndTextBody => ews_soap::MAX_BODY_BYTES,
-            Self::IdOnly | Self::IdAndSubject => 8192,
+            Self::WithTextBody => ews_soap::MAX_BODY_BYTES,
+            Self::IdOnly | Self::WithSubject => 8192,
         };
         if text.len() > limit
             || !(1..=items::MAX_BATCH_ITEMS).contains(&items.len())
@@ -2304,7 +2308,7 @@ impl GetItemShape {
         let data: Value = input::parse_json(text.as_bytes()).map_err(|_| unavailable)?;
         let revision = email_revision(&data).ok_or(unavailable)?;
         if data.as_object().ok_or(unavailable)?.len() != 4
-            || data["accountId"] != mailbox.to_string()
+            || !matches_mailbox_id(&data["accountId"], mailbox)
         {
             return Err(unavailable);
         }
@@ -2499,7 +2503,7 @@ impl AccountHost {
         .await
         .map_err(|_| unavailable)?;
         let page: Value = serde_json::from_str(&page).map_err(|_| unavailable)?;
-        if page["accountId"] != mailbox.to_string() || page["position"] != offset {
+        if !matches_mailbox_id(&page["accountId"], mailbox) || page["position"] != offset {
             return Err(unavailable);
         }
         let revision = email_revision(&page).ok_or(unavailable)?;
@@ -3142,10 +3146,10 @@ mod tests {
         ));
         assert!(matches!(
             item_read(GetItem, get.as_bytes()),
-            Some(ItemRead::Get { items, shape: GetItemShape::IdAndSubject })
+            Some(ItemRead::Get { items, shape: GetItemShape::WithSubject })
                 if items == [(13, Some("13-7".to_owned()))]
         ));
-        assert_eq!(GetItemShape::IdAndSubject.properties(), ["id", "subject"]);
+        assert_eq!(GetItemShape::WithSubject.properties(), ["id", "subject"]);
         assert_eq!(GetItemShape::IdOnly.properties(), ["id"]);
         for invalid in [
             get.replace("IdOnly", "Default"),
@@ -3201,11 +3205,11 @@ mod tests {
         ));
         assert!(matches!(
             item_read(GetItem, get.as_bytes()),
-            Some(ItemRead::Get { items, shape: GetItemShape::IdAndTextBody })
+            Some(ItemRead::Get { items, shape: GetItemShape::WithTextBody })
                 if items == [(13, Some("13-7".to_owned()))]
         ));
         assert_eq!(
-            GetItemShape::IdAndTextBody.properties(),
+            GetItemShape::WithTextBody.properties(),
             ["id", "bodyText", "cryptoType"]
         );
         for invalid in [
@@ -3270,12 +3274,12 @@ mod tests {
         let items = [(13, Some("13-6".to_owned()))];
         for (shape, valid, invalid) in [
             (
-                GetItemShape::IdAndSubject,
+                GetItemShape::WithSubject,
                 json!({"id":"13","subject":"ok"}),
                 json!({"id":"13","subject":false}),
             ),
             (
-                GetItemShape::IdAndTextBody,
+                GetItemShape::WithTextBody,
                 json!({"id":"13","bodyText":"ok","cryptoType":null}),
                 json!({"id":"13","bodyText":"ok"}),
             ),
@@ -3293,7 +3297,7 @@ mod tests {
 
     #[test]
     fn get_item_text_body_requires_exact_stored_projection() {
-        let shape = GetItemShape::IdAndTextBody;
+        let shape = GetItemShape::WithTextBody;
         let items = [(13, None)];
         let render = |data: &Value| shape.response(3, &items, &data.to_string());
         let row = json!({"id":"13", "bodyText":"正文\r\n\t<&>\"'", "cryptoType":null});
@@ -3380,7 +3384,7 @@ mod tests {
     #[test]
     fn get_item_text_body_has_separate_utf8_and_json_limits() {
         let items = [(13, None)];
-        let shape = GetItemShape::IdAndTextBody;
+        let shape = GetItemShape::WithTextBody;
         let payload = |row: Value| {
             json!({"accountId":"3","state":"7","list":[row],"notFound":null}).to_string()
         };
@@ -3406,7 +3410,7 @@ mod tests {
             (shape, body("ok"), 1024 * 1024),
             (GetItemShape::IdOnly, payload(json!({"id":"13"})), 8192),
             (
-                GetItemShape::IdAndSubject,
+                GetItemShape::WithSubject,
                 payload(json!({"id":"13","subject":"ok"})),
                 8192,
             ),
@@ -3449,6 +3453,10 @@ mod tests {
         }
         for (field, value) in [
             ("accountId", json!("4")),
+            ("accountId", json!(3)),
+            ("accountId", json!("03")),
+            ("state", json!(7)),
+            ("state", json!("07")),
             ("state", json!(null)),
             ("list", json!([{"id":"13"},{"id":"14"},{"id":"14"}])),
             ("list", json!([{"id":"13"},{"id":"14","subject":"hidden"}])),
@@ -3462,11 +3470,19 @@ mod tests {
             bad[field] = value;
             assert_eq!(render(&bad), Err(StatusCode::SERVICE_UNAVAILABLE));
         }
+        let missing_account = json!({
+            "other":"3", "state":"7", "list":[{"id":"14"}, {"id":"13"}],
+            "notFound":["5","6","5"]
+        });
+        assert_eq!(
+            render(&missing_account),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 
     #[test]
     fn get_item_subject_rejects_inconsistent_or_unsafe_results() {
-        let shape = GetItemShape::IdAndSubject;
+        let shape = GetItemShape::WithSubject;
         let render = |data: Value| shape.response(3, &[(13, None)], &data.to_string());
         let data =
             |list: Value| json!({"accountId":"3", "state":"7", "list":list, "notFound":null});

@@ -70,7 +70,7 @@ impl Running {
                     Some("TLS worker shutdown timeout".into())
                 }
             };
-            let _ = self.tasks.remove(0);
+            drop(self.tasks.remove(0));
             if failure.is_none() {
                 failure = error;
             }
@@ -294,6 +294,23 @@ mod tests {
     use super::*;
     use rcgen::{date_time_ymd, CertificateParams, KeyPair};
     use rustls::pki_types::{CertificateDer, UnixTime};
+
+    #[tokio::test]
+    async fn shutdown_joins_remaining_workers_and_returns_the_first_error() {
+        let stop = CancellationToken::new();
+        let cancelled = stop.clone();
+        let (finished, mut completion) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn(async { Err("first".to_owned()) });
+        let second = tokio::spawn(async move {
+            cancelled.cancelled().await;
+            tokio::task::yield_now().await;
+            assert!(finished.send(()).is_ok());
+            Err("second".to_owned())
+        });
+        let running = Running::from_tasks_for_test(stop, vec![first, second]);
+        assert_eq!(running.shutdown().await, Err("first".to_owned()));
+        assert_eq!(completion.try_recv(), Ok(()));
+    }
 
     fn verification_time() -> UnixTime {
         // 2025-01-01, inside the test CRL's validity window.

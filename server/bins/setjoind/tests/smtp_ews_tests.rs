@@ -1,5 +1,6 @@
 //! Exercise the gateway's real SMTP, implicit TLS and authenticated submission
 //! listeners against a single signed cutover in the disposable smtp5 fixture.
+use crate::smtp_peer::{fixture, Peer};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::FutureExt;
 use setjoin_conformance::harness::Db;
@@ -22,11 +23,7 @@ mod auth_dns;
 #[path = "../../../crates/protocols/smtp/tests/support/ews_fence.rs"]
 #[allow(dead_code)]
 mod ews_fence;
-#[path = "../../../crates/protocols/smtp/tests/support/smtp_peer.rs"]
-#[allow(dead_code)]
-mod smtp_peer;
 use ews_fence::{A, ALICE, B, BOB};
-use smtp_peer::{fixture, Peer};
 
 const SENDER: &str = "sender@listener-ews.test";
 const CLEANUP: &str = include_str!("../../../crates/protocols/smtp/oracle/submission-cleanup.sql");

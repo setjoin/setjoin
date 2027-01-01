@@ -1844,9 +1844,8 @@ async fn seed_drive_file_with_chunks(
     user_id: i64,
     name: &str,
     content_type: &str,
-    chunks: &[(&str, usize)],
+    chunks: &[(&str, usize, Vec<u8>)],
     objects: &mut std::collections::HashMap<String, Vec<u8>>,
-    chunk_payloads: &[Vec<u8>],
 ) -> i64 {
     let node_id: i64 = owner
         .query_one(
@@ -1857,7 +1856,7 @@ async fn seed_drive_file_with_chunks(
         .expect("drive_node_create")
         .get(0);
 
-    let total_size: i64 = chunks.iter().map(|(_, s)| *s as i64).sum();
+    let total_size: i64 = chunks.iter().map(|(_, size, _)| *size as i64).sum();
     let scope_key: String = owner
         .query_one(
             "SELECT CASE WHEN classification = 'regular' THEN 'g' ELSE 's' || id::text END FROM drive_spaces WHERE id = $1",
@@ -1877,7 +1876,7 @@ async fn seed_drive_file_with_chunks(
         .expect("insert drive_file_version")
         .get(0);
 
-    for (ord, ((sha, size), payload)) in chunks.iter().zip(chunk_payloads.iter()).enumerate() {
+    for (ord, (sha, size, payload)) in chunks.iter().enumerate() {
         let storage_ref = format!("drive/{scope_key}/{sha}");
         owner
             .execute(
@@ -2154,9 +2153,8 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         alice_uid,
         "notes-722.txt",
         "text/plain; charset=utf-8",
-        &[(&clean_sha, clean_bytes.len())],
+        &[(&clean_sha, clean_bytes.len(), clean_bytes)],
         &mut s3_objects,
-        &[clean_bytes],
     )
     .await;
 
@@ -2171,12 +2169,11 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         "huge-log-722.txt",
         "text/plain",
         &[
-            (&c0_sha, chunk_4m.len()),
-            (&c1_sha, chunk_4m.len()),
-            (&c2_sha, chunk_4m.len()),
+            (&c0_sha, chunk_4m.len(), chunk_4m.clone()),
+            (&c1_sha, chunk_4m.len(), chunk_4m.clone()),
+            (&c2_sha, chunk_4m.len(), chunk_4m),
         ],
         &mut s3_objects,
-        &[chunk_4m.clone(), chunk_4m.clone(), chunk_4m],
     )
     .await;
 
@@ -2187,9 +2184,8 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         alice_uid,
         "report.pdf",
         "application/pdf",
-        &[(&pdf_sha, 8)],
+        &[(&pdf_sha, 8, b"%PDF-1.7".to_vec())],
         &mut s3_objects,
-        &[b"%PDF-1.7".to_vec()],
     )
     .await;
 
@@ -2200,9 +2196,8 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         alice_uid,
         "run.sh",
         "text/plain",
-        &[(&sh_sha, 12)],
+        &[(&sh_sha, 12, b"#!/bin/sh\nid".to_vec())],
         &mut s3_objects,
-        &[b"#!/bin/sh\nid".to_vec()],
     )
     .await;
 
@@ -2213,9 +2208,8 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         alice_uid,
         "disguised.txt",
         "text/plain",
-        &[(&nul_sha, 10)],
+        &[(&nul_sha, 10, b"\x7fELF\x00\x01\x02\x03\x04\x05".to_vec())],
         &mut s3_objects,
-        &[b"\x7fELF\x00\x01\x02\x03\x04\x05".to_vec()],
     )
     .await;
 
@@ -2226,9 +2220,8 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         alice_uid,
         "secure_vault_722.txt",
         "text/plain",
-        &[(&sec_sha, 14)],
+        &[(&sec_sha, 14, b"SECURE_BODY_722".to_vec())],
         &mut s3_objects,
-        &[b"SECURE_BODY_722".to_vec()],
     )
     .await;
 
@@ -2239,9 +2232,8 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         alice_uid,
         "gxp_record_722.txt",
         "text/plain",
-        &[(&gxp_sha, 11)],
+        &[(&gxp_sha, 11, b"GXP_BODY_722".to_vec())],
         &mut s3_objects,
-        &[b"GXP_BODY_722".to_vec()],
     )
     .await;
 
@@ -2252,9 +2244,8 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         bob_uid,
         "bob_private.txt",
         "text/plain",
-        &[(&bob_sha, 11)],
+        &[(&bob_sha, 11, b"BOB_BODY_722".to_vec())],
         &mut s3_objects,
-        &[b"BOB_BODY_722".to_vec()],
     )
     .await;
 
@@ -2529,11 +2520,12 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
     assert!(!ch_list_str.contains("FED_DM_SECRET_PAYLOAD_722"));
     assert!(!ch_list_str.contains("LocalMsg722"));
 
+    let fed_dm_id = fed_dm_ch.to_string();
     let dm_chan = ch_list["channels"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["id"] == fed_dm_ch.to_string())
+        .find(|c| c["id"].as_str() == Some(fed_dm_id.as_str()))
         .expect("federated DM in channel list");
     assert_eq!(dm_chan["federated"], true);
     assert_eq!(dm_chan["federatedKind"], "federated_dm");

@@ -1,10 +1,12 @@
 //! Consolidated integration test suite `suite_misc` (preserves exact submodule test coverage).
 
-#[allow(dead_code)]
 pub mod common;
+mod exchange_tls; // precheck: helper
 #[allow(dead_code)]
 #[path = "common/fake_imap.rs"]
 pub mod fake_imap;
+#[path = "../../../crates/protocols/smtp/tests/support/inbound_host.rs"]
+mod incoming; // precheck: helper
 pub mod jmap_checks; // precheck: cases
 pub mod jmap_effects; // precheck: cases
 pub mod jmap_mail;
@@ -17,6 +19,9 @@ pub mod office_fixture;
 #[allow(dead_code)]
 #[path = "../../../crates/protocols/smtp/tests/support/outbound.rs"]
 pub mod outbound_oracle;
+#[allow(dead_code)]
+#[path = "../../../crates/protocols/smtp/tests/support/smtp_peer.rs"]
+mod smtp_peer; // precheck: helper
 #[allow(dead_code)]
 #[path = "common/drive_s3.rs"]
 pub mod storage_wire;
@@ -235,7 +240,6 @@ mod workers;
 #[path = "w2_cov_workers.rs"]
 mod w2_cov_workers;
 
-#[allow(dead_code)]
 #[path = "common/host_fixture.rs"]
 mod host_fixture; // precheck: helper
 
@@ -279,14 +283,16 @@ mod workers_standalone;
 #[path = "in_process_boot.rs"]
 mod in_process_boot;
 
-#[path = "ex13_03_ews_gateway_pg_e2e.rs"]
-mod ex13_03_ews_gateway_pg_e2e;
-#[path = "exchange_wiring_e2e.rs"]
-mod exchange_wiring_e2e;
+#[path = "chat_g20_app_bot_actions_e2e.rs"]
+mod chat_g20_app_bot_actions_e2e;
 #[path = "ex13_01_prod_backend_pg_e2e.rs"]
 mod ex13_01_prod_backend_pg_e2e;
 #[path = "ex13_02_dispatch_startup_pg_e2e.rs"]
 mod ex13_02_dispatch_startup_pg_e2e;
+#[path = "ex13_03_ews_gateway_pg_e2e.rs"]
+mod ex13_03_ews_gateway_pg_e2e;
+#[path = "ex13_07_mapi_store_pg_e2e.rs"]
+mod ex13_07_mapi_store_pg_e2e;
 #[path = "ex13_10_nspi_oab_pg_e2e.rs"]
 mod ex13_10_nspi_oab_pg_e2e;
 #[path = "ex13_12_13_eas_sync_push_pg_e2e.rs"]
@@ -295,12 +301,10 @@ mod ex13_12_13_eas_sync_push_pg_e2e;
 mod ex13_gateway_dispatch_bounds_e2e;
 #[path = "ex13_runtime_boot_failclosed_e2e.rs"]
 mod ex13_runtime_boot_failclosed_e2e;
+#[path = "exchange_wiring_e2e.rs"]
+mod exchange_wiring_e2e;
 #[path = "stage_b_mounts_failclosed_e2e.rs"]
 mod stage_b_mounts_failclosed_e2e;
-#[path = "ex13_07_mapi_store_pg_e2e.rs"]
-mod ex13_07_mapi_store_pg_e2e;
-#[path = "chat_g20_app_bot_actions_e2e.rs"]
-mod chat_g20_app_bot_actions_e2e;
 
 #[path = "erp_v030_gateway_pg_e2e.rs"]
 mod erp_v030_gateway_pg_e2e;

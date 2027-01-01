@@ -358,22 +358,23 @@ pub async fn run(action: &str, case: &str) -> Result<(), BoxError> {
     }
     // Sign-in log rows for the trace and impact reads.
     let signin = "INSERT INTO ca_signin_log(id,occurred_at,user_id,source_ip,protocol,client_type,device_fp,country,matched_policy_id,decision,would_decision,report_only,correlation_id,evaluated) OVERRIDING SYSTEM VALUE VALUES($1,now()-$2::text::interval,$3,$4::text::inet,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::text::jsonb)";
-    let seeded_signins: [(
+    type SignIn<'a> = (
         i64,
-        &str,
+        &'a str,
         i64,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
         Option<i64>,
-        &str,
-        Option<&str>,
+        &'a str,
+        Option<&'a str>,
         bool,
-        Option<&str>,
-        &str,
-    ); 4] = [
+        Option<&'a str>,
+        &'a str,
+    );
+    let seeded_signins: [SignIn<'_>; 4] = [
         (
             941101,
             "10 minutes",

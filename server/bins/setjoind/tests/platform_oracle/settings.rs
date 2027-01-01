@@ -304,7 +304,6 @@ async fn sod(
             "request body must be JSON with an 'enabled' boolean",
         ));
     }
-    if action == "sod-set" && label != "enable-violations" {}
     if action == "sod-get" || label == "enable-violations" {
         let clean = matches!(label, "clean" | "on");
         if before.violations.is_empty() != clean {

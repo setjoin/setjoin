@@ -2,8 +2,6 @@
 
 #[path = "../../../crates/http-adapters/tests/support/exchange_auth.rs"]
 mod exchange_auth;
-#[path = "exchange_tls.rs"]
-mod exchange_tls;
 
 use std::net::Ipv4Addr;
 use std::panic::{resume_unwind, AssertUnwindSafe};
@@ -11,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use crate::exchange_tls;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use hyper::{header, HeaderMap, Response, StatusCode};

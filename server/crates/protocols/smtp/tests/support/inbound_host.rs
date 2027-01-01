@@ -1,9 +1,6 @@
 //! Shared SMTP peer for the host's dashboard and trust-cache tests.
-#[path = "smtp_peer.rs"]
-#[allow(dead_code)]
-mod smtp_peer;
+use crate::smtp_peer::Peer;
 use serde_json::Value;
-use smtp_peer::Peer;
 
 pub(super) struct Client {
     peer: Peer,

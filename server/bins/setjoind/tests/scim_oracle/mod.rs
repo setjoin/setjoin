@@ -83,15 +83,12 @@ async fn source(owner: &tokio_postgres::Client, key: &str) -> Result<(i64, i64),
 }
 
 async fn snapshot(owner: &tokio_postgres::Client, sources: &[i64]) -> Result<Value, BoxError> {
-    let q = |sql: &'static str| {
-        let owner = owner;
-        async move {
-            let rows = owner.query(sql, &[&sources]).await?;
-            rows.iter()
-                .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(BoxError::from)
-        }
+    let q = |sql: &'static str| async move {
+        let rows = owner.query(sql, &[&sources]).await?;
+        rows.iter()
+            .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(BoxError::from)
     };
     Ok(json!({
         "users": q("SELECT jsonb_build_object('id',u.id,'source',l.source_id,'subject',l.external_subject,'state',l.state,'username',u.username,'email',u.email,'display',u.display_name,'first',u.first_name,'last',u.last_name,'title',u.job_title,'phone',u.phone,'enabled',u.enabled,'department',d.path)::text FROM user_identity_links l JOIN users u ON u.id=l.user_id LEFT JOIN departments d ON d.id=u.department_id WHERE l.source_id=ANY($1) ORDER BY l.source_id,l.external_subject").await?,

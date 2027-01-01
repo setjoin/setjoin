@@ -115,6 +115,13 @@ pub mod xlsx_web_func_policy;
 pub mod xlsx_what_if_verify;
 pub use sql::SQL_CONTRACTS;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod docx_fixture;
+#[cfg(test)]
+#[path = "../tests/support/deck.rs"]
+mod pptx_fixture;
+
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::{

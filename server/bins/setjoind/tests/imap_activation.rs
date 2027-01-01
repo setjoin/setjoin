@@ -147,7 +147,7 @@ async fn executable_refuses_imap_sockets_without_live_admission() {
             .env_clear()
             .env(
                 "DB_DSN",
-                &std::env::var("DB_APP_DSN").expect("disposable app boot database"),
+                std::env::var("DB_APP_DSN").expect("disposable app boot database"),
             )
             .env("WORM_MODE", "")
             // BOOT needs a live request database. The independent direct

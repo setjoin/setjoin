@@ -1,17 +1,14 @@
 //! Room controls, guest lobby, breakouts and signed event delivery.
 use crate::common;
 use crate::meet_checks::*;
-use setjoin_conformance::check;
-#[path = "common/meet_fixture.rs"]
-mod meet_fixture;
+use crate::meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use crate::peripherals;
 use common::BoxError;
 use futures_util::FutureExt;
 use hyper::Request;
-use meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use peripherals::{decode_tokens, Fake, KEY, SECRET};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 

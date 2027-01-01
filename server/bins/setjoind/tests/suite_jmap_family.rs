@@ -1,6 +1,5 @@
 //! Consolidated integration test suite `suite_jmap_family` (preserves exact submodule test coverage).
 
-#[allow(dead_code, unused_imports)]
 pub mod common;
 pub mod jmap_checks; // precheck: cases
 pub mod jmap_effects; // precheck: cases

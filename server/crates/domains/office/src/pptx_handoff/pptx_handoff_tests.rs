@@ -1,9 +1,6 @@
 use super::*;
+use crate::pptx_fixture::deck;
 use pptx::{ObjectId, ReadOnlyCode, SlideId};
-
-#[path = "../../tests/support/deck.rs"]
-mod fixture;
-use fixture::deck;
 
 fn launch(bytes: &[u8]) -> Launch {
     Launch(json!({

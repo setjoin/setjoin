@@ -225,7 +225,8 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             .await?;
     }
     // (role, user, eligible, activated_until, expires_at)
-    let mut grants: Vec<(i64, i64, bool, Option<&str>, Option<&str>)> = vec![
+    type Grant<'a> = (i64, i64, bool, Option<&'a str>, Option<&'a str>);
+    let mut grants: Vec<Grant<'_>> = vec![
         (PERM, a.user, false, None, None),
         (
             ALPHA,

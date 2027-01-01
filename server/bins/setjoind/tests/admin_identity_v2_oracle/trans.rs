@@ -944,7 +944,7 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
         let value = minted.json()?;
         let mut cursor = value["nextCursor"]
             .as_str()
-            .ok_or_else(|| "no nextCursor")?
+            .ok_or("no nextCursor")?
             .to_owned();
         if c.label == "cursor-mismatch" {
             plan.path = format!("{base}?limit=1&source=legacy:scim&cursor={cursor}");

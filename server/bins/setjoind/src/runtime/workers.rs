@@ -62,10 +62,8 @@ pub(super) fn ad_runtime() -> Result<Option<Arc<crate::directory_sync_workers::A
     let wanted = ["ad-sync", "ad-toggle-observer"]
         .iter()
         .any(|name| listed("RUST_WORKERS_ON", name));
-    if !crate::directory_sync_workers::ad_runtime::enabled_from_env() {
-        if wanted {
-            return Err("ad-sync and ad-toggle-observer need AD_SYNC_ENABLED=true in the resolved startup configuration".into());
-        }
+    if !crate::directory_sync_workers::ad_runtime::enabled_from_env() && wanted {
+        return Err("ad-sync and ad-toggle-observer need AD_SYNC_ENABLED=true in the resolved startup configuration".into());
     }
     if std::env::var("DB_DSN").unwrap_or_default().is_empty() {
         if wanted {
@@ -144,7 +142,7 @@ pub(super) fn admin_job_workers() -> Result<AdminJobs, String> {
     let key = std::env::var("LIVEKIT_API_KEY").unwrap_or_default();
     let secret = std::env::var("LIVEKIT_API_SECRET").unwrap_or_default();
     let url = std::env::var("LIVEKIT_URL").unwrap_or_default();
-    let rooms = (!key.is_empty() && !secret.is_empty() && !url.is_empty()).then(|| jobs::Rooms {
+    let rooms = (!key.is_empty() && !secret.is_empty() && !url.is_empty()).then_some(jobs::Rooms {
         endpoint: url,
         key,
         secret,
