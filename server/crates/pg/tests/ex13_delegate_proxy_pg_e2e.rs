@@ -292,7 +292,10 @@ async fn grant(app: &AppPool, owner: &Account, delegate: &Account, permission: &
     .unwrap();
 }
 
-async fn rights(app: &AppPool, scope: &VerifiedMailbox) -> Result<(bool, bool), StatementFailure> {
+async fn rights(
+    app: &AppPool,
+    scope: &VerifiedMailbox,
+) -> Result<(bool, bool, bool), StatementFailure> {
     let rows = app
         .run_mailbox_read_pipelined(
             scope,
@@ -303,8 +306,7 @@ async fn rights(app: &AppPool, scope: &VerifiedMailbox) -> Result<(bool, bool), 
             &[(&scope.mailbox().get(), Type::INT8)],
         )
         .await?;
-    assert!(rows[0].get::<_, bool>(0));
-    Ok((rows[0].get(1), rows[0].get(2)))
+    Ok((rows[0].get(0), rows[0].get(1), rows[0].get(2)))
 }
 
 // The app cannot call the locked submission resolver. Exercise the actual
@@ -379,12 +381,12 @@ async fn full_access_requires_explicit_send_as_and_revoke_invalidates_both() {
         async |app, owner, delegate| {
             let scope = delegate.select(owner);
             grant(app, owner, delegate, "full_access").await;
-            assert_eq!(rights(app, &scope).await.unwrap(), (true, false));
+            assert_eq!(rights(app, &scope).await.unwrap(), (true, true, false));
             let denied = send_as(&worker, owner, delegate).await.unwrap_err();
             assert_eq!(denied.code().unwrap().code(), "BZ003");
 
             grant(app, owner, delegate, "send_as").await;
-            assert_eq!(rights(app, &scope).await.unwrap(), (true, true));
+            assert_eq!(rights(app, &scope).await.unwrap(), (true, true, true));
             assert_eq!(send_as(&worker, owner, delegate).await.unwrap(), "send_as");
 
             write(
@@ -407,7 +409,7 @@ async fn full_access_requires_explicit_send_as_and_revoke_invalidates_both() {
             assert_eq!(revoked.code().unwrap().code(), "BZ003");
 
             grant(app, owner, delegate, "send_as").await;
-            assert_eq!(rights(app, &scope).await.unwrap(), (false, true));
+            assert_eq!(rights(app, &scope).await.unwrap(), (false, false, true));
             assert_eq!(send_as(&worker, owner, delegate).await.unwrap(), "send_as");
         },
     )

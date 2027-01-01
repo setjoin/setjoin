@@ -219,15 +219,28 @@ apply to the [V029 reducers](ex13_20_21_recoverable_quotas_pst.sql).
 | `mailbox_quota_status` | Selected mailbox | Source, thresholds, usage and highest reached limit |
 | `message_tracking_append` | Mailbox, transport UUID, recipient, one-based event number, outcome and detail | Worker appends one receipt per recipient step. Replay must match. Delivery and failure are terminal |
 | `pst_import_begin` | Mailbox, PST SHA-256, ordered array of 1 to 100000 record SHA-256 values | Worker opens or resumes an immutable batch by source |
-| `pst_import_item` | Mailbox, batch UUID, one-based ordinal, extracted bytes | Worker verifies the bytes and writes an Inbox message or quarantines the record with its reason. Changed replays and gaps fail |
+| `pst_import_item` | Mailbox, batch UUID, one-based ordinal, extracted bytes | Worker returns a receipt for a new delivery, duplicate or quarantined record. Changed replays and gaps fail |
 | `pst_import_checkpoint` | Mailbox and batch UUID | Owner or worker reads total, checkpoint, imported, quarantined and pending |
 
-The database hashes the binary source digest followed by each ordered
-record digest to fingerprint the manifest. Hash the exact UTF-8 JSON bytes
-for each extracted record. Supply string
-fields `message_id`, `from` and `raw` (inline MIME with a newline), optional
-`subject` and `body` strings and an optional `to` array. Preserve unreadable
-records as bytes. A failed destination write rolls back the ordinal.
+The database hashes the binary PST digest followed by the record digests
+in manifest order. Hash each record's exact UTF-8 JSON bytes. Preserve
+unreadable records as bytes for quarantine.
+
+Since V035, each JSON envelope requires unique keys, booleans `is_read`
+and `is_flagged`, and strings `message_id`, `from`, `raw`, `folder_path`,
+`destination_tag`, `received_at`, and `content_sha256`. The inline MIME in
+`raw` must contain a newline. Set `content_sha256` to the hexadecimal
+SHA-256 digest of the UTF-8 bytes of `raw`. The strings `subject`, `body`,
+and `sent_at` and the arrays `to` and `tags` are optional. Timestamps
+require seconds and either `Z` or a numeric offset such as `+08:00`.
+
+Map `folder_path` to an exact mailbox tag name in `destination_tag`.
+New deliveries reject smart tags and any extra tag in an exclusive group.
+A failed destination write leaves the ordinal open for retry. An exact
+replay returns the original receipt. Duplicate MIME in the same mailbox
+reuses the original destination without another quota charge.
+`pst_import_checkpoint_v2` counts duplicates separately.
+`pst_import_checkpoint` includes them in `imported`.
 
 Private functions `ex13_bound_owner` and `ex13_evidence_owner` enforce live
 binding. `ex13_hold_authority` protects hold flags. `recoverable_item_capture`
