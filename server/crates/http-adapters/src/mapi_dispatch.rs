@@ -18,7 +18,7 @@ use setjoin_contracts::{
 use setjoin_http_wire::{mapi_http as mapi, mapi_ics_sync_state::SyncScope, mapi_rop_codec as rop};
 use tokio::sync::Mutex;
 
-pub use emsmdb::{DispatchError, Operation, Reply, Scope};
+pub use emsmdb::{DispatchError, Operation, ReadOnlyMessage, Reply, Scope};
 
 #[derive(Default)]
 pub struct MapiDispatchService {
@@ -755,6 +755,7 @@ mod tests {
                 flags: 0,
                 requests: &requests,
                 handles: &[mapi_rop::EMPTY_HANDLE; 2],
+                message: None,
                 max_out: 512,
             };
             assert_eq!(store.permits(&operation, DN), allowed);

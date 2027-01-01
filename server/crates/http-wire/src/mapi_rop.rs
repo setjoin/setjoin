@@ -184,6 +184,13 @@ fn split_buffer(bytes: &[u8]) -> Result<(Reader<'_>, Vec<u32>), RopError> {
     ))
 }
 
+/// Check the framing of one complete RgbIn or RgbOut. The caller must
+/// decode the entire ROP list and validate the raw handles against the session.
+pub fn split_rgb(bytes: &[u8]) -> Result<(&[u8], Vec<u32>), RopError> {
+    let (Reader(list), handles) = split_buffer(rpc_payload(bytes)?)?;
+    Ok((list, handles))
+}
+
 /// Decode a complete RgbIn, including RPC_HEADER_EXT.
 pub fn decode_rgb_in(bytes: &[u8]) -> Result<RopBuffer<RopRequest<'_>>, RopError> {
     decode_request_buffer(rpc_payload(bytes)?)
@@ -522,9 +529,51 @@ mod tests {
     }
 
     #[test]
+    fn split_rgb_preserves_the_list_and_raw_handles() {
+        let bytes = [
+            0, 0, 4, 0, 23, 0, 23, 0, 15, 0, // RPC_HEADER_EXT and RopSize
+            7, 7, 1, 0, 0, 1, 0, 1, 0, 0x14, 0, 0x4a, 0x67, // GetPropertiesSpecific
+            0xff, 0xff, 0xff, 0xff, 0x78, 0x56, 0x34, 0x92,
+        ];
+        let (list, handles) = split_rgb(&bytes).unwrap();
+        assert_eq!(list, &bytes[10..23]);
+        assert_eq!(handles, [EMPTY_HANDLE, 0x9234_5678]);
+        assert_eq!(decode_rgb_in(&bytes), Err(RopError::UnknownOpcode(7)));
+
+        let (list, handles) = split_rgb(&[0, 0, 4, 0, 2, 0, 2, 0, 2, 0]).unwrap();
+        assert!(list.is_empty());
+        assert!(handles.is_empty());
+    }
+
+    #[test]
+    fn split_rgb_checks_rop_size_and_handle_table() {
+        fn frame(handles: &[u32]) -> Vec<u8> {
+            let payload = buffer(&[], handles);
+            let size = u16::try_from(payload.len()).unwrap().to_le_bytes();
+            [&[0, 0, 4, 0][..], &size, &size, &payload].concat()
+        }
+
+        let mut bytes = INPUT.to_vec();
+        for size in [0, 1, 19] {
+            bytes[8] = size;
+            assert_eq!(split_rgb(&bytes), Err(RopError::InvalidRopSize));
+        }
+        bytes[8] = 11;
+        assert_eq!(split_rgb(&bytes), Err(RopError::InvalidHandleTable));
+
+        let handles = [1; MAX_HANDLES];
+        assert_eq!(split_rgb(&frame(&handles)).unwrap().1, handles);
+        assert_eq!(
+            split_rgb(&frame(&[1; MAX_HANDLES + 1])),
+            Err(RopError::InvalidHandleTable)
+        );
+    }
+
+    #[test]
     fn rejects_corrupt_headers_and_tables() {
         for end in 0..INPUT.len() {
             assert!(decode_rgb_in(&INPUT[..end]).is_err());
+            assert!(split_rgb(&INPUT[..end]).is_err());
         }
         for end in 0..OUTPUT.len() {
             assert!(decode_rgb_out(&OUTPUT[..end]).is_err());
@@ -533,6 +582,7 @@ mod tests {
             let mut bytes = INPUT.to_vec();
             bytes[offset] = value;
             assert_eq!(decode_rgb_in(&bytes), Err(RopError::InvalidRpcHeader));
+            assert_eq!(split_rgb(&bytes), Err(RopError::InvalidRpcHeader));
         }
         for size in [0, 1, 3, u16::MAX] {
             assert_eq!(
@@ -753,12 +803,14 @@ mod tests {
         let mut bytes = encode_rgb_out(&responses, &[1]).unwrap();
         assert_eq!(bytes.len(), MAX_BUFFER_SIZE + RPC_HEADER_SIZE);
         assert!(decode_rgb_out(&bytes).is_ok());
+        assert!(split_rgb(&bytes).is_ok());
         assert_eq!(
             encode_rgb_out(&responses, &[1, 2]),
             Err(RopError::BufferTooLarge)
         );
         bytes.push(0);
         assert_eq!(decode_rgb_out(&bytes), Err(RopError::BufferTooLarge));
+        assert_eq!(split_rgb(&bytes), Err(RopError::BufferTooLarge));
         assert_eq!(
             decode_request_buffer(&bytes[RPC_HEADER_SIZE..]),
             Err(RopError::BufferTooLarge)

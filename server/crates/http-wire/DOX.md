@@ -153,6 +153,11 @@ an authorized Windows run. This remains `needs-info` and supplies no
 
 ## MAPI Execute
 
+[`split_rgb`](src/mapi_rop.rs) checks one plain, final RPC block, its
+`RopSize`, and the handle table's alignment and length. It returns the
+borrowed ROP list and raw handles. The caller must decode the entire list
+and verify each nonempty handle against the session before dispatch.
+
 [`RopChain`](src/mapi_rop_bounds.rs) binds the original RgbIn and MaxRopOut
 to the final RgbOut. Match one ordered response per non-Release ROP and
 the exact handle-table width. Release emits no record. A failed producer

@@ -266,6 +266,7 @@ async fn connect_execute_private_logon_and_disconnect() {
                 let Operation::Execute {
                     requests: decoded,
                     handles,
+                    message: None,
                     flags: 0,
                     max_out: 512,
                 } = op
@@ -508,6 +509,29 @@ async fn store_release_uses_no_reply_bytes_and_commits_only_the_final_table() {
                             gwart_time: 0,
                             store_state: 0,
                         },
+                    }],
+                    handles: vec![42],
+                }
+            })
+            .await;
+
+        // A store without message resolution still handles properties on the root.
+        let list = [7, 0, 0, 0, 0, 1, 0, 1, 0, 0x1f, 0, 1, 0x30];
+        let properties = execute_list(&list, &[42], 512);
+        transport
+            .dispatch(properties, StatusCode::OK, "0", |op| {
+                assert!(matches!(
+                    op,
+                    Operation::Execute {
+                        message: None,
+                        requests: [rop::Request::GetPropertiesSpecific { .. }],
+                        ..
+                    }
+                ));
+                Reply::Execute {
+                    responses: vec![rop::Response::GetPropertiesSpecific {
+                        flagged: false,
+                        values: vec![rop::PropertyValue::PtypString("Inbox".into())],
                     }],
                     handles: vec![42],
                 }

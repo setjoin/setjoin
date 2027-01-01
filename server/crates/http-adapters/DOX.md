@@ -130,6 +130,15 @@ live and proposed tables in issuance order. Releasing a logon retires its
 children, including those omitted from the request. The byte-only callback
 cannot infer such ownership from incoming handles.
 
+When a bound [store](src/mapi_emsmdb_adapter.rs) enables
+`MailboxStore::resolve_message_properties`, the session accepts
+`GetPropertiesSpecific` only as a single operation without free/busy tags.
+Before checking MaxRopOut, it requires every nonempty handle to be unique
+and live under the requested logon. The indexed handle must name a message
+opened read-only. The callback receives its folder ID and MID through
+`Operation::Execute.message` and must recheck current mailbox access.
+Other stores retain the original callback and free/busy behavior.
+
 An Execute error never publishes the candidate. `ecBufferTooSmall` (`0x047d`)
 requires zero flags and empty RgbOut. Retry the original input with a larger
 budget. Cancellation and invalid replies preserve prior handles unless the

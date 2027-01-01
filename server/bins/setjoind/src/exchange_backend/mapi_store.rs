@@ -159,6 +159,59 @@ struct Bound {
     issued: usize,
 }
 
+enum Execution {
+    IssueHandle,
+    Release,
+    Properties,
+}
+
+const FOLDER_ID: rop::PropertyTag = rop::PropertyTag {
+    property_id: 0x6748,
+    property_type: rop::PTYP_INTEGER64,
+};
+const MID: rop::PropertyTag = rop::PropertyTag {
+    property_id: 0x674a,
+    property_type: rop::PTYP_INTEGER64,
+};
+const SUBJECT: rop::PropertyTag = rop::PropertyTag {
+    property_id: 0x0037,
+    property_type: rop::PTYP_STRING,
+};
+const BODY: rop::PropertyTag = rop::PropertyTag {
+    property_id: 0x1000,
+    property_type: rop::PTYP_STRING,
+};
+const READ: rop::PropertyTag = rop::PropertyTag {
+    property_id: 0x0e69,
+    property_type: rop::PTYP_BOOLEAN,
+};
+
+fn check_properties(list: &[u8]) -> Result<()> {
+    let rop::Request::GetPropertiesSpecific {
+        property_size_limit: 0,
+        want_unicode: true,
+        property_tags,
+        ..
+    } = rop::decode_request(list).map_err(|error| match error {
+        rop::Error::TrailingBytes => DENIED,
+        rop::Error::TooManyPropertyTags => LARGE,
+        _ => BAD,
+    })?
+    else {
+        return Err(DENIED);
+    };
+    let supported = [FOLDER_ID, MID, SUBJECT, BODY, READ];
+    if property_tags.is_empty() || property_tags.len() > supported.len() {
+        return Err(DENIED);
+    }
+    for (i, tag) in property_tags.iter().enumerate() {
+        if !supported.contains(tag) || property_tags[..i].contains(tag) {
+            return Err(DENIED);
+        }
+    }
+    Ok(())
+}
+
 impl Bound {
     fn new(host: AccountHost, replica: [u8; 16]) -> Result<Self> {
         // The adapter allocates subsequent object handles monotonically after
@@ -207,7 +260,7 @@ impl Bound {
     // Restrict this fixture to one typed operation at a time. In particular
     // OpenMessage must consume a folder, although the generic adapter also
     // permits a store input. The adapter owns all object and logon checks.
-    async fn operation(&self, request: &mut Request<Body>) -> Result<Option<RopCode>> {
+    async fn operation(&self, request: &mut Request<Body>) -> Result<Option<Execution>> {
         if !request
             .headers()
             .get("x-requesttype")
@@ -229,11 +282,18 @@ impl Bound {
         else {
             return Err(BAD);
         };
-        let batch = mapi_rop::decode_rgb_in(rop_buffer).map_err(|error| match error {
+        let error_status = |error| match error {
             mapi_rop::RopError::UnknownOpcode(_) | mapi_rop::RopError::UnsetHandle => DENIED,
             mapi_rop::RopError::BufferTooLarge | mapi_rop::RopError::TooManyRops => LARGE,
             _ => BAD,
-        })?;
+        };
+        let (list, _) = mapi_rop::split_rgb(rop_buffer).map_err(error_status)?;
+        if list.first() == Some(&rop::ROP_GET_PROPERTIES_SPECIFIC) {
+            check_properties(list)?;
+            *request.body_mut() = full(bytes);
+            return Ok(Some(Execution::Properties));
+        }
+        let batch = mapi_rop::decode_rgb_in(rop_buffer).map_err(error_status)?;
         let [call] = batch.rops.as_slice() else {
             return Err(DENIED);
         };
@@ -241,19 +301,18 @@ impl Bound {
             .input_handle_index
             .and_then(|i| batch.handles.get(usize::from(i)))
             .copied();
-        let code = call.opcode;
-        match code {
-            RopCode::Logon if self.issued == 0 => {}
-            RopCode::OpenFolder if input == Some(self.reader.root) => {}
-            RopCode::OpenMessage if input != Some(self.reader.root) => {}
-            RopCode::Release => {}
+        let op = match call.opcode {
+            RopCode::Logon if self.issued == 0 => Execution::IssueHandle,
+            RopCode::OpenFolder if input == Some(self.reader.root) => Execution::IssueHandle,
+            RopCode::OpenMessage if input != Some(self.reader.root) => Execution::IssueHandle,
+            RopCode::Release => Execution::Release,
             _ => return Err(DENIED),
-        }
-        if code != RopCode::Release && self.issued >= MAX_HANDLES {
+        };
+        if matches!(op, Execution::IssueHandle) && self.issued >= MAX_HANDLES {
             return Err(LARGE);
         }
         *request.body_mut() = full(bytes);
-        Ok(Some(code))
+        Ok(Some(op))
     }
 }
 
@@ -353,7 +412,7 @@ impl RetainedMapiTransport<'_> {
                 .body
             {
                 mapi_http::Response::Execute { error_code: 0, .. } => {
-                    if op != RopCode::Release {
+                    if matches!(op, Execution::IssueHandle) {
                         bound.issued += 1;
                     }
                 }
@@ -404,8 +463,44 @@ struct Message {
     mid: i64,
     received_at: String,
     version: String,
-    subject: String,
+    properties: Vec<rop::PropertyTag>,
+    subject: Option<String>,
+    body: Option<String>,
+    is_read: bool,
     recipients: u16,
+}
+
+fn property_text(value: Option<&str>) -> Result<rop::PropertyValue<'static>> {
+    let text = value.ok_or(DENIED)?;
+    // This fixture reserves one UTF-16 unit for the wire terminator.
+    if text.len() > rop::MAX_STRING_BYTES * 2
+        || text.contains('\0')
+        || text.encode_utf16().count() >= rop::MAX_STRING_BYTES / 2
+    {
+        return Err(DENIED);
+    }
+    Ok(rop::PropertyValue::PtypString(text.to_owned()))
+}
+
+impl Message {
+    fn property_row(&self, folder: i64) -> Result<rop::Response<'static>> {
+        use rop::PropertyValue::{PtypBoolean, PtypInteger64};
+        let mut values = Vec::with_capacity(self.properties.len());
+        for &tag in &self.properties {
+            values.push(match tag {
+                FOLDER_ID => PtypInteger64(wire_id(folder)?.cast_signed()),
+                MID => PtypInteger64(wire_id(self.mid)?.cast_signed()),
+                SUBJECT => property_text(self.subject.as_deref())?,
+                BODY => property_text(self.body.as_deref())?,
+                READ => PtypBoolean(self.is_read),
+                _ => return Err(DENIED),
+            });
+        }
+        Ok(rop::Response::GetPropertiesSpecific {
+            flagged: false,
+            values,
+        })
+    }
 }
 
 // The capability read pipeline accepts SELECT as its first keyword. Count
@@ -413,10 +508,14 @@ struct Message {
 const OWNER_READ_SQL: &str = concat!(
     "SELECT c.domain_id, c.id, t.id, t.xmin::text, msg.id, msg.received_at::text,
             msg.xmin::text,
-            CASE WHEN octet_length(coalesce(msg.subject, '')) <= $11
-                 THEN coalesce(msg.subject, '') END,
+            CASE WHEN $13 AND octet_length(msg.subject) <= $11 THEN msg.subject
+                 WHEN $14 AND msg.subject IS NULL THEN '' END,
             jsonb_array_length(msg.to_addrs)::bigint +
-            jsonb_array_length(msg.cc_addrs) + jsonb_array_length(msg.bcc_addrs)
+            jsonb_array_length(msg.cc_addrs) + jsonb_array_length(msg.bcc_addrs),
+            msg.is_read,
+            CASE WHEN $15 THEN
+                CASE WHEN octet_length(msg.body_text) <= $11 THEN msg.body_text END
+            END
        FROM (SELECT candidate.*, count(*) OVER () AS matches
                FROM (",
     live_account_sql!(),
@@ -460,16 +559,19 @@ impl Reader {
 
     // Resolve membership, the live token generation, Inbox and the optional
     // MID in the same read-only, mailbox-scoped setjoin_app statement. Bound
-    // the projection before materializing a subject or an ambiguous result.
+    // the projection before materializing text or an ambiguous result.
     async fn read(
         &self,
         principal: &MailboxPrincipal,
         scope: mapi::Scope<'_>,
         folder: Option<i64>,
         mid: Option<i64>,
+        properties: &[rop::PropertyTag],
     ) -> Result<Snapshot> {
         let host = self.host(principal, scope)?;
         let auth = &host.session.evidence;
+        // Only OpenMessage maps a missing subject to an empty TypedString.
+        let open = mid.is_some() && properties.is_empty();
         let rows = host
             .mailbox_rows(
                 OWNER_READ_SQL,
@@ -486,6 +588,9 @@ impl Reader {
                     (&mid, Type::INT8),
                     (&((rop::MAX_STRING_BYTES * 2) as i32), Type::INT4),
                     (&host.account.display_name, Type::TEXT),
+                    (&(open || properties.contains(&SUBJECT)), Type::BOOL),
+                    (&open, Type::BOOL),
+                    (&properties.contains(&BODY), Type::BOOL),
                 ],
             )
             .await
@@ -501,16 +606,20 @@ impl Reader {
             folder: row.try_get(2).map_err(|_| UNAVAILABLE)?,
             folder_version: row.try_get(3).map_err(|_| UNAVAILABLE)?,
             message: if let Some(mid) = actual_mid {
+                let subject: Option<String> = row.try_get(7).map_err(|_| UNAVAILABLE)?;
+                if open && subject.is_none() {
+                    return Err(LARGE);
+                }
                 Some(Message {
                     mid,
                     received_at: row.try_get(5).map_err(|_| UNAVAILABLE)?,
                     version: row.try_get(6).map_err(|_| UNAVAILABLE)?,
-                    subject: row
-                        .try_get::<_, Option<String>>(7)
-                        .map_err(|_| UNAVAILABLE)?
-                        .ok_or(LARGE)?,
+                    properties: properties.to_vec(),
+                    subject,
                     recipients: u16::try_from(row.try_get::<_, i64>(8).map_err(|_| UNAVAILABLE)?)
                         .map_err(|_| LARGE)?,
+                    is_read: row.try_get(9).map_err(|_| UNAVAILABLE)?,
+                    body: row.try_get(10).map_err(|_| UNAVAILABLE)?,
                 })
             } else {
                 None
@@ -539,11 +648,10 @@ impl Reader {
     ) -> Result<()> {
         let observed = self.observed.lock().map_err(|_| UNAVAILABLE)?.take();
         let folder = observed.as_ref().map(|s| s.folder);
-        let mid = observed
-            .as_ref()
-            .and_then(|s| s.message.as_ref())
-            .map(|m| m.mid);
-        let live = self.read(principal, scope, folder, mid).await?;
+        let message = observed.as_ref().and_then(|s| s.message.as_ref());
+        let mid = message.map(|m| m.mid);
+        let properties = message.map_or(&[][..], |m| m.properties.as_slice());
+        let live = self.read(principal, scope, folder, mid, properties).await?;
         if observed.is_some_and(|snapshot| snapshot != live) {
             return Err(DENIED);
         }
@@ -559,8 +667,21 @@ impl Reader {
         use mapi::DispatchError::{Forbidden, Unavailable};
         let host = self.host(principal, scope).map_err(|_| Forbidden)?;
         let binding = host.transport().ok_or(Forbidden)?;
+        let (folder, mid, properties) = match &operation {
+            mapi::Operation::Execute {
+                flags: 0,
+                message: Some(target),
+                requests: [rop::Request::GetPropertiesSpecific { property_tags, .. }],
+                ..
+            } => (
+                Some(storage_id(target.folder_id()).map_err(|_| Forbidden)?),
+                Some(storage_id(target.message_id()).map_err(|_| Forbidden)?),
+                property_tags.as_slice(),
+            ),
+            _ => (None, None, &[][..]),
+        };
         let snapshot = self
-            .read(principal, scope, None, None)
+            .read(principal, scope, folder, mid, properties)
             .await
             .map_err(|status| {
                 if status == DENIED {
@@ -585,7 +706,22 @@ impl Reader {
                 },
             }),
             mapi::Operation::Execute {
+                message: Some(_),
+                handles,
+                ..
+            } => {
+                let message = snapshot.message.ok_or(Forbidden)?;
+                let row = message
+                    .property_row(snapshot.folder)
+                    .map_err(|_| Forbidden)?;
+                Ok(mapi::Reply::Execute {
+                    responses: vec![row],
+                    handles: handles.to_vec(),
+                })
+            }
+            mapi::Operation::Execute {
                 flags: 0,
+                message: None,
                 requests:
                     [rop::Request::Logon {
                         logon_flags: 1,
@@ -637,6 +773,10 @@ impl Reader {
 }
 
 impl MailboxStore for Reader {
+    fn resolve_message_properties(&self) -> bool {
+        true
+    }
+
     fn execute<'a>(
         &'a self,
         principal: &'a MailboxPrincipal,
@@ -655,14 +795,14 @@ impl MailboxStore for Reader {
                 } => Some(storage_id(message_id)?),
                 _ => return Err(DENIED),
             };
-            let snapshot = self.read(principal, scope, Some(folder), mid).await?;
+            let snapshot = self.read(principal, scope, Some(folder), mid, &[]).await?;
             self.remember(&snapshot)?;
             let data = match snapshot.message {
                 None => StoreData::Folder { has_rules: false },
                 Some(msg) => StoreData::Message {
                     message_id: wire_id(msg.mid)?,
                     has_named_properties: false,
-                    subject: msg.subject,
+                    subject: msg.subject.ok_or(LARGE)?,
                     recipient_count: msg.recipients,
                 },
             };
@@ -724,6 +864,22 @@ fn private_inbox_replica_and_globcnt_have_independent_wire_vectors() {
     ] {
         assert_eq!(storage_id(u64::from_le_bytes(bytes)), Err(DENIED));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn private_inbox_property_text_requires_a_complete_terminated_value() {
+    use rop::PropertyValue::PtypString;
+
+    assert_eq!(property_text(None), Err(DENIED));
+    assert_eq!(property_text(Some("")), Ok(PtypString(String::new())));
+    assert_eq!(property_text(Some("a\0b")), Err(DENIED));
+    let mut limit = "𐐀".repeat(1023);
+    limit.push('界');
+    assert_eq!(property_text(Some(&limit)), Ok(PtypString(limit.clone())));
+    limit.push('x');
+    assert_eq!(property_text(Some(&limit)), Err(DENIED));
+    assert_eq!(property_text(Some(&"x".repeat(8193))), Err(DENIED));
 }
 
 #[cfg(test)]

@@ -29,6 +29,9 @@ use setjoind::{RetainedMapiStore, RetainedMapiTransport};
 use std::{future::ready, panic::AssertUnwindSafe, sync::Arc};
 use tokio_postgres::Client;
 
+#[path = "retained/properties.rs"]
+mod properties;
+
 const RELEASE: &[u8] = &[RopCode::Release as u8, LOGON, 0];
 const MAX_OUT: u32 = 1024;
 
@@ -118,6 +121,23 @@ async fn run(
     name: &str,
     exercise: impl AsyncFnOnce(&Fixture<'_>) -> Result<(), BoxError>,
 ) -> Result<(), BoxError> {
+    with_fixture(name, async |fx| {
+        let before = fx.snapshots().await?;
+        exercise(fx).await?;
+        assert_eq!(
+            fx.snapshots().await?,
+            before,
+            "read-only transport changed mail state"
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn with_fixture(
+    name: &str,
+    exercise: impl AsyncFnOnce(&Fixture<'_>) -> Result<(), BoxError>,
+) -> Result<(), BoxError> {
     let Some(db) = Db::for_case(name) else {
         return Ok(());
     };
@@ -194,14 +214,7 @@ async fn run(
                 },
             },
         };
-        let before = fx.snapshots().await?;
-        exercise(&fx).await?;
-        assert_eq!(
-            fx.snapshots().await?,
-            before,
-            "read-only transport changed mail state"
-        );
-        Ok::<_, BoxError>(())
+        exercise(&fx).await
     })
     .catch_unwind()
     .await;
@@ -259,7 +272,7 @@ fn connect(ticket: &Ticket, account: &Account) -> Request<Body> {
     )
 }
 
-fn execute(ticket: &Ticket, list: &[u8], handles: &[u32], max_rop_out: u32) -> Request<Body> {
+fn rgb_in(list: &[u8], handles: &[u32]) -> Vec<u8> {
     let rop_size = u16::try_from(list.len() + 2).unwrap();
     let size = rop_size + u16::try_from(4 * handles.len()).unwrap();
     let mut rgb = vec![0, 0, 4, 0];
@@ -268,11 +281,15 @@ fn execute(ticket: &Ticket, list: &[u8], handles: &[u32], max_rop_out: u32) -> R
     }
     rgb.extend_from_slice(list);
     rgb.extend(handles.iter().copied().flat_map(u32::to_le_bytes));
+    rgb
+}
+
+fn execute(ticket: &Ticket, list: &[u8], handles: &[u32], max_rop_out: u32) -> Request<Body> {
     request(
         ticket,
         http::Request::Execute {
             flags: 0,
-            rop_buffer: &rgb,
+            rop_buffer: &rgb_in(list, handles),
             max_rop_out,
         },
     )
@@ -369,13 +386,13 @@ impl Fixture<'_> {
     ) -> Vec<u8> {
         let request = execute(self.ticket(), list, handles, max);
         let bytes = payload(self.post(transport, request).await).await;
+        let frame = http::parse_response(http::RequestType::Execute, &bytes).unwrap();
+        assert!(frame.auxiliary.is_empty());
         let http::Response::Execute {
             flags: 0,
             rop_buffer,
             error_code,
-        } = http::parse_response(http::RequestType::Execute, &bytes)
-            .unwrap()
-            .body
+        } = frame.body
         else {
             panic!("expected Execute")
         };
@@ -459,6 +476,10 @@ impl Fixture<'_> {
 }
 
 async fn message(reply: Response<Body>, folder: u32) -> u32 {
+    message_with_subject(reply, folder, "oracle").await
+}
+
+async fn message_with_subject(reply: Response<Body>, folder: u32, subject: &str) -> u32 {
     let bytes = payload(reply).await;
     let http::Response::Execute {
         flags: 0,
@@ -476,13 +497,13 @@ async fn message(reply: Response<Body>, folder: u32) -> u32 {
     };
     assert_eq!(record.opcode, RopCode::OpenMessage);
     assert_eq!((record.handle_index, record.return_value), (1, 0));
-    let mut expected = vec![0, 0, 4];
-    expected.extend(
-        "oracle"
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes),
-    );
+    let mut expected = vec![0, 0];
+    if subject.is_empty() {
+        expected.push(1);
+    } else {
+        expected.push(4);
+        expected.extend(subject.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
     expected.extend([0; 5]);
     assert_eq!(record.payload, expected);
     assert_eq!(opened.handles[0], folder);

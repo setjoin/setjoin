@@ -169,6 +169,11 @@ impl<'a> Session<'a> {
 /// or writes the object. CreateMessage must commit a draft in the requested
 /// folder. SubmitMessage must use MapiSubmitMessageAdapter::submit_store.
 pub trait MailboxStore: Send + Sync {
+    /// Require a single GetPropertiesSpecific on a live read-only message.
+    fn resolve_message_properties(&self) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         principal: &'a MailboxPrincipal,
@@ -367,6 +372,22 @@ pub enum StoreData {
     Submitted(Confirmed),
 }
 
+/// Coordinates retained by this session after a successful read-only OpenMessage.
+pub struct ReadOnlyMessage {
+    folder_id: u64,
+    message_id: u64,
+}
+
+impl ReadOnlyMessage {
+    pub fn folder_id(&self) -> u64 {
+        self.folder_id
+    }
+
+    pub fn message_id(&self) -> u64 {
+        self.message_id
+    }
+}
+
 /// Resolve every DN, folder, MID and name within the verified mailbox and
 /// current policy. The host authorizes each operation before returning data.
 pub enum Operation<'a> {
@@ -376,6 +397,7 @@ pub enum Operation<'a> {
         flags: u32,
         requests: &'a [rop::Request<'a>],
         handles: &'a [u32],
+        message: Option<ReadOnlyMessage>,
         max_out: usize,
     },
     FreeBusy {
@@ -942,7 +964,7 @@ impl Session<'_> {
                     return Err(BAD);
                 }
                 if list.is_empty() {
-                    validate_handles(&handles, &self.objects)?;
+                    validate_handles(&handles, &self.objects, None)?;
                     return self.poll_notifications(handles, max_out);
                 }
                 let (legacy, calls) = if self.store.is_some() {
@@ -971,6 +993,7 @@ impl Session<'_> {
                     {
                         return Err(BAD); // Never route a store open to the legacy resolver.
                     }
+                    let operation = batch.operation(flags, max_out, self, calls.is_empty())?;
                     // Release has no response, even in the minimum failure budget.
                     let replies = calls.iter().filter(|r| r.first() != Some(&RELEASE)).count();
                     if !fits(
@@ -980,7 +1003,6 @@ impl Session<'_> {
                     ) {
                         return buffer_too_small();
                     }
-                    let operation = batch.operation(flags, max_out)?;
                     let result = self.mailbox_reply(dispatch(operation).await)?;
                     let Some(encoded) = batch.encode(result, &mut staged, &mut failed)? else {
                         return buffer_too_small();
@@ -1193,11 +1215,13 @@ enum Action {
     },
 }
 
-fn validate_handles(handles: &[u32], objects: &[Object]) -> Result<()> {
+fn validate_handles(handles: &[u32], objects: &[Object], logon: Option<u8>) -> Result<()> {
     for (i, &handle) in handles.iter().enumerate() {
         if handle != mapi_rop::EMPTY_HANDLE
             && (handles.iter().take(i).any(|h| *h == handle)
-                || !objects.iter().any(|o| o.handle == handle))
+                || !objects
+                    .iter()
+                    .any(|o| o.handle == handle && logon.is_none_or(|id| id == o.logon)))
         {
             return Err(DENIED);
         }
@@ -1226,7 +1250,7 @@ impl StoreStep {
         {
             return Err(DENIED);
         }
-        validate_handles(&handles, &session.objects)?;
+        validate_handles(&handles, &session.objects, None)?;
         let handle = *handles.get(usize::from(input)).ok_or(BAD)?;
         let failed_input = handle == mapi_rop::EMPTY_HANDLE;
         let kind = if failed_input {
@@ -1841,17 +1865,66 @@ impl<'a> Batch<'a> {
         })
     }
 
-    fn operation(&self, flags: u32, max_out: usize) -> Result<Operation<'_>> {
-        if let Some((index, status)) = self.free_busy {
+    fn operation(
+        &self,
+        flags: u32,
+        max_out: usize,
+        session: &Session<'_>,
+        complete_list: bool,
+    ) -> Result<Operation<'_>> {
+        let message = if self
+            .requests
+            .iter()
+            .any(|r| matches!(r, rop::Request::GetPropertiesSpecific { .. }))
+            && session
+                .store
+                .as_ref()
+                .is_some_and(|store| store.resolve_message_properties())
+        {
+            let [rop::Request::GetPropertiesSpecific {
+                logon_id,
+                input_handle_index,
+                ..
+            }] = self.requests.as_slice()
+            else {
+                return Err(BAD);
+            };
+            if !complete_list || self.free_busy.is_some() {
+                return Err(BAD);
+            }
+            validate_handles(&self.handles, &session.objects, Some(*logon_id))?;
+            let index = usize::from(*input_handle_index);
+            let handle = *self.handles.get(index).ok_or(BAD)?;
+            let object = session
+                .objects
+                .iter()
+                .find(|o| o.handle == handle)
+                .ok_or(DENIED)?;
+            let ObjectKind::Message {
+                folder_id,
+                message_id,
+                writable: false,
+            } = object.kind
+            else {
+                return Err(DENIED);
+            };
+            Some(ReadOnlyMessage {
+                folder_id,
+                message_id,
+            })
+        } else if let Some((index, status)) = self.free_busy {
             return Ok(Operation::FreeBusy {
                 handle: *self.handles.get(usize::from(index)).ok_or(BAD)?,
                 status,
             });
-        }
+        } else {
+            None
+        };
         Ok(Operation::Execute {
             flags,
             requests: &self.requests,
             handles: &self.handles,
+            message,
             max_out,
         })
     }
@@ -3158,6 +3231,127 @@ mod tests {
         assert_eq!(result, Err(INVALID_REPLY));
         assert_eq!(session.objects.len(), 1);
         assert_eq!(session.last_handle, 42);
+        Ok(())
+    }
+
+    const READ_MID: &[u8] = &[7, 4, 1, 0, 0, 1, 0, 1, 0, 0x14, 0, 0x4a, 0x67];
+    const FID: u64 = 0x8000_0000_0000_0009;
+    const MID: u64 = 0xfedc_ba98_7654_3210;
+
+    fn property_session() -> Result<Session<'static>> {
+        struct Reader;
+        impl MailboxStore for Reader {
+            fn resolve_message_properties(&self) -> bool {
+                true
+            }
+
+            fn execute<'a>(
+                &'a self,
+                _: &'a MailboxPrincipal,
+                _: Scope<'a>,
+                _: u64,
+                _: StoreOperation<'a>,
+            ) -> BoxFuture<'a, Result<StoreReply>> {
+                panic!("property read reached the store operation callback")
+            }
+        }
+
+        let mut session = logged_on()?;
+        session.store = Some(Arc::new(Reader));
+        for (handle, logon, message_id, writable) in [
+            (43, 4, MID, false),
+            (44, 4, 11, false),
+            (45, 4, 12, true),
+            (46, 5, 13, false),
+        ] {
+            session.objects.push(Object {
+                handle,
+                logon,
+                kind: ObjectKind::Message {
+                    folder_id: FID,
+                    message_id,
+                    writable,
+                },
+            });
+            session.last_handle = handle;
+        }
+        Ok(session)
+    }
+
+    #[tokio::test]
+    async fn message_properties_bind_the_indexed_read_only_message() -> Result<()> {
+        let mut session = property_session()?;
+        let handles = [42, 43, 44, mapi_rop::EMPTY_HANDLE];
+        let request = execute_list(READ_MID, &handles, 41)?;
+        let done = session
+            .serve(request, owner()?, None, async |op| {
+                let Operation::Execute {
+                    message: Some(message),
+                    handles,
+                    ..
+                } = op
+                else {
+                    return Err(DispatchError::Forbidden);
+                };
+                assert_eq!(message.folder_id(), FID);
+                assert_eq!(message.message_id(), MID);
+                Ok(Reply::Execute {
+                    responses: vec![rop::Response::GetPropertiesSpecific {
+                        flagged: false,
+                        values: vec![rop::PropertyValue::PtypInteger64(i64::from_le_bytes(
+                            message.message_id().to_le_bytes(),
+                        ))],
+                    }],
+                    handles: handles.to_vec(),
+                })
+            })
+            .await?;
+        let (list, returned) = split_buffer(rgb(&done)?)?;
+        assert_eq!(returned, handles);
+        assert_eq!(
+            list,
+            &[7, 1, 0, 0, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn message_properties_check_the_whole_table_before_budget_or_dispatch() -> Result<()> {
+        let mut session = property_session()?;
+        let release = call(&session, &[RELEASE, 4, 0], 44, &MailboxAuthority::Owner, 14)?;
+        session.release(release)?;
+        for max in [0, 512] {
+            for handles in [
+                [43, 43], // duplicate
+                [43, 42], // store
+                [43, 45], // writable
+                [43, 46], // foreign logon at the input
+                [46, 43], // foreign logon outside the input
+                [44, 43], // released unused handle
+                [42, 44],
+                [43, mapi_rop::EMPTY_HANDLE],
+            ] {
+                let request = execute_list(READ_MID, &handles, max)?;
+                reject(&mut session, request, owner()?, DENIED).await;
+            }
+            let request = execute_list(READ_MID, &[42, 43, 42], max)?;
+            reject(&mut session, request, owner()?, DENIED).await;
+            let request = execute_list(READ_MID, &[43], max)?;
+            reject(&mut session, request, owner()?, BAD).await;
+            let busy = vec![
+                7, 4, 1, 0, 0, 1, 0, 2, 0, 3, 16, 0x53, 0x68, 2, 17, 0x54, 0x68,
+            ];
+            let logon: &[u8] = &[0xfe, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            for list in [
+                busy,
+                [READ_MID, READ_MID].concat(),
+                [READ_MID, &[RELEASE, 4, 0]].concat(),
+                [logon, READ_MID].concat(),
+            ] {
+                let request = execute_list(&list, &[mapi_rop::EMPTY_HANDLE, 43], max)?;
+                reject(&mut session, request, owner()?, BAD).await;
+            }
+        }
         Ok(())
     }
 
