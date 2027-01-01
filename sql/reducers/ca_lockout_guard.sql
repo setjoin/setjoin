@@ -126,6 +126,15 @@ DECLARE
     v_has_dangerous   BOOLEAN := FALSE;
     v_grant           JSONB;
 BEGIN
+    -- Deferred app writes enter through a worker-owned definer. The effective
+    -- role must see every administrator, even after a stray EXECUTE grant.
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles r
+        WHERE r.rolname = current_user AND (r.rolbypassrls OR r.rolsuper)
+    ) THEN
+        RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+    END IF;
+
     -- Serialize the candidate policy tuple with every authority-side mutation.
     -- This must precede discriminator/state/scope fast paths: even an off or
     -- non-global policy write participates in the single lock-order contract.

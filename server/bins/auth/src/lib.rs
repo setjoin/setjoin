@@ -528,11 +528,11 @@ impl AuthServer {
         let worker_dsn = config
             .worker_dsn
             .as_deref()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .or(worker_env.as_deref());
         // The legacy pre-auth fallback must never authorize a sign-in log append.
-        let explicit_worker = shared_worker.is_some()
-            || worker_dsn.is_some_and(|dsn| !dsn.trim().is_empty() && dsn != config.dsn);
+        let explicit_worker =
+            shared_worker.is_some() || worker_dsn.is_some_and(|dsn| dsn != config.dsn);
         let resolved_worker_dsn =
             worker_dsn.or_else(|| (!config.dsn.is_empty()).then_some(config.dsn.as_str()));
         let has_worker_pool = shared_worker.is_some() || resolved_worker_dsn.is_some();
@@ -590,9 +590,7 @@ impl AuthServer {
             } else {
                 None
             };
-        let revocations =
-            revocations::Revocations::load(config.worker_dsn.as_deref().or(worker_env.as_deref()))
-                .await;
+        let revocations = revocations::Revocations::load(worker_dsn).await;
         let native_push = if config.vapid_private_key.is_empty() {
             Default::default()
         } else {
@@ -669,7 +667,7 @@ impl AuthServer {
             Some(admin) => {
                 let mut pr_cfg = setjoin_authz::policy_runtime::PolicyRuntimeConfig::new(
                     &config.dsn,
-                    config.worker_dsn.as_deref().unwrap_or(""),
+                    worker_dsn.unwrap_or_default(),
                     &config.issuer,
                 )
                 .with_direct_dsn(&config.direct_dsn)

@@ -121,7 +121,9 @@ impl Config {
             trusted_proxies: Vec::new(),
             listen: "127.0.0.1:8443".into(),
             dsn: String::new(),
-            worker_dsn: std::env::var("DB_WORKER_DSN").ok(),
+            worker_dsn: std::env::var("DB_WORKER_DSN")
+                .ok()
+                .filter(|dsn| !dsn.trim().is_empty()),
             cookie_secure: false,
             ad_sync_enabled: false,
             ad_env: setjoin_directory_sync::ad::EnvConfig::default(),
@@ -236,7 +238,7 @@ impl Config {
         c.dsn = get("DB_DSN", "db.dsn")
             .filter(|dsn| !dsn.trim().is_empty())
             .ok_or("DB_DSN required")?;
-        c.worker_dsn = get("DB_WORKER_DSN", "db.worker_dsn");
+        c.worker_dsn = get("DB_WORKER_DSN", "db.worker_dsn").filter(|dsn| !dsn.trim().is_empty());
         c.direct_dsn = get("DB_DIRECT_DSN", "db.direct_dsn")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| c.dsn.clone());
@@ -465,6 +467,50 @@ fn go_bool(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_dsn_ignores_blank_settings() {
+        const NAME: &str = "config::tests::worker_dsn_ignores_blank_settings";
+        const WORKER: &str = " user=worker ";
+        if let Ok(case) = std::env::var("AUTH_WORKER_CONFIG_CASE") {
+            let expected = (case == "explicit").then_some(WORKER);
+            let cfg = Config::for_secret("x".repeat(32));
+            assert!(cfg.worker_dsn.as_deref() == expected);
+            let host = HostConfig::parse_ordered("", &[]).unwrap();
+            let cfg = Config::from_host(&host, true).unwrap();
+            assert!(cfg.worker_dsn.as_deref() == expected);
+            if case == "missing" {
+                for (setting, expected) in [("   ", None), (WORKER, Some(WORKER))] {
+                    let yaml = format!("db:\n  worker_dsn: '{setting}'");
+                    let host = HostConfig::parse_ordered(&yaml, &[]).unwrap();
+                    let cfg = Config::from_host(&host, true).unwrap();
+                    assert!(cfg.worker_dsn.as_deref() == expected);
+                }
+            }
+            return;
+        }
+        for (case, worker) in [
+            ("missing", None),
+            ("explicit", Some(WORKER)),
+            ("blank", Some(" \t ")),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear()
+                .args(["--exact", NAME])
+                .env("AUTH_WORKER_CONFIG_CASE", case)
+                .env("DB_DSN", "user=app")
+                .env("JWT_SECRET", "x".repeat(32));
+            if let Some(dsn) = worker {
+                cmd.env("DB_WORKER_DSN", dsn);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "worker configuration case {case} failed"
+            );
+        }
+    }
 
     #[test]
     fn refresh_lifetime_must_fit_the_absolute_expiration() {

@@ -605,17 +605,19 @@ def check(files):
                 and re.search(r"SET search_path = pg_catalog, public, pg_temp(?:\s+AS\s*|;)$",
                               header if "SET search_path" in header else tail),
                 f"unpinned or incorrect execution context for {signature}")
-        # Deferred validation can originate in an app session. The private definer
-        # supplies visibility there. Direct history and publication calls must reject
-        # stale app grants before looking at inputs, reading data or taking locks.
         if signature in (ca_guard, ca_revalidate):
             require("rls_caller_is_privileged" not in body, f"app-triggered checks blocked by {signature}")
-        else:
+        if signature != ca_revalidate:
             first = re.sub(r"--[^\n]*", "", body).partition("BEGIN")[2]
+            guard = ("IF NOT EXISTS ( SELECT 1 FROM pg_catalog.pg_roles r "
+                     "WHERE r.rolname = current_user AND (r.rolbypassrls OR r.rolsuper) )"
+                     if signature == ca_guard else "IF NOT public.rls_caller_is_privileged()")
             require(" ".join(first.split()).startswith(
-                "IF NOT public.rls_caller_is_privileged() THEN RAISE EXCEPTION "
-                "'insufficient privilege for worker-only reducer' USING ERRCODE = '42501'; END IF;"),
+                guard + " THEN RAISE EXCEPTION 'insufficient privilege for worker-only reducer' "
+                "USING ERRCODE = '42501'; END IF;"),
                 f"{signature} must reject stale app grants first")
+    require("{CA_RAW}, {CA_REACH}, {CA_GUARD} TO setjoin_app" in files[rehearsal],
+            "the upgrade must test stale app execution of the lockout guard")
     ordered(installed["ca_revalidate_active_lockout_policies"][0],
             "public.conditional_access_policies%ROWTYPE", "PERFORM public.ca_reachability_fence();",
             "FROM public.conditional_access_policies", "state = 'on'", "scope_type = 'global'",
@@ -1218,6 +1220,10 @@ if sys.argv[1:]:
          "('public.ca_policy_promote(bigint,bigint)', true,"),
         (matrix, "('public.ca_revalidate_active_lockout_policies()', false, true, true, true,",
          "('public.ca_revalidate_active_lockout_policies()', false, true, false, true,"),
+        ((migration, "sql/reducers/ca_lockout_guard.sql"),
+         "r.rolname = current_user AND (r.rolbypassrls OR r.rolsuper)",
+         "r.rolname = session_user AND (r.rolbypassrls OR r.rolsuper)"),
+        (rehearsal, "{CA_RAW}, {CA_REACH}, {CA_GUARD} TO setjoin_app", "{CA_RAW}, {CA_REACH} TO setjoin_app"),
         ((migration, "sql/reducers/ca_lockout_guard.sql"), "IF v_reachable_count = 0 THEN", "IF false THEN"),
         ((migration, "sql/reducers/ca_coverage_report.sql"), "WITH (security_barrier = true) AS",
          "WITH (security_barrier = false) AS"),
