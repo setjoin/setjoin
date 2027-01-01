@@ -4,6 +4,7 @@ use crate::common::{peer, serial, server};
 use futures_util::FutureExt;
 use setjoin_conformance::harness::Db;
 use std::panic::AssertUnwindSafe;
+use std::time::SystemTime;
 use tokio_postgres::Client;
 
 #[path = "../../../../bins/setjoind/tests/common/drive_commit.rs"]
@@ -1294,6 +1295,234 @@ async fn send_literal(client: &mut peer::Peer, destination: &str, literal: &str)
     client.send(format!("{literal}\r\n")).await;
 }
 
+async fn assert_empty_dup(owner: &Client) {
+    let intact: bool = owner.query_one(
+        "SELECT mb.used_bytes=0 AND mb.jmap_email_state=0 AND mb.jmap_tag_state=0
+           AND t.imap_uid_next=1 AND t.total_count=0
+           AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=mb.id AND folder_id=t.id)
+           AND NOT EXISTS (SELECT FROM imap_membership_uid_ledger WHERE tag_id=t.id)
+           AND NOT EXISTS (SELECT FROM jmap_changes_journal WHERE mailbox_id=mb.id AND datatype='email')
+         FROM mailboxes mb JOIN tags t ON t.mailbox_id=mb.id
+         WHERE mb.id=9345021 AND mb.user_id=9345011 AND t.name='Dup'", &[],
+    ).await.unwrap().get(0);
+    assert!(intact);
+}
+
+async fn expect_date(client: &mut peer::Peer, seq: i64, uid: Option<i64>, date: &str) {
+    let (command, prefix) = match uid {
+        Some(uid) => (format!("UID FETCH {uid}"), format!("UID {uid} ")),
+        None => (format!("FETCH {seq}"), String::new()),
+    };
+    client.send(format!("f {command} (INTERNALDATE)\r\n")).await;
+    client
+        .expect(
+            &command,
+            &format!("* {seq} FETCH ({prefix}INTERNALDATE \"{date}\")"),
+        )
+        .await;
+    client.expect(&command, "f OK FETCH completed").await;
+}
+
+async fn expect_search(client: &mut peer::Peer, query: &str, expected: &str) {
+    client.send(format!("q {query}\r\n")).await;
+    client.expect(query, expected).await;
+    client.expect(query, "q OK SEARCH completed").await;
+}
+
+// RFC 9051 APPEND, FETCH and SEARCH, #2125. One instant, two different local days.
+#[tokio::test]
+async fn append_internal_date_round_trip() {
+    exercise("imap-append-date", None, async |owner, client| {
+        const RAW: &str = concat!(
+            "Date: Fri, 10 Oct 1997 10:00:00 +0000\r\n",
+            "Reply-To: test@example.org\r\nSubject: same\r\n\r\nbody\r\n"
+        );
+        let start: SystemTime = owner.query_one("SELECT clock_timestamp()", &[])
+            .await.unwrap().get(0);
+        for (destination, uid) in [
+            (r#"Dup (\Seen) "29-Feb-2000 23:45:01 -0330""#, 2),
+            (r#"Dup "01-Mar-2000 03:15:01 +0000""#, 4),
+        ] {
+            send_literal(client, destination, RAW).await;
+            client.expect("fresh UID", &format!("a OK [APPENDUID 7777 {uid}] APPEND completed")).await;
+        }
+
+        let peer::Peer::Plain(socket) = client else {
+            panic!("plain fixture")
+        };
+        let addr = socket.get_ref().peer_addr().unwrap();
+        client.send("z LOGOUT\r\n").await;
+        client.expect("logout", "* BYE Logging out").await;
+        client.expect("logout", "z OK LOGOUT completed").await;
+        client.eof("logout").await;
+        *client = peer::Peer::connect(addr, "plain").await;
+        client.send("l LOGIN alice@imap3.test imap3-app-token-alice\r\n").await;
+        client.expect("new login", &peer::login("l")).await;
+        client.send("s SELECT Dup\r\n").await;
+        client.expect_all("reconnect", peer::selected("s", false, 2, 7777, 5)).await;
+        expect_date(client, 1, Some(2), "29-Feb-2000 23:45:01 -0330").await;
+        expect_date(client, 2, None, "01-Mar-2000 03:15:01 +0000").await;
+        for (query, result) in [
+            ("SEARCH BEFORE 1-Mar-2000", "* SEARCH 1"),
+            ("UID SEARCH BEFORE 29-Feb-2000", "* SEARCH"),
+            ("UID SEARCH ON 29-Feb-2000", "* SEARCH 2"),
+            ("SEARCH ON 1-Mar-2000", "* SEARCH 2"),
+            ("UID SEARCH SINCE 1-Mar-2000", "* SEARCH 4"),
+            ("SEARCH SINCE 29-Feb-2000", "* SEARCH 1 2"),
+            ("UID SEARCH ON 1-Mar-2000 HEADER Reply-To test", "* SEARCH 4"),
+            ("UID SEARCH SENTON 29-Feb-2000", "* SEARCH"),
+        ] {
+            expect_search(client, query, result).await;
+        }
+
+        send_literal(client, "Dup", RAW).await;
+        client.expect("selected", "* 3 EXISTS").await;
+        client.expect("omitted", "a OK [APPENDUID 7777 6] APPEND completed").await;
+        let rows = owner.query(
+            "SELECT mt.imap_uid AS uid, m.imap_uid AS original, m.id, m.received_at,
+                    to_char(m.imap_internal_date, 'DD-Mon-YYYY HH24:MI:SS') AS civil, m.imap_internal_zone,
+                    to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000' AS receipt,
+                    m.is_read, m.body_text, mb.used_bytes, mb.jmap_email_state, mb.jmap_tag_state
+               FROM mailboxes mb JOIN tags t ON t.mailbox_id=mb.id
+               JOIN message_tags mt ON mt.tag_id=t.id AND mt.is_primary
+               JOIN messages m ON (m.id,m.received_at)=(mt.message_id,mt.received_at)
+                              AND m.mailbox_id=mb.id AND m.folder_id=t.id
+               JOIN imap_membership_uid_ledger l ON l.active AND (l.tag_id,l.imap_uid,l.message_id,l.received_at)
+                    =(t.id,mt.imap_uid,m.id,m.received_at)
+               JOIN jmap_changes_journal j ON j.mailbox_id=mb.id AND j.datatype='email'
+                                            AND j.entity_id=m.id AND j.op='created'
+              WHERE mb.id=9345021 AND mb.user_id=9345011 AND t.name='Dup'
+                AND m.received_at BETWEEN $1 AND clock_timestamp()
+                AND m.tableoid=to_regclass('public.messages_'||to_char(m.received_at AT TIME ZONE 'UTC','YYYY_MM'))
+                AND mt.tableoid=to_regclass('public.message_tags_'||to_char(mt.received_at AT TIME ZONE 'UTC','YYYY_MM'))
+              ORDER BY mt.imap_uid",
+            &[&start],
+        ).await.unwrap();
+        let expected = [
+            (2, 1, Some("29-Feb-2000 23:45:01"), Some("-0330"), true),
+            (4, 3, Some("01-Mar-2000 03:15:01"), Some("+0000"), false),
+            (6, 5, None, None, false),
+        ];
+        assert_eq!(rows.len(), expected.len(), "receipt partitions, memberships and creates");
+        for (row, (uid, original, date, zone, seen)) in rows.iter().zip(expected) {
+            assert_eq!(row.get::<_, i64>("uid"), uid);
+            assert_eq!(row.get::<_, i64>("original"), original);
+            assert_eq!(row.get::<_, Option<&str>>("civil"), date);
+            assert_eq!(row.get::<_, Option<&str>>("imap_internal_zone"), zone);
+            assert_eq!(row.get::<_, bool>("is_read"), seen);
+            assert_eq!(row.get::<_, &str>("body_text"), RAW);
+            assert_eq!(row.get::<_, i64>("used_bytes"), 3 * RAW.len() as i64);
+            assert_eq!(row.get::<_, i64>("jmap_email_state"), 3);
+            assert_eq!(row.get::<_, i64>("jmap_tag_state"), 3);
+        }
+        let omitted: &str = rows[2].get("receipt");
+        expect_date(client, 3, Some(6), omitted).await;
+        expect_search(client, &format!("UID SEARCH UID 6 ON {}", omitted.split_once(' ').unwrap().0), "* SEARCH 6").await;
+        let receipt: &str = rows[0].get("receipt");
+        expect_search(client, &format!("UID SEARCH UID 2 SENTON {}", receipt.split_once(' ').unwrap().0), "* SEARCH 2").await;
+
+        client.send("m UID MOVE 2,4 Empty\r\n").await;
+        client.expect("mapping", "* OK [COPYUID 6666 2,4 1,2] MOVE completed").await;
+        client.expect("first removal", "* 1 EXPUNGE").await;
+        client.expect("second removal", "* 1 EXPUNGE").await;
+        client.expect("move", "m OK MOVE completed").await;
+        expect_search(client, "UID SEARCH ALL", "* SEARCH 6").await;
+        client.send("s SELECT Empty\r\n").await;
+        client.expect("switch", peer::CLOSED).await;
+        client.expect_all("destination", peer::selected("s", false, 2, 6666, 3)).await;
+        expect_date(client, 1, Some(1), "29-Feb-2000 23:45:01 -0330").await;
+        expect_date(client, 2, Some(2), "01-Mar-2000 03:15:01 +0000").await;
+        expect_search(client, "SEARCH ON 29-Feb-2000", "* SEARCH 1").await;
+        expect_search(client, "UID SEARCH ON 1-Mar-2000", "* SEARCH 2").await;
+        let moved = owner.query(
+            "SELECT mt.imap_uid, m.id, m.received_at
+               FROM messages m JOIN message_tags mt ON (m.id,m.received_at)=(mt.message_id,mt.received_at)
+               JOIN tags t ON t.id=mt.tag_id AND t.mailbox_id=m.mailbox_id
+              WHERE m.mailbox_id=9345021 AND t.name='Empty' AND mt.is_primary ORDER BY mt.imap_uid",
+            &[],
+        ).await.unwrap();
+        assert_eq!(moved.len(), 2);
+        for ((after, before), uid) in moved.iter().zip(&rows).zip([1, 2]) {
+            assert_eq!(after.get::<_, i64>("imap_uid"), uid);
+            assert_eq!(after.get::<_, i64>("id"), before.get::<_, i64>("id"));
+            assert_eq!(after.get::<_, SystemTime>("received_at"), before.get::<_, SystemTime>("received_at"));
+        }
+        client.send("s SELECT INBOX\r\n").await;
+        client.expect("switch", peer::CLOSED).await;
+        client.expect_all("legacy", peer::selected("s", false, 6, 1111, 21)).await;
+        expect_date(client, 1, Some(3), "04-Mar-2025 10:20:30 +0000").await;
+        expect_search(client, "UID SEARCH ON 4-Mar-2025", "* SEARCH 3").await;
+        let controls = owner.query_one(
+            "SELECT (SELECT imap_internal_date IS NULL AND imap_internal_zone IS NULL
+                       FROM messages WHERE mailbox_id=9345021 AND id=9345101),
+                    (SELECT count(*)=1 AND bool_and(id=9345111 AND body_text='bob secret'
+                            AND imap_internal_date IS NULL AND imap_internal_zone IS NULL)
+                       FROM messages WHERE mailbox_id=9345022)",
+            &[],
+        ).await.unwrap();
+        assert!(controls.get::<_, bool>(0), "legacy pair");
+        assert!(controls.get::<_, bool>(1), "other mailbox");
+    }).await;
+}
+
+#[tokio::test]
+async fn append_internal_date_boundaries() {
+    exercise("imap-append-date-bounds", None, async |owner, client| {
+        for date in [
+            "29-Feb-1900 12:00:00 +0000",
+            "01-Jan-0000 00:00:00 +0000",
+            "01-Jan-2000 00:00:00 +0060",
+            "01-Jan-2000 00:00:00 -2400",
+            "31-Dec-9999 23:59:60 +2359",
+        ] {
+            client
+                .send(format!("a APPEND Dup \"{date}\" {{4}}\r\n"))
+                .await;
+            client.expect(date, "a BAD Invalid APPEND arguments").await;
+        }
+        client.send("n NOOP\r\n").await;
+        client
+            .expect("still synchronized", "n OK NOOP completed")
+            .await;
+        assert_empty_dup(owner).await;
+        for (date, uid) in [
+            (" 1-jAn-0001 00:00:00 +2359", 2),
+            ("31-Dec-9999 23:59:59 -2359", 4),
+            ("01-Jan-2099 00:15:02 -0000", 6),
+        ] {
+            send_literal(client, &format!("Dup \"{date}\""), "data").await;
+            client
+                .expect(
+                    date,
+                    &format!("a OK [APPENDUID 7777 {uid}] APPEND completed"),
+                )
+                .await;
+        }
+        client.send("s SELECT Dup\r\n").await;
+        client
+            .expect_all("bounds", peer::selected("s", false, 3, 7777, 7))
+            .await;
+        expect_date(client, 1, Some(2), "01-Jan-0001 00:00:00 +2359").await;
+        expect_date(client, 2, Some(4), "31-Dec-9999 23:59:59 -2359").await;
+        expect_date(client, 3, Some(6), "01-Jan-2099 00:15:02 -0000").await;
+        expect_search(client, "UID SEARCH ON 1-Jan-0001", "* SEARCH 2").await;
+        expect_search(client, "SEARCH SINCE 31-Dec-9999", "* SEARCH 2").await;
+        expect_search(client, "UID SEARCH BEFORE 1-Jan-0001", "* SEARCH").await;
+        expect_search(client, "UID SEARCH ON 1-Jan-2099", "* SEARCH 6").await;
+        client
+            .send("m UID STORE 6 +FLAGS.SILENT (\\Flagged)\r\n")
+            .await;
+        client.expect("flag update", "m OK STORE completed").await;
+        expect_search(client, "UID SEARCH FLAGGED ON 1-Jan-2099", "* SEARCH 6").await;
+        expect_date(client, 3, Some(6), "01-Jan-2099 00:15:02 -0000").await;
+        for invalid in ["ON 1-Jan-0000", "SINCE 29-Feb-1900", "SENTON 1-Jan-0001"] {
+            client.send(format!("q SEARCH {invalid}\r\n")).await;
+            client.expect(invalid, "q BAD Invalid date in SEARCH").await;
+        }
+    })
+    .await;
+}
+
 async fn check_nested_mime_seen(owner: &Client, downloaded: bool) {
     let rows = owner.query(
         "SELECT mt.imap_uid, m.is_read, t.unread_count, mb.jmap_email_state,
@@ -1493,8 +1722,8 @@ async fn append_message_id_survives_imaps_repeats_copy_and_raw_fetch() {
         client.send("s SELECT Dup\r\n").await;
         client.expect_all("selected", peer::selected("s",false,0,7777,1)).await;
         for (destination, count, validity, uid) in [
-            (r"Dup (\Seen \Flagged)",1,7777,2),
-            ("Dup",2,7777,4),
+            (r#"Dup (\Seen \Flagged) "29-Feb-2000 23:45:01 -0330""#,1,7777,2),
+            (r#"Dup "01-Jan-2099 00:15:02 +1245""#,2,7777,4),
             (r"Empty (\Draft)",0,6666,2),
         ] {
             send_literal(client, destination, RAW).await;
@@ -1509,6 +1738,8 @@ async fn append_message_id_survives_imaps_repeats_copy_and_raw_fetch() {
             search_id(client,true,decoy,"* SEARCH").await;
         }
         expect_envelope_id(owner,client,"Dup",1,2,"SJ78-4F29 Before",ID).await;
+        expect_date(client, 1, Some(2), "29-Feb-2000 23:45:01 -0330").await;
+        expect_date(client, 2, Some(4), "01-Jan-2099 00:15:02 +1245").await;
         let checks = AssertUnwindSafe(async {
             client.send("c UID COPY 2,4 Empty\r\n").await;
             client.expect("mapped independently", "* OK [COPYUID 6666 2,4 3,4] COPY completed").await;
@@ -1516,6 +1747,10 @@ async fn append_message_id_survives_imaps_repeats_copy_and_raw_fetch() {
             client.send("t SELECT Empty\r\n").await;
             client.expect("switch", peer::CLOSED).await;
             client.expect_all("destination", peer::selected("t",false,3,6666,5)).await;
+            expect_date(client, 2, Some(3), "29-Feb-2000 23:45:01 -0330").await;
+            expect_date(client, 3, Some(4), "01-Jan-2099 00:15:02 +1245").await;
+            expect_search(client, "UID SEARCH UID 3:4 ON 29-Feb-2000", "* SEARCH 3").await;
+            expect_search(client, "SEARCH UID 3:4 ON 1-Jan-2099", "* SEARCH 3").await;
             search_id(client,true,ID,"* SEARCH 2 3 4").await;
             expect_envelope_id(owner,client,"Empty",2,3,"SJ78-4F29 Before",ID).await;
             client.send("f UID FETCH 2:4 (FLAGS BODY.PEEK[] BODY.PEEK[2] RFC822.SIZE)\r\n").await;
@@ -1693,21 +1928,27 @@ async fn append_message_id_fetch_budget_charges_the_projected_value() {
 
 #[tokio::test]
 async fn append_message_id_and_effects_roll_back_on_commit_loss() {
-    exercise("imap-append-id-commit", Some(CommitCut::BeforeCommit), async |owner,client| {
-        client.send("s SELECT Dup\r\n").await;
-        client.expect_all("selected", peer::selected("s",false,0,7777,1)).await;
-        send_literal(client, "Dup", "Message-ID: <rolled-back@example.test>\r\n\r\nbody").await;
-        client.expect("no EXISTS or APPENDUID", "a NO APPEND failed").await;
-        search_id(client,true,"rolled-back@example.test","* SEARCH").await;
-        let intact: bool = owner.query_one(
-            "SELECT mb.used_bytes=0 AND mb.jmap_email_state=0 AND mb.jmap_tag_state=0
-               AND t.imap_uid_next=1 AND t.total_count=0
-               AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=mb.id AND folder_id=t.id)
-               AND NOT EXISTS (SELECT FROM imap_membership_uid_ledger WHERE tag_id=t.id)
-               AND NOT EXISTS (SELECT FROM jmap_changes_journal WHERE mailbox_id=mb.id AND datatype='email')
-             FROM mailboxes mb JOIN tags t ON t.mailbox_id=mb.id
-             WHERE mb.id=9345021 AND mb.user_id=9345011 AND t.name='Dup'", &[],
-        ).await.unwrap().get(0);
-        assert!(intact);
-    }).await;
+    exercise(
+        "imap-append-id-commit",
+        Some(CommitCut::BeforeCommit),
+        async |owner, client| {
+            client.send("s SELECT Dup\r\n").await;
+            client
+                .expect_all("selected", peer::selected("s", false, 0, 7777, 1))
+                .await;
+            send_literal(
+                client,
+                r#"Dup "29-Feb-2000 23:45:01 -0330""#,
+                "Message-ID: <rolled-back@example.test>\r\n\r\nbody",
+            )
+            .await;
+            client
+                .expect("no EXISTS or APPENDUID", "a NO APPEND failed")
+                .await;
+            search_id(client, true, "rolled-back@example.test", "* SEARCH").await;
+            expect_search(client, "UID SEARCH ON 29-Feb-2000", "* SEARCH").await;
+            assert_empty_dup(owner).await;
+        },
+    )
+    .await;
 }

@@ -144,6 +144,30 @@ can still sign in. Before resuming [TLS reports](../../server/crates/domains/mai
 check the reporting contact uses a public domain. Preserve historical rows
 with empty evidence.
 
+## IMAP dates in V037
+
+Use the V037 migration, role checks and listener from the same package.
+Schedule a quiet window for IMAP writes. Drain APPEND and COPY before
+the change and keep them paused until schema apply and grant verification
+succeed. A V036 listener discards a supplied date, and a V036 role checker
+expects the previous COPY body. Do not replay an old reducer catalog.
+
+The operator takes an exclusive lock on `messages` and its partitions.
+V037 limits each wait for those locks to five seconds or the shorter
+existing limit. The operator locks the migration ledger separately before
+V037 runs. Total migration time can exceed five seconds. The two new
+columns have no defaults. The `NOT VALID` check applies to new writes
+without scanning stored mail. The migration installs COPY in the same
+transaction.
+
+If a lock or preflight fails, inspect the blocker and the installed ledger
+before retrying. When upgrading from V036, a rollback leaves the V036 data
+and COPY body in place. After commit, keep the V037 schema and follow the
+[recovery procedure](UPGRADE_RECOVERY.md) for a failed activation.
+Verify a dated APPEND through FETCH and ON, then check an undated message
+against its UTC receipt before resuming traffic. Earlier messages have no
+stored override to backfill.
+
 ## Install a verified package
 
 Authenticate APT metadata and package hashes, DNF repository and package

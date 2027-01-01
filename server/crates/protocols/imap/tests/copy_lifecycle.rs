@@ -71,7 +71,6 @@ async fn repeated_location_copies_survive_independent_store_and_purge() {
         copy(client, "COPY 2:1,2 Sent", "1000 3,5 1,2").await;
         copy(client, "UID COPY 3 Sent", "1000 3 3").await;
 
-        // Each create points to a new Sent row with the original content and INTERNALDATE.
         let rows = owner
             .query(
                 "SELECT j.op, j.entity_id, src.id, mt.imap_uid \
@@ -83,6 +82,7 @@ async fn repeated_location_copies_survive_independent_store_and_purge() {
                  JOIN messages src ON src.mailbox_id = m.mailbox_id AND src.id IN (9345101,9345102) \
                    AND src.received_at = m.received_at AND src.raw_ref = m.raw_ref \
                    AND src.message_id = m.message_id AND src.body_text = m.body_text \
+                   AND m.imap_internal_date IS NULL AND m.imap_internal_zone IS NULL \
                  WHERE j.mailbox_id = 9345021 AND j.datatype = 'email' AND t.name = 'Sent' \
                  ORDER BY mt.imap_uid",
                 &[],
@@ -759,7 +759,7 @@ async fn copied_submission_fetches_verified_mime_after_sent_purge() {
     run_with_server("imap-copy-submission", configure, async |owner, client, _| {
         let size = WIRE.len() as i64;
         // Match the historical session fixtures. COPY applies the default
-        // 30-day retention period from INTERNALDATE, including during cleanup.
+        // 30-day retention period from receipt, including during cleanup.
         let source: i64 = owner
             .query_one(
                 "INSERT INTO messages(mailbox_id,folder_id,imap_uid,message_id,thread_id,

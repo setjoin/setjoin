@@ -1,6 +1,7 @@
 //! APPEND over the selected IMAP session (#345).
 use crate::{
     hierarchy::{quoted_name, Folder, Tree, COUNTS_SQL},
+    multiappend_batch_plan::{parse_internal_date, InternalDate},
     session::{canonical_mailbox, Session},
 };
 use setjoin_mime::header_folding_abuse_guard::{validate_headers, validate_unfolded_value};
@@ -42,9 +43,15 @@ fn append_mailbox(prefix: &str) -> Option<(String, &str)> {
     Some((name, rest))
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct AppendOptions<'a> {
+    flags: [bool; 4],
+    internal_date: Option<InternalDate<'a>>,
+}
+
 /// Consume the entire suffix before inviting the client to send any bytes.
 /// A flag list and an internal date are each optional, in that order.
-fn append_options(mut options: &str) -> Result<[bool; 4], &'static str> {
+fn append_options(mut options: &str) -> Result<AppendOptions<'_>, &'static str> {
     const BAD_FLAGS: &str = "BAD Invalid flag list";
     const BAD_ARGS: &str = "BAD Invalid APPEND arguments";
     let mut flags = [false; 4];
@@ -78,15 +85,20 @@ fn append_options(mut options: &str) -> Result<[bool; 4], &'static str> {
     if options.contains(['(', ')']) {
         return Err(BAD_FLAGS);
     }
-    if !options.is_empty() {
+    let internal_date = if options.is_empty() {
+        None
+    } else {
         let date = options
             .strip_suffix(' ')
             .and_then(|s| s.trim_end_matches(' ').strip_prefix('"'))
             .and_then(|s| s.strip_suffix('"'))
             .ok_or(BAD_ARGS)?;
-        crate::multiappend_batch_plan::validate_internal_date(date).map_err(|_| BAD_ARGS)?;
-    }
-    Ok(flags)
+        Some(parse_internal_date(date).map_err(|_| BAD_ARGS)?)
+    };
+    Ok(AppendOptions {
+        flags,
+        internal_date,
+    })
 }
 
 /// Preserve one outer Message-ID for IMAP display and search only. Match
@@ -236,8 +248,8 @@ impl Session {
             return true;
         };
 
-        let flags = match append_options(options) {
-            Ok(flags) => flags,
+        let options = match append_options(options) {
+            Ok(options) => options,
             Err(message) => {
                 self.reply(tag, message);
                 return true;
@@ -276,7 +288,7 @@ impl Session {
         };
         let body = String::from_utf8(literal).ok();
         let uid = self
-            .append_in_tx(&dest, &mailbox_name, size, flags, args, body)
+            .append_in_tx(&dest, &mailbox_name, size, options, args, body)
             .await;
         match uid {
             Ok((uid, count)) => {
@@ -301,7 +313,7 @@ impl Session {
         dest: &Folder,
         target: &str,
         size: i64,
-        flags: [bool; 4],
+        options: AppendOptions<'_>,
         args: &str,
         body: Option<String>,
     ) -> Result<(i64, i64), Abort> {
@@ -309,6 +321,11 @@ impl Session {
             .as_deref()
             .filter(|raw| !raw.as_bytes().contains(&0))
             .ok_or(Abort::Failed)?;
+        let flags = options.flags;
+        let (local, zone) = options
+            .internal_date
+            .map(|date| (date.local, date.zone))
+            .unzip();
         let imap_append_message_id = append_message_id(body);
         let subject = append_subject(body);
         let subject = subject.as_deref().unwrap_or("(appended)");
@@ -367,8 +384,10 @@ impl Session {
                         .query(
                             "INSERT INTO messages (mailbox_id, folder_id, imap_uid, message_id, subject, \
                              from_addr, to_addrs, thread_id, raw_ref, \
-                             is_read, is_flagged, is_answered, is_draft, body_text, size_bytes, received_at, imap_append_message_id) \
-                             VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), $15) \
+                             is_read, is_flagged, is_answered, is_draft, body_text, size_bytes, received_at, \
+                             imap_append_message_id, imap_internal_date, imap_internal_zone) \
+                             VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), \
+                                     $15, $16::text::timestamp, $17) \
                              RETURNING id, received_at::text",
                             &[
                                 (&dest.mailbox, Type::INT8),
@@ -386,6 +405,8 @@ impl Session {
                                 (&body, Type::TEXT),
                                 (&size, Type::INT8),
                                 (&imap_append_message_id, Type::TEXT),
+                                (&local, Type::TEXT),
+                                (&zone, Type::TEXT),
                             ],
                         )
                         .await?;
@@ -468,7 +489,10 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_mailbox, append_message_id, append_options, append_subject};
+    use super::{
+        append_mailbox, append_message_id, append_options, append_subject, AppendOptions,
+        InternalDate,
+    };
 
     #[test]
     fn append_message_id_keeps_one_exact_token_and_ignores_exterior_comments() {
@@ -600,12 +624,35 @@ mod tests {
 
     #[test]
     fn append_accepts_only_one_flag_list_and_one_valid_date_in_order() {
-        for options in ["", "() ", r#"" 4-Mar-2025 10:20:30 +0000" "#] {
-            assert_eq!(append_options(options), Ok([false; 4]), "{options:?}");
+        for options in ["", "() "] {
+            assert_eq!(
+                append_options(options),
+                Ok(AppendOptions {
+                    flags: [false; 4],
+                    internal_date: None,
+                }),
+                "{options:?}"
+            );
         }
         assert_eq!(
+            append_options(r#"" 4-Mar-2025 10:20:30 +0000" "#),
+            Ok(AppendOptions {
+                flags: [false; 4],
+                internal_date: Some(InternalDate {
+                    local: "2025-03-04 10:20:30".into(),
+                    zone: "+0000",
+                }),
+            })
+        );
+        assert_eq!(
             append_options(r#"(\seen \Flagged $Label)  "29-Feb-2024 23:59:59 -0330" "#),
-            Ok([true, true, false, false])
+            Ok(AppendOptions {
+                flags: [true, true, false, false],
+                internal_date: Some(InternalDate {
+                    local: "2024-02-29 23:59:59".into(),
+                    zone: "-0330",
+                }),
+            })
         );
         for invalid in [
             r"(\Seen ",

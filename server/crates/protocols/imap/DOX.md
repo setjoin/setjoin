@@ -53,7 +53,7 @@ Membership UIDs are per tag (#762). A ready folder uses the membership UID for m
 - COPY and MOVE skip deleted targets. Empty selections and unknown destinations succeed without COPYUID. Transfers report ordered UID pairs and destination UIDVALIDITY only after commit.
 - COPY, MOVE and their UID variants accept exactly one destination. Quote mailbox names containing spaces. Quoted names preserve repeated spaces and accept escaped double quotes and backslashes. Malformed names or extra arguments receive BAD before any transfer.
 - COPY and UID COPY resolve positions and `*` across all unexpunged rows, including those marked `\Deleted`, then skip deleted targets. The listener rejects more than 4096 selected live messages before mutation. The destination must have capacity for the entire batch and a UIDNEXT no greater than 4294967295. It checks the returned ordinals and the destination's UID mode before commit and emits no EXPUNGE or VANISHED for COPY.
-- V036 [`imap_batch_copy`](../../../../sql/reducers/imap_batch_copy.sql) requires an authenticated user, mailbox and tenant. The transaction preamble derives the tenant for a matching owner. A full-access delegate needs an explicit authenticated tenant. SELECT retains its owned-mailbox restriction. The reducer locks publication keys before rechecking the binding, grant, messages, memberships and exposed tags. Each copy, including repeated and same-folder copies, gets its own ID, UID, attachment rows, quota charge and `created` change. It preserves INTERNALDATE, immutable content and applicable holds. An SMTP message with positive wire size and a canonical `inbound/<sha256>` or `blobs/<sha256>` key can carry every attachment in the MIME object. Every detached row still requires a matching live blob of the recorded size. The batch writes one `imap_copy` entry to `mailbox_audit_log`. A failure rolls back the entire batch.
+- [`imap_batch_copy`](../../../../sql/reducers/imap_batch_copy.sql) requires an authenticated user, mailbox and tenant. The transaction preamble derives the tenant for a matching owner. A full-access delegate needs an explicit authenticated tenant. SELECT retains its owned-mailbox restriction. The reducer locks publication keys before rechecking the binding, grant, messages, memberships and exposed tags. Each copy, including repeated and same-folder copies, gets its own ID, UID, attachment rows, quota charge and `created` change. It preserves INTERNALDATE, immutable content and applicable holds. An SMTP message with positive wire size and a canonical `inbound/<sha256>` or `blobs/<sha256>` key can carry every attachment in the MIME object. Every detached row still requires a matching live blob of the recorded size. The batch writes one `imap_copy` entry to `mailbox_audit_log`. A failure rolls back the entire batch.
 - MOVE counts all unexpunged messages in EXPUNGE positions. Location moves call `imap_batch_move_location` with the resolved canonical name. MOVE locks the mailbox and matching messages and memberships before checking both folder chains. COPY checks both chains after the reducer takes its publication and row locks. A stale address rolls back the transfer. A self-MOVE keeps the old location visible until the swap to preserve [rule attribution](../../../../sql/DOX.md#rule-attribution-and-rescue).
 - CLOSE and EXPUNGE take no arguments. A nonempty argument returns tagged BAD before any purge, audit or deselection. The selection and all `\Deleted` marks survive.
 - EXPUNGE and read-write CLOSE call `jmap_email_purge(..., TRUE)`. Each candidate must appear exactly once as purged or blocked by `litigation_hold` (BZ015). Any other refusal or incomplete result rolls back the batch, returns tagged NO and keeps the selection without a success audit. Purged IDs share one new state. Held rows keep their memberships and UIDs. A successful read-write CLOSE records `imap_close` and suppresses individual EXPUNGE replies.
@@ -89,6 +89,25 @@ company, selected mailbox and generation on each call. Advance the generation
 on access or directory changes. SMTP aliases, current DNs and X500 history
 resolve to one declared primary. Unresolved addresses reject the whole
 envelope. This helper leaves live FETCH unchanged.
+
+## APPEND and INTERNALDATE
+
+After [V037](../../../../sql/DOX.md#imap-internal-dates-v037), the listener
+parses the optional date before inviting the literal. It stores the
+validated local time and the original signed offset on that message.
+FETCH INTERNALDATE returns both to second precision. On an older message
+or an APPEND without a date, FETCH uses the UTC server receipt with `+0000`.
+
+SEARCH and UID SEARCH compare BEFORE, ON and SINCE with that calendar day,
+including in a query that also filters headers. For example,
+`29-Feb-2000 23:45:01 -0330` matches ON 29-Feb-2000 even though its UTC
+instant falls on 1 March. SENT keys and the message envelope keep their
+existing source. The server still partitions by receipt and uses it to
+compute retention. COPY preserves both clocks. MOVE retains the row.
+
+Run the [listener regressions](tests/mailbox_paths.rs) with the
+`extra::mailbox_paths::append_` filter and the [COPY lifecycle tests](tests/copy_lifecycle.rs)
+against a disposable database with `REQUIRE_DB=1`.
 
 ## Verification and interop
 

@@ -647,7 +647,10 @@ fn validate_purge_result(
     let removed = result["purged"].as_array().ok_or_else(invalid)?;
     let refused = result["notPurged"].as_object().ok_or_else(invalid)?;
     let mut pending: HashMap<_, _> = candidates.iter().map(|&id| (id.to_string(), id)).collect();
-    if pending.len() != candidates.len() || result["accountId"] != mailbox.to_string() {
+    let account_id = mailbox.to_string();
+    if pending.len() != candidates.len()
+        || result["accountId"].as_str() != Some(account_id.as_str())
+    {
         return Err(invalid());
     }
     let mut purged = HashSet::with_capacity(removed.len());
@@ -664,10 +667,11 @@ fn validate_purge_result(
     let highest_modseq = before_modseq
         .checked_add(i64::from(!purged.is_empty()))
         .ok_or_else(invalid)?;
-    if !pending.is_empty()
-        || before_modseq < 1
-        || result["newState"] != (highest_modseq - 1).to_string()
-    {
+    if !pending.is_empty() || before_modseq < 1 {
+        return Err(invalid());
+    }
+    let state = (highest_modseq - 1).to_string();
+    if result["newState"].as_str() != Some(state.as_str()) {
         return Err(invalid());
     }
     Ok((purged, highest_modseq))
@@ -760,7 +764,11 @@ mod tests {
         assert_eq!(validate(&all_held).unwrap(), (HashSet::new(), 12));
         for (field, value) in [
             ("newState", json!("11")),
+            ("newState", json!(12)),
+            ("newState", json!("012")),
             ("accountId", json!("8")),
+            ("accountId", json!(7)),
+            ("accountId", json!("07")),
             ("purged", json!(null)),
             ("purged", json!([])),
             ("purged", json!(["2", "2"])),
@@ -777,6 +785,11 @@ mod tests {
             let mut bad = mixed.clone();
             bad[field] = value;
             assert!(validate(&bad).is_err(), "accepted {bad}");
+        }
+        for field in ["accountId", "newState"] {
+            let mut missing = mixed.clone();
+            assert!(missing.as_object_mut().unwrap().remove(field).is_some());
+            assert!(validate(&missing).is_err(), "accepted {missing}");
         }
         assert!(validate_purge_result(7, 12, &[1, 2, 2], &mixed.to_string()).is_err());
         assert!(validate_purge_result(7, i64::MAX, &[1, 2], &mixed.to_string()).is_err());

@@ -627,8 +627,8 @@ fn tokenize_search(args: &str) -> Result<Vec<SearchTok>, &'static str> {
     Ok(out)
 }
 
-/// Parse an IMAP SEARCH date (`[D]D-Mon-YYYY`, RFC 3501 §9) into ISO `YYYY-MM-DD`.
-fn parse_imap_date(raw: &str) -> Option<String> {
+/// Parse an IMAP calendar date (`[D]D-Mon-YYYY`, RFC 9051 §9) into ISO `YYYY-MM-DD`.
+pub(crate) fn parse_imap_date(raw: &str, min_year: u32) -> Option<String> {
     let mut parts = raw.split('-');
     let day_s = parts.next()?;
     let mon_s = parts.next()?;
@@ -645,7 +645,7 @@ fn parse_imap_date(raw: &str) -> Option<String> {
     }
     let day: u32 = day_s.parse().ok()?;
     let year: u32 = year_s.parse().ok()?;
-    if !(1..=31).contains(&day) || !(1900..=9999).contains(&year) {
+    if !(1..=31).contains(&day) || !(min_year..=9999).contains(&year) {
         return None;
     }
     let month: u32 = match mon_s.to_ascii_lowercase().as_str() {
@@ -1008,15 +1008,21 @@ impl SearchParser {
                     }
                     "BEFORE" | "ON" | "SINCE" | "SENTBEFORE" | "SENTON" | "SENTSINCE" => {
                         let raw = self.next_string()?;
-                        let Some(iso) = parse_imap_date(&raw) else {
+                        let (col, min_year) = if key.starts_with("SENT") {
+                            (
+                                "(COALESCE(m.sent_at, m.received_at) AT TIME ZONE 'UTC')::date",
+                                1900,
+                            )
+                        } else {
+                            (
+                                "COALESCE(m.imap_internal_date, m.received_at AT TIME ZONE 'UTC')::date",
+                                1,
+                            )
+                        };
+                        let Some(iso) = parse_imap_date(&raw, min_year) else {
                             return Err("BAD Invalid date in SEARCH");
                         };
                         let n = self.push_param(iso);
-                        let col = if key.starts_with("SENT") {
-                            "(COALESCE(m.sent_at, m.received_at) AT TIME ZONE 'UTC')::date"
-                        } else {
-                            "(m.received_at AT TIME ZONE 'UTC')::date"
-                        };
                         let op = if key.ends_with("BEFORE") {
                             "<"
                         } else if key.ends_with("ON") {
@@ -1590,7 +1596,7 @@ impl Session {
         let uid = self.uid_column();
         let folder = format!(
             "SELECT m.id, m.mailbox_id, m.received_at, m.sent_at, m.subject, m.from_addr, m.raw_ref, \
-                    m.to_addrs, m.cc_addrs, m.bcc_addrs, \
+                    m.imap_internal_date, m.to_addrs, m.cc_addrs, m.bcc_addrs, \
                     COALESCE(m.imap_append_message_id, m.message_id) AS message_id, m.in_reply_to, \
                     m.references_hdr, m.reply_to, m.body_text, m.body_html, m.size_bytes, \
                     m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
@@ -1942,7 +1948,8 @@ const FETCH_BODIES_SQL: &str = "\
            m.has_attachments, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
            m.sender_addr, \
            to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
-           to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000', \
+           to_char(COALESCE(m.imap_internal_date, m.received_at AT TIME ZONE 'UTC'), \
+                   'DD-Mon-YYYY HH24:MI:SS') || ' ' || COALESCE(m.imap_internal_zone, '+0000'), \
            COALESCE(m.imap_append_message_id, m.message_id), m.in_reply_to, m.references_hdr, m.reply_to, \
            COALESCE(m.crypto_type, 'none') IN ('smime-signed', 'pgp-signed'), m.size_bytes, \
            s.headers + s.sources \
@@ -3584,7 +3591,8 @@ fn validate_keyword_result(
     let expected = patch.as_object().ok_or_else(invalid)?;
     let updated = result["updated"].as_object().ok_or_else(invalid)?;
     let refused = result["notUpdated"].as_object().ok_or_else(invalid)?;
-    if result["accountId"] != mailbox.to_string()
+    let account_id = mailbox.to_string();
+    if result["accountId"].as_str() != Some(account_id.as_str())
         || !refused.is_empty()
         || updated.len() != expected.len()
         || !expected
@@ -3928,6 +3936,9 @@ mod tests {
             r#"{"accountId":"7","updated":{"4":null,"8":null},"notUpdated":{}}"#,
             r#"{"accountId":"7","updated":{"4":null,"9":false},"notUpdated":{}}"#,
             r#"{"accountId":"8","updated":{"4":null,"9":null},"notUpdated":{}}"#,
+            r#"{"accountId":7,"updated":{"4":null,"9":null},"notUpdated":{}}"#,
+            r#"{"accountId":"07","updated":{"4":null,"9":null},"notUpdated":{}}"#,
+            r#"{"updated":{"4":null,"9":null},"notUpdated":{}}"#,
             r#"{"accountId":"7","updated":{"4":null,"9":null}}"#,
             r#"{"updated":[], "notUpdated":null}"#,
             "invalid",
@@ -4692,6 +4703,28 @@ mod tests {
     }
 
     #[test]
+    fn search_internal_dates_cover_append_years_without_changing_sent_dates() {
+        let parsed =
+            parse_search_query("ON 1-Jan-0001 BEFORE 31-Dec-9999 SINCE 29-fEb-1600", 3).unwrap();
+        assert_eq!(parsed.params, ["0001-01-01", "9999-12-31", "1600-02-29"]);
+        assert!(parse_search_query("SENTON 1-Jan-1900", 3).is_ok());
+        for query in [
+            "ON 1-Jan-0000",
+            "BEFORE 29-Feb-1700",
+            "SINCE 31-Apr-1899",
+            "SENTON 1-Jan-0001",
+            "SENTBEFORE 31-Dec-1899",
+            "SENTSINCE 29-Feb-1600",
+        ] {
+            assert_eq!(
+                parse_search_query(query, 3).unwrap_err(),
+                "BAD Invalid date in SEARCH",
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn search_requires_spaces_between_tokens_outside_quotes() {
         for query in [
             "RETURN(COUNT) ALL",
@@ -5250,7 +5283,9 @@ mod proptest_parser_tests {
             let _ = parse_fetch_args(&raw, is_uid);
             let _ = parse_store_args(&raw);
             let _ = parse_body_section(&raw);
-            let _ = parse_imap_date(&raw);
+            let _ = parse_imap_date(&raw, 1900);
+            let _ = parse_imap_date(&raw, 1);
+            let _ = crate::multiappend_batch_plan::parse_internal_date(&raw);
         }
     }
 }
