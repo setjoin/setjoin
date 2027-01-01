@@ -69,18 +69,22 @@ export function replyAllRecipients(email: Email, selfEmail: string, aliases?: re
 	return replyRecipients(email, selfEmail, aliases, true);
 }
 
-export function forwardPrefill(email: Email) {
+function prefillBody(email: Email, action: 'forward' | 'resend') {
 	const sensitivity = composeSensitivity(email);
 	// Compose accepts HTML. Never seed restricted content, even if the user later changes the label.
 	let body = '';
 	if (sensitivity !== 'restricted') {
+		const preview = action === 'forward' ? email.preview : '';
 		body = (email.bodyHTML && sanitizeHTML(email.bodyHTML)) ||
-			escapeHTML(email.bodyText || email.preview || '').replace(/\r\n?|\n/g, '<br>');
+			escapeHTML(email.bodyText || preview || '').replace(/\r\n?|\n/g, '<br>');
 	}
+	return { body, sensitivity };
+}
+
+export function forwardPrefill(email: Email) {
 	return {
 		subject: 'Fwd: ' + (email.subject ?? ''),
-		body,
-		sensitivity,
+		...prefillBody(email, 'forward'),
 	};
 }
 
@@ -100,7 +104,6 @@ export function resendPrefill(email: Email): {
 	body: string;
 	sensitivity: SensitivityChoice;
 } {
-	const sensitivity = composeSensitivity(email);
 	const addrs = (list: EmailAddress[] | undefined): string =>
 		(list ?? []).map((a) => a.email).filter(Boolean).join(', ');
 	return {
@@ -108,8 +111,7 @@ export function resendPrefill(email: Email): {
 		cc: addrs(email.cc),
 		bcc: addrs(email.bcc),
 		subject: email.subject ?? '',
-		body: sensitivity === 'restricted' ? '' : email.bodyHTML ?? email.bodyText ?? '',
-		sensitivity,
+		...prefillBody(email, 'resend'),
 	};
 }
 

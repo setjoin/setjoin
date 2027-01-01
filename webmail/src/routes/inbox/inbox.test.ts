@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { taskFromEmail, computeListFilter, computeCounts, selectionFromUrl, isMonoBody, resendPrefill } from '$lib/stores/inboxModel';
+import { taskFromEmail, computeListFilter, computeCounts, selectionFromUrl, isMonoBody, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
 import { parseSearch } from '$lib/stores/searchQuery';
 import type { Mailbox, Email } from '$lib/types/jmap';
 import { tagChangeConfirmed, type TagChange } from './tagReceipt';
@@ -280,5 +280,35 @@ describe('resendPrefill (resend after NDR)', () => {
 		expect(opts.body).toBe('plain');
 		expect(opts.cc).toBe('');
 		expect(opts.bcc).toBe('');
+	});
+
+	it.each([
+		{ reason: 'missing', bodyHTML: undefined },
+		{ reason: 'empty', bodyHTML: '' },
+		{ reason: 'removed by sanitization', bodyHTML: '<script>discard()</script>' },
+	])('preserves literal text and line breaks when HTML is $reason', ({ bodyHTML }) => {
+		const bodyText = 'Use <strong> & </strong>\r\none\rtwo\nthree';
+		const opts = resendPrefill({ ...bounced, bodyHTML, bodyText, preview: 'Use…' });
+		expect(opts.body).toBe('Use &lt;strong&gt; &amp; &lt;/strong&gt;<br>one<br>two<br>three');
+	});
+
+	it('prefers sanitized HTML over plain text', () => {
+		const bodyHTML = '<p onclick="discard()">See <strong>report</strong></p>';
+		expect(resendPrefill({ ...bounced, bodyHTML }).body).toBe('<p>See <strong>report</strong></p>');
+	});
+
+	it('uses a preview only when forwarding', () => {
+		const email = { id: 'preview-only', mailboxIds: {}, preview: 'Q3 <draft> & notes\n…' };
+		expect(resendPrefill(email).body).toBe('');
+		expect(forwardPrefill(email).body).toBe('Q3 &lt;draft&gt; &amp; notes<br>…');
+	});
+
+	it.each([
+		{ kind: 'encrypted', fields: { cryptoType: 'smime-encrypted', decryptState: 'decrypted' } },
+		{ kind: 'restricted', fields: { sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] } } },
+	] as const)('leaves the body blank for $kind mail', ({ fields }) => {
+		const email = { ...bounced, ...fields, preview: 'private' };
+		expect(resendPrefill(email)).toMatchObject({ body: '', sensitivity: 'restricted' });
+		expect(forwardPrefill(email).body).toBe('');
 	});
 });
