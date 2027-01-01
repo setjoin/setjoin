@@ -1,4 +1,5 @@
 //! Static typed SQL contract catalog for `setjoin-agent` (#719, ARCH-039).
+pub use setjoin_authz::principals::agent_audit::{ADMIN_AUDIT_QUERY, ADMIN_AUDIT_REASON_AREAS};
 use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope, Type};
 
 pub const AGENT_FEATURE_ENABLED: SqlContract = SqlContract {
@@ -991,30 +992,6 @@ pub const ADMIN_GRANT_REVOKE: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-pub const ADMIN_AUDIT_QUERY: SqlContract = SqlContract {
-    id: "agent.admin_audit_query",
-    domain: "agent",
-    sql: "SELECT public.agent_admin_audit_query($1, $2, $3, $4::text::uuid, $5, $6, $7, $8::text::timestamptz, $9::text::timestamptz, $10, $11, $12)::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT_ARRAY,
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::INT4,
-        Type::INT4,
-    ],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     AGENT_FEATURE_ENABLED,
     AGENT_ORG_POLICY,
@@ -1077,5 +1054,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     ADMIN_OAUTH_CLIENT_REVOKE,
     ADMIN_GRANTS_LIST,
     ADMIN_GRANT_REVOKE,
+    ADMIN_AUDIT_REASON_AREAS,
     ADMIN_AUDIT_QUERY,
 ];

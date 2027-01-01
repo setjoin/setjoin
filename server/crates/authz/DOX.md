@@ -261,6 +261,24 @@ chat previews and mail policy requests retain their caller-specific timeouts.
 Callers check literal IP addresses before sending. Registration preserves
 Go's ValidateURL behavior for HTTP, HTTPS and nonstandard numeric hostnames.
 
+## Agent audit authority
+
+Only the Agent audit query and export routes can use the
+[dedicated proof](src/principals/agent_audit.rs). It binds the verified
+administrator, action and eligible organization units (OUs) for each
+permission. It cannot open a general read or write transaction.
+General audit permissions remain global-only.
+
+The [fixed read](src/principals/agent_audit.sql) checks current assignments
+and the reason policy in the same snapshot as the page and its total. A
+domain restriction denies the operation. Each OU assignment must resolve
+to a department. A permission shared with a scope set cannot supply OU
+reach. An independent eligible key can still authorize a query. An
+unrestricted proof requires a live global grant for an admitted key.
+
+See [Agent audit scope](../domains/agent/DOX.md#agent-audit-scope) and
+[the live role and policy tests](tests/policy_gate_db.rs).
+
 ## Go NumericDate and scoped-path admission (#354)
 
 `numeric_date` reproduces jwt/v5 v5.3.1 `NumericDate` on Go 1.26 linux/amd64

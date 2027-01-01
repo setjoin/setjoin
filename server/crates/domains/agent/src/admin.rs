@@ -1,4 +1,4 @@
-//! Organization-wide Agent Access governance & org audit export (#727, ARCH-039).
+//! Agent Access governance and scoped audit export (#727, ARCH-039).
 //!
 //! Strictly HTTP Admin surface only: every read/write operates through
 //! [`TxFactory`] admin capabilities (`AdminRead`, `AdminSensitiveRead`,
@@ -8,6 +8,10 @@
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
+use setjoin_authz::principals::agent_audit::{AgentAuditFailure, AgentAuditProof};
+pub use setjoin_authz::principals::agent_audit::{
+    AuditQueryFilter, AUDIT_EXPORT_PERMS, AUDIT_READ_PERMS,
+};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
@@ -46,22 +50,6 @@ pub const FEATURE_PERMS: &[&str] = &["system.config"];
 pub const POLICY_WRITE_PERMS: &[&str] = &["roles.manage", "access.policy_write", "system.config"];
 pub const GRANTS_READ_PERMS: &[&str] = &["roles.manage", "access.policy_read", "users.read"];
 pub const GRANT_REVOKE_PERMS: &[&str] = &["roles.manage", "access.policy_write", "users.suspend"];
-pub const AUDIT_READ_PERMS: &[&str] = &["audit.read", "audit.export"];
-pub const AUDIT_EXPORT_PERMS: &[&str] = &["audit.export"];
-
-#[derive(Clone, Debug, Default)]
-pub struct AuditQueryFilter {
-    pub user_id: Option<i64>,
-    pub grant_id: Option<String>,
-    pub client_id: Option<String>,
-    pub tool: Option<String>,
-    pub outcome: Option<String>,
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub query: Option<String>,
-    pub limit: Option<i32>,
-    pub offset: Option<i32>,
-}
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(30)
@@ -453,83 +441,33 @@ pub async fn revoke_grant(
     map_outcome(outcome)
 }
 
-/// Query or export org-wide `agent_audit_log` within admin reach and `audit_policy` retention posture.
+/// Query or export retained `agent_audit_log` entries within the proof's scope.
 pub async fn query_audit(
     factory: &TxFactory,
-    admin: &AdminPermissionProof,
-    granted_perms: &[String],
-    filter: &AuditQueryFilter,
-    ip: Option<&str>,
-    is_export: bool,
+    proof: &AgentAuditProof,
+    mut filter: AuditQueryFilter,
     reason: Option<&str>,
 ) -> Result<AdminAgentAuditResponse, AgentError> {
-    let grant_id = match trim_opt(filter.grant_id.as_deref()) {
-        Some(gid) => Some(validate_uuid_param(&gid, "grantId")?),
-        None => None,
-    };
-    let reason_trimmed = trim_opt(reason);
-    if is_export
-        && reason_required_for(
-            factory,
-            admin,
-            &["agent", "audit", "audit.export", "audit_export"],
-        )
-        .await?
-        && reason_trimmed.is_none()
-    {
-        return Err(AgentError::InvalidArgument("reason_required".into()));
-    }
-
-    let action = if is_export {
-        "agent_audit.export"
-    } else {
-        "agent_audit.query"
-    };
-    let audit = build_audit_event(action, "agent_audit_log", ip, reason_trimmed.as_deref())?;
-
-    let perms_owned = granted_perms.to_vec();
-    let user_id = filter.user_id;
-    let client_id = trim_opt(filter.client_id.as_deref());
-    let tool = trim_opt(filter.tool.as_deref());
-    let outcome = trim_opt(filter.outcome.as_deref());
-    let from = trim_opt(filter.from.as_deref());
-    let to = trim_opt(filter.to.as_deref());
-    let q = trim_opt(filter.query.as_deref());
-    let lim = if is_export {
-        filter.limit.unwrap_or(5000).clamp(1, 5000)
-    } else {
-        filter.limit.unwrap_or(50).clamp(1, 200)
-    };
-    let off = filter.offset.unwrap_or(0).max(0);
-
+    filter.grant_id = filter
+        .grant_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| validate_uuid_param(id, "grantId"))
+        .transpose()?;
     let rows = factory
-        .run_admin_sensitive_read_with(admin, &audit, async move |tx| {
-            tx.query_contract(
-                &sql::ADMIN_AUDIT_QUERY,
-                &[
-                    &admin.actor().get(),
-                    &perms_owned,
-                    &user_id,
-                    &grant_id,
-                    &client_id,
-                    &tool,
-                    &outcome,
-                    &from,
-                    &to,
-                    &q,
-                    &lim,
-                    &off,
-                ],
-            )
-            .await
-        })
+        .run_agent_audit(proof, &filter, reason)
         .await
-        .map_err(map_failure)?;
-
+        .map_err(|err| match err {
+            AgentAuditFailure::Forbidden => AgentError::Forbidden("Forbidden".into()),
+            AgentAuditFailure::ReasonRequired => {
+                AgentError::InvalidArgument("reason_required".into())
+            }
+            AgentAuditFailure::Database(failure) => map_failure(failure),
+        })?;
     parse_json_rows::<AdminAgentAuditResponse>(&rows).map_err(map_failure)
 }
 
-/// Format queried org-wide `agent_audit_log` rows as CSV with spreadsheet formula escaping.
+/// Format scoped `agent_audit_log` rows as CSV with spreadsheet formula escaping.
 pub fn audit_entries_to_csv(entries: &[AdminAgentAuditEntry]) -> String {
     let mut out = String::from(
         "id,occurred_at,user_id,user_email,agent_grant_id,client_id,surface,tool_or_action,target_type,target_ids,outcome,confirmation_id,metadata\n",

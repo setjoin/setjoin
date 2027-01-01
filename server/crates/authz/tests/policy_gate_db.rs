@@ -7171,3 +7171,422 @@ async fn p4_authz_critical_branches_db() {
     fixture::remove(&owner, &bob).await.unwrap();
     fixture::remove(&owner, &alice).await.unwrap();
 }
+
+// #727 and sql/reducers/CONTRACTS.md: a scoped read needs live reach and committed core audit.
+#[tokio::test]
+async fn agent_audit_rechecks_scope_and_policy_after_mint() {
+    use setjoin_authz::principals::agent_audit::{
+        AgentAuditAction, AgentAuditFailure, AuditQueryFilter,
+    };
+    use setjoin_pg::AdminWorkerPool;
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("agent_audit_ou").expect("agent audit requires a disposable database");
+    let owner = db.connect().await.unwrap();
+    let app = AppPool::from_dsn(db.app_dsn(), 2).unwrap();
+    let worker = db.worker.as_deref().expect("DB_WORKER_DSN is required");
+    assert!(
+        worker != db.app_dsn(),
+        "separate app and worker roles required"
+    );
+    let pool = AdminWorkerPool::from_dsn(worker, 2)
+        .unwrap()
+        .with_audit_keys("22".repeat(32), "33".repeat(32));
+    let factory = TxFactory::without_listener(app, Some(pool));
+    let actor = fixture::account(&owner, "agent-auditor").await.unwrap();
+    let target = fixture::account(&owner, "agent-target").await.unwrap();
+
+    let department = async |label: &str| -> i64 {
+        owner
+            .query_one(
+                "INSERT INTO departments(name, path, ldap_ou)
+                 VALUES ($1, '/' || $1, 'ou=' || $1 || ',dc=test') RETURNING id",
+                &[&format!("audit-{}{label}", actor.user)],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let home = department("").await;
+    let child = department("/child").await;
+    let other = department("-sibling").await;
+    let move_target = async |ou: i64| {
+        owner
+            .query_one(
+                "UPDATE users SET department_id = $1 WHERE id = $2 RETURNING id",
+                &[&ou, &target.user],
+            )
+            .await
+            .unwrap();
+    };
+    move_target(home).await;
+    let client = format!("audit-{}", actor.user);
+    let entry: i64 = owner
+        .query_one(
+            "INSERT INTO agent_audit_log(user_id, client_id, tool_or_action, outcome)
+             VALUES ($1, $2, 'mail_search', 'ok') RETURNING id",
+            &[&target.user, &client],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO agent_audit_log(user_id, client_id, tool_or_action, outcome, occurred_at)
+             VALUES ($1, $2, 'mail_search', 'ok', now() - interval '4000 days')",
+            &[&target.user, &client],
+        )
+        .await
+        .unwrap();
+    let role = async |label: &str| -> i64 {
+        owner
+            .query_one(
+                "INSERT INTO admin_role_groups(name, permissions, sod_class)
+                 VALUES ($1, ARRAY['audit.export'], 'audit') RETURNING id",
+                &[&format!("audit-{label}-{}", actor.user)],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let original = role("original").await;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id, role_group_id, scope_type, scope_id)
+             VALUES ($1, $2, 'ou', $3)",
+            &[&actor.user, &original, &home],
+        )
+        .await
+        .unwrap();
+
+    let keys = Arc::new(StaticKeys::new());
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys.clone(), ISSUER)
+        .with_denylist(MockDenylist::warm());
+    let now = now_unix();
+    let token = keys.sign_es256(&json!({
+        "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access", "admin": true,
+        "uid": actor.user, "iat": now - 5, "exp": now + 300,
+    }));
+    let admission = gate
+        .admit(&base_req(
+            ProtocolSurface::Http,
+            GateCredential::Jwt {
+                token: &token,
+                from_cookie: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let auth = admission
+        .to_authorized(factory.app_pool(), true)
+        .await
+        .unwrap();
+    assert!(auth.context().signed_admin());
+    let admin = factory
+        .mint_admin_from_authorized(&auth, "127.0.0.1")
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin.require_permission("audit.export"),
+        Err(PrincipalError::Forbidden(_))
+    ));
+    let query = admin.require_agent_audit(AgentAuditAction::Query).unwrap();
+    let export = admin.require_agent_audit(AgentAuditAction::Export).unwrap();
+    let filter = AuditQueryFilter {
+        user_id: Some(target.user),
+        ..Default::default()
+    };
+    let audit_count = async |action: &str| -> i64 {
+        owner
+            .query_one(
+                "SELECT count(*) FROM admin_audit_log
+                 WHERE user_id = $1 AND action = $2 AND target_type = 'agent_audit_log'
+                   AND ip = '127.0.0.1'::inet",
+                &[&actor.user, &action],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let check_entry = |rows: Vec<setjoin_pg::Row>| {
+        assert_eq!(rows.len(), 1);
+        let raw: &str = rows[0].get(0);
+        let data: Value = setjoin_contracts::json::parse_json(raw.as_bytes()).unwrap();
+        assert_eq!(data["total"], json!(1));
+        assert_eq!(data["hasMore"], json!(false));
+        assert_eq!(data["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(data["entries"][0]["id"], json!(entry));
+        assert_eq!(data["entries"][0]["userId"], json!(target.user));
+    };
+    check_entry(
+        factory
+            .run_agent_audit(&query, &filter, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(audit_count("agent_audit.query").await, 1);
+
+    // The inet cast fails in the audit write. The same filter otherwise returns data.
+    let bad_ip = factory
+        .mint_admin_from_authorized(&auth, "invalid-ip")
+        .await
+        .unwrap()
+        .require_agent_audit(AgentAuditAction::Query)
+        .unwrap();
+    assert!(matches!(
+        factory.run_agent_audit(&bad_ip, &filter, None).await,
+        Err(AgentAuditFailure::Database(e)) if e.sqlstate.as_deref() == Some("22P02")
+    ));
+    assert_eq!(audit_count("agent_audit.query").await, 1);
+    move_target(other).await;
+    assert!(matches!(
+        factory.run_agent_audit(&query, &filter, None).await,
+        Err(AgentAuditFailure::Forbidden)
+    ));
+    assert_eq!(audit_count("agent_audit.query").await, 2);
+    owner
+        .execute(
+            "UPDATE users SET department_id=NULL WHERE id=$1",
+            &[&target.user],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        factory.run_agent_audit(&query, &filter, None).await,
+        Err(AgentAuditFailure::Forbidden)
+    ));
+    move_target(child).await;
+    check_entry(
+        factory
+            .run_agent_audit(&query, &filter, None)
+            .await
+            .unwrap(),
+    );
+    move_target(home).await;
+
+    let policy = owner
+        .query_one(
+            "SELECT level, reason_required_areas FROM audit_policy WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE audit_policy SET level = 'lean', reason_required_areas = '{}' WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let first = factory.run_agent_audit(&export, &filter, None).await;
+    // Commit the new policy between the export preflight and the sensitive SELECT.
+    let change_policy = async |area: &str| {
+        owner
+            .batch_execute("BEGIN; LOCK TABLE admin_audit_log IN SHARE MODE")
+            .await
+            .unwrap();
+        owner
+            .execute(
+                "UPDATE audit_policy SET reason_required_areas = ARRAY[$1::text] WHERE id = 1",
+                &[&area],
+            )
+            .await
+            .unwrap();
+        let tighten = async {
+            let observed = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let waiting: bool = owner
+                        .query_one(
+                            "SELECT EXISTS (SELECT FROM pg_locks
+                               WHERE relation = 'admin_audit_log'::regclass
+                                 AND mode = 'RowExclusiveLock' AND NOT granted
+                                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            owner.batch_execute("COMMIT").await.unwrap();
+            observed
+        };
+        let (result, observed) =
+            tokio::join!(factory.run_agent_audit(&export, &filter, None), tighten);
+        observed.expect("export never reached the audit insert");
+        result
+    };
+    let unrelated = change_policy("office").await;
+    let raced = change_policy(" Audit.Export ").await;
+    let missing = factory.run_agent_audit(&export, &filter, Some(" ")).await;
+    let allowed = factory
+        .run_agent_audit(&export, &filter, Some("review"))
+        .await;
+    owner
+        .query_one(
+            "UPDATE audit_policy SET level = $1, reason_required_areas = $2
+             WHERE id = 1 AND level = 'lean' AND reason_required_areas = ARRAY[' Audit.Export ']
+             RETURNING id",
+            &[
+                &policy.get::<_, String>(0),
+                &policy.get::<_, Vec<String>>(1),
+            ],
+        )
+        .await
+        .unwrap();
+    check_entry(first.unwrap());
+    check_entry(unrelated.expect("an unrelated change must not require an export reason"));
+    assert!(matches!(raced, Err(AgentAuditFailure::ReasonRequired)));
+    assert!(matches!(missing, Err(AgentAuditFailure::ReasonRequired)));
+    check_entry(allowed.unwrap());
+    assert_eq!(audit_count("agent_audit.export").await, 4);
+
+    let second: i64 = owner
+        .query_one(
+            "INSERT INTO agent_audit_log(user_id, client_id, tool_or_action, outcome)
+             VALUES ($1, $2, 'mail_search', 'ok') RETURNING id",
+            &[&target.user, &client],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for (offset, expected) in [(0, second), (1, entry)] {
+        let page = AuditQueryFilter {
+            client_id: Some(client.clone()),
+            limit: Some(1),
+            offset: Some(offset),
+            ..Default::default()
+        };
+        let data = factory.run_agent_audit(&query, &page, None).await.unwrap();
+        let data: Value = serde_json::from_str(data[0].get(0)).unwrap();
+        assert_eq!(data["total"], 2);
+        assert_eq!(data["hasMore"], offset == 0);
+        assert_eq!(data["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(data["entries"][0]["id"], expected);
+    }
+
+    let extra = role("extra").await;
+    let set_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_scope_sets(name) VALUES ($1) RETURNING id",
+            &[&format!("audit-set-{}", actor.user)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let check_after_narrowing = async || {
+        let data = factory
+            .run_agent_audit(&query, &filter, None)
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_str(data[0].get(0)).unwrap();
+        assert_eq!(data["total"], 2);
+        assert_eq!(data["entries"][0]["id"], second);
+        assert_eq!(data["entries"][1]["id"], entry);
+        assert_eq!(data["hasMore"], false);
+    };
+    let by_client = AuditQueryFilter {
+        client_id: Some(client),
+        ..Default::default()
+    };
+    let expect_denied = async |case: &str| {
+        for proof in [&query, &export] {
+            assert!(
+                matches!(
+                    factory
+                        .run_agent_audit(proof, &by_client, Some("review"))
+                        .await,
+                    Err(AgentAuditFailure::Forbidden)
+                ),
+                "stale proof after {case}"
+            );
+        }
+    };
+    for (case, kind, id) in [
+        ("new global assignment", None, None),
+        ("new set assignment", Some("set"), Some(set_id)),
+        ("new OU assignment", Some("ou"), Some(other)),
+        ("unresolved OU assignment", Some("ou"), Some(-other)),
+    ] {
+        owner
+            .execute(
+                "INSERT INTO admin_role_assignments(user_id, role_group_id, scope_type, scope_id)
+                 VALUES ($1, $2, $3, $4)",
+                &[&actor.user, &extra, &kind, &id],
+            )
+            .await
+            .unwrap();
+        expect_denied(case).await;
+        owner
+            .execute(
+                "DELETE FROM admin_role_assignments WHERE user_id = $1 AND role_group_id = $2",
+                &[&actor.user, &extra],
+            )
+            .await
+            .unwrap();
+    }
+    check_after_narrowing().await;
+    owner
+        .query_one(
+            "UPDATE admin_role_assignments SET scope_id = $3
+             WHERE user_id = $1 AND role_group_id = $2 RETURNING id",
+            &[&actor.user, &original, &other],
+        )
+        .await
+        .unwrap();
+    expect_denied("changed OU").await;
+    owner
+        .query_one(
+            "UPDATE admin_role_assignments SET scope_id = $3, expires_at = now() - interval '1 day'
+             WHERE user_id = $1 AND role_group_id = $2 RETURNING id",
+            &[&actor.user, &original, &home],
+        )
+        .await
+        .unwrap();
+    expect_denied("expiry").await;
+    owner
+        .query_one(
+            "UPDATE admin_role_assignments SET expires_at = NULL
+             WHERE user_id = $1 AND role_group_id = $2 RETURNING id",
+            &[&actor.user, &original],
+        )
+        .await
+        .unwrap();
+    check_after_narrowing().await;
+    owner
+        .query_one(
+            "DELETE FROM admin_role_assignments
+             WHERE user_id = $1 AND role_group_id = $2 RETURNING id",
+            &[&actor.user, &original],
+        )
+        .await
+        .unwrap();
+    expect_denied("revocation").await;
+
+    owner
+        .execute("DELETE FROM admin_scope_sets WHERE id = $1", &[&set_id])
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM admin_role_groups WHERE id IN ($1, $2)",
+            &[&original, &extra],
+        )
+        .await
+        .unwrap();
+    fixture::remove(&owner, &target).await.unwrap();
+    fixture::remove(&owner, &actor).await.unwrap();
+    owner
+        .execute(
+            "DELETE FROM departments WHERE id IN ($1, $2, $3)",
+            &[&home, &child, &other],
+        )
+        .await
+        .unwrap();
+}

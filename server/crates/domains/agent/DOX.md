@@ -15,6 +15,28 @@ Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#
 - Organization-wide Admin Portal governance & audit export (`admin.rs`, `#727`): `/api/admin/agent/{overview,feature,policy,clients,clients/revoke,grants,grants/{grantId}/revoke,audit,audit/export}` exposed exclusively on `ProtocolSurface::Http` (`AdminAgentRoute`) using `AdminRead`/`AdminSensitiveRead` (`audit_write(..., 'core')` before `BEGIN READ ONLY`)/`AdminWriteTx` (`ReducerWritesCoreAudit`) on `AdminWorkerPool`; enforces global-only RBAC for org feature/policy/allowlist changes, `admin_can_reach_perm` reach for user grant inspection/emergency revocation and `agent_audit_log` query/export (JSON & formula-escaped CSV via `setjoin_contracts::csv`), and `audit_policy` retention/`reason_required_areas`.
 - Typed SQL contracts (`sql.rs`, `SQL_CONTRACTS`) registered in `verify-sql-contracts`.
 
+## Agent audit scope
+
+The admin HTTP adapter checks the signed member and live administrator
+before parsing either request. `GET /api/admin/agent/audit` accepts
+`audit.read` or `audit.export`. The `/export` suffix requires `audit.export`
+for both JSON and CSV. An administrator with read access to Sales and
+export access to Engineering can query both, but can export only Engineering.
+
+The [Agent-specific proof](../../authz/DOX.md#agent-audit-authority)
+does not grant access to the organization overview, changes to policy
+or the global audit log. For scoped reads, the [audit reducer](../../../../sql/reducers/agent_admin_audit_query.sql)
+counts and returns only events for users in the assigned OU or its
+descendants. It applies the same retention and filter rules to both.
+An explicit user or grant outside that reach, including a missing grant,
+gets HTTP 403. Neither response includes entries or totals.
+
+The export reason in the query takes precedence over the audit header.
+A required reason must be nonblank. Each sensitive read commits a core
+audit event before it reads data. A failed audit or a change that would
+widen the proof's reach stops the read. Verify both downloads and refusal
+cases in the [gateway tests](../../../bins/setjoind/tests/agent_admin_governance.rs).
+
 ## Agent request and error contracts
 
 See [request validation and error responses](requests.DOX.md#agent-request-and-error-contracts)

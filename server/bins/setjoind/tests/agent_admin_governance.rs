@@ -148,13 +148,66 @@ async fn mint_personal_grant(
     )
 }
 
+struct AgentGateway {
+    client: reqwest::Client,
+    base: String,
+    proc: common::OwnedChild,
+    notify_sock: std::os::unix::net::UnixDatagram,
+}
+
+fn start_gateway(
+    tmp: &tempfile::TempDir,
+    media_addr: Option<std::net::SocketAddr>,
+) -> AgentGateway {
+    let app_dsn = common::app_db_dsn();
+    let worker_dsn = common::worker_db_dsn();
+    let cfg_path = common::temp_config_file(tmp.path());
+    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
+    let http_addr = common::free_addr();
+
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=all")
+        .env("DB_DSN", &app_dsn)
+        .env("DB_WORKER_DSN", &worker_dsn)
+        .env("DB_DIRECT_DSN", &app_dsn)
+        .env("CONFIG_PATH", &cfg_path)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("GATEWAY_LISTEN", http_addr.to_string())
+        .env("LISTEN_ADDR", "0.0.0.0:1")
+        .env("JWT_SECRET", common::TEST_JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
+
+    if let Some(media_addr) = media_addr {
+        cmd.env("LIVEKIT_URL", format!("ws://{media_addr}"))
+            .env("LIVEKIT_API_KEY", "test-key")
+            .env("LIVEKIT_API_SECRET", "test-secret")
+            .env("MEET_EGRESS_ENABLED", "true");
+    }
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("http client");
+    let base = format!("http://{http_addr}");
+
+    AgentGateway {
+        client,
+        base,
+        proc,
+        notify_sock,
+    }
+}
+
 // The fake media service must serve probes while wait_notify synchronously waits for startup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_admin_governance_and_audit_export_end_to_end() {
     let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
     let owner_dsn = common::test_db_dsn();
-    let app_dsn = common::app_db_dsn();
-    let worker_dsn = common::worker_db_dsn();
     let owner = db_connect(&owner_dsn).await;
 
     // Save baseline audit_policy and agent_org_policies to restore cleanliness.
@@ -303,10 +356,6 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .unwrap();
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = common::temp_config_file(tmp.path());
-    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
-    let http_addr = common::free_addr();
-
     // Exercise the configured LiveKit/Egress adapters independently through their public
     // HTTP boundaries. Leave ASR unconfigured to distinguish an absent observation.
     let installed: bool = owner
@@ -345,33 +394,12 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
             socket.write_all(reply.as_bytes()).await.unwrap();
         }
     });
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=all")
-        .env("LIVEKIT_URL", format!("ws://{media_addr}"))
-        .env("LIVEKIT_API_KEY", "test-key")
-        .env("LIVEKIT_API_SECRET", "test-secret")
-        .env("MEET_EGRESS_ENABLED", "true")
-        .env("DB_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("CONFIG_PATH", &cfg_path)
-        .env("NOTIFY_SOCKET", &notify_path)
-        .env("GATEWAY_LISTEN", http_addr.to_string())
-        .env("LISTEN_ADDR", "0.0.0.0:1")
-        .env("JWT_SECRET", common::TEST_JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
-
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .expect("http client");
-    let base = format!("http://{http_addr}");
+    let AgentGateway {
+        client,
+        base,
+        proc,
+        notify_sock,
+    } = start_gateway(&tmp, Some(media_addr));
 
     let org_admin_jwt = login(&client, &base, org_admin_email, password).await;
     let dom_admin_jwt = login(&client, &base, dom_admin_email, password).await;
@@ -1185,6 +1213,9 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .unwrap()
         .starts_with("text/csv"));
     let csv_body = export_csv.text().await.unwrap();
+    assert!(csv_body.contains(&grant_a_id));
+    assert!(!csv_body.contains(&grant_b_id));
+    assert!(!csv_body.contains(user_b_email));
     assert!(
         csv_body.contains("'=SUM(1,1)"),
         "CSV formula escaping missing for client_id"
@@ -1203,7 +1234,15 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .await
         .unwrap();
     assert_eq!(export_json.status(), 200);
-    let _parsed_export: AdminAgentAuditResponse = export_json.json().await.unwrap();
+    let parsed_export: AdminAgentAuditResponse = export_json.json().await.unwrap();
+    assert!(parsed_export
+        .entries
+        .iter()
+        .any(|e| e.user_id == Some(user_a_id)));
+    assert!(parsed_export
+        .entries
+        .iter()
+        .all(|e| e.user_id != Some(user_b_id)));
 
     // 9. Disabling mail:act org-wide cancels pending mail:act PendingAgentActions + blocks PolicyGate immediately
     let tighten_resp = client
@@ -1459,4 +1498,181 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .await
         .unwrap();
     finish_result.expect("test host must stop cleanly");
+}
+
+#[tokio::test]
+async fn audit_query_and_export_use_only_their_own_ou_assignments() {
+    let _guard = common::AGENT_E2E_LOCK.lock().await;
+    let owner_dsn = common::test_db_dsn();
+    let owner = db_connect(&owner_dsn).await;
+    let ids = owner
+        .query_one(
+            "SELECT gen_random_uuid()::text, gen_random_uuid()::text",
+            &[],
+        )
+        .await
+        .unwrap();
+    let password: String = ids.get(0);
+    let absent_grant: String = ids.get(1);
+    let login_name = "scopedaudit@audit727.test";
+    let actor = common::seed_test_user(&owner_dsn, login_name, &password).await;
+    let eng = ensure_department(&owner, "Export 727", "/export727", "ou=Export727,dc=test").await;
+    let sales =
+        ensure_department(&owner, "Read 727", "/export727-west", "ou=Read727,dc=test").await;
+    let target = async |dept: i64, user: &str| {
+        let email = format!("{user}@audit727.test");
+        let uid = common::seed_test_user(&owner_dsn, &email, &password).await;
+        owner
+            .execute(
+                "UPDATE users SET department_id=$1 WHERE id=$2",
+                &[&dept, &uid],
+            )
+            .await
+            .unwrap();
+        let grant: String = owner
+            .query_one(
+                "INSERT INTO agent_grants(user_id, name, token_kind, expires_at)
+             VALUES ($1, 'OU test', 'oauth_client', now()+interval '1 hour') RETURNING id::text",
+                &[&uid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        owner.execute(
+            "INSERT INTO agent_audit_log(user_id, agent_grant_id, client_id, tool_or_action, outcome)
+             VALUES ($1,$2::text::uuid,$3,'mail_search','ok')",
+            &[&uid,&grant,&email]
+        ).await.unwrap();
+        (uid, grant)
+    };
+    let (a, grant_a) = target(eng, "inside").await;
+    let (b, grant_b) = target(sales, "sibling").await;
+    let role = async |permission: &str| -> i64 {
+        owner
+            .query_one(
+                "INSERT INTO admin_role_groups(name, permissions)
+                 VALUES ('Agent audit ' || gen_random_uuid()::text, ARRAY[$1::text]) RETURNING id",
+                &[&permission],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let unrelated = role("users.create").await;
+    let reader = role("audit.read").await;
+    let exporter = role("audit.export").await;
+    make_user_admin(&owner, actor, unrelated, None, actor).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let AgentGateway {
+        client,
+        base,
+        proc,
+        notify_sock,
+    } = start_gateway(&tmp, None);
+    let actor_session = login(&client, &base, login_name, &password).await;
+    let get = async |suffix: &str| {
+        client
+            .get(format!("{base}/api/admin/agent/audit{suffix}"))
+            .bearer_auth(&actor_session)
+            .send()
+            .await
+            .unwrap()
+    };
+    assert_eq!(get("").await.status(), 403);
+    make_user_admin(&owner, actor, reader, Some(sales), actor).await;
+    let read_page = get("").await;
+    assert_eq!(read_page.status(), 200);
+    let read_page: AdminAgentAuditResponse = read_page.json().await.unwrap();
+    assert!(read_page
+        .entries
+        .iter()
+        .any(|e| e.agent_grant_id.as_ref() == Some(&grant_b)));
+    assert!(read_page.entries.iter().all(|e| e.user_id == Some(b)));
+    let export = "/export?format=json&reason=review";
+    assert_eq!(get(export).await.status(), 403);
+
+    make_user_admin(&owner, actor, exporter, Some(eng), actor).await;
+    let combined: AdminAgentAuditResponse = get("").await.json().await.unwrap();
+    for target in [a, b] {
+        assert!(combined
+            .entries
+            .iter()
+            .any(|entry| entry.user_id == Some(target)));
+    }
+    let exported = get(export).await;
+    assert_eq!(exported.status(), 200);
+    let exported: AdminAgentAuditResponse = exported.json().await.unwrap();
+    assert!(exported
+        .entries
+        .iter()
+        .any(|e| e.agent_grant_id.as_ref() == Some(&grant_a)));
+    assert!(exported.entries.iter().all(|e| e.user_id == Some(a)));
+    let csv = get("/export?format=csv&reason=review").await;
+    assert_eq!(csv.status(), 200);
+    let csv = csv.text().await.unwrap();
+    assert!(csv.contains(&grant_a));
+    assert!(!csv.contains(&grant_b));
+    for filter in [
+        format!("userId={b}"),
+        format!("grantId={grant_b}"),
+        "userId=9223372036854775806".to_owned(),
+        format!("grantId={absent_grant}"),
+    ] {
+        for format in ["json", "csv"] {
+            let response = get(&format!("/export?format={format}&reason=review&{filter}")).await;
+            assert_eq!(response.status(), 403, "{format}: {filter}");
+            let problem: Value = response.json().await.unwrap();
+            assert_eq!(problem["detail"], "Forbidden");
+            assert!(problem.get("entries").is_none() && problem.get("total").is_none());
+        }
+    }
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
+            &[&actor, &reader],
+        )
+        .await
+        .unwrap();
+    for filter in [
+        format!("userId={b}"),
+        format!("grantId={grant_b}"),
+        format!("grantId={absent_grant}"),
+    ] {
+        assert_eq!(get(&format!("?{filter}")).await.status(), 403);
+    }
+    assert_eq!(
+        owner
+            .execute(
+                "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
+                &[&actor, &exporter]
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(get("").await.status(), 403);
+    proc.finish_checked(&notify_sock).await.unwrap();
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
+            &[&actor, &unrelated],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM admin_role_groups WHERE id=ANY($1)",
+            &[&vec![unrelated, reader, exporter]],
+        )
+        .await
+        .unwrap();
+    for (uid, grant) in [(a, grant_a), (b, grant_b)] {
+        owner
+            .execute(
+                "DELETE FROM agent_grants WHERE id=$1::text::uuid AND user_id=$2",
+                &[&grant, &uid],
+            )
+            .await
+            .unwrap();
+    }
 }

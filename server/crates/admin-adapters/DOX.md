@@ -195,6 +195,10 @@ each named MCP argument and its aliases before invoking the tool.
 The [Agent admin adapter](src/admin_agent.rs) limits each body to 256 KiB.
 Check permissions before parsing the route's filters and closed JSON command.
 An absent grant-revocation body is valid. A supplied body must be an object.
+For the two [Agent audit routes](../domains/agent/DOX.md#agent-audit-scope),
+use the verified actor's query or export proof before reading filters.
+Return 403 for a denied scope and 400 for a missing required export reason.
+Keep the JSON and formula-escaped CSV downloads behind the same export check.
 
 REST uses Problem Details. Preserve `required_factors` for step-up and
 `X-Request-ID` for diagnostics. Only a lost commit reply for an accepted

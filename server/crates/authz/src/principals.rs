@@ -117,6 +117,8 @@
 //! }
 //! ```
 
+pub mod agent_audit;
+
 use crate::groups::{GroupMembership, GroupResolveError, GroupResolver};
 use setjoin_contracts::{
     command::CommandEnvelope,
@@ -981,6 +983,7 @@ pub struct AdminPrincipal {
     role_group_ids: Vec<i64>,
     permissions: BTreeSet<String>,
     global_permissions: BTreeSet<String>,
+    agent_audit: agent_audit::AgentAuditAssignments,
     /// Narrowest non-NULL domain restriction to ENFORCE on requests
     /// (`MIN(COALESCE(ra.domain_override, rg.domain_scope))`).
     enforced_domain_scope: Option<i64>,
@@ -1749,7 +1752,8 @@ SELECT ra.role_group_id, \
        ra.scope_type, \
        sd.path AS ou_path, \
        rg.sod_class, \
-       COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'dengbao.sod_mode'), FALSE) AS sod_mode \
+       COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'dengbao.sod_mode'), FALSE) AS sod_mode, \
+       sd.id AS ou_id \
   FROM admin_role_assignments ra \
   JOIN admin_role_groups rg ON rg.id = ra.role_group_id \
   LEFT JOIN departments sd ON ra.scope_type = 'ou' AND sd.id = ra.scope_id \
@@ -1773,6 +1777,7 @@ SELECT ra.role_group_id, \
         let mut seen_roles: BTreeMap<i64, (Option<String>, Vec<String>)> = BTreeMap::new();
         let mut permissions = BTreeSet::new();
         let mut global_permissions = BTreeSet::new();
+        let mut agent_audit = agent_audit::AgentAuditAssignments::default();
         let mut min_non_null_domain: Option<i64> = None;
         let mut has_global_domain = false;
         let mut has_unconfined = false;
@@ -1807,6 +1812,10 @@ SELECT ra.role_group_id, \
                 entry.insert((sod_class, perms.clone()));
             }
 
+            let ou_id: Option<i64> = row
+                .try_get(7)
+                .map_err(|e| PrincipalError::Unavailable(e.to_string()))?;
+            agent_audit.record(&perms, scope_type.as_deref(), ou_id, ou_path.as_deref());
             let is_global_assignment = eff_scope.is_none() && scope_type.is_none();
             for p in &perms {
                 permissions.insert(p.clone());
@@ -1870,6 +1879,7 @@ SELECT ra.role_group_id, \
             role_group_ids,
             permissions,
             global_permissions,
+            agent_audit,
             enforced_domain_scope,
             broadest_scope,
             ou_reach,
@@ -2874,6 +2884,7 @@ mod mixed_role_parity {
             role_group_ids: vec![7],
             permissions: global_permissions.clone(),
             global_permissions,
+            agent_audit: Default::default(),
             enforced_domain_scope: None,
             broadest_scope: None,
             ou_reach: None,
@@ -2947,6 +2958,46 @@ mod mixed_role_parity {
             .require_any_permission(&GLOBAL_ONLY_PERMISSIONS)
             .is_ok());
         assert!(admin.require_permission("audit.export").is_err());
+    }
+
+    #[test]
+    fn agent_audit_never_promotes_a_scoped_key_to_general_authority() {
+        use super::agent_audit::AgentAuditAction::{Export, Query};
+
+        let (mut admin, _) = global_admin();
+        assert!(admin.require_agent_audit(Query).is_ok());
+        assert!(admin.require_agent_audit(Export).is_ok());
+
+        admin.global_permissions = BTreeSet::from(["users.read".into()]);
+        let read = ["audit.read".to_owned()];
+        let export = ["audit.export".to_owned()];
+        admin
+            .agent_audit
+            .record(&export, Some("set"), Some(8), None);
+        assert!(admin.require_agent_audit(Query).is_err());
+        assert!(admin.require_agent_audit(Export).is_err());
+
+        admin
+            .agent_audit
+            .record(&read, Some("ou"), Some(1), Some("/eng"));
+        admin
+            .agent_audit
+            .record(&export, Some("ou"), Some(2), Some("/sales"));
+        assert!(admin.require_agent_audit(Query).is_ok());
+        assert!(admin.require_agent_audit(Export).is_err());
+        assert!(admin
+            .require_any_permission(&GLOBAL_ONLY_PERMISSIONS)
+            .is_err());
+
+        admin.enforced_domain_scope = Some(1);
+        assert!(admin.require_agent_audit(Query).is_err());
+        admin.global_permissions.insert("audit.export".into());
+        assert!(admin.require_agent_audit(Export).is_err());
+
+        admin.enforced_domain_scope = None;
+        admin.global_permissions.remove("audit.export");
+        admin.agent_audit.record(&read, Some("ou"), Some(1), None);
+        assert!(admin.require_agent_audit(Query).is_err());
     }
 
     #[test]
