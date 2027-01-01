@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(32);
+SELECT plan(33);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -492,6 +492,31 @@ SELECT ok(
     LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND NOT a.attisdropped
       AND a.attname='imap_append_message_id'),
   'the optional APPEND header has no default, uniqueness or direct column grants on any partition');
+
+WITH expected(field, typ, modifier) AS (VALUES
+  ('imap_internal_date', 'timestamp without time zone'::regtype, 0),
+  ('imap_internal_zone', 'text'::regtype, -1)
+)
+SELECT ok(
+  (SELECT count(*)>0 AND bool_and((
+      a.attnum IS NOT NULL AND a.atttypid=e.typ AND a.atttypmod=e.modifier
+      AND NOT (a.attnotnull OR a.atthasdef OR a.atthasmissing)
+      AND a.attidentity='' AND a.attgenerated=''
+      AND a.attacl IS NULL
+      AND NOT EXISTS (SELECT FROM pg_index i WHERE i.indrelid=p.relid
+                       AND (i.indisunique OR i.indisexclusion)
+                       AND (a.attnum=ANY(i.indkey) OR EXISTS (
+                         SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
+                           AND d.objid=i.indexrelid AND d.refclassid='pg_class'::regclass
+                           AND d.refobjid=p.relid AND d.refobjsubid=a.attnum)))
+      AND EXISTS (SELECT FROM pg_constraint k WHERE k.conrelid=p.relid
+                   AND k.conname='messages_imap_internal_date_check' AND k.contype='c'
+                   AND a.attnum=ANY(k.conkey) AND NOT k.connoinherit
+                   AND coalesce((to_jsonb(k)->>'conenforced')::boolean,true))
+    ) IS TRUE)
+    FROM pg_partition_tree('public.messages') p CROSS JOIN expected e
+    LEFT JOIN pg_attribute a ON a.attrelid=p.relid AND NOT a.attisdropped AND a.attname=e.field),
+  'every messages partition checks the optional date pair without defaults, unique keys or column grants');
 
 -- ARCH-049 keeps transition guards private to the worker. SMTP planning
 -- uses the same execution boundary and UTC session contract.

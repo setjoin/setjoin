@@ -215,7 +215,8 @@ BEGIN
             sensitivity, read_receipt_requested, delivery_receipt_requested, vote_options, vote_response,
             is_external, sender_display_name, is_name_spoof, is_first_time,
             list_unsubscribe, list_id, smime_status, smime_signer_email, smime_signer_cn,
-            smime_issuer_cn, submission_handed_off, imap_append_message_id
+            smime_issuer_cn, submission_handed_off, imap_append_message_id,
+            imap_internal_date, imap_internal_zone
         ) VALUES (
             p_mailbox_id, p_destination_tag_id, v_uid, source_received_at, v_message.message_id,
             v_message.subject, v_message.from_addr, v_message.from_name, v_message.sender_addr,
@@ -230,7 +231,8 @@ BEGIN
             v_message.vote_options, v_message.vote_response, v_message.is_external, v_message.sender_display_name,
             v_message.is_name_spoof, v_message.is_first_time, v_message.list_unsubscribe,
             v_message.list_id, v_message.smime_status, v_message.smime_signer_email,
-            v_message.smime_signer_cn, v_message.smime_issuer_cn, false, v_message.imap_append_message_id
+            v_message.smime_signer_cn, v_message.smime_issuer_cn, false, v_message.imap_append_message_id,
+            v_message.imap_internal_date, v_message.imap_internal_zone
         ) RETURNING id, received_at INTO STRICT destination_id, destination_received_at;
 
         INSERT INTO public.message_tags (message_id, received_at, tag_id, added_by, is_primary, imap_uid)

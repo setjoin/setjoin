@@ -48,8 +48,11 @@ rolls back the whole pass. Source inspection permits repair of ordinary
 app and worker grants. Both source and target inspection check the IMAP
 APPEND header column against the installed ledger. V035 requires absence.
 V036 requires nullable text without a default or uniqueness on the parent
-and all its partitions, plus the matching COPY implementation. These checks
-read catalogs only. Target verification compares all direct EXECUTE
+and all its partitions. V037 also requires the paired
+[IMAP date fields](../../../sql/DOX.md#imap-internal-dates-v037) and
+their constraint throughout the partition tree. V036 and V037 each require
+their matching COPY body. Both inspection modes read catalogs only.
+Target verification compares all direct EXECUTE
 grants, including each worker definer's explicit `setjoin_owner` grant.
 For [EAS](../../../sql/DOX.md#provision-and-remote-wipe), check the immutable
 wipe evidence, application read policy, trigger bindings and new enrollment

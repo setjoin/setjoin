@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# V036 must protect upgrades before the installer's separate reducer replay.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 python3 -B - "$@" <<'PY'
@@ -17,6 +16,9 @@ def read(path):
     return Path(path).read_text(encoding="utf-8")
 
 migration = "sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql"
+internaldate = "sql/dbschema/V037__imap_append_internaldate.sql"
+copy_path = "sql/reducers/imap_batch_copy.sql"
+v036_copy_sha256 = "60ac06a570f7ab14e90ac1302c378fbc6ab428680fa5ad1cb858cf9c5abbc3f2"
 predecessor = "sql/dbschema/V035__longtail_r1_consolidation_and_smtp_fence.sql"
 provision = "scripts/provision-roles.sql"
 ownership = "server/crates/pg/src/operator/schema/ownership.sql"
@@ -30,7 +32,7 @@ preimage = "server/bins/mailctl/tests/schema_preimage.py"
 rehearsal = "server/bins/mailctl/tests/v036_upgrade.py"
 roles_test = "sql/tests/rls_role_model.pg"
 policy = "sql/reducers/trg_drive_worm_policy_fn.sql"
-inputs = {p: read(p) for p in (migration, predecessor, provision, ownership, worker, transfer, manifest, upgrade,
+inputs = {p: read(p) for p in (migration, internaldate, predecessor, provision, ownership, worker, transfer, manifest, upgrade,
                                loader, deployment, preimage, rehearsal, roles_test, policy)}
 source = re.compile(r"^-- Source: (sql/reducers/\w+\.sql)$", re.M)
 for path in source.findall(inputs[migration]):
@@ -50,6 +52,79 @@ def ordered(text, *steps):
 def between(text, start, end):
     require(start in text and end in text.split(start, 1)[1], f"missing block: {start}")
     return text.split(start, 1)[1].split(end, 1)[0]
+
+def check_internaldate(files, local, previous_copy, previous_digest):
+    ddl = files[internaldate]
+    expected = previous_copy
+    for prefix in ("", "v_message."):
+        header = f", {prefix}imap_append_message_id"
+        expected = expected.replace(header + "\n", f"{header},\n            "
+                                    f"{prefix}imap_internal_date, {prefix}imap_internal_zone\n")
+    declaration = between(ddl, f"-- Source: {copy_path}", "DO $postcondition$").strip()
+    require(declaration == expected, "V037 COPY must preserve receipt and copy the supplied date and zone")
+    require(f"\n{declaration}\n" in files[copy_path] and all(
+        text.count("CREATE OR REPLACE FUNCTION public.imap_batch_copy(") == 1
+        for text in (ddl, files[copy_path])), "V037 COPY differs from the installed reducer")
+    digest = hashlib.sha256(declaration.split("$$", 2)[1].encode()).hexdigest()
+
+    addition = (
+        "ALTER TABLE public.messages ADD COLUMN imap_internal_date timestamp(0) without time zone, "
+        "ADD COLUMN imap_internal_zone text, ADD CONSTRAINT messages_imap_internal_date_check CHECK ( "
+        "(imap_internal_date IS NULL AND imap_internal_zone IS NULL) OR "
+        "(imap_internal_date IS NOT NULL AND imap_internal_zone IS NOT NULL "
+        "AND EXTRACT(YEAR FROM imap_internal_date) BETWEEN 1 AND 9999 "
+        "AND octet_length(imap_internal_zone)=5 "
+        "AND imap_internal_zone COLLATE \"C\" ~ '^[+-]([01][0-9]|2[0-3])[0-5][0-9]$') ) NOT VALID;"
+    )
+    ledger = "INSERT INTO public.schema_migrations (version) VALUES (37);"
+    ordered(" ".join(ddl.split()), "IF current_user <> session_user", "relowner = current_user::regrole",
+            "IS DISTINCT FROM 'setjoin.schema.v1.771'", "pg_catalog.set_config('lock_timeout','5s',true)",
+            "IF NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21840)",
+            "OR NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21848)",
+            "LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE;",
+            "(SELECT array_agg(version ORDER BY version) FROM public.schema_migrations) "
+            "IS DISTINCT FROM ARRAY[" + ",".join(map(str, range(1, 37))) + "] THEN",
+            "LOCK TABLE public.messages IN ACCESS EXCLUSIVE MODE;", "m.relrowsecurity AND m.relforcerowsecurity",
+            "receipt.attname='received_at'", "-- V037 IMAP INTERNALDATE source.",
+            "CREATE TEMP VIEW v037_copy_contract AS", "pg_catalog.replace(p.prosrc,chr(13),'')",
+            "p.prosecdef AND p.proowner=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='setjoin_worker')", "NOT g.is_grantable",
+            "= ARRAY['setjoin_app','setjoin_owner','setjoin_worker']", "FROM pg_catalog.aclexplode(p.proacl)",
+            f"IF NOT EXISTS ( SELECT FROM pg_temp.v037_copy_contract WHERE body_sha256='{previous_digest}' ) THEN",
+            addition, f"-- Source: {copy_path}", "-- V037 IMAP INTERNALDATE target.",
+            "m.relrowsecurity AND m.relforcerowsecurity",
+            f"OR NOT EXISTS ( SELECT FROM pg_temp.v037_copy_contract WHERE body_sha256='{digest}' ) THEN",
+            "DROP VIEW pg_temp.v037_copy_contract;", ledger)
+    require(ddl.rstrip().endswith(ledger) and ddl.count("INSERT INTO public.schema_migrations") == 1,
+            "V037 must record its ledger entry once and last")
+    require(not re.search(r"\b(?:FROM|JOIN|UPDATE|INTO|ALTER TABLE)\s+(?:ONLY\s+)?(?:public\.)?messages\b",
+                          " ".join(ddl.replace(declaration, "").split()).replace(addition, "", 1), re.I),
+            "V037 may only add nullable metadata to messages")
+
+    proofs = {}
+    for stage in ("source", "target"):
+        marker = f"V037 IMAP INTERNALDATE {stage}."
+        block = between(ddl, f"-- {marker}", f"-- End {marker}")
+        proof = " ".join(between(block, "  IF NOT (\n", "\n  ) THEN").split())
+        require("IF NOT ( " + proof + " ) THEN RAISE EXCEPTION" in " ".join(local.split()),
+                f"V037 {stage} differs in provisioning")
+        inspection = between(files[ownership], f"-- {marker}", f"-- End {marker}")
+        require(proof == " ".join(inspection.split()), f"V037 {stage} differs in inspection")
+        proofs[stage] = proof
+    ordered(proofs["source"], "pg_catalog.pg_partition_tree(", "a.attname IN ('imap_internal_date','imap_internal_zone')",
+            "k.conname='messages_imap_internal_date_check'")
+    ordered(proofs["target"], "pg_catalog.pg_partition_tree(", "('imap_internal_date','timestamp'::regtype,0)",
+            "('imap_internal_zone','text'::regtype,-1)", "a.atttypid<>expected.typ", "a.atttypmod<>expected.mod",
+            "a.attnotnull OR a.atthasdef OR a.atthasmissing", "a.attacl IS NOT NULL", "k.oid IS NULL",
+            "pg_catalog.pg_get_expr(k.conbin,k.conrelid) IS DISTINCT FROM", "i.indisunique OR i.indisexclusion",
+            "d.refobjsubid=a.attnum")
+    gate = "EXISTS (SELECT FROM public.schema_migrations WHERE version = 37)"
+    prefix = "(SELECT count(*) FROM public.schema_migrations WHERE version IN (35,36))"
+    ordered(" ".join(local.split()), f"IF {gate} AND {prefix} <> 2 THEN RAISE EXCEPTION",
+            f"IF {gate} THEN -- V037 IMAP INTERNALDATE target.", "ELSE -- V037 IMAP INTERNALDATE source.")
+    ordered(" ".join(files[ownership].split()), f"AND CASE WHEN {gate} THEN {prefix} = 2 AND",
+            "-- V037 IMAP INTERNALDATE target.", "WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 35)",
+            "-- V037 IMAP INTERNALDATE source.", "ELSE true END")
+    return digest
 
 def check(files):
     ddl = files[migration]
@@ -153,7 +228,9 @@ def check(files):
             if not statement:
                 continue
             match = re.match(r"CREATE OR REPLACE (FUNCTION|VIEW) (?:public\.)?(\w+)", statement)
-            require(match and statement.rstrip().endswith(";") and statement.strip() in files[path],
+            matches = (hashlib.sha256(statement.strip().encode()).hexdigest() == v036_copy_sha256
+                       if path == copy_path else statement.strip() in files[path])
+            require(match and statement.rstrip().endswith(";") and matches,
                     f"embedded definition differs from {path}")
             if match[1] == "FUNCTION":
                 require(re.search(r"\bAS\s+(\$\w*\$).*?\1[^;]*;\s*\Z", statement, re.I | re.S),
@@ -193,10 +270,14 @@ def check(files):
             "RETURNING id, received_at INTO STRICT destination_id, destination_received_at",
             "IF v_locked IS DISTINCT FROM v_attachment_counts[ordinal] THEN")
     copy_digest = hashlib.sha256(copy.split("$$", 2)[1].encode()).hexdigest()
+    new_digest = check_internaldate(files, local, copy, copy_digest)
+    digest_case = ("CASE WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 37) "
+                   f"THEN '{new_digest}' ELSE '{copy_digest}' END")
     for stage in ("source", "target"):
         contract = between(ddl, f"-- V036 IMAP APPEND {stage}.", f"-- End V036 IMAP APPEND {stage}.")
         proof = " ".join(between(contract, "  IF NOT (\n", "\n  ) THEN").split())
-        require(proof in " ".join(local.split()) and proof in " ".join(files[ownership].split()),
+        role_proof = proof.replace(f"'{copy_digest}'", digest_case)
+        require(role_proof in " ".join(local.split()) and role_proof in " ".join(files[ownership].split()),
                 f"APPEND {stage} differs in provisioning or inspection")
         ordered(proof, "id.attname='message_id'", "m.relkind='p'", "m.relrowsecurity AND m.relforcerowsecurity",
                 "id.atttypid='text'::regtype AND id.attnotnull",
@@ -209,9 +290,10 @@ def check(files):
                     "a.attnum=ANY(i.indkey)", "d.objid=i.indexrelid", "d.refobjsubid=a.attnum",
                     "pg_catalog.aclexplode(a.attacl)", "public.imap_batch_copy(", copy_digest)
     ordered(local, "-- V036 IMAP APPEND target.", "-- V036 IMAP APPEND source.",
+            "-- V037 IMAP INTERNALDATE target.", "-- V037 IMAP INTERNALDATE source.",
             "-- End V036 role inputs.", "ON ALL TABLES IN SCHEMA public")
     ordered(files[ownership], "CASE WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 36) THEN",
-            copy_digest, "WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 35) THEN",
+            new_digest, copy_digest, "WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 35) THEN",
             "a.attname='imap_append_message_id'", "ELSE true END")
 
     allocation = between(ddl, "-- V036 ERP allocation and migration.",
@@ -1013,9 +1095,10 @@ def check(files):
             "STORE must remain an app-only invoker")
     require("public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true" in values,
             "COPY must remain a scoped UTC definer")
-    require("GRANT EXECUTE ON FUNCTION public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[]) "
-            "TO setjoin_app, setjoin_worker, setjoin_owner;" in files["sql/reducers/imap_batch_copy.sql"],
-            "COPY reload must preserve direct owner access")
+    copy_signature = "public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])"
+    ordered(files[copy_path], f"ALTER FUNCTION {copy_signature} OWNER TO setjoin_worker;",
+            f"REVOKE ALL ON FUNCTION {copy_signature} FROM PUBLIC;",
+            f"GRANT EXECUTE ON FUNCTION {copy_signature} TO setjoin_app, setjoin_worker, setjoin_owner;")
     require("public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true" in values,
             "Drive length comparison requires a scoped definer")
 
@@ -1215,6 +1298,9 @@ if sys.argv[1:]:
     matrix = (migration, provision, ownership)
     append = "sql/reducers/ca_signin_log_append.sql"
     append_sql = between(inputs[append], "CREATE OR REPLACE FUNCTION ", "REVOKE ALL ON FUNCTION").strip()
+    active_digest = hashlib.sha256(inputs[copy_path].split("$$", 2)[1].encode()).hexdigest()
+    old_body = between(inputs[migration], f"-- Source: {copy_path}", "$$;").split("$$", 1)[1]
+    old_digest = hashlib.sha256(old_body.encode()).hexdigest()
     for path, before, after in [
         (matrix, "('public.ca_policy_promote(bigint,bigint)', false,",
          "('public.ca_policy_promote(bigint,bigint)', true,"),
@@ -1320,6 +1406,29 @@ if sys.argv[1:]:
                     "jmap_email_recover(bigint,bigint[])', true, false"),
         (migration, "ADD COLUMN imap_append_message_id text;", "ADD COLUMN imap_append_message_id text DEFAULT '';"),
         (migration, "false, v_message.imap_append_message_id", "false, v_message.message_id"),
+        (migration, "v_count integer := cardinality(p_message_ids);", "v_count integer := 0;"),
+        (internaldate, "35,36] THEN", "35] THEN"),
+        (internaldate, "ADD COLUMN imap_internal_zone text,", "ADD COLUMN imap_internal_zone text DEFAULT '+0000',"),
+        (internaldate, "BETWEEN 1 AND 9999", "BETWEEN 1 AND 10000"),
+        (internaldate, "DROP VIEW pg_temp.v037_copy_contract;",
+                       "UPDATE public.messages SET imap_internal_date=received_at;\nDROP VIEW pg_temp.v037_copy_contract;"),
+        (internaldate, "AND NOT g.is_grantable", ""),
+        (internaldate, "WHERE body_sha256='", "WHERE body_sha256<>'"),
+        (internaldate, active_digest, "0" * 64),
+        (internaldate, "v_message.imap_internal_date", "source_received_at"),
+        (copy_path, "v_message.imap_internal_zone", "NULL"),
+        (copy_path, "FROM PUBLIC;", "FROM setjoin_app;"),
+        ((internaldate, copy_path), "v_message.imap_internal_zone", "'+0000'"),
+        (provision, "WHERE version IN (35,36)) <> 2", "WHERE version IN (35,36)) > 2"),
+        (ownership, "WHERE version IN (35,36)) = 2", "WHERE version IN (35,36)) >= 1"),
+        (provision, active_digest, old_digest),
+        (ownership, active_digest, old_digest),
+        (provision, old_digest, active_digest),
+        (ownership, old_digest, active_digest),
+        (provision, "a.attgenerated<>'' OR a.attacl IS NOT NULL", "a.attgenerated<>''"),
+        (ownership, "k.conname='messages_imap_internal_date_check'", "k.contype='c'"),
+        (internaldate, "INSERT INTO public.schema_migrations (version) VALUES (37);",
+                       "INSERT INTO public.schema_migrations (version) VALUES (38);"),
         (provision, "a.attnotnull OR a.atthasdef OR a.atthasmissing", "a.attnotnull"),
         (ownership, "i.indisunique OR i.indisexclusion", "i.indisexclusion"),
         (ownership, "a.atttypmod <> -1 OR a.attcollation<>id.attcollation", "a.atttypmod <> -1"),
@@ -1437,6 +1546,7 @@ if sys.argv[1:]:
             check(broken)
         except ValueError:
             continue
-        sys.exit(f"V036 accepted broken {path}: {before}")
+        sys.exit(f"V036/V037 accepted broken {path}: {before}")
 print(f"V036 verified {count} reducer definitions, {digest_count} body digests, role grants, durable queues and mail integrity")
+print("V037 verified IMAP INTERNALDATE, COPY delivery and role checks")
 PY

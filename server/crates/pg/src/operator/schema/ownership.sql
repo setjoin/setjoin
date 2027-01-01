@@ -924,7 +924,10 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                       'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])')
                 AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
                       pg_catalog.replace(p.prosrc,chr(13),''),'UTF8')),'hex') =
-                    '2d9c8425f60615e550bdf0566937c66059a2a2bf8c2e5aa2d8e257e2024acdcc'
+                    CASE WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 37)
+                         THEN '65a1538484beb6a584c723780921399796afd5ceb255c279d60c1f7ed2da5f29'
+                         ELSE '2d9c8425f60615e550bdf0566937c66059a2a2bf8c2e5aa2d8e257e2024acdcc'
+                    END
            )
             WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 35) THEN
            EXISTS (
@@ -940,4 +943,59 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                    WHERE a.attname='imap_append_message_id' AND NOT a.attisdropped
                 )
            )
+            ELSE true END
+       AND CASE WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 37) THEN
+           (SELECT count(*) FROM public.schema_migrations WHERE version IN (35,36)) = 2 AND
+           -- V037 IMAP INTERNALDATE target.
+           NOT EXISTS (
+             SELECT FROM pg_catalog.pg_partition_tree(pg_catalog.to_regclass('public.messages')) tree
+               CROSS JOIN (VALUES ('imap_internal_date','timestamp'::regtype,0),
+                                  ('imap_internal_zone','text'::regtype,-1)) AS expected(col,typ,mod)
+               JOIN pg_catalog.pg_type t ON t.oid=expected.typ
+               LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=tree.relid
+                 AND a.attname=expected.col AND NOT a.attisdropped
+               LEFT JOIN pg_catalog.pg_constraint k ON k.conrelid=tree.relid
+                 AND k.conname='messages_imap_internal_date_check'
+              WHERE a.attnum IS NULL OR a.attnum<=0 OR a.atttypid<>expected.typ
+                 OR a.atttypmod<>expected.mod OR a.attcollation<>t.typcollation
+                 OR a.attnotnull OR a.atthasdef OR a.atthasmissing
+                 OR a.attidentity<>'' OR a.attgenerated<>'' OR a.attacl IS NOT NULL
+                 OR k.oid IS NULL OR k.contype<>'c' OR k.connoinherit
+                 OR NOT COALESCE((pg_catalog.to_jsonb(k)->>'conenforced')::boolean,true)
+                 OR pg_catalog.pg_get_expr(k.conbin,k.conrelid) IS DISTINCT FROM
+                    '(((imap_internal_date IS NULL) AND (imap_internal_zone IS NULL)) OR '
+                    '((imap_internal_date IS NOT NULL) AND (imap_internal_zone IS NOT NULL) AND '
+                    '((EXTRACT(year FROM imap_internal_date) >= (1)::numeric) AND '
+                    '(EXTRACT(year FROM imap_internal_date) <= (9999)::numeric)) AND '
+                    '(octet_length(imap_internal_zone) = 5) AND ((imap_internal_zone COLLATE "C") '
+                    '~ ''^[+-]([01][0-9]|2[0-3])[0-5][0-9]$''::text)))'
+                 OR EXISTS (
+                   SELECT FROM pg_catalog.pg_constraint other
+                    WHERE other.conrelid=tree.relid AND other.oid<>k.oid AND a.attnum=ANY(other.conkey)
+                 )
+                 OR EXISTS (
+                   SELECT FROM pg_catalog.pg_index i
+                    WHERE i.indrelid=tree.relid AND (i.indisunique OR i.indisexclusion)
+                      AND (a.attnum=ANY(i.indkey) OR EXISTS (
+                        SELECT FROM pg_catalog.pg_depend d
+                         WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=i.indexrelid
+                           AND d.refclassid='pg_catalog.pg_class'::regclass
+                           AND d.refobjid=tree.relid AND d.refobjsubid=a.attnum))
+                 )
+           )
+           -- End V037 IMAP INTERNALDATE target.
+            WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 35) THEN
+           -- V037 IMAP INTERNALDATE source.
+           NOT EXISTS (
+             SELECT FROM pg_catalog.pg_partition_tree(pg_catalog.to_regclass('public.messages')) tree
+              WHERE EXISTS (
+                SELECT FROM pg_catalog.pg_attribute a
+                 WHERE a.attrelid=tree.relid AND NOT a.attisdropped
+                   AND a.attname IN ('imap_internal_date','imap_internal_zone')
+              ) OR EXISTS (
+                SELECT FROM pg_catalog.pg_constraint k
+                 WHERE k.conrelid=tree.relid AND k.conname='messages_imap_internal_date_check'
+              )
+           )
+           -- End V037 IMAP INTERNALDATE source.
             ELSE true END

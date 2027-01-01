@@ -75,6 +75,9 @@ against the effective UID (membership UID when ready, message UID
 otherwise). Even same-folder and repeated copies get fresh IDs, UIDs and
 attachment rows. COPY preserves the internal `message_id` and nullable
 `imap_append_message_id` independently from each locked source row.
+V037 also copies `imap_internal_date` and `imap_internal_zone` as one
+nullable pair. A client-supplied date cannot extend or shorten retention.
+The server receipt still identifies every attachment and membership.
 IMAP search and display use the validated outer header when present.
 Older rows keep their stored fallback. An SMTP message with positive wire
 size and an exact `inbound/<sha256>` or `blobs/<sha256>` key can carry all

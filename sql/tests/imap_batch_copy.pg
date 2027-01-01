@@ -1,9 +1,8 @@
--- V036. Exercise the worker-owned entry with transaction-local caller scope.
 BEGIN;
-SELECT plan(77);
+SELECT plan(78);
 
 SELECT 'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure::oid AS fn \gset
-SELECT ok(prosecdef AND proowner = 'setjoin_worker'::regrole
+SELECT ok(prosecdef AND proowner = 'setjoin_worker'::regrole AND cardinality(proconfig)=2
           AND 'search_path=pg_catalog, public, pg_temp' = ANY(proconfig)
           AND EXISTS (SELECT FROM unnest(proconfig) cfg WHERE lower(cfg)='timezone=utc'),
           'worker definer pins the lookup path and UTC') FROM pg_proc WHERE oid=:fn;
@@ -23,10 +22,10 @@ INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type) VALUES (:'sha',:'sha
 INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,from_addr,sender_addr,
     to_addrs,subject,body_text,body_html,crypto_type,smime_status,raw_ref,size_bytes,has_attachments,
     is_read,is_flagged,is_answered,is_draft,categories,scheduled_at,submission_handed_off,
-    reply_parent_id,reply_parent_received_at,flag_reminder_at)
+    reply_parent_id,reply_parent_received_at,flag_reminder_at,imap_internal_date,imap_internal_zone)
 VALUES (:mb,:src,81,:'stamp','<copy@example.test>','copy-thread','from@example.test','sender@example.test',
     '["to@example.test"]','subject','body','<p>body</p>','smime-signed','valid','copy-raw',40,true,
-    true,true,true,true,ARRAY['blue'],now()+interval '1 day',true,123,:'stamp',now())
+    true,true,true,true,ARRAY['blue'],now()+interval '1 day',true,123,:'stamp',now(),timestamp '9999-12-31 23:59:59','-2359')
 RETURNING id AS first_id \gset
 INSERT INTO message_attachments(message_id,received_at,blob_sha256,filename,content_id,content_type,disposition,size_bytes)
 VALUES (:first_id,:'stamp',:'sha','part.txt','part-1','text/plain','inline',9)
@@ -213,7 +212,18 @@ RESET ROLE;
 SELECT destination_id AS new_id FROM copied WHERE ordinal=1 \gset
 SELECT is((SELECT count(*) FROM copied WHERE source_id<>destination_id AND source_received_at=destination_received_at
            AND destination_uidvalidity=:validity AND destination_uid=:base_uid+ordinal-1),2::bigint,
-          'location COPY returns fresh identities with original INTERNALDATE and actual UIDVALIDITY');
+          'location COPY returns fresh identities with original receipt and actual UIDVALIDITY');
+-- #2125 and RFC 9051 section 2.3.3. The caller's date survives COPY but
+-- cannot move the attachment or extend the receipt-based retention period.
+SELECT is((SELECT count(*) FROM copied c
+           JOIN messages m ON (m.id,m.received_at)=(c.destination_id,c.destination_received_at)
+           JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+           WHERE m.mailbox_id=:mb AND m.folder_id=:dst AND m.received_at=:'stamp'
+             AND r.expires_at=:'stamp'::timestamptz + interval '720 hours'
+             AND ((c.source_id=:first_id AND m.imap_internal_date=timestamp '9999-12-31 23:59:59'
+                   AND m.imap_internal_zone='-2359')
+               OR (c.source_id=:second_id AND m.imap_internal_date IS NULL AND m.imap_internal_zone IS NULL))),
+          2::bigint,'dated and legacy copies keep their own dates and expire 30 days after receipt');
 SELECT ok((SELECT m.folder_id=:src AND mt.imap_uid=11 AND mt.is_primary AND m.imap_uid=81
            FROM messages m JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
            WHERE m.mailbox_id=:mb AND m.id=:first_id AND mt.tag_id=:src),
@@ -281,7 +291,6 @@ RESET ROLE;
 SELECT ok(:same_id<>:first_id AND :same_uid=13 AND (SELECT total_count=3 FROM tags WHERE id=:src),
           'same-folder COPY adds another primary membership');
 
--- Use an old INTERNALDATE so the default 30-day retention period has elapsed.
 UPDATE messages SET is_deleted=true,deleted_at=now() WHERE mailbox_id=:mb AND id=:new_id;
 SELECT jmap_email_purge(:mb,ARRAY[:new_id]::bigint[],false);
 SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:new_id)
@@ -378,9 +387,10 @@ SELECT get_tag_id('Drafts',:mb) AS mid_src, get_tag_id('Trash',:mb) AS mid_dst,
        E'From: author@example.test\r\nMessage-ID: <Case.42@Example.test>\r\n\r\nbody' AS mid_wire \gset
 SELECT format('append-%s-%s-',:mb,:mid_src) AS mid_prefix \gset
 INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,
-                     from_addr,raw_ref,size_bytes,body_text,imap_append_message_id)
+                     from_addr,raw_ref,size_bytes,body_text,imap_append_message_id,imap_internal_date,imap_internal_zone)
 VALUES (:mb,:mid_src,1,:'stamp','<append-1@setjoin.local>',:'mid_prefix'||'1','',
-        :'mid_prefix'||'1',octet_length(:'mid_wire'::text),:'mid_wire','<Case.42@Example.test>')
+        :'mid_prefix'||'1',octet_length(:'mid_wire'::text),:'mid_wire','<Case.42@Example.test>',
+        timestamp '2000-02-29 23:45:01','-0000')
 RETURNING id AS mid_current \gset
 INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,
                      from_addr,raw_ref,size_bytes,body_text)
@@ -399,10 +409,12 @@ SELECT is((SELECT count(*) FROM copied c JOIN messages m
             WHERE m.mailbox_id=:mb AND m.folder_id=:mid_dst AND m.body_text=:'mid_wire'
               AND m.thread_id=m.raw_ref AND m.id<>c.source_id
               AND ((c.ordinal=1 AND c.source_id=:mid_current AND m.raw_ref=:'mid_prefix'||'1'
-                    AND m.message_id='<append-1@setjoin.local>' AND m.imap_append_message_id='<Case.42@Example.test>')
+                    AND m.message_id='<append-1@setjoin.local>' AND m.imap_append_message_id='<Case.42@Example.test>'
+                    AND m.imap_internal_date=timestamp '2000-02-29 23:45:01' AND m.imap_internal_zone='-0000')
                 OR (c.ordinal=2 AND c.source_id=:mid_legacy AND m.raw_ref=:'mid_prefix'||'3'
-                    AND m.message_id='<append-3@setjoin.local>' AND m.imap_append_message_id IS NULL))),
-          2::bigint,'COPY preserves the per-source IMAP Message-ID projection, internal ID and legacy NULL');
+                    AND m.message_id='<append-3@setjoin.local>' AND m.imap_append_message_id IS NULL
+                    AND m.imap_internal_date IS NULL AND m.imap_internal_zone IS NULL))),
+          2::bigint,'COPY preserves each APPEND header, signed date, internal ID and legacy NULLs');
 
 -- RFC 3501 §6.4.7. Exercise the actual SMTP Sent writer and its local
 -- delivery. The two mailboxes share a MIME key, never a message identity.

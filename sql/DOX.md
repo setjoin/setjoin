@@ -5,6 +5,24 @@ migration history, domain contracts and verification procedures. The section
 links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 [reducer index](reducers/README.md) for function contracts.
 
+## IMAP internal dates V037
+
+[V037](dbschema/V037__imap_append_internaldate.sql) adds two nullable
+fields to `public.messages`. `imap_internal_date` stores the local timestamp
+to the second without a time zone. `imap_internal_zone` stores the signed
+five-byte offset, including `-0000`. Both values must be present or absent
+together. The check accepts years 0001–9999 and offsets through ±2359.
+
+Existing rows keep two nulls. The receipt stays in `received_at` and remains
+the partition and retention key. [COPY](reducers/imap_batch_copy.sql)
+carries each pair from its locked source. A move or restoration that keeps
+the row also keeps its date. Other deliveries continue to omit these fields.
+
+The migration installs COPY before the ledger advances. Both provisioning
+paths check the installed version, columns, inherited constraint and
+function body. See the [upgrade sequence](../docs/guides/UPGRADE.md#imap-dates-in-v037)
+and [database cases](tests/imap_internal_date.pg).
+
 ## Mail integrity and upgrade V036
 
 [V036](dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql)
