@@ -444,7 +444,7 @@ async fn init_in_process_auth(
     let admin_pool = config
         .worker_dsn
         .as_deref()
-        .filter(|dsn| !dsn.trim().is_empty() && *dsn != config.dsn)
+        .filter(|dsn| !dsn.trim().is_empty() && dsn.trim() != config.dsn.trim())
         .map(|dsn| AdminWorkerPool::from_dsn(dsn, 8))
         .transpose()
         .map_err(|e| format!("open auth worker pool: {e}"))?;

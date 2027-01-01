@@ -531,8 +531,8 @@ impl AuthServer {
             .filter(|s| !s.trim().is_empty())
             .or(worker_env.as_deref());
         // The legacy pre-auth fallback must never authorize a sign-in log append.
-        let explicit_worker =
-            shared_worker.is_some() || worker_dsn.is_some_and(|dsn| dsn != config.dsn);
+        let explicit_worker = shared_worker.is_some()
+            || worker_dsn.is_some_and(|dsn| dsn.trim() != config.dsn.trim());
         let resolved_worker_dsn =
             worker_dsn.or_else(|| (!config.dsn.is_empty()).then_some(config.dsn.as_str()));
         let has_worker_pool = shared_worker.is_some() || resolved_worker_dsn.is_some();

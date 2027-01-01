@@ -745,9 +745,11 @@ across all seven sign-in families (`POST /auth/login`, `POST /auth/totp/verify`,
   `record_ca_signin` attempts one `ca_signin_log_append` through the explicit
   or shared worker pool. In standalone auth, a blank configured worker
   connection falls back to a nonblank `DB_WORKER_DSN`. The same choice
-  supplies revocations and policy settings. Without an explicit or shared
-  worker pool, auth skips the append. A failed
-  append leaves the decision unchanged. Auth never uses the request pool
+  supplies revocations and policy settings. Ignore surrounding whitespace
+  when comparing the worker and request settings. Leave connection strings
+  unchanged when opening a pool. Without a distinct worker setting or a
+  shared worker pool, auth skips the append. A failed append leaves the
+  decision unchanged. Auth never uses the request pool
   or pre-auth fallback for telemetry.
   Hard blocks (`remediation.is_empty()`) return `403` + `X-CA-Correlation-Id`, including during step-up
   completion; remediable blocks (`require_terms` / `require_risk_remediation`) allow issuance for
