@@ -623,7 +623,7 @@ fn seek_reply(moved: table::SeekResult, want: bool, bookmark: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rop::PropertyValue::{PtypInteger32, Unavailable};
+    use rop::PropertyValue::{PtypInteger32, PtypInteger64, Unavailable};
     use setjoin_http_wire::{mapi_notification::Session, mapi_nspi::SessionContext};
 
     const ID: rop::PropertyTag = rop::PropertyTag {
@@ -929,6 +929,54 @@ mod tests {
             [1, 1, 0, 0, 4, 0, 0, 0]
         );
         assert_eq!(view.view.position(owner()?), Ok((2, 3)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_rows_retries_a_high_bit_folder_id_at_exact_max_out() -> Result<()> {
+        let schema = [rop::PropertyTag {
+            property_type: rop::PTYP_INTEGER64,
+            property_id: 0x6748,
+        }];
+        let rows = [
+            table::Row {
+                tenant_id: 1,
+                mailbox_id: 2,
+                values: &[PtypInteger64(i64::MIN | 0x0123_4567_89ab_0001)],
+            },
+            table::Row {
+                tenant_id: 1,
+                mailbox_id: 2,
+                values: &[PtypInteger64(0x0123_4567_89ab_0001)],
+            },
+        ];
+        let mut view = Table::new(owner()?, 7, 42, &schema, &rows)?;
+        let columns = [0x12, 7, 0, 0, 1, 0, 0x14, 0, 0x48, 0x67];
+        assert_eq!(run(&mut view, &columns, 21).await?, [0]);
+
+        // One handle takes 20 bytes with framing, plus 3 for Origin/RowCount and 9 per row.
+        let reply = response(view.serve(execute(QUERY, 42, 31)?, owner()?).await);
+        assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(reply.headers()["x-responsecode"], "1");
+        assert!(reply
+            .into_body()
+            .collect()
+            .await
+            .map_err(|_| BAD)?
+            .to_bytes()
+            .is_empty());
+        assert_eq!(
+            run(&mut view, &[0x17, 7, 0], 28).await?,
+            [0, 0, 0, 0, 2, 0, 0, 0]
+        );
+        assert_eq!(
+            run(&mut view, QUERY, 32).await?,
+            [1, 1, 0, 0, 1, 0, 0xab, 0x89, 0x67, 0x45, 0x23, 0x81]
+        );
+        assert_eq!(
+            run(&mut view, QUERY, 32).await?,
+            [2, 1, 0, 0, 1, 0, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]
+        );
         Ok(())
     }
 

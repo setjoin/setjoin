@@ -160,6 +160,12 @@ or ghosted folder supplies no local handle. Only the [retained path](../http-ada
 can prove an incoming logon's children from the full session tables,
 including objects absent from RgbIn.
 
+The [ROP codec](src/mapi_rop_codec.rs) reads and writes `PtypInteger64`
+(`0x0014`) as eight little-endian bytes. The [table](src/mapi_emsmdb_rop_table.rs)
+uses signed `i64` order for sorting and comparisons. A single present value
+in an unflagged row takes nine bytes including the row flag. Folder and
+message IDs retain all 64 bits. An ID alone grants no access.
+
 ## MAPI ICS checkpoints
 
 [SyncState](src/mapi_ics_sync_state.rs) (#1557) accepts an ICS2 checkpoint

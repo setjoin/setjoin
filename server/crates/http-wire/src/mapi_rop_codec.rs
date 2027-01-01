@@ -20,6 +20,7 @@ const WRONG_SERVER: u32 = 0x0000_0478;
 
 pub const PTYP_INTEGER32: u16 = 0x0003;
 pub const PTYP_BOOLEAN: u16 = 0x000b;
+pub const PTYP_INTEGER64: u16 = 0x0014;
 pub const PTYP_STRING: u16 = 0x001f;
 pub const PTYP_TIME: u16 = 0x0040;
 pub const PTYP_BINARY: u16 = 0x0102;
@@ -102,6 +103,7 @@ pub struct GhostServers<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropertyValue<'a> {
     PtypInteger32(i32),
+    PtypInteger64(i64),
     PtypBoolean(bool),
     PtypString(String),
     PtypBinary(&'a [u8]),
@@ -341,6 +343,7 @@ impl<'a> Reader<'a> {
         }
         Ok(match ty {
             PTYP_INTEGER32 => PropertyValue::PtypInteger32(i32::from_le_bytes(self.bytes()?)),
+            PTYP_INTEGER64 => PropertyValue::PtypInteger64(i64::from_le_bytes(self.bytes()?)),
             PTYP_BOOLEAN => PropertyValue::PtypBoolean(self.flag()?),
             PTYP_STRING => PropertyValue::PtypString(self.unicode_z()?),
             PTYP_TIME => PropertyValue::PtypTime(self.qword()?),
@@ -574,6 +577,7 @@ impl Writer {
         }
         match (ty, value) {
             (PTYP_INTEGER32, PropertyValue::PtypInteger32(n)) => self.put(&n.to_le_bytes()),
+            (PTYP_INTEGER64, PropertyValue::PtypInteger64(n)) => self.put(&n.to_le_bytes()),
             (PTYP_BOOLEAN, PropertyValue::PtypBoolean(b)) => self.put(&[u8::from(*b)]),
             (PTYP_STRING, PropertyValue::PtypString(text)) => self.unicode_z(text),
             (PTYP_TIME, PropertyValue::PtypTime(ticks)) => self.put(&ticks.to_le_bytes()),
@@ -872,14 +876,7 @@ mod tests {
                 ],
             },
         ];
-        assert_eq!(encode_responses(&requests, &responses).unwrap(), bytes);
-        assert_eq!(decode_responses(&bytes, &requests).unwrap(), responses);
-        for end in 0..bytes.len() {
-            assert_eq!(
-                decode_responses(bytes.get(..end).unwrap(), &requests),
-                Err(Error::Truncated)
-            );
-        }
+        assert_exact_responses(&bytes, &requests, &responses);
         assert_eq!(
             decode_responses(&bytes, requests.get(..1).unwrap()),
             Err(Error::TrailingBytes)
@@ -891,6 +888,146 @@ mod tests {
         assert_eq!(
             encode_responses(&requests, responses.get(..1).unwrap()),
             Err(Error::ResponseMismatch)
+        );
+    }
+
+    fn assert_exact_responses(bytes: &[u8], requests: &[Request<'_>], responses: &[Response<'_>]) {
+        assert_eq!(decode_responses(bytes, requests).unwrap(), responses);
+        assert_eq!(encode_responses(requests, responses).unwrap(), bytes);
+        for end in 0..bytes.len() {
+            assert_eq!(
+                decode_responses(&bytes[..end], requests),
+                Err(Error::Truncated)
+            );
+        }
+        assert_eq!(
+            decode_responses(&[bytes, &[0]].concat(), requests),
+            Err(Error::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn integer64_preserves_folder_bits_and_the_next_response() {
+        let get = [
+            7, 7, 2, 0, 0, 1, 0, 3, 0, // three tags
+            3, 0, 1, 0x36, 0x14, 0, 0x48, 0x67, 0x40, 0, 8, 0x30,
+        ];
+        for end in 0..get.len() {
+            assert_eq!(decode_request(&get[..end]), Err(Error::Truncated));
+        }
+        let requests = [decode_request(&get).unwrap(), decode_request(OPEN).unwrap()];
+        assert_eq!(
+            encode_requests(&requests).unwrap(),
+            [&get[..], OPEN].concat()
+        );
+        let bytes = [
+            7, 2, 0, 0, 0, 0, 0, // unflagged
+            9, 0, 0, 0, // integer32
+            1, 0, 1, 2, 3, 4, 5, 0x80, // high-bit folder ID
+            8, 7, 6, 5, 4, 3, 2, 1, // FILETIME
+            2, 2, 0, 0, 0, 0, 1, 0, // OpenFolder
+        ];
+        let responses = [
+            Response::GetPropertiesSpecific {
+                flagged: false,
+                values: vec![
+                    PropertyValue::PtypInteger32(9),
+                    PropertyValue::PtypInteger64(i64::MIN + 0x0005_0403_0201_0001),
+                    PropertyValue::PtypTime(0x0102_0304_0506_0708),
+                ],
+            },
+            Response::OpenFolder {
+                has_rules: true,
+                ghost: None,
+            },
+        ];
+        assert_exact_responses(&bytes, &requests, &responses);
+    }
+
+    #[test]
+    fn integer64_flagged_cells_and_signed_limits() {
+        let requests = [properties(PTYP_INTEGER64, 5)];
+        let bytes = [
+            7, 2, 0, 0, 0, 0, 1, // flagged
+            0, 0, 0, 0, 0, 0, 0, 0, 0x80, // minimum
+            1,    // unavailable
+            0, 0, 0, 0, 0, 0, 0, 0, 0, // zero
+            0x0a, 0x0f, 1, 4, 0x80, // error
+            0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, // maximum
+        ];
+        let responses = [Response::GetPropertiesSpecific {
+            flagged: true,
+            values: vec![
+                PropertyValue::PtypInteger64(i64::MIN),
+                PropertyValue::Unavailable,
+                PropertyValue::PtypInteger64(0),
+                PropertyValue::Error(0x8004_010f),
+                PropertyValue::PtypInteger64(i64::MAX),
+            ],
+        }];
+        assert_exact_responses(&bytes, &requests, &responses);
+        for flag in 2..=u8::MAX {
+            for index in [6, 7] {
+                if index == 7 && flag == 0x0a {
+                    continue;
+                }
+                let mut invalid = bytes;
+                invalid[index] = flag;
+                assert_eq!(
+                    decode_responses(&invalid, &requests),
+                    Err(Error::InvalidField)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn integer64_requires_matching_tags_and_values() {
+        use PropertyValue::{PtypInteger32, PtypInteger64, PtypTime, Unavailable};
+        for (ty, value) in [
+            (PTYP_INTEGER64, PtypTime(0)),
+            (PTYP_INTEGER64, PtypInteger32(0)),
+            (PTYP_INTEGER64, Unavailable),
+            (PTYP_INTEGER64, PropertyValue::Error(1)),
+            (PTYP_TIME, PtypInteger64(0)),
+            (PTYP_INTEGER32, PtypInteger64(0)),
+            (0x1014, PtypInteger64(0)),
+        ] {
+            assert_eq!(
+                encode_responses(&[properties(ty, 1)], &[row(value)]),
+                Err(Error::PropertyMismatch)
+            );
+        }
+        assert_eq!(
+            decode_responses(ROW, &[properties(0x1014, 1)]),
+            Err(Error::UnsupportedPropertyType(0x1014))
+        );
+    }
+
+    #[test]
+    fn integer64_last_cell_obeys_the_cumulative_payload_limit() {
+        let requests = [
+            properties(PTYP_BINARY, 1),
+            properties(PTYP_INTEGER64, MAX_PROPERTY_TAGS),
+        ];
+        let integers = Response::GetPropertiesSpecific {
+            flagged: false,
+            values: vec![PropertyValue::PtypInteger64(-1); MAX_PROPERTY_TAGS],
+        };
+        // Two success headers, two row flags and the binary length precede the data.
+        let padding = MAX_PAYLOAD_BYTES - 16 - 8 * MAX_PROPERTY_TAGS;
+        let blob = vec![0; padding + 1];
+        let exact = [
+            row(PropertyValue::PtypBinary(&blob[..padding])),
+            integers.clone(),
+        ];
+        let bytes = encode_responses(&requests, &exact).unwrap();
+        assert_eq!(bytes.len(), MAX_PAYLOAD_BYTES);
+        assert_eq!(decode_responses(&bytes, &requests).unwrap(), exact);
+        let over = [row(PropertyValue::PtypBinary(&blob)), integers];
+        assert_eq!(
+            encode_responses(&requests, &over),
+            Err(Error::PayloadTooLarge)
         );
     }
 
