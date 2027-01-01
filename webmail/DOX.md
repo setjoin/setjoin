@@ -3182,7 +3182,9 @@ appears solely for this purpose, [navigation](src/lib/admin/guard.ts)
 keeps Agent Access and My Roles. Check direct links as well as the sidebar.
 A pure scoped reader opens [Audit](src/routes/admin/(access)/agent-access/+page.svelte)
 without loading the organization overview. Both download formats require
-export access and must honor the current reason policy.
+export access and must honor the current reason policy. The export client
+sends the reason in the query. It repeats only printable ASCII in the
+optional audit header so a browser can send a reason in any language.
 
 A change of identity or discovery revision retires pending reads, rows,
 counts and downloads. A denied query clears the previous results. A denied

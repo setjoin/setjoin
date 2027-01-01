@@ -270,7 +270,8 @@ supported runner for live stack checks and qualification.
 The [Agent Access browser tests](admin-agent-access.spec.ts) use mocked
 discovery and responses. Open Admin from Apps and confirm a scoped reader
 lands on Audit without fetching governance data. The exporter case checks
-the reason and downloaded CSV bytes. Live [gateway checks](../../server/bins/setjoind/tests/agent_admin_governance.rs)
+the Unicode reason in the query, omission of an invalid header and the
+downloaded CSV bytes. Live [gateway checks](../../server/bins/setjoind/tests/agent_admin_governance.rs)
 verify scope and role enforcement separately.
 
 ## Evidence review

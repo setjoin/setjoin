@@ -129,8 +129,8 @@ test.describe('@admin Admin Portal -> Agent Access Governance', () => {
 				}
 				if (canExport && pathname === auditPath + '/export') {
 					expect(searchParams.get('format')).toBe('csv');
-					expect(searchParams.get('reason')).toBe('OU-102');
-					expect(request.headers()['x-audit-reason']).toBe('OU-102');
+					expect(searchParams.getAll('reason')).toEqual(['审计 & 复查 + 102']);
+					expect(request.headers()['x-audit-reason']).toBeUndefined();
 					return route.fulfill({ contentType: 'text/csv', body: csv });
 				}
 				throw new Error(`Unexpected admin request for OU audit ${viewer}: ${pathname}`);
@@ -162,7 +162,7 @@ test.describe('@admin Admin Portal -> Agent Access Governance', () => {
 			await exportCsv.click();
 			await expect(agent.getByText(/requires a reason/i)).toBeVisible();
 			expect(requests).toEqual([auditPath]);
-			await agent.getByPlaceholder('Ticket or audit purpose').fill('OU-102');
+			await agent.getByPlaceholder('Ticket or audit purpose').fill('审计 & 复查 + 102');
 			const pending = page.waitForEvent('download');
 			await exportCsv.click();
 			const download = await pending;

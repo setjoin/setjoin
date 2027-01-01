@@ -1638,11 +1638,23 @@ async fn audit_query_and_export_use_only_their_own_ou_assignments() {
         .iter()
         .any(|e| e.agent_grant_id.as_ref() == Some(&grant_a)));
     assert!(exported.entries.iter().all(|e| e.user_id == Some(a)));
-    let csv = get("/export?format=csv&reason=review").await;
+    let reason = format!("审计 & 复查 + 102 {grant_a}");
+    let encoded = url::form_urlencoded::byte_serialize(reason.as_bytes()).collect::<String>();
+    let csv = get(&format!("/export?format=csv&reason={encoded}")).await;
     assert_eq!(csv.status(), 200);
     let csv = csv.text().await.unwrap();
     assert!(csv.contains(&grant_a));
     assert!(!csv.contains(&grant_b));
+    let recorded: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM admin_audit_log
+             WHERE user_id = $1 AND action = 'agent_audit.export' AND notes = $2",
+            &[&actor, &reason],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(recorded, 1);
     for filter in [
         format!("userId={b}"),
         format!("grantId={grant_b}"),
