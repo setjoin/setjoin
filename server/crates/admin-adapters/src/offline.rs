@@ -384,9 +384,8 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                         Err(e) => {
                             return c.problem(
                                 400,
-                                if e == "request must contain one JSON object" {
-                                    &e
-                                } else if e.starts_with("invalid target")
+                                if e == "request must contain one JSON object"
+                                    || e.starts_with("invalid target")
                                     || e.starts_with("invalid device")
                                 {
                                     &e

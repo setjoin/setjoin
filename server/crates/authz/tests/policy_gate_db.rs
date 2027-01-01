@@ -5528,11 +5528,11 @@ async fn slice1_t679_optional_guest_belt_dav_device_bound_and_ws_guest_mailbox()
         .expect("active guest with primary mailbox must be admitted on WebSocket");
     assert!(ws_adm.is_guest());
     assert!(ws_adm.primary_mailbox().is_some());
-    gate.revalidate_push_session(&ws_adm, &["chat"], now as i64)
+    gate.revalidate_push_session(&ws_adm, &["chat"], now)
         .await
         .expect("guest with chat entitlement must pass revalidate_push_session");
     assert_eq!(
-        gate.revalidate_push_session(&ws_adm, &["drive"], now as i64)
+        gate.revalidate_push_session(&ws_adm, &["drive"], now)
             .await
             .unwrap_err(),
         GateDenial::EntitlementDenied("drive".into())
@@ -5619,7 +5619,7 @@ async fn slice1_t679_optional_guest_belt_dav_device_bound_and_ws_guest_mailbox()
         "mailserver-drive-native-1",
         &json!({
             "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access", "scp": "drive",
-            "uid": alice.user, "email": alice_email, "exp": now as i64 + 300
+            "uid": alice.user, "email": alice_email, "exp": now + 300
         }),
     );
     let drive_adm = gate
@@ -6074,8 +6074,8 @@ async fn policy_gate_denylist_subscription_and_edge_branches_db() {
         .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
     let owner = db.connect().await.unwrap();
     let alice = fixture::account(&owner, "pg-edge2-alice").await.unwrap();
-    let app = AppPool::from_dsn(&db.app_dsn(), 4).unwrap();
-    let admin = AdminWorkerPool::from_dsn(&db.worker_dsn(), 2).unwrap();
+    let app = AppPool::from_dsn(db.app_dsn(), 4).unwrap();
+    let admin = AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
 
     // 1. Live SessionDenylist ListenHub subscription + valid & malformed NOTIFY
     let (stop_tx, _stop_rx) = watch::channel(false);

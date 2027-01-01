@@ -853,7 +853,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     .await;
                     let bundle = match download_result(outcome, &go_path, &c, &id) {
                         Ok(bundle) => bundle,
-                        Err(response) => return response,
+                        Err(response) => return *response,
                     };
                     let chunked = bundle.artifact.len() > 2048;
                     let mut response =
@@ -937,21 +937,18 @@ fn download_result<T>(
     path: &str,
     c: &RequestContext,
     id: &str,
-) -> Result<T, Response<Body>> {
-    match outcome {
-        CommandOutcome::Committed(Some(bundle)) => Ok(bundle),
+) -> Result<T, Box<Response<Body>>> {
+    let error = match outcome {
+        CommandOutcome::Committed(Some(bundle)) => return Ok(bundle),
         CommandOutcome::Committed(None) => {
-            Err(c.problem(404, "identity diagnostic bundle not found", id))
+            c.problem(404, "identity diagnostic bundle not found", id)
         }
-        CommandOutcome::RolledBack(e) => Err(rejection(
-            &e,
-            "identity diagnostic download failed",
-            path,
-            c,
-            id,
-        )),
-        CommandOutcome::Unknown { .. } => Err(unknown_outcome(c, id)),
-    }
+        CommandOutcome::RolledBack(e) => {
+            rejection(&e, "identity diagnostic download failed", path, c, id)
+        }
+        CommandOutcome::Unknown { .. } => unknown_outcome(c, id),
+    };
+    Err(Box::new(error))
 }
 
 /// A 202 with the job's `Location` and `Retry-After: 2` (writes never return 304, #180).
@@ -1013,7 +1010,7 @@ mod response_projection {
             Rejection::Body(failure("XX000")),
         ] {
             assert_problem(
-                render(CommandOutcome::RolledBack(error)).unwrap_err(),
+                *render(CommandOutcome::RolledBack(error)).unwrap_err(),
                 500,
                 "identity diagnostic download failed",
                 "",
@@ -1023,7 +1020,7 @@ mod response_projection {
             .await;
         }
         assert_problem(
-            render(CommandOutcome::Committed(None)).unwrap_err(),
+            *render(CommandOutcome::Committed(None)).unwrap_err(),
             404,
             "identity diagnostic bundle not found",
             "",

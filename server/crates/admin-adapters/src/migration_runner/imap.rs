@@ -50,7 +50,7 @@ impl Token {
 
 fn fetch_flags(fields: &[Token]) -> MailFlags {
     // Only the last FLAGS list applies. Quoted strings and literals are not flag atoms.
-    for field in fields.chunks_exact(2).rev() {
+    for field in fields.as_chunks::<2>().0.iter().rev() {
         let [Token::Atom(name), Token::List(values)] = field else {
             continue;
         };
@@ -1417,7 +1417,7 @@ mod tests {
             Token::Atom("RFC822".into()),
             Token::Literal(br"Subject: FLAGS (\Seen \Flagged)".to_vec()),
         ];
-        for field in items.chunks_exact(2) {
+        for field in items.as_chunks::<2>().0 {
             let flags = fetch_flags(field);
             assert!(!flags.is_read && !flags.is_flagged, "{field:?}");
         }

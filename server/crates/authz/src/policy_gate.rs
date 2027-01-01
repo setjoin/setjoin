@@ -1317,7 +1317,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self,
         req: &GateRequest<'_>,
         fallback_tx: Option<&TxFactory>,
-    ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
+    ) -> Result<GateAdmission, (GateDenial, Option<Box<UserPrincipal>>)> {
         self.admit_inner(req, fallback_tx).await
     }
 
@@ -1325,7 +1325,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self,
         req: &GateRequest<'_>,
         denied_tx: Option<&TxFactory>,
-    ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
+    ) -> Result<GateAdmission, (GateDenial, Option<Box<UserPrincipal>>)> {
         // ── Stage 0: Zero-DB cheap rejection ─────────────────────────────────
         if req.require_tls && !req.tls_active {
             return Err((GateDenial::TlsRequired, None));
@@ -1539,7 +1539,10 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     }
                     _ => None,
                 };
-                return Err((GateDenial::EntitlementDenied(app.to_owned()), denied_user));
+                return Err((
+                    GateDenial::EntitlementDenied(app.to_owned()),
+                    denied_user.map(Box::new),
+                ));
             }
             entitlements.insert(app.to_owned());
         }
@@ -2461,13 +2464,11 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         tokio::time::timeout(crate::precheck_timeout(), async {
             match pre_auth {
                 Some(pool) => pool.run_pre_auth_read_pipelined(sql, params).await,
-                None => {
-                    return Err(StatementFailure {
-                        sqlstate: None,
-                        hint: None,
-                        message: "pre-authentication pool unavailable".into(),
-                    })
-                }
+                None => Err(StatementFailure {
+                    sqlstate: None,
+                    hint: None,
+                    message: "pre-authentication pool unavailable".into(),
+                }),
             }
         })
         .await
@@ -3474,6 +3475,17 @@ fn fingerprint(ua: &str, ip: IpAddr) -> String {
     format!("{ua}|{masked}")
 }
 
+fn is_uuid_syntax(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3805,6 +3817,13 @@ mod tests {
             gate.admit(&req_missing_neg).await,
             Err(GateDenial::MalformedSyntax("missing Negotiate header"))
         ));
+        assert!(matches!(
+            gate.admit_with_denied_user(&req_missing_neg, None).await,
+            Err((
+                GateDenial::MalformedSyntax("missing Negotiate header"),
+                None
+            ))
+        ));
 
         let mut neg_h = HeaderMap::new();
         neg_h.insert(
@@ -3863,15 +3882,4 @@ mod tests {
             Err(GateDenial::EdgeRateLimited)
         ));
     }
-}
-
-fn is_uuid_syntax(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    bytes.iter().enumerate().all(|(i, b)| match i {
-        8 | 13 | 18 | 23 => *b == b'-',
-        _ => b.is_ascii_hexdigit(),
-    })
 }

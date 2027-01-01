@@ -1535,11 +1535,6 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
             };
             // Lists are `json.Marshal` output (HTML-escaped); person and conflict detail
             // write the database's jsonb text unchanged.
-            let body = if matches!(what, Action::Person | Action::Conflict) {
-                body
-            } else {
-                body
-            };
             raw_json(body, r.method(), r.headers(), &c, &id)
         })
     }

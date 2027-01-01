@@ -238,7 +238,7 @@ pub(super) fn stream(
 ) -> Body {
     let first = start / (4 << 20);
     let last = end / (4 << 20);
-    let chunks: Vec<(String, u64, Option<(u64, u64)>)> = manifest
+    let chunks: Vec<_> = manifest
         .as_array()
         .into_iter()
         .flatten()
@@ -266,7 +266,7 @@ pub(super) fn stream(
                 None
             };
             let size = range.map_or(size as u64, |(a, b)| b - a + 1);
-            Some((c["key"].as_str().unwrap_or("").into(), size, range))
+            Some((c["key"].as_str().unwrap_or("").to_owned(), size, range))
         })
         .collect();
     let frames = futures_util::stream::unfold(
@@ -286,9 +286,7 @@ pub(super) fn stream(
                         None => state.3 = None,
                     }
                 } else {
-                    let Some((key, size, range)) = state.1.get(state.2) else {
-                        return None;
-                    };
+                    let (key, size, range) = state.1.get(state.2)?;
                     state.2 += 1;
                     match state.0.stream_blob(key, *size, *range).await {
                         Ok(body) => state.3 = Some(body),

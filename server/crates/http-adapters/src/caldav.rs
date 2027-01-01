@@ -102,7 +102,7 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
                 .await
             {
                 Ok(ok) => ok,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             let dom_c = setjoin_calendar::http::RequestContext {
                 scheme: c.identity.proto,

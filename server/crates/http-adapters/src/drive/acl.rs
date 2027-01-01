@@ -100,8 +100,9 @@ pub(super) fn matches(r: &Request<Body>) -> bool {
     op(r).is_some()
 }
 
-fn segment(r: &Request<Body>, index: usize) -> String {
-    setjoin_http_wire::query::path_text(r.uri().path().split('/').nth(index).unwrap_or(""))
+fn segment_id(r: &Request<Body>, index: usize) -> Result<i64, std::num::ParseIntError> {
+    let raw = r.uri().path().split('/').nth(index).unwrap_or("");
+    setjoin_http_wire::query::path_text(raw).parse()
 }
 
 fn acl_problem(
@@ -277,16 +278,10 @@ pub(super) async fn handle<K: KeySource + 'static>(
         return ctx.problem(500, "request failed");
     };
     let op = op(&r).expect("matched route");
-    let numeric = |index: usize, detail: &str| -> Result<i64, Response<Body>> {
-        segment(&r, index)
-            .parse::<i64>()
-            .map_err(|_| ctx.problem(400, detail))
-    };
     match op {
         Op::NodeAccess => {
-            let node = match numeric(4, "invalid node id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid node id");
             };
             ctx.read(dc::read_text(&factory, &user, &dsql::ACL_NODE_DETAIL, &[&node]).await)
         }
@@ -318,9 +313,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             }
         }
         Op::GrantPreview | Op::Grant => {
-            let node = match numeric(4, "invalid node id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid node id");
             };
             let Ok(body) = strict_fields(&mut r, GRANT_FIELDS).await else {
                 return ctx.json();
@@ -392,9 +386,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             )
         }
         Op::Revoke => {
-            let grant = match numeric(4, "invalid grant id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(grant) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid grant id");
             };
             let Ok(body) = strict_fields(&mut r, REVOKE_FIELDS).await else {
                 return ctx.json();
@@ -423,9 +416,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             )
         }
         Op::InheritancePreview | Op::InheritanceSet => {
-            let node = match numeric(4, "invalid node id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid node id");
             };
             let Ok(body) = strict_fields(&mut r, INHERITANCE_FIELDS).await else {
                 return ctx.json();
@@ -473,9 +465,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             ctx.read(dc::read_text(&factory, &user, &dsql::ACL_QUICK_VIEW, &[&view, &max]).await)
         }
         Op::RequestPreview | Op::RequestCreate => {
-            let node = match numeric(4, "invalid node id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid node id");
             };
             let Ok(body) = strict_fields(&mut r, REQUEST_FIELDS).await else {
                 return ctx.json();
@@ -569,9 +560,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             )
         }
         Op::FolderAdmins => {
-            let node = match numeric(4, "invalid node id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid node id");
             };
             let actor = user.user().get();
             let result = match worker.begin_repeatable_read_only().await {
@@ -591,13 +581,11 @@ pub(super) async fn handle<K: KeySource + 'static>(
             }
         }
         Op::FolderAdminGrant | Op::FolderAdminRevoke => {
-            let node = match numeric(4, "invalid node id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid node id");
             };
-            let grantee = match numeric(6, "invalid user id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(grantee) = segment_id(&r, 6) else {
+                return ctx.problem(400, "invalid user id");
             };
             let (name, contract) = if op == Op::FolderAdminGrant {
                 ("drive_folder_admin_grant", &dsql::FOLDER_ADMIN_GRANT)
@@ -618,9 +606,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             )
         }
         Op::LockPut => {
-            let node = match numeric(4, "invalid file id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid file id");
             };
             let Ok(body) = optional_fields(&mut r, LOCK_FIELDS).await else {
                 return ctx.json();
@@ -649,9 +636,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             )
         }
         Op::LockDelete => {
-            let node = match numeric(4, "invalid file id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid file id");
             };
             let breaking = query(&r, "break").as_deref() == Some("1");
             ctx.outcome(
@@ -668,16 +654,14 @@ pub(super) async fn handle<K: KeySource + 'static>(
             )
         }
         Op::LockList => {
-            let space = match numeric(4, "invalid space id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(space) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid space id");
             };
             ctx.read(dc::read_text(&factory, &user, &dsql::LOCK_LIST, &[&space]).await)
         }
         Op::WatchPut => {
-            let node = match numeric(4, "invalid node id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid node id");
             };
             let Ok(body) = optional_fields(&mut r, WATCH_FIELDS).await else {
                 return ctx.json();
@@ -697,9 +681,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             )
         }
         Op::WatchDelete => {
-            let node = match numeric(4, "invalid node id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(node) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid node id");
             };
             ctx.outcome(
                 dc::write_void(
@@ -715,9 +698,8 @@ pub(super) async fn handle<K: KeySource + 'static>(
             )
         }
         Op::AsOf => {
-            let space = match numeric(4, "invalid space id") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Ok(space) = segment_id(&r, 4) else {
+                return ctx.problem(400, "invalid space id");
             };
             let Some(at) = query(&r, "at").and_then(|v| rfc3339(&v)) else {
                 return acl_problem(

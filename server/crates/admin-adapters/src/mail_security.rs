@@ -84,7 +84,7 @@ impl MailSecurityWorkerPort for GatewayMailSecurityWorkerPort<'_> {
                 scoped
             };
             crate::mailboxes::worker_write_contract(
-                &self.worker,
+                self.worker,
                 admin,
                 action.contract(),
                 args,

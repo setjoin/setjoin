@@ -16,13 +16,16 @@ pub(super) fn matches(r: &Request<Body>) -> bool {
 pub(super) async fn handle<K: KeySource + 'static>(
     mut r: Request<Body>,
     c: RequestContext,
-    exec: AppPool,
-    worker: WorkerPool,
-    factory: setjoin_authz::principals::TxFactory,
-    keys: Arc<K>,
-    issuer: String,
-    store: Option<Arc<crate::blob_store::S3Store>>,
+    route: DriveRoute<K>,
 ) -> Response<Body> {
+    let DriveRoute {
+        exec,
+        worker,
+        tx_factory: factory,
+        keys,
+        issuer,
+        store,
+    } = route;
     let scope = if *r.method() == hyper::Method::GET
         && crate::routes::path_score("/api/drive/versions/{id}/content", r.uri().path()).is_some()
     {
@@ -89,26 +92,14 @@ pub(super) async fn handle<K: KeySource + 'static>(
     let Ok(space) = value.parse::<i64>() else {
         return problem(400, "invalid space id", Some(&path), &c, id);
     };
-    let optional = |key: &str| -> Result<Option<i64>, Response<Body>> {
-        match query(&r, key).filter(|s| !s.is_empty()) {
-            Some(s) => s
-                .parse()
-                .map(Some)
-                .map_err(|_| problem(400, &format!("invalid {key}"), Some(&path), &c, id.clone())),
-            None => Ok(None),
-        }
+    let Ok(node) = optional_i64(&r, "node") else {
+        return problem(400, "invalid node", Some(&path), &c, id);
     };
-    let node = match optional("node") {
-        Ok(v) => v,
-        Err(r) => return r,
+    let Ok(before) = optional_i64(&r, "beforeId") else {
+        return problem(400, "invalid beforeId", Some(&path), &c, id);
     };
-    let before = match optional("beforeId") {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let max = match optional("max") {
-        Ok(v) => v,
-        Err(r) => return r,
+    let Ok(max) = optional_i64(&r, "max") else {
+        return problem(400, "invalid max", Some(&path), &c, id);
     };
     match setjoin_drive::part_b::activity(&factory, &user, space, node, max, before).await {
         Ok(v) => crate::jmap::reply::response(v.to_string(), c.identity.proto, id),
@@ -190,6 +181,13 @@ pub(super) fn drive_problem(
     r
 }
 
+fn optional_i64(r: &Request<Body>, key: &str) -> Result<Option<i64>, std::num::ParseIntError> {
+    query(r, key)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse())
+        .transpose()
+}
+
 async fn search(
     r: &Request<Body>,
     path: &str,
@@ -198,22 +196,11 @@ async fn search(
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    let optional = |key: &str| -> Result<Option<i64>, Response<Body>> {
-        match query(r, key).filter(|s| !s.is_empty()) {
-            Some(s) => s
-                .parse()
-                .map(Some)
-                .map_err(|_| problem(400, &format!("invalid {key}"), Some(path), c, id.clone())),
-            None => Ok(None),
-        }
+    let Ok(space) = optional_i64(r, "space") else {
+        return problem(400, "invalid space", Some(path), c, id);
     };
-    let space = match optional("space") {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let max = match optional("max") {
-        Ok(v) => v,
-        Err(r) => return r,
+    let Ok(max) = optional_i64(r, "max") else {
+        return problem(400, "invalid max", Some(path), c, id);
     };
     let q = query(r, "q").unwrap_or_default();
     if let Some(facade) = r

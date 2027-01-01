@@ -71,8 +71,15 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
         let factory = self.tx_factory.clone();
         Box::pin(async move {
             if b::matches(&r) {
-                let mut response =
-                    b::handle(r, c, exec, worker, factory, keys, issuer, store).await;
+                let route = Self {
+                    exec,
+                    worker,
+                    tx_factory: factory,
+                    keys,
+                    issuer,
+                    store,
+                };
+                let mut response = b::handle(r, c, route).await;
                 if response.headers().contains_key("content-language") {
                     response.headers_mut().insert("content-language", language);
                 }

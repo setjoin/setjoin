@@ -382,9 +382,6 @@ impl GroupResolver {
         self.lock().invalidate_all();
     }
 
-    /// Process one `group_membership_changed` `LISTEN` notification payload.
-    ///
-    /// - `{"all": true}` (or any malformed/unknown payload) -> [`Self::invalidate_all`]
     /// Apply a membership event delivered by the shared LISTEN connection.
     pub fn on_listen_event(&self, event: ListenEvent) {
         match event {
@@ -393,6 +390,9 @@ impl GroupResolver {
         }
     }
 
+    /// Process one `group_membership_changed` `LISTEN` notification payload.
+    ///
+    /// - `{"all": true}` (or any malformed/unknown payload) -> [`Self::invalidate_all`]
     /// - `{"user_id": N}` (`N > 0`) -> [`Self::invalidate_user`]
     pub fn on_notification(&self, payload: &str) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {

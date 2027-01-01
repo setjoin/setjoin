@@ -145,7 +145,7 @@ impl DavBasicAuth {
         surface: ProtocolSurface,
         r: &mut Request<Body>,
         c: &RequestContext,
-    ) -> Result<(setjoin_authz::Authorized, UserPrincipal), Response<Body>> {
+    ) -> Result<(setjoin_authz::Authorized, UserPrincipal), Box<Response<Body>>> {
         let owned;
         let gate = match gate {
             Some(g) => g,
@@ -160,7 +160,8 @@ impl DavBasicAuth {
         {
             Ok(adm) => adm,
             Err((denial, denied_user)) => {
-                return Err(map_dav_denial(surface, tx_factory, r, c, denial, denied_user).await);
+                let response = map_dav_denial(surface, tx_factory, r, c, denial, denied_user).await;
+                return Err(Box::new(response));
             }
         };
         let auth = match admission.to_authorized(tx_factory.app_pool(), false).await {
@@ -170,13 +171,13 @@ impl DavBasicAuth {
                     r.headers().get("x-request-id"),
                     crate::jmap::random().unwrap_or([0; 16]),
                 );
-                return Err(crate::caldav::reply(
+                return Err(Box::new(crate::caldav::reply(
                     500,
                     String::new(),
                     None,
                     c.identity.proto,
                     id,
-                ));
+                )));
             }
         };
         let Ok(user_principal) = admission.mint_user(tx_factory).await else {
@@ -184,13 +185,13 @@ impl DavBasicAuth {
                 r.headers().get("x-request-id"),
                 crate::jmap::random().unwrap_or([0; 16]),
             );
-            return Err(crate::caldav::reply(
+            return Err(Box::new(crate::caldav::reply(
                 500,
                 String::new(),
                 None,
                 c.identity.proto,
                 id,
-            ));
+            )));
         };
         Ok((auth, user_principal))
     }
@@ -204,7 +205,7 @@ impl DavBasicAuth {
         issuer: &str,
         r: &mut Request<Body>,
         c: &RequestContext,
-    ) -> Result<GateAdmission, Response<Body>> {
+    ) -> Result<GateAdmission, Box<Response<Body>>> {
         let owned;
         let gate = match gate {
             Some(g) => g,
@@ -227,7 +228,9 @@ impl DavBasicAuth {
             .await
         {
             Ok(adm) => Ok(adm),
-            Err((denial, _)) => Err(map_drive_native_denial(r, c, denial, had_jwt).await),
+            Err((denial, _)) => Err(Box::new(
+                map_drive_native_denial(r, c, denial, had_jwt).await,
+            )),
         }
     }
 
@@ -238,7 +241,7 @@ impl DavBasicAuth {
         surface: ProtocolSurface,
         r: &mut Request<Body>,
         c: &RequestContext,
-    ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
+    ) -> Result<GateAdmission, (GateDenial, Option<Box<UserPrincipal>>)> {
         let body_bytes = capture_device_proof_body(r).await;
         let full_path = r
             .uri()
@@ -371,7 +374,7 @@ async fn map_dav_denial(
     r: &Request<Body>,
     c: &RequestContext,
     denial: GateDenial,
-    denied_user: Option<UserPrincipal>,
+    denied_user: Option<Box<UserPrincipal>>,
 ) -> Response<Body> {
     match denial {
         GateDenial::ThreatRejected { delay } => {
@@ -429,7 +432,7 @@ async fn map_dav_denial(
             r,
             c,
             hyper::StatusCode::FORBIDDEN,
-            crate::problem::middleware(403, &title, &detail),
+            crate::problem::middleware(403, title, detail),
             false,
         ),
         GateDenial::DeviceRevoked => {
@@ -614,7 +617,7 @@ async fn map_drive_native_denial(
             r,
             c,
             hyper::StatusCode::FORBIDDEN,
-            crate::problem::middleware(403, &title, &detail),
+            crate::problem::middleware(403, title, detail),
             false,
         ),
         GateDenial::DeviceRevoked => {
@@ -747,16 +750,25 @@ mod tests {
         };
         let req = Request::get("/dav/cal")
             .header(hyper::header::AUTHORIZATION, "Basic dXNlcjpzZWNyZXQ=")
-            .body(http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed())
+            .body(
+                http_body_util::Empty::<bytes::Bytes>::new()
+                    .map_err(|n| match n {})
+                    .boxed(),
+            )
             .unwrap();
         let denials = vec![
-            GateDenial::ThreatRejected { delay: std::time::Duration::ZERO },
+            GateDenial::ThreatRejected {
+                delay: std::time::Duration::ZERO,
+            },
             GateDenial::InvalidCredential,
             GateDenial::SessionRevoked,
             GateDenial::DenylistUnavailable,
             GateDenial::TokenBindingFailed,
             GateDenial::SignInFrequencyExpired,
-            GateDenial::DeviceComplianceFailed { title: "noncompliant", detail: "update" },
+            GateDenial::DeviceComplianceFailed {
+                title: "noncompliant",
+                detail: "update",
+            },
             GateDenial::DeviceRevoked,
             GateDenial::DeviceLockdown,
             GateDenial::PolicyBlocked {
@@ -765,7 +777,10 @@ mod tests {
                 terms_id: 1,
                 correlation_id: None,
             },
-            GateDenial::StepUpRequired { reason: "mfa".into(), correlation_id: None },
+            GateDenial::StepUpRequired {
+                reason: "mfa".into(),
+                correlation_id: None,
+            },
             GateDenial::EntitlementDenied("calendar".into()),
             GateDenial::CsrfOrOriginRejected,
             GateDenial::EdgeRateLimited,
@@ -778,7 +793,8 @@ mod tests {
             GateDenial::GuestRefused,
         ];
         for d in denials {
-            let r1 = map_dav_denial(ProtocolSurface::CalDav, &tx, &req, &ctx, d.clone(), None).await;
+            let r1 =
+                map_dav_denial(ProtocolSurface::CalDav, &tx, &req, &ctx, d.clone(), None).await;
             assert!(r1.status().as_u16() >= 400);
             let r2 = map_drive_native_denial(&req, &ctx, d.clone(), true).await;
             assert!(r2.status().as_u16() >= 400);
