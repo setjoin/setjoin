@@ -37,6 +37,10 @@ audit event before it reads data. A failed audit or a change that would
 widen the proof's reach stops the read. Verify both downloads and refusal
 cases in the [gateway tests](../../../bins/setjoind/tests/agent_admin_governance.rs).
 
+The [JMAP visibility hint](../jmap/DOX.md#scoped-agent-audit-discovery)
+opens Audit for scoped viewers without requiring a successful organization
+overview. It grants no additional role or console access.
+
 ## Agent request and error contracts
 
 See [request validation and error responses](requests.DOX.md#agent-request-and-error-contracts)

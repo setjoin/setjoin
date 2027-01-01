@@ -1570,6 +1570,27 @@ async fn audit_query_and_export_use_only_their_own_ou_assignments() {
         notify_sock,
     } = start_gateway(&tmp, None);
     let actor_session = login(&client, &base, login_name, &password).await;
+    let discovery = async || {
+        let response = client
+            .get(format!("{base}/.well-known/jmap"))
+            .bearer_auth(&actor_session)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let session: Value = response.json().await.unwrap();
+        session["capabilities"]["urn:setjoin:params:jmap:mail"]["admin"].clone()
+    };
+    let scoped_menu = |menu: &Value, export: bool| {
+        assert_eq!(
+            menu["agentAudit"],
+            json!({"query":true, "export":export, "accessOnly":true})
+        );
+        let consoles = menu["consoles"].as_array().unwrap();
+        assert_eq!(consoles.iter().filter(|id| *id == "access").count(), 1);
+        assert!(!consoles.contains(&json!("logs")));
+        assert_eq!(menu["permissions"], json!(["users.create"]));
+    };
     let get = async |suffix: &str| {
         client
             .get(format!("{base}/api/admin/agent/audit{suffix}"))
@@ -1579,7 +1600,16 @@ async fn audit_query_and_export_use_only_their_own_ou_assignments() {
             .unwrap()
     };
     assert_eq!(get("").await.status(), 403);
+    assert!(discovery().await.get("agentAudit").is_none());
     make_user_admin(&owner, actor, reader, Some(sales), actor).await;
+    scoped_menu(&discovery().await, false);
+    let overview = client
+        .get(format!("{base}/api/admin/agent/overview"))
+        .bearer_auth(&actor_session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overview.status(), 403);
     let read_page = get("").await;
     assert_eq!(read_page.status(), 200);
     let read_page: AdminAgentAuditResponse = read_page.json().await.unwrap();
@@ -1592,6 +1622,7 @@ async fn audit_query_and_export_use_only_their_own_ou_assignments() {
     assert_eq!(get(export).await.status(), 403);
 
     make_user_admin(&owner, actor, exporter, Some(eng), actor).await;
+    scoped_menu(&discovery().await, true);
     let combined: AdminAgentAuditResponse = get("").await.json().await.unwrap();
     for target in [a, b] {
         assert!(combined
@@ -1633,6 +1664,7 @@ async fn audit_query_and_export_use_only_their_own_ou_assignments() {
         )
         .await
         .unwrap();
+    scoped_menu(&discovery().await, true);
     for filter in [
         format!("userId={b}"),
         format!("grantId={grant_b}"),
@@ -1651,6 +1683,33 @@ async fn audit_query_and_export_use_only_their_own_ou_assignments() {
         1
     );
     assert_eq!(get("").await.status(), 403);
+    assert!(discovery().await.get("agentAudit").is_none());
+
+    make_user_admin(&owner, actor, reader, None, actor).await;
+    let global = discovery().await;
+    assert!(global.get("agentAudit").is_none());
+    assert!(global["consoles"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("logs")));
+    make_user_admin(&owner, actor, exporter, Some(eng), actor).await;
+    let mixed = discovery().await;
+    assert_eq!(mixed["agentAudit"]["export"], true);
+    assert_eq!(mixed["permissions"], global["permissions"]);
+    assert!(mixed["consoles"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("access")));
+    assert_eq!(
+        owner
+            .execute(
+                "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=ANY($2)",
+                &[&actor, &vec![reader, exporter]],
+            )
+            .await
+            .unwrap(),
+        2
+    );
     proc.finish_checked(&notify_sock).await.unwrap();
     owner
         .execute(

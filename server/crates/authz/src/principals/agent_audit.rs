@@ -78,6 +78,10 @@ impl AgentAuditProof {
     pub const fn action(&self) -> AgentAuditAction {
         self.action
     }
+
+    pub const fn is_scoped(&self) -> bool {
+        !self.global
+    }
 }
 
 impl AdminPrincipal {

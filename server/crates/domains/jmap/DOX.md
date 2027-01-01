@@ -225,6 +225,17 @@ An unresolved commit returns 503 without a lookup ID.
 
 See also [guest discovery](discovery.DOX.md#mailbox-less-discovery-406).
 
+### Scoped Agent audit discovery
+
+On signed admin requests, [session discovery](src/http/discovery.rs)
+checks audit permissions against the live [Agent authority](../../authz/DOX.md#agent-audit-authority).
+Keep a generic audit key only when it qualifies for the global gate.
+For a scoped viewer the vendor mail capability adds `admin.agentAudit`
+with boolean `query`, `export` and `accessOnly`. The last field is true
+when only Agent audit adds Access to `admin.consoles`. An unavailable
+principal supplies no audit access. The hint contains no OU identifiers
+and confers no authority to read entries. Each request rechecks its scope.
+
 ### Deleted items discovery
 
 The authenticated member document at `/.well-known/jmap` reports
