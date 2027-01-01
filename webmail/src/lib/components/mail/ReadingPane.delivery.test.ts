@@ -141,7 +141,7 @@ describe('ReadingPane — "Inspect delivery" overflow menu trigger', () => {
 				mxHost: null, nextAttemptAt: null, lastSmtpCode: 550, lastSmtpText: null,
 			}],
 		});
-		const onResend = vi.fn();
+		const onResend = vi.fn(() => true).mockReturnValueOnce(false);
 		const selected = makeEmail({ id: 'selected' });
 		const bounced = makeEmail({ id: 'bounced' });
 		const view = render(ReadingPane, {
@@ -158,6 +158,10 @@ describe('ReadingPane — "Inspect delivery" overflow menu trigger', () => {
 		await view.rerender({ composeDisabled: false });
 		await fireEvent.click(view.getByRole('button', { name: /resend/i }));
 		expect(onResend).toHaveBeenCalledTimes(1);
+		expect(view.getByRole('dialog')).toBeVisible();
+		await fireEvent.click(view.getByRole('button', { name: /resend/i }));
+		expect(onResend).toHaveBeenCalledTimes(2);
+		expect(view.queryByRole('dialog')).toBeNull();
 	});
 
 	it('renders a "More actions" menu trigger button', () => {

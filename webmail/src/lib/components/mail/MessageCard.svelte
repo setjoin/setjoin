@@ -63,7 +63,7 @@
 		onForward: () => void;
 		contextForwardBlocked?: boolean;
 		/** Resend after NDR/bounce — surfaced by this card's DeliveryPanel only when bounced>0. */
-		onResend?: () => void;
+		onResend?: () => boolean;
 		onVoteResponse?: (option: string) => void;
 		/** #13 shared-mailbox use-surface DANGER STATE: read-only shared-mailbox
 		 *  grant — Reply/Reply-all/Forward render DISABLED with a tooltip

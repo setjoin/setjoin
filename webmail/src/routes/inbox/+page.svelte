@@ -1018,9 +1018,9 @@
 	// Resend after NDR/bounce: a FRESH compose seeded with the original
 	// recipients/subject/body (resendPrefill carries no id — brand-new submission,
 	// never a reuse of the immutable bounced queue row / its Message-ID).
-	function resendEmail() {
-		if (!selectedSource || isCiphertext(selectedSource) || selectedPolicy?.kind !== 'advisory') return;
-		openComposeInContext(resendPrefill(selectedSource));
+	function resendEmail(): boolean {
+		if (!selectedSource || isCiphertext(selectedSource) || selectedPolicy?.kind !== 'advisory') return false;
+		return openComposeInContext(resendPrefill(selectedSource)) !== null;
 	}
 
 	function replyAllTo() {

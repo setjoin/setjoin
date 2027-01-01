@@ -22,7 +22,7 @@
 		rawUrl?: string;
 		open: boolean;
 		/** Resend after NDR — fresh compose seeded from the original message. Shown only when a recipient bounced. */
-		onResend?: () => void;
+		onResend?: () => boolean;
 		onClose: () => void;
 	} = $props();
 	const { emailId, rawUrl, open, onResend, onClose } = $derived(props);
@@ -151,6 +151,10 @@
 		return { total, delivered, bounced, retrying, leadIcon, allDelivered, lead };
 	});
 
+	function handleResend() {
+		if (onResend?.() === true) onClose();
+	}
+
 	// D-D9 retention-skew: queue alive (overallStatus present) but per-recipient detail pruned.
 	const retentionSkew = $derived(
 		isOutbound && (trace?.recipients?.length ?? 0) === 0 && (trace?.overallStatus ?? '') !== '',
@@ -239,7 +243,7 @@
 						<!-- Resend after NDR: a brand-new compose seeded from this message (not
 						     an un-bounce of the immutable queue row). Only offered when a bounce
 						     is the reason there's something to resend. -->
-						<Button variant="secondary" size="sm" onclick={onResend}>
+						<Button variant="secondary" size="sm" onclick={handleResend}>
 							{#snippet icon()}<Icon name="Send" size={14} />{/snippet}
 							{t('triage.resend')}
 						</Button>

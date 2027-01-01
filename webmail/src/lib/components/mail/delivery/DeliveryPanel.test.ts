@@ -125,13 +125,15 @@ describe('DeliveryPanel', () => {
 		expect(view.container.querySelector('.dp__digest-icon--warn')).toBeInTheDocument();
 	});
 
-	it('shows a Resend button in the bounced digest and fires onResend', async () => {
+	it.each([false, true])('closes delivery details only when Resend opens a draft (opened=%s)', async (opened) => {
 		mockTrace.mockResolvedValue(bouncedTrace);
-		const onResend = vi.fn();
-		render(DeliveryPanel, { emailId: '11', rawUrl: '/messages/11/download', open: true, onResend, onClose: () => {} });
+		const onResend = vi.fn(() => opened);
+		const onClose = vi.fn();
+		render(DeliveryPanel, { emailId: '11', rawUrl: '/messages/11/download', open: true, onResend, onClose });
 		const btn = await screen.findByRole('button', { name: /resend/i });
 		await fireEvent.click(btn);
 		expect(onResend).toHaveBeenCalledTimes(1);
+		expect(onClose).toHaveBeenCalledTimes(opened ? 1 : 0);
 	});
 
 	it('hides Resend when nothing bounced (all delivered)', async () => {

@@ -54,7 +54,7 @@
 		onReplyAll?: () => void;
 		onForward: () => void;
 		/** Resend after NDR/bounce — a fresh compose (DeliveryPanel shows it only when bounced>0). */
-		onResend?: () => void;
+		onResend?: () => boolean;
 		onToggleRead?: (read: boolean) => void;
 		onFollowUp?: (sel: FollowUpSelection) => void;
 		onCreateTask?: () => void;
