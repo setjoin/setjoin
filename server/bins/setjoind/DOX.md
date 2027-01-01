@@ -154,6 +154,11 @@ item changes in the same batch. Stale entries receive `ErrorInvalidChangeKey`.
 An unknown commit or inconsistent reducer result yields no keys. Verify
 `production_ews_update_item_committed_keys_and_retries` in `suite_misc` on PG17.
 
+Scheduled `SetUserOofSettings` accepts only whole UTC days, including midnight
+timestamps with all-zero fractions. The host stores the day before the exclusive
+end as the inclusive vacation end date. `GetUserOofSettings` returns the next
+midnight as the exclusive end.
+
 Production streaming subscriptions cover Inbox `NewMailEvent` only. Bind each
 in-memory lease to the tenant, owner, mailbox generation and token family for
 at most 30 minutes or the remaining token lifetime. Recheck the session and

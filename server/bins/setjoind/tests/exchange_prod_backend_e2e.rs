@@ -1013,6 +1013,109 @@ async fn check_oof_headers(
     Ok(())
 }
 
+async fn check_scheduled_oof(
+    client: &Client,
+    base: &str,
+    token: &str,
+    owner: &Pg,
+    (own, address): (&Account, &str),
+    (foreign, other): (&Account, &str),
+) -> Result<(), BoxError> {
+    use ews_soap::Operation::{GetUserOofSettings, SetUserOofSettings};
+    let post = |op: ews_soap::Operation, target: &str, fields: &str| {
+        let name = op.name();
+        let xml = ews_xml(&format!(
+            "<m:{name}Request><t:Mailbox><t:Address>{target}</t:Address></t:Mailbox>\
+             {fields}</m:{name}Request>"
+        ));
+        ews_post(client, base, token, &xml)
+    };
+    let schedule = |start: &str, end: &str| {
+        format!(
+            "<t:UserOofSettings><t:OofState>Scheduled</t:OofState>\
+             <t:ExternalAudience>Known</t:ExternalAudience>\
+             <t:Duration><t:StartTime>{start}</t:StartTime>\
+             <t:EndTime>{end}</t:EndTime></t:Duration>\
+             <t:InternalReply><t:Message>Back on Friday</t:Message></t:InternalReply>\
+             <t:ExternalReply><t:Message>Away</t:Message></t:ExternalReply></t:UserOofSettings>"
+        )
+    };
+    let (_, audits) = vacation_snapshot(owner, own).await?;
+    let untouched = vacation_snapshot(owner, foreign).await?;
+    let start = "2024-02-28T00:00:00.000Z";
+    let end = "2024-03-01T00:00:00.0000000Z";
+    let settings = schedule(start, end);
+    let set = operation_reply(
+        post(SetUserOofSettings, address, &settings),
+        StatusCode::OK,
+        SetUserOofSettings,
+    )
+    .await?;
+    assert!(set.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+    assert!(!set.contains(address) && !set.contains("Back on Friday") && !set.contains("Away"));
+    let saved = vacation_snapshot(owner, own).await?;
+    assert_eq!(saved.1, audits + 1);
+    let row: Value = serde_json::from_str(saved.0.as_deref().ok_or("missing OOF row")?)?;
+    assert_eq!(row["enabled"], true);
+    // mail_vacation_reply.sql includes end_date. EWS ends at the next midnight.
+    assert_eq!(row["start_date"], "2024-02-28");
+    assert_eq!(row["end_date"], "2024-02-29");
+    assert_eq!(row["external_audience"], "contacts");
+    assert_eq!(row["body_text"], "Back on Friday");
+    assert_eq!(row["body_external"], "Away");
+
+    let get = operation_reply(
+        post(GetUserOofSettings, address, ""),
+        StatusCode::OK,
+        GetUserOofSettings,
+    )
+    .await?;
+    assert!(get.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+    assert_eq!(get.matches("<t:OofSettings>").count(), 1);
+    assert!(get.contains(
+        "<t:OofSettings><t:OofState>Scheduled</t:OofState>\
+         <t:ExternalAudience>Known</t:ExternalAudience>\
+         <t:Duration><t:StartTime>2024-02-28T00:00:00Z</t:StartTime>\
+         <t:EndTime>2024-03-01T00:00:00Z</t:EndTime></t:Duration>\
+         <t:InternalReply><t:Message>Back on Friday</t:Message></t:InternalReply>\
+         <t:ExternalReply><t:Message>Away</t:Message></t:ExternalReply></t:OofSettings>"
+    ));
+    assert_eq!(vacation_snapshot(owner, own).await?, saved);
+    assert_eq!(vacation_snapshot(owner, foreign).await?, untouched);
+
+    let invalid = (StatusCode::BAD_REQUEST, "ErrorInvalidRequest");
+    let partial = (StatusCode::SERVICE_UNAVAILABLE, "ErrorInternalServerError");
+    for (first, last, (status, code)) in [
+        ("2024-02-28T00:00:00.000000001Z", end, partial),
+        (start, "2024-03-01T00:00:00.000000001Z", partial),
+        ("2024-02-28T12:00:00Z", end, partial),
+        (start, "2024-02-29T23:59:59Z", partial),
+        ("2024-02-28T00:00:00.Z", end, invalid),
+        ("2024-02-28T00:00:00+00:00", end, invalid),
+        (start, "2024-03-01T00:00:00.0000000000Z", invalid),
+        (start, "2024-02-30T00:00:00Z", invalid),
+        (start, "2024-02-28T00:00:00Z", invalid),
+        (end, start, invalid),
+    ] {
+        let request = post(SetUserOofSettings, address, &schedule(first, last));
+        let fault = operation_reply(request, status, SetUserOofSettings).await?;
+        assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+        assert!(!fault.contains("Back on Friday") && !fault.contains("Away"));
+        assert_eq!(vacation_snapshot(owner, own).await?, saved);
+    }
+    for (op, fields) in [
+        (SetUserOofSettings, settings.as_str()),
+        (GetUserOofSettings, ""),
+    ] {
+        let fault = operation_reply(post(op, other, fields), StatusCode::FORBIDDEN, op).await?;
+        assert!(fault.contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
+        assert!(!fault.contains("Back on Friday") && !fault.contains("Away"));
+        assert_eq!(vacation_snapshot(owner, own).await?, saved);
+        assert_eq!(vacation_snapshot(owner, foreign).await?, untouched);
+    }
+    Ok(())
+}
+
 const REPORT: &str = "/api/admin/exchange-protocols";
 
 async fn report_denied(request: RequestBuilder, status: StatusCode) -> Result<(), BoxError> {
@@ -1166,6 +1269,15 @@ async fn exercise(
     let projected = check_get_item(client, base, &token, owner, own, foreign).await?;
     let text_request = check_text_body(client, base, &token, owner, own, foreign).await?;
     check_oof_headers(client, base, &token, owner, own, &address).await?;
+    check_scheduled_oof(
+        client,
+        base,
+        &token,
+        owner,
+        (own, &address),
+        (foreign, &other),
+    )
+    .await?;
     let (send_item, draft_id) =
         check_save_only_and_send_item(client, base, &token, db, owner, own, foreign).await?;
     let submit = || ews_post(client, base, &token, &send_item);

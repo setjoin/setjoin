@@ -148,6 +148,25 @@ fn utc_key(value: &str) -> Result<(&str, &str), Error> {
     Ok((whole, fraction))
 }
 
+impl<'a> Duration<'a> {
+    /// Return the start and exclusive end dates for a whole-day UTC interval.
+    pub fn utc_midnight_dates(self) -> Result<(&'a str, &'a str), Error> {
+        fn midnight(value: &str) -> Result<&str, Error> {
+            match utc_key(value)? {
+                (whole, "") => whole.strip_suffix("T00:00:00").ok_or(InvalidDuration),
+                _ => Err(InvalidDuration),
+            }
+        }
+
+        let start = midnight(self.start)?;
+        let end = midnight(self.end)?;
+        if start >= end {
+            return Err(InvalidDuration);
+        }
+        Ok((start, end))
+    }
+}
+
 impl OofSettings<'_> {
     fn validate(&self) -> Result<(), Error> {
         if let Some(duration) = self.duration {
@@ -1039,6 +1058,49 @@ mod tests {
             );
         }
         assert!(parse(&xml.replace("2024-02-29T00:00:00.09Z", "2000-02-29T23:59:59Z")).is_ok());
+    }
+
+    #[test]
+    fn utc_midnight_dates_preserve_the_exclusive_end_with_zero_fractions() {
+        let fractions = ["", ".0", ".000", ".0000000", ".000000000"];
+        for first in fractions {
+            for last in fractions {
+                let duration = Duration {
+                    start: &format!("2024-02-29T00:00:00{first}Z"),
+                    end: &format!("2024-03-01T00:00:00{last}Z"),
+                };
+                assert_eq!(
+                    duration.utc_midnight_dates(),
+                    Ok(("2024-02-29", "2024-03-01")),
+                    "{duration:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn utc_midnight_dates_reject_partial_days_and_invalid_intervals() {
+        let first = "2024-02-28T00:00:00Z";
+        let last = "2024-03-01T00:00:00Z";
+        for (start, end) in [
+            ("2024-02-28T00:00:00.000000001Z", last),
+            (first, "2024-03-01T00:00:00.000000001Z"),
+            ("2024-02-28T12:00:00Z", last),
+            (first, "2024-02-29T23:59:59.000Z"),
+            ("2024-02-28T00:00:00.Z", last),
+            (first, "2024-03-01T00:00:00.0000000000Z"),
+            ("2024-02-28T00:00:00+00:00", last),
+            (first, "2024-02-30T00:00:00Z"),
+            (first, "2024-02-28T00:00:00.000Z"),
+            (last, first),
+        ] {
+            let duration = Duration { start, end };
+            assert_eq!(
+                duration.utc_midnight_dates(),
+                Err(InvalidDuration),
+                "{duration:?}"
+            );
+        }
     }
 
     #[test]

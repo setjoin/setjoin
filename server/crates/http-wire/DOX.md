@@ -46,6 +46,10 @@ and optional decimal ports from 1 through 65535. Preserve URNs and valid
 percent escapes in paths and queries. Reject malformed escapes, controls
 and backslashes. Compare the literal actor without URL repair or network access.
 
+OOF timestamps use UTC with a trailing `Z` and up to nine fractional digits.
+`Duration::utc_midnight_dates` returns the start and exclusive end dates only
+for increasing intervals between exact UTC midnights. Zero fractions are valid.
+
 [GetStreamingEvents](src/ews_streaming_notify.rs) accepts 1–100 distinct
 subscription IDs in 16 KiB and a 1–30 minute timeout capped by lease expiry.
 `enqueue_batch` stages the whole page with strictly increasing watermarks.

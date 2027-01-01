@@ -1141,14 +1141,8 @@ fn vacation_payload(settings: oof::OofSettings<'_>) -> Result<Value, DispatchErr
     let unavailable = DispatchError::Unavailable;
     let (start, end) = match (settings.state, settings.duration) {
         (OofState::Scheduled, Some(duration)) => {
-            let first = duration
-                .start
-                .strip_suffix("T00:00:00Z")
-                .ok_or(unavailable)?;
-            let last = duration
-                .end
-                .strip_suffix("T00:00:00Z")
-                .ok_or(unavailable)?
+            let (first, end) = duration.utc_midnight_dates().map_err(|_| unavailable)?;
+            let last = end
                 .parse::<jiff::civil::Date>()
                 .map_err(|_| unavailable)?
                 .yesterday()
@@ -3549,10 +3543,18 @@ mod tests {
             message: "Away",
         });
         let payload = vacation_payload(settings).unwrap();
+        assert_eq!(payload["start"], "2024-02-28");
         assert_eq!(payload["end"], "2024-02-29");
         assert_eq!(payload["audience"], "contacts");
         settings.duration.as_mut().unwrap().start = "2024-02-28T12:00:00Z";
         assert!(vacation_payload(settings).is_err());
+        settings.duration = Some(oof::Duration {
+            start: "2024-02-28T00:00:00.000Z",
+            end: "2024-03-01T00:00:00.0000000Z",
+        });
+        assert_eq!(vacation_payload(settings).unwrap(), payload);
+        settings.duration.as_mut().unwrap().end = "2024-03-01T00:00:00.000000001Z";
+        assert_eq!(vacation_payload(settings), Err(DispatchError::Unavailable));
     }
 
     #[test]
