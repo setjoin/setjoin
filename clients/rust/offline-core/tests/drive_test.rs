@@ -407,7 +407,9 @@ fn import_and_grant(
 }
 
 fn http_get(port: u16, path: &str, range: Option<&str>) -> (u16, Vec<u8>, Vec<(String, String)>) {
-    let mut req = ureq::agent().get(&format!("http://127.0.0.1:{port}{path}"));
+    let mut req = ureq::agent()
+        .get(&format!("http://127.0.0.1:{port}{path}"))
+        .timeout(std::time::Duration::from_secs(10));
     if let Some(r) = range {
         req = req.set("Range", r);
     }
@@ -501,27 +503,50 @@ fn unknown_and_revoked_tickets_404_and_tickets_are_random() {
     assert_eq!(s, 404, "revoked ticket must 404");
 }
 
+fn assert_listener_closed(port: u16) {
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let addr = (Ipv4Addr::LOCALHOST, port).into();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                assert!(Instant::now() <= deadline, "late shutdown on {addr}");
+                return;
+            }
+            Err(e) => panic!("unexpected connection error on {addr}: {e}"),
+            Ok(stream) => drop(stream),
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10)),
+        );
+    }
+    panic!("preview listener still accepting connections on {addr}");
+}
+
 #[test]
 fn serve_stop_and_wipe_kill_the_listener() {
     let dir = tempfile::tempdir().unwrap();
     let c = core(&dir);
     let _policy = policy_guard();
-    let (port, _ticket, _) = import_and_grant(&dir, &c, 4096);
+    let serve = || {
+        let (port, ticket, expected) = import_and_grant(&dir, &c, 4096);
+        let (status, body, _) = http_get(port, &ticket, None);
+        assert_eq!(status, 200);
+        assert_eq!(body, expected);
+        port
+    };
+    let port = serve();
     c.drive_serve_stop("drive".into()).unwrap();
-    assert!(
-        ureq::agent()
-            .get(&format!("http://127.0.0.1:{port}/t/x"))
-            .call()
-            .is_err(),
-        "stopped server must refuse connections"
-    );
-    // restart, then wipe must also stop it (a wiped vault may not keep serving)
-    let (port2, _t, _) = import_and_grant(&dir, &c, 4096);
+    assert_listener_closed(port);
+
+    let port = serve();
     c.wipe("drive".into()).unwrap();
-    assert!(ureq::agent()
-        .get(&format!("http://127.0.0.1:{port2}/t/x"))
-        .call()
-        .is_err());
+    assert_listener_closed(port);
 }
 
 #[test]
