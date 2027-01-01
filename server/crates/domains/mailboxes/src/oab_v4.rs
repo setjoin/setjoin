@@ -260,7 +260,7 @@ fn literal_header(size: usize) -> [u8; 18] {
     let bits = 0x3000_0000 | ((size as u32) << 4);
     header[2..4].copy_from_slice(&((bits >> 16) as u16).to_le_bytes());
     header[4..6].copy_from_slice(&(bits as u16).to_le_bytes());
-    for offset in header[6..].chunks_exact_mut(4) {
+    for offset in header[6..].as_chunks_mut::<4>().0 {
         offset[0] = 1;
     }
     header

@@ -308,9 +308,9 @@ impl GuestDomainExpireGuard {
                         *current = next;
                     }
                 }
-                return Err(*current);
+                Err(*current)
             }
-            None if self.reject_untracked => return Err(Denied),
+            None if self.reject_untracked => Err(Denied),
             Some(record) => {
                 if let Some(reason) = incoming {
                     *record = Record::Terminal(reason);

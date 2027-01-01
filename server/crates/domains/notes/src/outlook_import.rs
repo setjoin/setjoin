@@ -82,15 +82,15 @@ fn check_value(value: &Value, depth: usize, part: Part) -> Result<(), NotesError
                 check_value(item, next, child)?;
             }
         }
-        Value::String(s) => {
+        Value::String(s)
             if s.chars().any(|c| match part {
                 // Unsupported body controls are quarantined by prepare_record.
                 Text { staging: true } => c == '\0',
                 Text { staging: false } => c.is_control() && !matches!(c, '\r' | '\n' | '\t'),
                 _ => c.is_control(),
-            }) {
-                return Err(NotesError::InvalidDocument);
-            }
+            }) =>
+        {
+            return Err(NotesError::InvalidDocument);
         }
         _ => {}
     }

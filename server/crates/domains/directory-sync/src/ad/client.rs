@@ -488,7 +488,7 @@ impl AdClient {
         guid: &str,
     ) -> Result<String, ClientError> {
         let raw = guid_from_string(guid)
-            .ok_or_else(|| ClientError::Search(format!("AD user lookup: invalid objectGUID")))?;
+            .ok_or_else(|| ClientError::Search("AD user lookup: invalid objectGUID".into()))?;
         let filter_text = format!("(objectGUID={})", escape_binary_filter(&raw));
         let (entries, status) = ldap
             .with_timeout(TIMEOUT)

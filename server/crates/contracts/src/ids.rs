@@ -52,7 +52,7 @@ impl Digest {
                 _ => Err(InvalidId),
             }
         }
-        for (i, pair) in s.as_bytes().chunks_exact(2).enumerate() {
+        for (i, pair) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             bytes[i] = nibble(pair[0])? * 16 + nibble(pair[1])?;
         }
         Ok(Self(bytes))

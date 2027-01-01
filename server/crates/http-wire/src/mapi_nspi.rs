@@ -59,6 +59,14 @@ impl TryFrom<&str> for RequestType {
     type Error = Error;
 
     fn try_from(value: &str) -> Result<Self, Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for RequestType {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "Bind" => Ok(Self::Bind),
             "Unbind" => Ok(Self::Unbind),
@@ -2196,10 +2204,12 @@ mod tests {
             client.encode_request(ctx, &frame(Request::Unbind { reserved: 0 })),
             Err(Error::InvalidSession)
         );
-        assert_eq!(
-            RequestType::try_from("Execute"),
-            Err(Error::UnsupportedRequestType)
-        );
+        for invalid in ["Execute", "bind", "Bind ", "Bind\0", "B\u{131}nd"] {
+            assert_eq!(
+                RequestType::try_from(invalid),
+                Err(Error::UnsupportedRequestType)
+            );
+        }
     }
 
     #[test]

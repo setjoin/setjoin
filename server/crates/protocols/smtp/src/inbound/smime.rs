@@ -149,7 +149,7 @@ fn verify_inner(
     let mut clock = None;
     for cert in embedded {
         let bytes = cert.to_der().map_err(|_| ())?;
-        let parsed = certificate::parse(&bytes)?;
+        let parsed = certificate::parse(&bytes).map_err(|_| ())?;
         let ca = parsed
             .basic_constraints()
             .map_err(|_| ())?
@@ -163,7 +163,7 @@ fn verify_inner(
     }
     // Require each embedded certificate to parse, including unused ones.
     for cert in embedded {
-        certificate::parse(&cert.to_der().map_err(|_| ())?)?;
+        certificate::parse(&cert.to_der().map_err(|_| ())?).map_err(|_| ())?;
     }
     let empty = Stack::new().map_err(|_| ())?;
     let integrity_roots = store(embedded.iter().map(|c| c.to_owned()).collect(), clock)?;
@@ -186,7 +186,7 @@ fn verify_inner(
         chain(leaf, embedded, &integrity_roots).ok_or(())?;
     }
     let leaf = signers[0].to_der().map_err(|_| ())?;
-    let parsed = certificate::parse(&leaf)?;
+    let parsed = certificate::parse(&leaf).map_err(|_| ())?;
     let emails = emails(&parsed);
     let mut verdict = Verdict {
         status: "untrusted",
@@ -212,7 +212,7 @@ fn verify_inner(
         };
         for (index, cert) in path.iter().enumerate() {
             let bytes = cert.to_der().map_err(|_| ())?;
-            let parsed = certificate::parse(&bytes)?;
+            let parsed = certificate::parse(&bytes).map_err(|_| ())?;
             // Apply EmailProtection EKU across the entire chain. Do
             // not enforce OpenSSL's additional S/MIME keyUsage/Netscape policy.
             if parsed

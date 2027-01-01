@@ -532,7 +532,9 @@ struct LockedBatch<'a> {
 fn email_snapshot(raw: &str, mailbox: i64) -> Result<String, SetError> {
     let result: Value = serde_json::from_str(raw).map_err(|_| SetError::ServerFail)?;
     let state = result["oldState"].as_str().ok_or(SetError::ServerFail)?;
-    if result["accountId"] != mailbox.to_string() || result["newState"] != state {
+    if result["accountId"].as_str() != Some(mailbox.to_string().as_str())
+        || result["newState"] != state
+    {
         return Err(SetError::ServerFail);
     }
     Ok(state.to_owned())
@@ -624,7 +626,7 @@ async fn run_locked_batch(
 
 fn snooze_error(raw: &str, message: i64) -> Result<Option<&'static str>, SetError> {
     let result: Value = serde_json::from_str(raw).map_err(|_| SetError::ServerFail)?;
-    if result["messageId"] != message.to_string() {
+    if result["messageId"].as_str() != Some(message.to_string().as_str()) {
         return Err(SetError::ServerFail);
     }
     match (result["snoozed"].as_bool(), result.get("type")) {
@@ -831,6 +833,9 @@ mod tests {
         }
         for raw in [
             r#"{"messageId":"6","snoozed":true}"#,
+            r#"{"messageId":5,"snoozed":true}"#,
+            r#"{"messageId":"05","snoozed":true}"#,
+            r#"{"snoozed":true}"#,
             r#"{"messageId":"5","snoozed":true,"type":"notFound"}"#,
             r#"{"messageId":"5","snoozed":false,"type":"snooze_tag_missing"}"#,
             r#"{"messageId":"5","snoozed":false}"#,
@@ -885,6 +890,12 @@ mod tests {
         }
         for raw in [
             r#"{"accountId":"13","oldState":"0","newState":"0"}"#,
+            r#"{"accountId":12,"oldState":"0","newState":"0"}"#,
+            r#"{"accountId":"012","oldState":"0","newState":"0"}"#,
+            r#"{"oldState":"0","newState":"0"}"#,
+            r#"{"accountId":"12","oldState":0,"newState":0}"#,
+            r#"{"accountId":"12","oldState":"0","newState":"00"}"#,
+            r#"{"accountId":"12","oldState":"0"}"#,
             r#"{"accountId":"12","oldState":null,"newState":"0"}"#,
             r#"{"accountId":"12","oldState":"0","newState":"1"}"#,
         ] {

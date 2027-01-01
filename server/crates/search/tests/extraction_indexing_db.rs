@@ -997,10 +997,8 @@ async fn ac3_full_domain_mail_chat_revisions_scheduled_and_drive_monotonic_water
         .try_get(0)
         .expect("uuid");
 
-    let sched_mail_payload = format!(
-        r#"{{"message_id": {m_sched_draft}, "received_at": "{}"}}"#,
-        ts_sched_draft.to_string()
-    );
+    let sched_mail_payload =
+        format!(r#"{{"message_id": {m_sched_draft}, "received_at": "{ts_sched_draft}"}}"#);
     let sched_mail_uuid: String = owner
         .query_one(
             "INSERT INTO public.scheduled_actions (action_kind, fire_at, payload, status, mailbox_id) \

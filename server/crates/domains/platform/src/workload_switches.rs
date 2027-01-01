@@ -31,6 +31,14 @@ impl TryFrom<&str> for WorkloadKey {
     type Error = Denial;
 
     fn try_from(key: &str) -> Result<Self, Denial> {
+        key.parse()
+    }
+}
+
+impl std::str::FromStr for WorkloadKey {
+    type Err = Denial;
+
+    fn from_str(key: &str) -> Result<Self, Self::Err> {
         metadata(key)
             .filter(|entry| entry.category == SwitchCategory::Workload)
             .map(|entry| Self(entry.key))

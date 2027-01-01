@@ -278,17 +278,16 @@ impl Jwk {
                 return false;
             }
         }
-        match (alg, &self.key) {
+        matches!(
+            (alg, &self.key),
             (
                 Alg::Rs256 | Alg::Rs384 | Alg::Rs512 | Alg::Ps256 | Alg::Ps384 | Alg::Ps512,
                 JwkKey::Rsa { .. },
-            ) => true,
-            (Alg::Es256, JwkKey::EcP256 { .. }) => true,
-            (Alg::Es384, JwkKey::EcP384 { .. }) => true,
-            (Alg::Es512, JwkKey::EcP521 { .. }) => true,
-            (Alg::EdDsa, JwkKey::Ed25519 { .. }) => true,
-            _ => false,
-        }
+            ) | (Alg::Es256, JwkKey::EcP256 { .. })
+                | (Alg::Es384, JwkKey::EcP384 { .. })
+                | (Alg::Es512, JwkKey::EcP521 { .. })
+                | (Alg::EdDsa, JwkKey::Ed25519 { .. })
+        )
     }
     fn verify(&self, alg: Alg, input: &[u8], sig: &[u8]) -> Result<(), ()> {
         use ring::signature::{
@@ -1208,9 +1207,12 @@ mod wave5b_tests {
         }
     }
 
+    type StubHandler = dyn Fn(&http::Request<Vec<u8>>) -> http::Response<Vec<u8>> + Send + Sync;
+    type RecordedCall = (String, String, Option<String>, String);
+
     struct StubHttp {
-        handler: Box<dyn Fn(&http::Request<Vec<u8>>) -> http::Response<Vec<u8>> + Send + Sync>,
-        calls: std::sync::Mutex<Vec<(String, String, Option<String>, String)>>,
+        handler: Box<StubHandler>,
+        calls: std::sync::Mutex<Vec<RecordedCall>>,
     }
     impl StubHttp {
         fn new(

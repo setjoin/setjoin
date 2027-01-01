@@ -123,10 +123,8 @@ fn string(tag: u32, bytes: &[u8]) -> Result<String> {
         20 => Ok(bytes.iter().map(|b| char::from(*b)).collect()),
         22 if bytes.is_ascii() => Ok(String::from_utf8(bytes.to_vec()).map_err(|_| ())?),
         30 if bytes.len() % 2 == 0 => {
-            let mut words: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|v| u16::from_be_bytes([v[0], v[1]]))
-                .collect();
+            let (pairs, _) = bytes.as_chunks::<2>();
+            let mut words: Vec<u16> = pairs.iter().copied().map(u16::from_be_bytes).collect();
             if words.last() == Some(&0) {
                 words.pop();
             }
@@ -272,10 +270,8 @@ fn alternatives(mut input: &[u8]) -> Result<()> {
                     uri(std::str::from_utf8(value.value()).map_err(|_| ())?)?;
                 }
             }
-            t if t == context(7, false) => {
-                if !matches!(value.value().len(), 4 | 16) {
-                    return Err(());
-                }
+            t if t == context(7, false) && !matches!(value.value().len(), 4 | 16) => {
+                return Err(());
             }
             _ => {}
         }
@@ -538,11 +534,15 @@ fn profile(der: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn parse(der: &[u8]) -> Result<X509Certificate<'_>> {
-    profile(der)?;
-    let (remaining, certificate) = x509_parser::parse_x509_certificate(der).map_err(|_| ())?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseError;
+
+pub fn parse(der: &[u8]) -> std::result::Result<X509Certificate<'_>, ParseError> {
+    profile(der).map_err(|_| ParseError)?;
+    let (remaining, certificate) =
+        x509_parser::parse_x509_certificate(der).map_err(|_| ParseError)?;
     if !remaining.is_empty() {
-        return Err(());
+        return Err(ParseError);
     }
     Ok(certificate)
 }
@@ -551,4 +551,19 @@ pub fn parse(der: &[u8]) -> Result<X509Certificate<'_>> {
 /// establish trust, verify a signature, or check the validity window.
 pub fn accepts_der(der: &[u8]) -> bool {
     parse(der).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{common_name, X509Name};
+    use x509_parser::prelude::FromDer;
+
+    #[test]
+    fn bmp_common_name_uses_big_endian_and_strips_terminal_nul() -> Result<(), &'static str> {
+        let der = b"\x30\x11\x31\x0f\x30\x0d\x06\x03\x55\x04\x03\x1e\x06\x00A\x03\xa9\x00\x00";
+        let (remaining, name) = X509Name::from_der(der).map_err(|_| "invalid test name")?;
+        assert!(remaining.is_empty());
+        assert_eq!(common_name(&name), "A\u{03a9}");
+        Ok(())
+    }
 }

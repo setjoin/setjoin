@@ -174,10 +174,12 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
     }
     let nonce_len = u16::from_be_bytes([envelope[11], envelope[12]]) as usize;
     let algo = envelope[4];
-    enum Cipher {
-        Aes(aead::LessSafeKey),
-        Sm4(sm4::Sm4),
+    enum Cipher<'a> {
+        Aes(&'a aead::LessSafeKey),
+        Sm4(&'a sm4::Sm4),
     }
+    let aes_key;
+    let sm4_key;
     let cipher = match algo {
         0 => {
             let algorithm = match key.len() {
@@ -194,10 +196,14 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
             };
             let unbound = aead::UnboundKey::new(algorithm, &key)
                 .map_err(|_| EnvelopeError("envelope: cipher init failed".into()))?;
-            Cipher::Aes(aead::LessSafeKey::new(unbound))
+            aes_key = aead::LessSafeKey::new(unbound);
+            Cipher::Aes(&aes_key)
         }
         1 => match sm4::Sm4::new(&key) {
-            Some(c) => Cipher::Sm4(c),
+            Some(c) => {
+                sm4_key = c;
+                Cipher::Sm4(&sm4_key)
+            }
             None => {
                 return err(format!(
                     "envelope: cipher init failed: sm4: invalid key size {}",
@@ -232,6 +238,6 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
                 .map_err(|_| auth_failed())?;
             Ok(plain.to_vec())
         }
-        Cipher::Sm4(c) => sm4::open(&c, &nonce, sealed, aad).ok_or_else(auth_failed),
+        Cipher::Sm4(c) => sm4::open(c, &nonce, sealed, aad).ok_or_else(auth_failed),
     }
 }

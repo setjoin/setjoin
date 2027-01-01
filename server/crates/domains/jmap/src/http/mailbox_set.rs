@@ -139,7 +139,7 @@ pub fn classify_locked_call(method: &str, raw_args: &str, client_id: &str) -> Op
 
 fn mailbox_snapshot(raw: &str, mailbox: i64) -> Result<String, SetError> {
     let result: Value = serde_json::from_str(raw).map_err(|_| SetError::ServerFail)?;
-    if result["accountId"] != mailbox.to_string() {
+    if result["accountId"].as_str() != Some(mailbox.to_string().as_str()) {
         return Err(SetError::ServerFail);
     }
     result["state"]
@@ -234,7 +234,9 @@ fn mailbox_response(
         }
         result = serde_json::json!({"accountId": mailbox.to_string(), "newState": initial});
     }
-    if result["accountId"] != mailbox.to_string() || !result["newState"].is_string() {
+    if result["accountId"].as_str() != Some(mailbox.to_string().as_str())
+        || !result["newState"].is_string()
+    {
         return Err(SetError::ServerFail);
     }
     // The batch reducer overlays each phase, including its oldState.
@@ -268,6 +270,24 @@ mod tests {
         assert!(matches!(bad.args, MailboxSetArgs::Invalid(_)));
         assert!(mailbox_snapshot(r#"{"accountId":"13","state":"0"}"#, 12).is_err());
         assert!(mailbox_snapshot(r#"{"accountId":"12","state":null}"#, 12).is_err());
+    }
+
+    #[test]
+    fn mailbox_replies_require_the_exact_account_id_and_string_state() {
+        for raw in [
+            r#"{"accountId":12,"state":"0","newState":"1"}"#,
+            r#"{"accountId":"012","state":"0","newState":"1"}"#,
+            r#"{"accountId":"13","state":"0","newState":"1"}"#,
+            r#"{"state":"0","newState":"1"}"#,
+            r#"{"accountId":"12","state":0,"newState":1}"#,
+            r#"{"accountId":"12"}"#,
+        ] {
+            assert_eq!(mailbox_snapshot(raw, 12), Err(SetError::ServerFail));
+            assert_eq!(
+                mailbox_response(raw, 12, "0".into(), false, &[]),
+                Err(SetError::ServerFail)
+            );
+        }
     }
 
     #[test]

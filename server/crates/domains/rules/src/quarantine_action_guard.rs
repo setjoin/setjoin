@@ -113,23 +113,28 @@ fn require_direct_user(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct AdminScope {
+    domain: Option<i64>,
+    unconfined: bool,
+    assignments: usize,
+}
+
 fn require_tenant_grant(
     tenant: i64,
     user_domain: Option<i64>,
-    admin_scope: Option<i64>,
-    unconfined: bool,
-    assignments: usize,
+    admin: AdminScope,
     has_global: impl FnOnce(&[&str]) -> bool,
     sod: Option<&BTreeSet<String>>,
     verify: impl FnOnce(i64, &'static str) -> bool,
 ) -> Result<(), Denial> {
     if tenant <= 0
         || user_domain != Some(tenant)
-        || admin_scope.is_some_and(|id| id != tenant)
-        || !unconfined
-        || assignments == 0
+        || admin.domain.is_some_and(|id| id != tenant)
+        || !admin.unconfined
+        || admin.assignments == 0
         || sod.is_some_and(|classes| classes.len() != 1 || !classes.contains("security"))
-        || ((admin_scope.is_none() || assignments > 1) && !has_global(&[PERMISSION]))
+        || ((admin.domain.is_none() || admin.assignments > 1) && !has_global(&[PERMISSION]))
         || !verify(tenant, PERMISSION)
     {
         return Err(Denial::Forbidden);
@@ -177,9 +182,11 @@ impl Guard {
         require_tenant_grant(
             self.scope.tenant_id,
             user.domain_id(),
-            admin.enforced_domain_scope(),
-            admin.is_unconfined(),
-            admin.role_group_ids().len(),
+            AdminScope {
+                domain: admin.enforced_domain_scope(),
+                unconfined: admin.is_unconfined(),
+                assignments: admin.role_group_ids().len(),
+            },
             |required| admin.global_any(required),
             admin.sod_enforced().then(|| admin.active_sod_classes()),
             |tenant, permission| {
@@ -321,7 +328,12 @@ mod tests {
         let mixed = BTreeSet::from(["security".to_owned(), "system".to_owned()]);
         let wrong = BTreeSet::from(["system".to_owned()]);
         let empty = BTreeSet::new();
-        for (tenant, user, admin, classes) in [
+        let admin = AdminScope {
+            domain: Some(5),
+            unconfined: true,
+            assignments: 1,
+        };
+        for (tenant, user, domain, classes) in [
             (0, Some(0), Some(0), &security),
             (-1, Some(-1), Some(-1), &security),
             (5, None, Some(5), &security),
@@ -335,9 +347,7 @@ mod tests {
                 require_tenant_grant(
                     tenant,
                     user,
-                    admin,
-                    true,
-                    1,
+                    AdminScope { domain, ..admin },
                     |_| true,
                     Some(classes),
                     |_, _| panic!("unexpected grant lookup")
@@ -345,14 +355,14 @@ mod tests {
                 Err(Denial::Forbidden)
             );
         }
-        // Global admin (admin_scope == None) requires global_any.
         assert_eq!(
             require_tenant_grant(
                 5,
                 Some(5),
-                None,
-                true,
-                1,
+                AdminScope {
+                    domain: None,
+                    ..admin
+                },
                 |_| false,
                 Some(&security),
                 |_, _| { panic!("global admin without global_any reached grant lookup") }
@@ -363,9 +373,10 @@ mod tests {
             require_tenant_grant(
                 5,
                 Some(5),
-                None,
-                true,
-                1,
+                AdminScope {
+                    domain: None,
+                    ..admin
+                },
                 |r| r == [PERMISSION],
                 Some(&security),
                 |id, req| id == 5 && req == PERMISSION
@@ -377,9 +388,10 @@ mod tests {
             require_tenant_grant(
                 5,
                 Some(5),
-                Some(5),
-                true,
-                2,
+                AdminScope {
+                    assignments: 2,
+                    ..admin
+                },
                 |_| false,
                 Some(&security),
                 |_, _| { panic!("multi-role OU-confined admin reached grant lookup") }
@@ -390,9 +402,10 @@ mod tests {
             require_tenant_grant(
                 5,
                 Some(5),
-                Some(5),
-                true,
-                2,
+                AdminScope {
+                    assignments: 2,
+                    ..admin
+                },
                 |r| r == [PERMISSION],
                 Some(&security),
                 |id, req| id == 5 && req == PERMISSION
@@ -404,9 +417,10 @@ mod tests {
             require_tenant_grant(
                 5,
                 Some(5),
-                Some(5),
-                true,
-                0,
+                AdminScope {
+                    assignments: 0,
+                    ..admin
+                },
                 |_| true,
                 Some(&security),
                 |_, _| { panic!("zero-assignment admin reached grant lookup") }
@@ -418,9 +432,10 @@ mod tests {
                 require_tenant_grant(
                     5,
                     Some(5),
-                    Some(5),
-                    false,
-                    1,
+                    AdminScope {
+                        unconfined: false,
+                        ..admin
+                    },
                     |_| true,
                     sod,
                     |_, _| { panic!("object-scoped role reached grant lookup") }
@@ -432,9 +447,7 @@ mod tests {
                     require_tenant_grant(
                         5,
                         Some(5),
-                        Some(5),
-                        true,
-                        1,
+                        admin,
                         |_| true,
                         sod,
                         |_, required| required == grant
@@ -446,9 +459,7 @@ mod tests {
                 require_tenant_grant(
                     5,
                     Some(5),
-                    Some(5),
-                    true,
-                    1,
+                    admin,
                     |_| true,
                     sod,
                     |id, required| id == 5 && required == "security.write"

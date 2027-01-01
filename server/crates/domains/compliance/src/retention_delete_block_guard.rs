@@ -219,15 +219,14 @@ impl RetentionDeleteBlockGuard {
         self.observe(live)?;
         // The ceiling was checked against the immutable start at construction.
         // Remember a stronger protected duration even on a refused request.
-        if self.preserved {
-            if !matches!(operation, Operation::Extend { retention_days } if retention_days > self.floor_days)
-            {
-                // A refused purge must not let a later extension rewind time.
-                if (self.last_seen..=MAX_UNIX_SECONDS).contains(&now) {
-                    self.last_seen = now;
-                }
-                return Err(Denial::Preserved);
+        if self.preserved
+            && !matches!(operation, Operation::Extend { retention_days } if retention_days > self.floor_days)
+        {
+            // A refused purge must not let a later extension rewind time.
+            if (self.last_seen..=MAX_UNIX_SECONDS).contains(&now) {
+                self.last_seen = now;
             }
+            return Err(Denial::Preserved);
         }
         if !(0..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidTime);
