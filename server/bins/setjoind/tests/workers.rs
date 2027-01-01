@@ -142,8 +142,8 @@ async fn protocol_registry_remembers_revocations_after_snapshot_removal() {
         .await
         .unwrap();
     denylist.refresh_once().await.unwrap();
-    let no_longer_in_denylist =
-        !denylist.is_revoked(user, "previously-revoked", "", Timestamp::now());
+    let still_revoked = denylist.is_revoked(user, "previously-revoked", "", Timestamp::now());
+    let unrelated = denylist.is_revoked(user, "unrelated", "", Timestamp::now());
     let (closed, mut events) = tokio::sync::mpsc::unbounded_channel();
     let _session = denylist.register_session(
         user,
@@ -159,9 +159,10 @@ async fn protocol_registry_remembers_revocations_after_snapshot_removal() {
     drop(owner);
     connection.await.unwrap().unwrap();
     assert!(
-        no_longer_in_denylist,
-        "successful refresh replaces the denylist snapshot"
+        still_revoked,
+        "refresh retains a previously observed revocation until its expiry"
     );
+    assert!(!unrelated, "a single JTI revocation must stay scoped");
     assert!(
         closed_by_registry,
         "the protocol registry retains the revocation until expiry"

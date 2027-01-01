@@ -138,6 +138,7 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
                 .await
         }
     };
+    let email = format!("admin6-dlv-new@{domain}");
     let result = async {
         subscribe("/created-org", "user.created", "organization", None, true).await?;
         subscribe("/updated-org", "user.updated", "organization", None, true).await?;
@@ -232,7 +233,6 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
 
         // Create: durable outbox unconditionally enabled (#762) — no inline delivery;
         // the PublicationWorker claims and delivers to the organization subscription.
-        let email = format!("admin6-dlv-new@{domain}");
         let status = call(
             "POST",
             "/admin/users".into(),
@@ -311,7 +311,7 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         )
         .await?;
     owner
-        .execute("DELETE FROM webhook_publications WHERE subject_user_id IN ($1,$2) OR subject_user_id IN (SELECT id FROM users WHERE email LIKE 'admin6-dlv-new@%')", &[&a.user, &peer.user])
+        .execute("DELETE FROM webhook_publications WHERE subject_user_id IN ($1,$2) OR subject_user_id IN (SELECT id FROM users WHERE email=$3)", &[&a.user, &peer.user, &email])
         .await?;
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1", &[&ROLE]).await?;
     owner
@@ -323,19 +323,38 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
     owner
         .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&ROLE])
         .await?;
-    // The account the create route made: remove everything it left, FK-safe.
-    owner
-        .batch_execute(
-            "DELETE FROM login_events WHERE user_id IN (SELECT id FROM users WHERE email LIKE 'admin6-dlv-new@%');
-             DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE 'admin6-dlv-new@%');
-             BEGIN; SET LOCAL session_replication_role=replica;
-             DELETE FROM mailbox_audit_log WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE email LIKE 'admin6-dlv-new@%');
-             COMMIT;
-             DELETE FROM messages WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE email LIKE 'admin6-dlv-new@%');
-             DO $$ DECLARE r record; BEGIN FOR r IN SELECT id FROM users WHERE email LIKE 'admin6-dlv-new@%' LOOP
-               DELETE FROM mailboxes WHERE user_id=r.id; DELETE FROM users WHERE id=r.id; END LOOP; END $$;",
+    // The detached welcome delivery takes the same mailbox lock before tagging mail.
+    if let Some(row) = owner
+        .query_opt(
+            "SELECT id, user_id FROM mailboxes WHERE domain_id=$1 AND email=$2 AND is_primary",
+            &[&a.domain, &email],
         )
-        .await?;
+        .await?
+    {
+        let mailbox: i64 = row.try_get(0)?;
+        let user: i64 = row.try_get(1)?;
+        owner
+            .batch_execute(&format!(
+                "DELETE FROM login_events WHERE user_id={user};
+                 DELETE FROM sessions WHERE user_id={user};
+                 BEGIN; SET LOCAL session_replication_role=replica;
+                 DELETE FROM mailbox_audit_log WHERE mailbox_id={mailbox};
+                 COMMIT;
+                 BEGIN;
+                 SELECT id FROM mailboxes WHERE id={mailbox} AND user_id={user} FOR UPDATE;
+                 DELETE FROM message_retention_tags t USING messages m, retention_policies p
+                 WHERE t.message_id=m.id AND t.received_at=m.received_at
+                   AND m.mailbox_id={mailbox} AND m.raw_ref='system:welcome:{user}'
+                   AND p.id=t.policy_id AND p.is_default AND p.domain_id IS NULL
+                   AND p.action='delete' AND t.expires_at IS NOT NULL;
+                 DELETE FROM messages WHERE mailbox_id={mailbox};
+                 DELETE FROM message_trace WHERE details->>'mailbox_id'='{mailbox}';
+                 DELETE FROM mailboxes WHERE id={mailbox} AND user_id={user};
+                 DELETE FROM users WHERE id={user};
+                 COMMIT;"
+            ))
+            .await?;
+    }
     for account in [&a, &peer] {
         common::remove_blob_account(&owner, account).await?;
     }
