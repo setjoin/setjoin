@@ -69,6 +69,7 @@ REDUCER_MIN_VERSION = {
     # V027 introduced the row types, but V036 checks the V035 wipe guard
     # before adding the enrollment columns used by its replacement.
     "ex13_09_11_ics_eas.sql": 36,
+    "imap_batch_copy.sql": 37,
 }
 
 
@@ -533,6 +534,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             raise AssertionError("V011 catalog mismatch")
         rule_audit.check_sources()
         prefixes.append(CATALOG[:10])
+    if product and len(CATALOG) >= 36:
+        prefixes.append(CATALOG[:35])
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]

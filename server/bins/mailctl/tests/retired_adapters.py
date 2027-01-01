@@ -165,6 +165,8 @@ _FORWARD_COLUMNS = {
     "messages": (
         (17, "sender_addr", None),
         (36, "imap_append_message_id", None),
+        (37, "imap_internal_date", None),
+        (37, "imap_internal_zone", None),
     ),
     "timers": ((17, "send_handed_off_at", None),),
 }

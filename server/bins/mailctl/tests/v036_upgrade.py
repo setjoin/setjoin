@@ -1,4 +1,4 @@
-"""Rehearse the populated V035 -> V036 upgrade with the V036 mailctl binary.
+"""Rehearse the populated V035 -> V036 -> V037 upgrade with the current mailctl.
 
 Run v036_upgrade.py <mailctl> serially on the disposable direct_db fixture.
 Set REDUCERS_ROOT to the pinned V035 checkout (88bc6c9f), TEST_DB_DSN to
@@ -1299,13 +1299,16 @@ SUBMISSION_SCOPE = """
 """
 
 
-def submission_history(worker):
-    # The independent APPEND check covers that one new nullable column.
+def submission_history(worker, *, expect_upgrade=False):
+    message = "to_jsonb(m)"
+    if expect_upgrade:
+        message = """jsonb_build_object('imap_append_message_id',NULL,
+                      'imap_internal_date',NULL,'imap_internal_zone',NULL) || to_jsonb(m)"""
     return sql(
         worker,
-        """
+        f"""
         SELECT jsonb_build_array(
-            (SELECT jsonb_agg(to_jsonb(m)-'imap_append_message_id' ORDER BY m.id,m.received_at)
+            (SELECT jsonb_agg({message} ORDER BY m.id,m.received_at)
                FROM public.messages m WHERE m.mailbox_id IN (73614,74502)),
             (SELECT jsonb_agg(t ORDER BY t.message_id,t.received_at,t.tag_id)
                FROM public.messages m JOIN public.message_tags t
@@ -2118,13 +2121,17 @@ def check_preserved(before, after):
         and "\r\n\r\nMessage-ID: <Body@v036.invalid>\r\n" in appended["body_text"],
         "invalid historical APPEND fixture",
     )
-    # The only permissible difference for either message is the new NULL.
     for message in (appended, expected[3][0][0]):
-        require("imap_append_message_id" not in message, "APPEND column predates V036")
-        message["imap_append_message_id"] = None
+        for field in (
+            "imap_append_message_id",
+            "imap_internal_date",
+            "imap_internal_zone",
+        ):
+            require(field not in message, f"unexpected V035 column {field}")
+            message[field] = None
     require(
         actual[11] == expected[11] and actual[3] == expected[3],
-        "V036 rewrote message identity, MIME, flags, membership or attachment evidence",
+        "upgrade rewrote message identity, MIME, flags, membership or attachment evidence",
     )
     require(
         len(expected[12]) == 10 and len(expected[13]) == 9 and expected[14] == [5, 60],
@@ -2182,7 +2189,7 @@ def check_preserved(before, after):
         actual[10] == legacy,
         "EAS backfill changed a binding, key, generation or wipe record",
     )
-    require(actual == expected, "unexpected data change across V036")
+    require(actual == expected, "unexpected data change across V036 and V037")
 
 
 def check_state(dsn, worker, *, upgraded):
@@ -2238,8 +2245,9 @@ def check_state(dsn, worker, *, upgraded):
                AND to_regclass('public.smtp_outbound_claims') IS NULL
                AND to_regclass('public.{ALLOCATION_INDEX}') IS NULL
                AND NOT EXISTS (SELECT FROM pg_attribute
-                    WHERE attrelid='public.messages'::regclass AND NOT attisdropped
-                      AND attname='imap_append_message_id')
+                    WHERE attrelid IN (SELECT relid FROM pg_partition_tree('public.messages'))
+                      AND NOT attisdropped
+                      AND attname IN ('imap_append_message_id','imap_internal_date','imap_internal_zone'))
                AND to_regprocedure('{EAS_BOUND}') IS NULL AND to_regprocedure('{EAS_TRANSITION}') IS NULL
                AND NOT EXISTS (SELECT FROM pg_attribute
                     WHERE attrelid='public.eas_device_partnerships'::regclass AND NOT attisdropped
@@ -2722,10 +2730,15 @@ def refusal_state(dsn, upgraded):
               WHERE p.polrelid IN ('public.eas_device_partnerships'::regclass,'public.ca_signin_log'::regclass)),
             (SELECT jsonb_agg(a ORDER BY a.attnum) FROM pg_attribute a
               WHERE a.attrelid='public.eas_device_partnerships'::regclass AND a.attnum>0),
-            (SELECT jsonb_agg(a ORDER BY a.attrelid)
+            (SELECT jsonb_agg(a ORDER BY a.attrelid,a.attnum)
                FROM pg_partition_tree('public.messages') tree
                JOIN pg_attribute a ON a.attrelid=tree.relid
-              WHERE a.attname='imap_append_message_id' AND NOT a.attisdropped),
+              WHERE a.attname IN ('imap_append_message_id','imap_internal_date','imap_internal_zone')
+                AND NOT a.attisdropped),
+            (SELECT jsonb_agg(k ORDER BY k.oid)
+               FROM pg_partition_tree('public.messages') tree
+               JOIN pg_constraint k ON k.conrelid=tree.relid
+              WHERE k.conname='messages_imap_internal_date_check'),
             (SELECT nspacl FROM pg_namespace WHERE nspname='public'),
             (SELECT jsonb_agg(a ORDER BY a.oid) FROM pg_default_acl a),
             (SELECT jsonb_build_array(last_value,is_called,log_cnt) FROM public.outbound_queue_id_seq),
@@ -5086,6 +5099,7 @@ def exercise_reducers(app, worker):
                 WHERE m.mailbox_id=73611 AND m.id=copied.destination_id
                   AND m.received_at=src.received_at AND m.received_at=copied.destination_received_at
                   AND m.message_id=src.message_id AND m.imap_append_message_id IS NULL
+                  AND m.imap_internal_date IS NULL AND m.imap_internal_zone IS NULL
                   AND m.raw_ref=src.raw_ref AND m.body_text IS NOT DISTINCT FROM src.body_text
                   AND t.tag_id=dst AND t.imap_uid=copied.destination_uid
                   AND a.blob_sha256=repeat('f',64)
@@ -5172,6 +5186,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     check_stored_moves(app, worker, events, upgraded=False)
     deliver_legacy_wipes(worker)
     submissions = seed_submission_history(worker)
+    upgraded_submissions = submission_history(worker, expect_upgrade=True)
     full_draft = check_personal_reply(app, upgraded=False)
     before = snapshot(dsn)
     before_drive = drive_state(dsn)
@@ -5255,6 +5270,12 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
         CREATE FUNCTION public.v036_abort() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             IF ({ROUTINES}) IS NOT TRUE OR ({OUTBOUND}) IS NOT TRUE
+               OR (SELECT encode(sha256(convert_to(replace(prosrc,chr(13),''),'UTF8')),'hex')
+                     FROM pg_proc WHERE oid='{COPY}'::regprocedure)
+                  IS DISTINCT FROM '2d9c8425f60615e550bdf0566937c66059a2a2bf8c2e5aa2d8e257e2024acdcc'
+               OR EXISTS (SELECT FROM pg_attribute
+                           WHERE attrelid IN (SELECT relid FROM pg_partition_tree('public.messages'))
+                             AND attname IN ('imap_internal_date','imap_internal_zone') AND NOT attisdropped)
                OR ({REPORT_ACCESS}) IS NOT TRUE
                OR ({SUBMISSION_INSTALLED}) IS NOT TRUE
                OR ({TRANSFER_COLUMNS}) IS NOT TRUE
@@ -5308,14 +5329,21 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     exercise_batch_limits(worker, history)
     exercise_identity_transition(worker, worker_race)
     events = exercise_calendar(app, worker, events)
+    submissions = upgraded_submissions
     check_submission_reads(app, worker, submissions, full_draft)
     check_stale_reply(dsn)
     create_scheduled_identities(worker)
     submissions = submission_history(worker)
     exercise_submission_upgrade(app, worker, submissions, full_draft)
     require(
-        f"  applied {CATALOG[35][1]}\n" in output,
-        "mailctl did not report the expected V036 apply",
+        output.splitlines()
+        == [
+            f"pending (current=35 → target=37): {CATALOG[35][1]}, {CATALOG[36][1]}",
+            f"  applied {CATALOG[35][1]}",
+            f"  applied {CATALOG[36][1]}",
+            "database schema is now at version 37",
+        ],
+        "mailctl did not report V036 followed by V037",
     )
     require(
         late["worm_applied_until"] > before_drive["g:1"]["worm_applied_until"],
@@ -5455,7 +5483,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
             "provisioning changed the live delivery checkpoint",
         )
     require(
-        run() == "database schema is up to date (version 36)\n",
+        run() == "database schema is up to date (version 37)\n",
         "current schema apply was not a no-op",
     )
     require(
@@ -5487,6 +5515,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     for _ in range(2):
         for reducer in (
             "drive_file_lock.sql",
+            "imap_batch_copy.sql",
             "import_export.sql",
             "migration_apply_mail_object.sql",
             "identity_source_batch_begin.sql",
@@ -5550,7 +5579,7 @@ def main(binary):
     # load_owned_catalog invokes reload-reducers.sh, which honors REDUCERS_ROOT.
     # Replaying HEAD here would preinstall exactly the fixes under test.
     with exclusive_database() as dsn:
-        require([v for v, _ in CATALOG] == list(range(1, 37)), "V036 catalog required")
+        require([v for v, _ in CATALOG] == list(range(1, 38)), "V037 catalog required")
         root = Path(os.environ["REDUCERS_ROOT"]).resolve(strict=True)
         require(
             sorted(p.name for p in (root / "sql/dbschema").glob("V*.sql"))

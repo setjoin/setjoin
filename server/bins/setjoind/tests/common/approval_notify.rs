@@ -209,6 +209,8 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
                 "reply_parent_received_at",
                 "submission_handed_off",
                 "imap_append_message_id",
+                "imap_internal_date",
+                "imap_internal_zone",
                 "sender_addr",
                 "crypto_type",
                 "deleted_at",

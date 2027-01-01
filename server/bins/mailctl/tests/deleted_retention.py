@@ -32,7 +32,7 @@ def replay_pre_v036():
     return stmt
 
 
-def source_digest(signature, *, version=36):
+def source_digest(signature, *, version=37):
     """Compare against the fresh-install reducers independently of migration SQL."""
     if signature == SWEEP and version < 36:
         return V007_BODY
@@ -73,7 +73,7 @@ def seed(dsn):
     )
 
 
-def snapshot(dsn, *, legacy, version=36):
+def snapshot(dsn, *, legacy, version=37):
     """Preserve exact identity and grants across rollback, retries and reprovisioning."""
     state = json.loads(
         sql(
@@ -153,7 +153,7 @@ def before_ledger(oid):
     END IF;"""
 
 
-def verify_step(dsn, before, *, legacy, applied, start=6, latest=36):
+def verify_step(dsn, before, *, legacy, applied, start=6, latest=37):
     after = snapshot(
         dsn, legacy=legacy and not applied, version=latest if applied else start
     )
@@ -163,6 +163,8 @@ def verify_step(dsn, before, *, legacy, applied, start=6, latest=36):
         for ver, col, default in (
             (17, "sender_addr", None),
             (36, "imap_append_message_id", None),
+            (37, "imap_internal_date", None),
+            (37, "imap_internal_zone", None),
         ):
             if start < ver <= latest:
                 if col not in mail_row:

@@ -471,6 +471,18 @@ that checkout. The harness rebuilds the exact predecessor using the
 [numbered files and canonical reducers](tests/schema_preimage.py), checks refusal
 and rollback, then verifies one committed apply and a repeatable no-op.
 
+### V037 upgrade
+
+Run the [V037 rehearsal](tests/v037_upgrade.py) on a disposable PostgreSQL
+17 database with pgTAP and the current cluster grants. Set `REDUCERS_ROOT`
+to the absolute path of the pinned V036 tree at `52b8a38a3d`. Use the same
+app, worker and direct owner setup as for V036. The test compares the
+original message keys, rows, function identity and grants across rollback
+and retry. It exercises authenticated COPY before and after reducer reload.
+See the [operator sequence](../../../docs/guides/UPGRADE.md#imap-dates-in-v037).
+
+### V036 upgrade
+
 The [V036 rehearsal](tests/v036_upgrade.py) requires the pinned V035 tree
 in `REDUCERS_ROOT`, including `sql/` and the unmodified
 `scripts/provision-roles.sql` from `88bc6c9f`. Its digest is checked before
