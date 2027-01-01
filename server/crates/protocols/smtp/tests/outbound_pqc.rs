@@ -2034,12 +2034,25 @@ async fn tls_rpt_skips_unrepresentable_evidence_without_losing_valid_sessions() 
     lines.extend(hosts.iter().map(|host| format!("mx: {host}")));
     lines.push("max_age: 86400".into());
     let policy = lines.join("\n");
-    for (id, size, body) in [
-        (9350430, 1021, policy.clone()),
-        (9350431, 1024, policy.clone()),
-        (9350432, 0, format!("{policy}\nmx: mx126.dest.test")),
-        (9350433, 0, policy.replace("mx125.dest.test", "bad..test")),
-        (9350434, 0, policy),
+    let host = "mx1.dest.test.";
+    let rooted = "version: STSv1\nmode: enforce\nmx: mx1.dest.test.\nmx: *.dest.test.";
+    let repeated = rooted.replace("mx1.dest.test.", "mx1.dest.test..");
+    for (id, mx_host, size, body) in [
+        (9350430, host, 1021, policy.clone()),
+        (9350431, host, 1024, policy.clone()),
+        (9350432, host, 0, format!("{policy}\nmx: mx126.dest.test")),
+        (
+            9350433,
+            host,
+            0,
+            policy.replace("mx125.dest.test", "bad..test"),
+        ),
+        (9350434, host, 0, policy),
+        (9350435, host, 0, rooted.to_owned()),
+        (9350436, "mx1.dest.test..", 0, rooted.to_owned()),
+        (9350437, host, 0, repeated.clone()),
+        (9350438, host, 0, format!("{rooted}.")),
+        (9350439, host, 1, repeated),
     ] {
         let mut answer = TlsaAnswer::default();
         let roots = if size == 0 {
@@ -2065,7 +2078,7 @@ async fn tls_rpt_skips_unrepresentable_evidence_without_losing_valid_sessions() 
             pool.clone(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
-                mx_host: "mx1.dest.test.".into(),
+                mx_host: mx_host.into(),
                 addr: mx.addr,
             }),
             "fixture.local".into(),
@@ -2078,25 +2091,26 @@ async fn tls_rpt_skips_unrepresentable_evidence_without_losing_valid_sessions() 
     }
     let delivered = mx.snapshot().4;
     mx.shutdown().await;
-    assert_eq!(delivered, 5);
+    assert_eq!(delivered, 10);
     assert_eq!(
         fetch_attempt_tls(&owner).await,
-        vec![("accepted".into(), true); 5]
+        vec![("accepted".into(), true); 10]
     );
 
     let rows = owner
         .query(
-            "SELECT policy_type,policy_evidence::text,session_count,report_uri,result
+            "SELECT policy_type,policy_evidence::text,session_count,report_uri,result,mx_host
              FROM tls_rpt_sessions WHERE policy_domain='dest.test' ORDER BY id",
             &[],
         )
         .await
         .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
     for row in &rows {
         assert_eq!(row.get::<_, i32>(2), 1);
         assert_eq!(row.get::<_, &str>(3), "mailto:reports@dest.test");
         assert_eq!(row.get::<_, &str>(4), "success");
+        assert_eq!(row.get::<_, &str>(5), "mx1.dest.test");
     }
     let exact = format!("3 0 0 {}", "ab".repeat(1021));
     let leaf = format!("3 0 1 {:x}", Sha256::digest(cert.der.as_ref()));
@@ -2109,6 +2123,19 @@ async fn tls_rpt_skips_unrepresentable_evidence_without_losing_valid_sessions() 
     assert_eq!(
         serde_json::from_str::<Value>(rows[1].get(1)).unwrap(),
         json!({"policy_string":lines,"mx_host":hosts})
+    );
+    assert_eq!(rows[2].get::<_, &str>(0), "sts");
+    assert_eq!(
+        serde_json::from_str::<Value>(rows[2].get(1)).unwrap(),
+        json!({
+            "policy_string":["version: STSv1","mode: enforce","mx: mx1.dest.test","mx: *.dest.test","max_age: 86400"],
+            "mx_host":["mx1.dest.test","*.dest.test"]
+        })
+    );
+    assert_eq!(rows[3].get::<_, &str>(0), "tlsa");
+    assert_eq!(
+        serde_json::from_str::<Value>(rows[3].get(1)).unwrap(),
+        json!({"policy_string":["3 0 0 ab",leaf],"mx_host":[]})
     );
     cleanup_db(&owner).await;
 }

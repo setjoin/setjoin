@@ -51,14 +51,14 @@ const fn row(domain: &'static str, result: &'static str, count: i32, uri: Uri) -
 struct Case {
     name: &'static str,
     guard: bool,
-    table: bool,
+    sessions_available: bool,
     rows: Vec<Row>,
 }
 fn case(name: &'static str, rows: Vec<Row>) -> Case {
     Case {
         name,
         guard: false,
-        table: true,
+        sessions_available: true,
         rows,
     }
 }
@@ -175,9 +175,9 @@ fn cases() -> Vec<Case> {
         ),
         case("tls-rpt-no-sessions", vec![]),
         Case {
-            name: "tls-rpt-table-missing",
+            name: "tls-rpt-session-read-blocked",
             guard: false,
-            table: false,
+            sessions_available: false,
             rows: vec![row("missing.test", "success", 1, ok)],
         },
         Case {
@@ -450,11 +450,11 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
         before.push(inserted.get::<_, String>(0));
     }
     let dsn = db.worker_dsn();
-    let worker_dsn = if case.table {
+    let worker_dsn = if case.sessions_available {
         dsn.to_owned()
     } else {
         let sep = if dsn.contains('?') { '&' } else { '?' };
-        format!("{dsn}{sep}options=-csearch_path%3Dpg_catalog")
+        format!("{dsn}{sep}options=-c%20lock_timeout%3D150ms")
     };
     let database = WorkerPool::from_dsn(&worker_dsn, 2)?;
     let worker = if case.guard {
@@ -469,7 +469,15 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
         )
         .await?
         .get::<_, String>(0);
+    if !case.sessions_available {
+        owner
+            .batch_execute("BEGIN; LOCK TABLE public.tls_rpt_sessions IN ACCESS EXCLUSIVE MODE")
+            .await?;
+    }
     worker.tick().await;
+    if !case.sessions_available {
+        owner.batch_execute("ROLLBACK").await?;
+    }
 
     // Route expectations come from each fixture's supported recipients.
     // Each stored URI has its own totals, fallback order and retirement.
@@ -478,7 +486,11 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
     let mut attempted = std::collections::BTreeSet::new();
     let mut sent = std::collections::BTreeSet::new();
     for r in &case.rows {
-        if r.day != -1 || !case.table || case.guard || !attempted.insert((r.domain, r.uri)) {
+        if r.day != -1
+            || !case.sessions_available
+            || case.guard
+            || !attempted.insert((r.domain, r.uri))
+        {
             continue;
         }
         match r.uri {
