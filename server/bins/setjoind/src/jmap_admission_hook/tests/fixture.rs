@@ -251,6 +251,7 @@ fn result(out: &mut Vec<u8>, query: &str, tenant: i64, jti: &str) {
             (25, None),
             (25, None),
             flag(false),
+            (20, None),
         ]
     } else {
         // No group memberships.
