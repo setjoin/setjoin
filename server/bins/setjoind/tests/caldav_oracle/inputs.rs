@@ -171,7 +171,14 @@ pub(super) fn spec(route: &str, label: &str) -> Spec {
                 "ATTENDEE;CN=Room;ROLE=NON-PARTICIPANT;RSVP=FALSE:mailto:room@example.test\r\n",
                 "END:VEVENT"
             )),
-            "todo-date"=>s.body=s.body.replace("VEVENT","VTODO").replace("END:VTODO","DUE;VALUE=DATE:21000103\r\nEND:VTODO"),
+            "todo-date"=>s.body=s.body.replace("VEVENT","VTODO").replace(
+                "DTSTART:21000102T100000Z\r\nDTEND:21000102T110000Z",
+                "DTSTART;VALUE=DATE:21000102\r\nDUE;VALUE=DATE:21000103",
+            ),
+            "todo-mixed-dates"=>{
+                s.body=s.body.replace("VEVENT","VTODO").replace("END:VTODO","DUE;VALUE=DATE:21000103\r\nEND:VTODO");
+                s.wanted=400;
+            },
             "recurrence-invalid"|"recurrence-parameters"=>{
                 let rid=if label=="recurrence-invalid" {
                     s.wanted=400;

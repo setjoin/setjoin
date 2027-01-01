@@ -273,7 +273,11 @@ DECLARE
     decide_sql constant text := $sql$ {decide} $sql$;
     close_sql constant text := $sql$ {close} $sql$;
 BEGIN
-    UPDATE feature_toggles SET enabled=true WHERE key='dengbao.sod_mode';
+    UPDATE feature_toggles SET enabled=true WHERE key IN ('dengbao.sod_mode','rbac.jit');
+    IF (SELECT count(*) FROM feature_toggles
+        WHERE key IN ('dengbao.sod_mode','rbac.jit') AND enabled) <> 2 THEN
+        RAISE EXCEPTION 'review check: SoD and JIT must both be active';
+    END IF;
     INSERT INTO domains(name,is_local) VALUES ('sod-review.test',true) RETURNING id INTO tenant;
     INSERT INTO users(username,email,domain_id,display_name,enabled)
         VALUES ('sod-reviewer','reviewer@sod-review.test',tenant,'Reviewer',true)

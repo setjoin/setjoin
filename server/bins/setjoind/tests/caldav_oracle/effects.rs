@@ -152,6 +152,7 @@ impl Call<'_> {
             event["description"] = json!("");
             event["location"] = json!("");
             event["timezone"] = json!("UTC");
+            event["rrule"] = Value::Null;
             event["etag"] = json!(tag);
             event["updated_at"] = self.window.stamp(&saved["updated_at"])?;
             increment(&mut event["jmap_state"])?;
@@ -178,6 +179,10 @@ impl Call<'_> {
             "classification":"PUBLIC","color":null
         });
         self.changed(state, delta, id, "event_created")?;
+        if self.label == "todo-date" {
+            event["start_at"] = json!("2100-01-02T00:00:00+00:00");
+            event["end_at"] = Value::Null;
+        }
         if self.label == "attendees" {
             // The create reducer resolves the authenticated primary identity.
             let mailbox = row(&state["mailboxes"], "id", &json!(self.a.mailbox))?;

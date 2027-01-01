@@ -483,6 +483,11 @@ async fn hardening_put_todo_date() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
+async fn hardening_put_todo_mixed_dates() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "todo-mixed-dates", None).await
+}
+
+#[tokio::test]
 async fn hardening_put_recurrence_invalid() -> Result<(), common::BoxError> {
     caldav_oracle::run("put", "recurrence-invalid", None).await
 }
@@ -1198,7 +1203,7 @@ mod basic_tests {
                     "DTSTART:19970902T090000Z",
                     "DTEND:19970902T100000Z",
                     "rrule:FREQ=DAILY;COUNT=3",
-                    "rrule:FREQ=DAILY;COUNT=3",
+                    "FREQ=DAILY;COUNT=3",
                 ),
             ] {
                 let ics = format!(

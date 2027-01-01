@@ -537,9 +537,33 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
         "deliver_internal wrapper must delegate to public.mail_deliver_attributed"
     );
     let deliver_raw = read_repo("sql/reducers/mail_deliver_attributed.sql");
-    let deliver = normalize_sql(&deliver_raw);
+    let body = function_body(&deliver_raw, "mail_deliver_attributed_v3");
+    let deliver = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
     let lock = "PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE;";
-    let rules = "IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN v_discard_rule_id := public.apply_rules_result( v_message_id, v_received_at, v_mailbox.id, 'server', FALSE, NULL, NULL, NULL); END IF;";
+    let rules = normalize_sql(
+        r#"
+        IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+          IF v_smtp AND NULLIF(current_setting('app.smtp_vacation_creates',true),'') IS NULL THEN
+            v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+          END IF;
+          IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+            PERFORM set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(
+              'rule_target',jsonb_build_array(v_mailbox.id,v_message_id,v_received_at)))::text,true);
+          END IF;
+          v_discard_rule_id := public.apply_rules_result(
+            v_message_id, v_received_at, v_mailbox.id, 'server', FALSE, NULL, NULL, NULL);
+          IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+            PERFORM set_config('app.smtp_submission_transfer',v_transfer::text,true);
+          END IF;
+        END IF;
+        "#,
+    );
+    assert_eq!(deliver.matches("apply_rules_result(").count(), 1);
     let insert = "INSERT INTO messages (";
     let vacation =
         "v_vacation := public.mail_vacation_reply(v_mailbox.id,p_reverse_path,p_message_id);";
@@ -548,7 +572,7 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
         .find(insert)
         .expect("deliver_internal message insert");
     let rules_at = deliver
-        .find(rules)
+        .find(&rules)
         .expect("deliver_internal server rule step");
     let vacation_at = deliver
         .find(vacation)
@@ -557,7 +581,7 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
         lock_at < insert_at && insert_at < rules_at && rules_at < vacation_at,
         "delivery must lock the mailbox, store the message, apply server rules, then vacation"
     );
-    assert!(!deliver.contains("'client'"));
+    assert!(!deliver_raw.contains("'client'"));
 
     let smtp_raw = read_repo("sql/reducers/smtp_inbound_deliver.sql");
     let smtp = normalize_sql(&smtp_raw);

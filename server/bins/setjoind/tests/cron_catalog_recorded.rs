@@ -58,8 +58,11 @@ const CASES: &[Case] = &[
     Case {
         task: "scan-due-reminders",
         at: EVERY,
-        seed: &["INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes,subject,flag_due_at) VALUES ($MB,1,'gofree-cron-flag','a@x.test','t','ref-flag',1,'gofree-cron-flag',now()-interval '1 hour')"],
-        observe: &[("reminders", "SELECT (payload->>'source_type')||':'||(payload->>'title')||':'||status||':'||action_kind FROM scheduled_actions WHERE mailbox_id=$MB ORDER BY id")],
+        seed: &["INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes,subject,is_flagged,flag_reminder_at) VALUES ($MB,1,'gofree-cron-flag','a@x.test','t','ref-flag',1,'gofree-cron-flag',true,now()-interval '1 hour')"],
+        observe: &[
+            ("flag", "SELECT id||':'||flag_reminder_at FROM messages WHERE mailbox_id=$MB AND message_id='gofree-cron-flag'"),
+            ("reminders", "SELECT (payload->>'source_type')||':'||(payload->>'source_id')||':'||fire_at||':'||status||':'||action_kind||':'||(payload ?| ARRAY['title','body']) FROM scheduled_actions WHERE mailbox_id=$MB ORDER BY id"),
+        ],
         cleanup: &["DELETE FROM scheduled_action_log WHERE action_id IN (SELECT id FROM scheduled_actions WHERE mailbox_id=$MB)", "DELETE FROM scheduled_actions WHERE mailbox_id=$MB", "DELETE FROM messages WHERE mailbox_id=$MB"],
     },
     Case {
@@ -595,15 +598,12 @@ async fn check_effects(
         "dispatch-scheduled-actions" => check_dispatch(before, after),
         "scan-due-reminders" => {
             assert!(before["reminders"].is_empty());
-            let flag = owner
-                .query_one(
-                    "SELECT subject FROM messages WHERE message_id='gofree-cron-flag'",
-                    &[],
-                )
-                .await?;
+            assert_eq!(before["flag"].len(), 1);
+            assert_eq!(after["flag"], before["flag"]);
+            // V020 keeps the subject and body out of the queue.
             assert_eq!(
                 after["reminders"],
-                [format!("flag:{}:pending:remind", flag.get::<_, &str>(0))]
+                [format!("flag:{}:pending:remind:false", before["flag"][0])]
             );
         }
         "retry-outbound-queue" => {

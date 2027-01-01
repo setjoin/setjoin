@@ -30,8 +30,8 @@ fn ok_feed() -> Vec<u8> {
         "BEGIN:VEVENT\r\nUID:ok-allday\r\nDTSTART;VALUE=DATE:20400704\r\nDTEND;VALUE=DATE:20400705\r\nSUMMARY:Holiday\r\nEND:VEVENT\r\n",
         "BEGIN:VEVENT\r\nUID:ok-offset\r\nDTSTART:20400101T090000-0500\r\nDTEND:20400101T100000+0530\r\nEND:VEVENT\r\n",
         "BEGIN:VEVENT\r\nUID:ok-frac\r\nDTSTART:20400101T090000.250Z\r\nDTEND;TZID=Europe/Paris:20400101T100000.5\r\nEND:VEVENT\r\n",
-        "BEGIN:VEVENT\r\nUID:ok-bare\r\nDTSTART:20400101T090000\r\nDTEND:20400102\r\nEND:VEVENT\r\n",
-        "BEGIN:VEVENT\r\nUID:ok-bad-dates\r\nDTSTART:20401301T090000Z\r\nDTEND:20400230T090000Z\r\nSUMMARY:Bad dates\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:ok-bare\r\nDTSTART:20400101T090000\r\nDTEND:20400102T000000\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:ok-leap-day\r\nDTSTART:20400228T090000Z\r\nDTEND:20400229T090000Z\r\nSUMMARY:Leap day\r\nEND:VEVENT\r\n",
         "BEGIN:VEVENT\r\nUID:ok-lower\r\nsummary:Lower summary\r\ndtstart:20400101T090000Z\r\nlocation:Lower place\r\nEND:VEVENT\r\n",
         "BEGIN:VEVENT\r\nUID:ok-alarm\r\nSUMMARY:With alarm\r\nBEGIN:VALARM\r\nSUMMARY:Alarm text\r\nACTION:DISPLAY\r\nEND:VALARM\r\nSTATUS: confirmed\r\nEND:VEVENT\r\n",
         "BEGIN:VTODO\r\nUID:ok-todo\r\nDUE;VALUE=DATE:20400101\r\nSTATUS:NEEDS-ACTION\r\nSUMMARY:Todo\r\nEND:VTODO\r\n",
@@ -102,8 +102,18 @@ fn route(path: &str, port: u16) -> Reply {
             .push(("Last-Modified", b"Wed, 01 Jan 2040 00:00:00 GMT".to_vec()));
         r
     };
+    let bad_endpoint = |dates: &str| {
+        let body = format!(
+            "BEGIN:VEVENT\r\nUID:valid\r\nSUMMARY:Must not replace snapshot\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:ok-bad-dates\r\n{dates}\r\nSUMMARY:Bad dates\r\nEND:VEVENT\r\n"
+        );
+        validators(reply(200, wrap(&body)))
+    };
     match path {
         "/ok" => validators(reply(200, ok_feed())),
+        "/bare-end" => bad_endpoint("DTSTART:20400101T090000\r\nDTEND:20400102"),
+        "/bad-month" => bad_endpoint("DTSTART:20401301T090000Z"),
+        "/bad-day" => bad_endpoint("DTSTART:20400228T090000Z\r\nDTEND:20400230T090000Z"),
         "/update" => validators(reply(
             200,
             wrap("BEGIN:VEVENT\r\nUID:u-keep\r\nSUMMARY:New title\r\nDTSTART:20400501T090000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:u-new\r\nSUMMARY:Brand new\r\nEND:VEVENT\r\n"),
@@ -515,8 +525,8 @@ fn check_calendar(events: &Events) {
             "utc" => "Stand, up <b>&amp; \"q\"",
             "tz" => "NY",
             "allday" => "Holiday",
-            "bad-dates" => "Bad dates",
-            "lower" => "summary:Lower summary",
+            "leap-day" => "Leap day",
+            "lower" => "Lower summary",
             "alarm" => "With alarm",
             "todo" => "Todo",
             "journal" => "Journal",
@@ -532,7 +542,7 @@ fn check_calendar(events: &Events) {
         };
         let location = match name {
             "utc" => "Room 1",
-            "lower" => "location:Lower place",
+            "lower" => "Lower place",
             "unicode" => "😀 ok",
             _ => "",
         };
@@ -572,6 +582,11 @@ fn check_calendar(events: &Events) {
             "offset" => ("2040-01-01T09:00-05:00", "2040-01-01T10:00+05:30"),
             "frac" => ("2040-01-01T09:00Z", "2040-01-01T10:00+01:00"),
             "bare" => ("2040-01-01T09:00Z", "2040-01-02T00:00Z"),
+            "leap-day" => ("2040-02-28T09:00Z", "2040-02-29T09:00Z"),
+            "lower" => {
+                times(e, Some("2040-01-01T09:00:00Z"), None);
+                continue;
+            }
             _ => {
                 times(e, None, None);
                 continue;
@@ -699,7 +714,7 @@ async fn check_sync(
                     ("error", Some("no events could be parsed (1 errors)"))
                 }
                 "/allbad" => ("error", Some("no events could be parsed (2 errors)")),
-                "/partial" | "/bad-role" => (
+                "/partial" | "/bad-role" | "/bare-end" | "/bad-month" | "/bad-day" => (
                     "error",
                     Some("incomplete calendar — previous snapshot kept"),
                 ),
@@ -980,6 +995,9 @@ async fn subscription_empty_calendar_clears_only_with_a_complete_valid_feed() ->
         "incomplete-event",
         "bad-exdate",
         "bad-role",
+        "bare-end",
+        "bad-month",
+        "bad-day",
         "bad-slot",
         "wrapped-garbage",
         "orphan",
