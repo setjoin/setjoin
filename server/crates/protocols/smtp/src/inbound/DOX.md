@@ -40,15 +40,17 @@ authorized rewrites. This changes which newly received messages match rules
 on `has_attachments` and JMAP filters on `hasAttachment`. Existing messages
 keep their stored flag.
 
-The [classifier](../message.rs) reads unfolded MIME headers. An explicit
-`attachment` disposition counts even without a filename. A nonempty
-`Content-Disposition` filename or `Content-Type` name also counts, including
-on inline parts. A Content-ID alone and quoted headers in body text do not
-count. The classifier never decodes payloads.
+The [classifier](../message.rs) reads unfolded MIME headers on single-part
+messages and multipart leaves. It matches the whole `attachment` disposition
+token without regard to ASCII case, even if the filename is missing or uses
+an unsupported charset. A usable `Content-Disposition` filename or `Content-Type`
+name also counts, including on inline parts. A Content-ID alone and quoted
+headers in body text do not count. The classifier never decodes payloads.
 
-For multipart mail, only leaf parts count after a complete MIME walk. If the
-walk fails, discard all leaf matches and check only the top-level headers,
-as for single-part mail. A missing header separator yields false.
+Only a complete MIME walk can establish that a multipart message has an
+attachment. Container names and dispositions never count. A missing header
+separator, invalid multipart parameters, or a failed walk yields false,
+even if an earlier leaf matched.
 
 ## Scanning and quarantine
 

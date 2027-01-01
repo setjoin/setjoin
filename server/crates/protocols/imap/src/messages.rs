@@ -4370,6 +4370,39 @@ mod tests {
     }
 
     #[test]
+    fn fetch_named_multipart_beyond_inbound_nesting_limit_requires_zero_files() {
+        // Same 21 containers and empty text leaf as the SMTP listener fixture.
+        let mut deep = String::from(concat!(
+            "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+            "Date: Tue, 10 Nov 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n",
+            "Message-Id: <deep@remote.test>\r\nSubject: Named container\r\n",
+            "Content-Type: multipart/mixed; boundary=d00; name=archive.mime\r\n\r\n--d00\r\n"
+        ));
+        for n in 1..=20 {
+            deep.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=d{n:02}\r\n\r\n--d{n:02}\r\n"
+            ));
+        }
+        deep.push_str("Content-Type: text/plain\r\n\r\n\r\n");
+        for n in (0..=20).rev() {
+            deep.push_str(&format!("--d{n:02}--\r\n"));
+        }
+        let mut row = FetchRow::default();
+        row.install_wire(deep.as_bytes().to_vec(), 0).unwrap();
+        let full = parse_fetch_items("BODY.PEEK[]").unwrap().remove(0);
+        assert_eq!(
+            fetch_item(&row, full),
+            format!("BODY[] {{{}}}\r\n{deep}", deep.len())
+        );
+        let path = ["1"; 21].join(".");
+        let leaf = parse_fetch_items(&format!("BODY.PEEK[{path}]"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(fetch_item(&row, leaf), format!("BODY[{path}] {{0}}\r\n"));
+        assert!(row.install_wire(deep.into_bytes(), 1).is_err());
+    }
+
+    #[test]
     fn nested_mime_shares_depth_entity_and_header_limits_before_publication() {
         const WRAPPER: &str = "Content-Type: message/rfc822\r\n\r\n";
         let mut row = FetchRow::default();

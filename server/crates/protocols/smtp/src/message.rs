@@ -183,9 +183,8 @@ fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// An explicit attachment without a usable name has an empty filename.
-fn attachment_filename(headers: &[u8]) -> Option<String> {
-    let cd = mime::header_value(headers, "Content-Disposition");
-    let (is_cd_attachment, cd_filename) = match mime::parse_content_disposition(&cd) {
+fn attachment_filename(cd: &[u8], ct: &[u8]) -> Option<String> {
+    let (is_cd_attachment, cd_filename) = match mime::parse_content_disposition(cd) {
         Ok((cd_kind, cd_params)) => (
             cd_kind == b"attachment",
             cd_params
@@ -196,8 +195,7 @@ fn attachment_filename(headers: &[u8]) -> Option<String> {
         Err(()) => (false, None),
     };
 
-    let ct = mime::header_value(headers, "Content-Type");
-    let ct_name = mime::parse_media_type(&ct)
+    let ct_name = mime::parse_media_type(ct)
         .ok()
         .and_then(|(_, params)| {
             params
@@ -211,6 +209,14 @@ fn attachment_filename(headers: &[u8]) -> Option<String> {
         .or_else(|| is_cd_attachment.then(String::new))
 }
 
+fn inbound_attachment(headers: &[u8], content_type: &[u8]) -> bool {
+    let cd = mime::header_value(headers, "Content-Disposition");
+    cd.split(|&b| b == b';')
+        .next()
+        .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
+        || attachment_filename(&cd, content_type).is_some()
+}
+
 /// Classify the stored message without decoding part bodies.
 pub(crate) fn has_attachments(message: &[u8]) -> bool {
     let Some((end, separator)) = mime::header_split(message) else {
@@ -219,17 +225,26 @@ pub(crate) fn has_attachments(message: &[u8]) -> bool {
     let headers = &message[..end];
     let body = &message[end + separator..];
     let content_type = mime::header_value(headers, "Content-Type");
-    let mut found = false;
-    match mime::walk_parts(&content_type, body, &mut |part, _| {
-        found = found || attachment_filename(part).is_some();
-    }) {
-        Ok(()) => found,
-        Err(_) => attachment_filename(headers).is_some(),
+    if !content_type
+        .get(..b"multipart/".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
+    {
+        return inbound_attachment(headers, &content_type);
     }
+
+    let mut found = false;
+    let walk = mime::walk_parts(&content_type, body, &mut |part, _| {
+        if !found {
+            found = inbound_attachment(part, &mime::header_value(part, "Content-Type"));
+        }
+    });
+    walk.is_ok() && found
 }
 
 fn push_attachment_if_present(headers: &[u8], part_body: &[u8], out: &mut Vec<serde_json::Value>) {
-    let Some(filename) = attachment_filename(headers) else {
+    let cd = mime::header_value(headers, "Content-Disposition");
+    let ct = mime::header_value(headers, "Content-Type");
+    let Some(filename) = attachment_filename(&cd, &ct) else {
         return;
     };
 
@@ -304,6 +319,35 @@ mod tests {
     }
 
     #[test]
+    fn has_attachments_checks_the_disposition_independently_of_filename_encoding() {
+        let file = concat!(
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: AtTaChMeNt \t;\r\n\tfilename*=ISO-8859-1''caf%E9.bin\r\n\r\n",
+            "opaque"
+        );
+        assert!(has_attachments(file.as_bytes()));
+        assert!(attachments(file.as_bytes()).is_empty());
+        let nested =
+            format!("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n{file}\r\n--x--\r\n");
+        assert!(has_attachments(nested.as_bytes()));
+
+        let inline = b"Content-Disposition: inline; filename*=UTF-8''caf%C3%A9.bin\r\n\r\nopaque";
+        assert!(has_attachments(inline));
+        for kind in [
+            "attachment-extra",
+            "attachment junk",
+            "x-attachment",
+            "=?UTF-8?B?YXR0YWNobWVudA==?=",
+            "inline",
+        ] {
+            let message = format!(
+                "Content-Disposition: {kind}; filename*=ISO-8859-1''caf%E9.bin\r\n\r\nopaque"
+            );
+            assert!(!has_attachments(message.as_bytes()), "{kind}");
+        }
+    }
+
+    #[test]
     fn has_attachments_ignores_unnamed_cid_preamble_and_quoted_headers() {
         let message = concat!(
             "Content-Type: multipart/related; boundary=x; name=container\r\n\r\n",
@@ -358,7 +402,17 @@ mod tests {
         );
         assert!(!has_attachments(broken.as_bytes()));
         let named = format!("Content-Disposition: inline; filename=archive.mime\r\n{broken}");
-        assert!(has_attachments(named.as_bytes()));
+        assert!(!has_attachments(named.as_bytes()));
+    }
+
+    #[test]
+    fn has_attachments_ignores_a_multipart_disposition_even_with_invalid_parameters() {
+        let message = concat!(
+            "Content-Type: MuLtIpArT/mixed; boundary=x; broken\r\n",
+            "Content-Disposition: attachment; filename=archive.mime\r\n\r\n",
+            "--x\r\nContent-Type: text/plain\r\n\r\nplain\r\n--x--\r\n"
+        );
+        assert!(!has_attachments(message.as_bytes()));
     }
 
     #[test]

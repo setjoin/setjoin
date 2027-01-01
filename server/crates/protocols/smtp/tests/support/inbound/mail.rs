@@ -397,6 +397,58 @@ async fn attachment_flags_distinguish_nested_winmail_dat_from_quoted_text() {
 }
 
 #[tokio::test]
+async fn attachment_flags_distinguish_explicit_disposition_from_container_name() {
+    let file = concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Date: Tue, 10 Nov 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n",
+        "Message-Id: <file@remote.test>\r\nSubject: Enclosed file\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment;\r\n\tfilename*=ISO-8859-1''caf%E9.bin\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAEC/w==\r\n"
+    );
+    // The root plus 20 inner containers exceeds the inbound walk limit.
+    let mut deep = String::from(concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Date: Tue, 10 Nov 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n",
+        "Message-Id: <deep@remote.test>\r\nSubject: Named container\r\n",
+        "Content-Type: multipart/mixed; boundary=d00; name=archive.mime\r\n\r\n--d00\r\n"
+    ));
+    for n in 1..=20 {
+        deep.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=d{n:02}\r\n\r\n--d{n:02}\r\n"
+        ));
+    }
+    deep.push_str("Content-Type: text/plain\r\n\r\n\r\n");
+    for n in (0..=20).rev() {
+        deep.push_str(&format!("--d{n:02}--\r\n"));
+    }
+    let case = json!({
+        "name": "attachment-flags-disposition-and-container",
+        "steps": [
+            {"send": ""},
+            {"send": "EHLO remote.test\r\n"},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{file}.\r\n")},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{deep}.\r\n")},
+            {"send": "QUIT\r\n"}
+        ]
+    });
+    let policy = Policy {
+        attachment_flags: &[
+            ("<deep@remote.test>", false, false),
+            ("<file@remote.test>", true, true),
+        ],
+        ..ACCEPT
+    };
+    run(&case, policy, false).await;
+}
+
+#[tokio::test]
 async fn duplicate_delivery_preserves_the_wire_body() {
     group(
         include_str!("../../../oracle/delivery-requests.json"),
