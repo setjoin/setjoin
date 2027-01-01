@@ -139,6 +139,21 @@ opened read-only. The callback receives its folder ID and MID through
 `Operation::Execute.message` and must recheck current mailbox access.
 Other stores retain the original callback and free/busy behavior.
 
+The [unmounted Inbox fixture](../../bins/setjoind/DOX.md#exchange-postgresql-fixtures)
+opens a `FlatTable` with a zero-flag `GetContentsTable` reservation. It retains
+up to 16 ordered rows, the original read capability, impersonator, session
+scope and a weak reference to the issued handle. The host rechecks the whole
+snapshot, including receipt and version fields, before each operation and
+again before delivery. Releasing the table or its logon expires the lease.
+
+`TableRequest::execute_flat` rebuilds a [borrowed table](src/mapi_rop_table_adapter.rs)
+under the original identity and checks the current grant, scope and lease.
+Before sizing the reply, `SetColumns` requires one to three distinct tags
+for FID, MID or read state. `QueryRows` requires a committed projection and
+one to 16 forward rows. It supports `NoAdvance`. Only a successful response
+updates the projection and cursor. A short reply preserves both for retry.
+Other stores can still use `TableRequest::execute` with their own schema.
+
 An Execute error never publishes the candidate. `ecBufferTooSmall` (`0x047d`)
 requires zero flags and empty RgbOut. Retry the original input with a larger
 budget. Cancellation and invalid replies preserve prior handles unless the

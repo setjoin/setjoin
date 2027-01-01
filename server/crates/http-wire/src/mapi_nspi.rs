@@ -146,6 +146,34 @@ impl<'a> SessionContext<'a> {
     pub fn abp_segment(&self) -> &'a str {
         self.abp_segment
     }
+
+    pub(crate) fn to_owned_context(self) -> OwnedSessionContext {
+        OwnedSessionContext {
+            tenant_id: self.tenant_id,
+            abp_segment: self.abp_segment.into(),
+            session_id: self.session_id,
+            principal: self.principal,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OwnedSessionContext {
+    tenant_id: i64,
+    abp_segment: Box<str>,
+    session_id: [u8; 16],
+    principal: Option<DirectoryPrincipal>,
+}
+
+impl OwnedSessionContext {
+    pub(crate) fn as_context(&self) -> SessionContext<'_> {
+        SessionContext {
+            tenant_id: self.tenant_id,
+            abp_segment: &self.abp_segment,
+            session_id: self.session_id,
+            principal: self.principal,
+        }
+    }
 }
 
 /// MS-OXNSPI STAT, in wire order. Delta is a signed displacement.

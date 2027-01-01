@@ -13,7 +13,10 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    mapi_rop_table_adapter::{self as tables, Contents, ContentsBinding},
+    mapi_rop_table_adapter::{
+        self as tables, Contents, ContentsBinding, TableCommand, INBOX_SCHEMA, QUERY_ROWS,
+        SET_COLUMNS,
+    },
     mapi_submit_message_adapter::{Confirmed, SubmissionScope, SubmitTarget},
     Body,
 };
@@ -183,7 +186,7 @@ pub trait MailboxStore: Send + Sync {
     ) -> BoxFuture<'a, Result<StoreReply>>;
 
     /// Resolve the retained cursor under the transport lock, reauthorize
-    /// its snapshot and pass it to TableRequest::execute.
+    /// its snapshot and pass it to TableRequest::execute or execute_flat.
     fn execute_table<'a>(
         &'a self,
         _principal: &'a MailboxPrincipal,
@@ -231,18 +234,115 @@ impl<'s> BoundTable<'s> {
     }
 }
 
+/// IDs are the private store's wire IDs, including the replica.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InboxRow {
+    pub tenant_id: i64,
+    pub mailbox_id: i64,
+    pub folder_id: u64,
+    pub message_id: u64,
+    pub is_read: bool,
+}
+
+impl InboxRow {
+    fn values(&self) -> [rop::PropertyValue<'_>; 3] {
+        use rop::PropertyValue::{PtypBoolean, PtypInteger64};
+        [
+            PtypInteger64(self.folder_id.cast_signed()),
+            PtypInteger64(self.message_id.cast_signed()),
+            PtypBoolean(self.is_read),
+        ]
+    }
+}
+
+fn inbox_rows<'s>(
+    rows: &[InboxRow],
+    values: &'s [[rop::PropertyValue<'s>; 3]],
+) -> Vec<table::Row<'s>> {
+    rows.iter()
+        .zip(values)
+        .map(|(row, values)| table::Row {
+            tenant_id: row.tenant_id,
+            mailbox_id: row.mailbox_id,
+            values,
+        })
+        .collect()
+}
+
+/// One flat Inbox snapshot. The host rechecks membership and versions before
+/// execution and delivery. Only the issuing EMSMDB session keeps the lease alive.
+pub struct FlatTable {
+    binding: tables::FlatBinding,
+    live: Weak<()>,
+    rows: Box<[InboxRow]>,
+    cursor: tables::FlatCursor,
+}
+
+impl FlatTable {
+    pub fn open(
+        binding: ContentsBinding<'_>,
+        scope: SessionScope<'_>,
+        rows: &[InboxRow],
+    ) -> Result<(Self, Contents)> {
+        if binding.flags != 0 || binding.folder_id == 0 || rows.len() > 16 {
+            return Err(DENIED);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            if row.folder_id != binding.folder_id
+                || row.message_id == 0
+                || rows[..i]
+                    .iter()
+                    .any(|other| other.message_id == row.message_id)
+            {
+                return Err(DENIED);
+            }
+        }
+        let values: Vec<_> = rows.iter().map(InboxRow::values).collect();
+        let snapshot = inbox_rows(rows, &values);
+        let (bound, contents) = BoundTable::open(binding, scope, INBOX_SCHEMA, &snapshot)?;
+        Ok((
+            Self {
+                binding: bound.session.into_flat(scope),
+                live: bound.live,
+                rows: rows.into(),
+                cursor: tables::FlatCursor::default(),
+            },
+            contents,
+        ))
+    }
+
+    pub fn handle(&self) -> u32 {
+        self.binding.handle()
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live.strong_count() != 0
+    }
+}
+
+struct TableTarget {
+    handle: u32,
+    live: Weak<()>,
+    command: TableCommand,
+}
+
+impl TableTarget {
+    fn matches(&self, handle: u32, live: &Weak<()>) -> bool {
+        self.handle == handle && self.live.ptr_eq(live)
+    }
+}
+
 pub struct TableRequest<'a> {
     principal: &'a MailboxPrincipal,
     directory: nspi::SessionContext<'a>,
-    handle: u32,
-    live: Weak<()>,
+    target: TableTarget,
     request: Request<Body>,
     response: &'a mut Option<Response<Body>>,
 }
 
 impl TableRequest<'_> {
     pub fn handle(&self) -> u32 {
-        self.handle
+        self.target.handle
     }
 
     pub async fn execute(
@@ -250,9 +350,53 @@ impl TableRequest<'_> {
         current: SessionScope<'_>,
         table: &mut BoundTable<'_>,
     ) -> std::result::Result<(), DispatchError> {
+        self.execute_checked(current, table).await.map(|_| ())
+    }
+
+    pub async fn execute_flat(
+        self,
+        current: SessionScope<'_>,
+        table: &mut FlatTable,
+        rows: &[InboxRow],
+    ) -> std::result::Result<(), DispatchError> {
+        if table.rows.as_ref() != rows {
+            return Err(DispatchError::Forbidden);
+        }
+        let values: Vec<_> = rows.iter().map(InboxRow::values).collect();
+        let snapshot = inbox_rows(rows, &values);
+        let session = table
+            .binding
+            .resume(
+                table.live.clone(),
+                &snapshot,
+                &table.cursor,
+                &self.target.command,
+            )
+            .map_err(|_| DispatchError::Forbidden)?;
+        let mut bound = BoundTable {
+            session,
+            live: table.live.clone(),
+        };
+        match self.execute_checked(current, &mut bound).await? {
+            StatusCode::OK => {
+                table.cursor = bound
+                    .session
+                    .into_cursor(current)
+                    .map_err(|_| DispatchError::Forbidden)?;
+            }
+            DENIED => return Err(DispatchError::Forbidden),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn execute_checked(
+        self,
+        current: SessionScope<'_>,
+        table: &mut BoundTable<'_>,
+    ) -> std::result::Result<StatusCode, DispatchError> {
         if current.directory() != self.directory
-            || table.handle() != self.handle
-            || !self.live.ptr_eq(&table.live)
+            || !self.target.matches(table.handle(), &table.live)
         {
             return Err(DispatchError::Forbidden);
         }
@@ -261,12 +405,12 @@ impl TableRequest<'_> {
             current,
             session: &mut table.session,
         };
-        *self.response = Some(
-            tables::MapiRopTableAdapter { enabled: true }
-                .handle(self.request, Some(admission))
-                .await,
-        );
-        Ok(())
+        let response = tables::MapiRopTableAdapter { enabled: true }
+            .handle(self.request, Some(admission))
+            .await;
+        let status = response.status();
+        *self.response = Some(response);
+        Ok(status)
     }
 }
 
@@ -879,7 +1023,7 @@ impl Session<'_> {
                     encode_mailbox(mapi::Response::Failure {
                         status_code: 0x8004_0200, // MAPI_E_END_OF_SESSION
                     })?
-                } else if let Some((handle, live)) = self.table_target(&input.body)? {
+                } else if let Some(target) = self.table_target(&input.body)? {
                     let principal = principal.ok_or(DENIED)?;
                     let store = self.store.as_ref().ok_or(DENIED)?;
                     request.headers_mut().remove(header::TRANSFER_ENCODING);
@@ -891,8 +1035,7 @@ impl Session<'_> {
                     let op = TableRequest {
                         principal,
                         directory: scope.context,
-                        handle,
-                        live,
+                        target,
                         request,
                         response: &mut response,
                     };
@@ -1121,8 +1264,6 @@ const RELEASE: u8 = 0x01;
 const OPEN_MESSAGE: u8 = 0x03;
 const GET_CONTENTS_TABLE: u8 = 0x05;
 const CREATE_MESSAGE: u8 = 0x06;
-const SET_COLUMNS: u8 = 0x12;
-const QUERY_ROWS: u8 = 0x15;
 
 // The core framing decoder validates the entire read chain and dependent
 // indices. Keep leading Logons together for the host's all-DN admission.
@@ -1416,7 +1557,7 @@ fn identifier(bytes: &[u8]) -> Result<u64> {
 }
 
 impl Session<'_> {
-    fn table_target(&self, input: &mapi::Request<'_>) -> Result<Option<(u32, Weak<()>)>> {
+    fn table_target(&self, input: &mapi::Request<'_>) -> Result<Option<TableTarget>> {
         let mapi::Request::Execute {
             flags: 0,
             rop_buffer,
@@ -1450,24 +1591,16 @@ impl Session<'_> {
         };
         // Keep malformed input and oversized counts distinct from a valid
         // query whose first complete row does not fit MaxRopOut.
-        match (*opcode, args) {
-            (SET_COLUMNS, [0, lo, hi, tags @ ..]) => {
-                let count = usize::from(u16::from_le_bytes([*lo, *hi]));
-                if count > table::MAX_COLUMNS {
-                    return Err(LARGE);
-                }
-                if tags.len() != 4 * count {
-                    return Err(BAD);
-                }
-            }
-            (QUERY_ROWS, [0 | 1, 0 | 1, lo, hi]) => {
-                if u16::from_le_bytes([*lo, *hi]) > table::MAX_PAGE_ROWS {
-                    return Err(LARGE);
-                }
-            }
-            _ => return Err(BAD),
+        let command = TableCommand::parse(*opcode, args)?;
+        if matches!(command, TableCommand::QueryRows { count, .. } if count > table::MAX_PAGE_ROWS)
+        {
+            return Err(LARGE);
         }
-        Ok(Some((handle, Arc::downgrade(lease))))
+        Ok(Some(TableTarget {
+            handle,
+            live: Arc::downgrade(lease),
+            command,
+        }))
     }
 
     fn poll_notifications(&self, handles: Vec<u32>, max_out: usize) -> Result<Vec<u8>> {
@@ -1554,6 +1687,8 @@ impl Session<'_> {
                 binding: ContentsBinding {
                     principal,
                     directory: self.owner.scope.context,
+                    folder_id: call.folder_id,
+                    flags,
                     logon: call.logon,
                     handle: self.next_handle()?,
                     live: Arc::downgrade(&lease),
@@ -2495,10 +2630,12 @@ mod tests {
         };
         let columns = [SET_COLUMNS, 4, 0, 0, 1, 0, 0x1f, 0, 0x37, 0];
         let rows = [QUERY_ROWS, 4, 0, 0, 1, 7, 0];
+        let other = Arc::new(());
         for list in [columns.as_slice(), rows.as_slice()] {
-            let (handle, binding) = target(&session, list, 43)?.ok_or(BAD)?;
-            assert_eq!(handle, 43);
-            assert!(binding.ptr_eq(&live));
+            let binding = target(&session, list, 43)?.ok_or(BAD)?;
+            assert!(binding.matches(43, &live));
+            assert!(!binding.matches(43, &Arc::downgrade(&other)));
+            assert!(!binding.matches(44, &live));
             assert!(matches!(target(&session, list, 42), Err(DENIED)));
             assert!(matches!(
                 target(&session, &list[..list.len() - 1], 43),

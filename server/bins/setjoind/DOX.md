@@ -210,8 +210,22 @@ with the indicated `suite_misc` filters.
 - [`ex13_07_mapi_store_pg_e2e::retained`](tests/ex13_07_mapi_store_pg_e2e/retained.rs)
   drives one [retained transport](src/exchange_backend/mapi_store.rs) per
   connection under the JWT gate and request role. It supports Connect,
-  Disconnect and one operation per Execute. The operations are private Logon,
-  Inbox OpenFolder, read-only OpenMessage, GetPropertiesSpecific and Release.
+  Disconnect and one operation per Execute. Use private Logon to get the
+  Inbox FID, then OpenFolder and GetContentsTable with zero table flags.
+  The [contents reader](src/exchange_backend/mapi_store/contents.rs) lists
+  at most 16 live Inbox messages in storage MID order. Each must have the
+  matching primary tag and receipt time. An empty Inbox is valid. Overflow,
+  duplicate MIDs and unrepresentable IDs fail the entire read with 403.
+  SetColumns selects one to three distinct properties in wire order from
+  FID, MID and read status. QueryRows requires a successful SetColumns and
+  accepts 1 to 16 forward rows with optional NoAdvance. Use the returned
+  IDs for read-only OpenMessage. Enumeration loads no headers or bodies.
+  Each connection can hold four independent table cursors. Before every
+  table operation and again before delivery, compare the live grant and
+  the entire ordered snapshot, including off-page receipts, versions and
+  read flags. A short reply leaves the projection and cursor unchanged.
+  Release drops a table or all children of its logon. Releasing the folder
+  alone leaves the table live.
   GetPropertiesSpecific requires an open read-only message in the same
   session and logon, zero flags, zero property size limit and Unicode.
   Request one to five distinct properties in any order. The reply preserves
@@ -227,8 +241,8 @@ with the indicated `suite_misc` filters.
   six-byte GLOBCNT, most significant byte first. The fixture supplies a
   replica GUID distinct from the mailbox GUID.
   Limit each transport to 256 successful handle issuances including Logon.
-  Further opens return 413. Release and GetPropertiesSpecific remain
-  available at the limit and leave the allowance unchanged.
+  Further opens return 413. Release, SetColumns, QueryRows and
+  GetPropertiesSpecific remain available at the limit.
   `0x047d` consumes no issuance. There is no
   production replica catalog.
 - [`ex13_12_13_eas_sync_push_pg_e2e::owner_provision`](tests/ex13_12_13_eas_sync_push_pg_e2e.rs)

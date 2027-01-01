@@ -1,6 +1,6 @@
 //! The unmounted service path uses the production JWT gate and request pool.
 //! Neither the retained transports nor these cases acquire a worker.
-use super::{message_rop, open_folder, CONTENTS, DENIED, LOGON, SUBMIT};
+use super::{message_rop, open_folder, DENIED, LOGON, SUBMIT};
 use crate::common;
 use bytes::Bytes;
 use futures_util::FutureExt;
@@ -29,6 +29,8 @@ use setjoind::{RetainedMapiStore, RetainedMapiTransport};
 use std::{future::ready, panic::AssertUnwindSafe, sync::Arc};
 use tokio_postgres::Client;
 
+#[path = "retained/contents.rs"]
+mod contents;
 #[path = "retained/properties.rs"]
 mod properties;
 
@@ -408,7 +410,7 @@ impl Fixture<'_> {
         );
     }
 
-    async fn logon(&self, transport: &mut RetainedMapiTransport<'_>) -> (u32, [u8; 16]) {
+    async fn logon(&self, transport: &mut RetainedMapiTransport<'_>) -> (u32, [u8; 16], u64) {
         let list = logon(self.own);
         let rgb = self
             .rop(transport, &list, &[EMPTY_HANDLE], MAX_OUT, 0)
@@ -445,14 +447,24 @@ impl Fixture<'_> {
         assert_eq!(*repl_guid, guid);
         assert_ne!(*mailbox_guid, guid);
         assert_ne!(*mailbox_guid, [0; 16]);
-        (*root, *mailbox_guid)
+        (*root, *mailbox_guid, folder_ids[4])
     }
 
     async fn open(&self, transport: &mut RetainedMapiTransport<'_>, root: u32) -> u32 {
+        self.open_fid(transport, root, private_id(self.own.inbox))
+            .await
+    }
+
+    async fn open_fid(
+        &self,
+        transport: &mut RetainedMapiTransport<'_>,
+        root: u32,
+        fid: u64,
+    ) -> u32 {
         let rgb = self
             .rop(
                 transport,
-                &open_folder(private_id(self.own.inbox)),
+                &open_folder(fid),
                 &[root, EMPTY_HANDLE],
                 MAX_OUT,
                 0,
@@ -470,8 +482,8 @@ impl Fixture<'_> {
 
     async fn inbox(&self, transport: &mut RetainedMapiTransport<'_>) -> (u32, u32) {
         self.connect(transport).await;
-        let (root, _) = self.logon(transport).await;
-        (root, self.open(transport, root).await)
+        let (root, _, fid) = self.logon(transport).await;
+        (root, self.open_fid(transport, root, fid).await)
     }
 }
 
@@ -523,10 +535,14 @@ async fn private_inbox_handles_are_transport_local_and_retryable() -> Result<(),
             .rop(&mut a, &logon(fx.own), &[EMPTY_HANDLE], 32, 0x47d)
             .await;
         assert!(short.is_empty());
-        let ((root, guid), (peer, other_guid)) = tokio::join!(fx.logon(&mut a), fx.logon(&mut b));
+        let ((root, guid, fid), (peer, other_guid, peer_fid)) =
+            tokio::join!(fx.logon(&mut a), fx.logon(&mut b));
         assert_eq!(guid, other_guid);
         assert_ne!(root, peer);
-        let (folder, other_folder) = tokio::join!(fx.open(&mut a, root), fx.open(&mut b, peer));
+        let (folder, other_folder) = tokio::join!(
+            fx.open_fid(&mut a, root, fid),
+            fx.open_fid(&mut b, peer, peer_fid)
+        );
         assert_ne!(folder, other_folder);
         let list = private_message(private_id(fx.own.inbox), private_id(fx.own.inbox_only), false);
         let short = fx
@@ -569,10 +585,10 @@ async fn private_inbox_handles_are_transport_local_and_retryable() -> Result<(),
         let restarted = fx.store();
         let mut fresh = restarted.transport();
         fx.connect(&mut fresh).await;
-        let (new_root, new_guid) = fx.logon(&mut fresh).await;
+        let (new_root, new_guid, new_fid) = fx.logon(&mut fresh).await;
         assert_eq!(guid, new_guid);
         assert_ne!(root, new_root);
-        let new_folder = fx.open(&mut fresh, new_root).await;
+        let new_folder = fx.open_fid(&mut fresh, new_root, new_fid).await;
         // The GUID in Logon must also identify this mailbox to the native
         // HTTPS query selector, including the wire GUID byte order.
         let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = new_guid;
@@ -631,7 +647,7 @@ async fn private_inbox_rejects_foreign_identity_object_and_write_requests() -> R
         ] {
             let mut transport = store.transport();
             fx.connect(&mut transport).await;
-            let (root, _) = fx.logon(&mut transport).await;
+            let (root, _, _) = fx.logon(&mut transport).await;
             let req = execute(
                 fx.ticket(),
                 &open_folder(folder),
@@ -647,7 +663,7 @@ async fn private_inbox_rejects_foreign_identity_object_and_write_requests() -> R
             private_message(inbox, 1, false),
             private_message(inbox, mid, true),
             message_rop(inbox, None),
-            CONTENTS.to_vec(),
+            vec![0x05, LOGON, 0, 1, 0x10],
             rop::encode_requests(&[rop::Request::GetPropertiesSpecific {
                 logon_id: LOGON,
                 input_handle_index: 0,
@@ -792,7 +808,7 @@ async fn private_inbox_bounds_frames_and_single_operation_batches() -> Result<()
         // this retained reader admits exactly one operation per request.
         let mut t = store.transport();
         fx.connect(&mut t).await;
-        let (root, _) = fx.logon(&mut t).await;
+        let (root, _, _) = fx.logon(&mut t).await;
         let inbox = private_id(fx.own.inbox);
         let mut open = private_message(inbox, private_id(fx.own.inbox_only), false);
         open[2..4].copy_from_slice(&[1, 2]);
@@ -811,7 +827,7 @@ async fn private_inbox_release_does_not_replenish_lifetime_issuance() -> Result<
         let store = fx.store();
         let mut transport = store.transport();
         fx.connect(&mut transport).await;
-        let (root, _) = fx.logon(&mut transport).await;
+        let (root, _, _) = fx.logon(&mut transport).await;
         let mut last = root;
         for _ in 1..mapi_rop::MAX_HANDLES {
             let folder = fx.open(&mut transport, root).await;

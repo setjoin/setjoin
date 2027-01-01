@@ -157,6 +157,13 @@ an authorized Windows run. This remains `needs-info` and supplies no
 
 ## MAPI Execute
 
+[`SessionScope::to_owned_scope`](src/mapi_session_engine.rs) copies the
+original connection identity, including both native session IDs, the mailbox
+ID, DN and GUID, and the [directory](src/mapi_nspi.rs) tenant, address book
+policy segment and optional principal. `OwnedSessionScope::as_scope` borrows
+that snapshot. Compare it with the independently authenticated scope on
+each call. Matching identities grant no access by themselves.
+
 [`split_rgb`](src/mapi_rop.rs) checks one plain, final RPC block, its
 `RopSize`, and the handle table's alignment and length. It returns the
 borrowed ROP list and raw handles. The caller must decode the entire list

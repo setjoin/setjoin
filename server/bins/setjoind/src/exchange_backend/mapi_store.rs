@@ -2,6 +2,8 @@
 //! per connection. There is no lookup by cookie, correlation ID or wire handle.
 #![forbid(unsafe_code)]
 
+mod contents;
+
 use super::{
     bearer, input, mailbox_guid, mapi, mapi_http, matches_account, response, AccountHost, Body,
     Endpoint, ExchangeBackend, HttpPolicyGate, MailboxId, MailboxPrincipal,
@@ -14,7 +16,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{header, Request, Response, StatusCode};
 use setjoin_contracts::ids::ActorId;
 use setjoin_http_adapters::mapi_emsmdb_adapter::{
-    MailboxStore, StoreData, StoreOperation, StoreReply,
+    MailboxStore, StoreData, StoreOperation, StoreReply, TableRequest,
 };
 use setjoin_http_wire::{
     mapi_rop::{self, RopCode, MAX_HANDLES},
@@ -161,8 +163,16 @@ struct Bound {
 
 enum Execution {
     IssueHandle,
+    OpenTable { output: u8, handles: Vec<u32> },
+    Table { opcode: u8, handle: u32 },
     Release,
     Properties,
+}
+
+impl Execution {
+    fn issues_handle(&self) -> bool {
+        matches!(self, Self::IssueHandle | Self::OpenTable { .. })
+    }
 }
 
 const FOLDER_ID: rop::PropertyTag = rop::PropertyTag {
@@ -237,6 +247,8 @@ impl Bound {
             root,
             inbox: OnceLock::new(),
             observed: Mutex::new(None),
+            session: contents::new_session(host.principal.mailbox())?,
+            tables: Mutex::default(),
         });
         Ok(Self {
             host,
@@ -287,7 +299,17 @@ impl Bound {
             mapi_rop::RopError::BufferTooLarge | mapi_rop::RopError::TooManyRops => LARGE,
             _ => BAD,
         };
-        let (list, _) = mapi_rop::split_rgb(rop_buffer).map_err(error_status)?;
+        let (list, handles) = mapi_rop::split_rgb(rop_buffer).map_err(error_status)?;
+        // The adapter decodes the complete command and checks the table
+        // lease and logon before the store sees a follow-up.
+        if let Some(opcode @ (contents::SET_COLUMNS | contents::QUERY_ROWS)) = list.first().copied()
+        {
+            let &[handle] = handles.as_slice() else {
+                return Err(BAD);
+            };
+            *request.body_mut() = full(bytes);
+            return Ok(Some(Execution::Table { opcode, handle }));
+        }
         if list.first() == Some(&rop::ROP_GET_PROPERTIES_SPECIFIC) {
             check_properties(list)?;
             *request.body_mut() = full(bytes);
@@ -305,11 +327,18 @@ impl Bound {
             RopCode::Logon if self.issued == 0 => Execution::IssueHandle,
             RopCode::OpenFolder if input == Some(self.reader.root) => Execution::IssueHandle,
             RopCode::OpenMessage if input != Some(self.reader.root) => Execution::IssueHandle,
+            RopCode::GetContentsTable if call.payload == [0] => Execution::OpenTable {
+                output: call.output_handle_index.ok_or(BAD)?,
+                handles: batch.handles,
+            },
             RopCode::Release => Execution::Release,
             _ => return Err(DENIED),
         };
-        if matches!(op, Execution::IssueHandle) && self.issued >= MAX_HANDLES {
+        if op.issues_handle() && self.issued >= MAX_HANDLES {
             return Err(LARGE);
+        }
+        if matches!(op, Execution::OpenTable { .. }) {
+            self.reader.check_table_capacity()?;
         }
         *request.body_mut() = full(bytes);
         Ok(Some(op))
@@ -396,7 +425,7 @@ impl RetainedMapiTransport<'_> {
                 .get("x-responsecode")
                 .is_none_or(|code| code != "0")
         {
-            if host.live_key(&host.principal).await.is_none() {
+            if reply.status() != UNAVAILABLE && host.live_key(&host.principal).await.is_none() {
                 return Err(UNAUTHORIZED);
             }
             return Ok(reply);
@@ -411,16 +440,21 @@ impl RetainedMapiTransport<'_> {
                 .map_err(|_| UNAVAILABLE)?
                 .body
             {
-                mapi_http::Response::Execute { error_code: 0, .. } => {
-                    if matches!(op, Execution::IssueHandle) {
+                mapi_http::Response::Execute {
+                    error_code: 0,
+                    flags: 0,
+                    rop_buffer,
+                } => {
+                    if op.issues_handle() {
                         bound.issued += 1;
                     }
+                    reader.check_table_reply(op, Some(rop_buffer))?;
                 }
                 mapi_http::Response::Execute {
                     error_code: 0x47d,
                     flags: 0,
                     rop_buffer: [],
-                } => {}
+                } => reader.check_table_reply(op, None)?,
                 _ => return Err(DENIED),
             }
             reply = Response::from_parts(parts, full(bytes));
@@ -447,6 +481,8 @@ struct Reader {
     root: u32,
     inbox: OnceLock<i64>,
     observed: Mutex<Option<Snapshot>>,
+    session: setjoin_http_wire::mapi_notification::Session,
+    tables: Mutex<contents::Tables>,
 }
 
 #[derive(PartialEq, Eq, Clone)]
@@ -646,6 +682,9 @@ impl Reader {
         principal: &MailboxPrincipal,
         scope: mapi::Scope<'_>,
     ) -> Result<()> {
+        if self.verify_table_delivery(principal, scope).await? {
+            return Ok(());
+        }
         let observed = self.observed.lock().map_err(|_| UNAVAILABLE)?.take();
         let folder = observed.as_ref().map(|s| s.folder);
         let message = observed.as_ref().and_then(|s| s.message.as_ref());
@@ -777,6 +816,15 @@ impl MailboxStore for Reader {
         true
     }
 
+    fn execute_table<'a>(
+        &'a self,
+        principal: &'a MailboxPrincipal,
+        scope: mapi::Scope<'a>,
+        request: TableRequest<'a>,
+    ) -> BoxFuture<'a, std::result::Result<(), mapi::DispatchError>> {
+        Box::pin(self.continue_table(principal, scope, request))
+    }
+
     fn execute<'a>(
         &'a self,
         principal: &'a MailboxPrincipal,
@@ -788,6 +836,9 @@ impl MailboxStore for Reader {
             let folder = storage_id(folder_id)?;
             let mid = match operation {
                 StoreOperation::OpenFolder => None,
+                StoreOperation::GetContentsTable { binding, flags: 0 } => {
+                    return self.open_table(principal, scope, folder, binding).await;
+                }
                 StoreOperation::OpenMessage {
                     writable: false,
                     message_id,
