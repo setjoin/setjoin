@@ -34,12 +34,59 @@
 //! ```
 
 mod exchange_backend;
+pub(crate) mod exchange_mapi_cookies;
+pub(crate) mod exchange_mapi_session;
 #[cfg(feature = "route-tests")]
 #[doc(hidden)]
 pub use exchange_backend::{
     eas_provision,
-    mapi_store::{directory::Clock as MapiClock, RetainedMapiStore, RetainedMapiTransport},
+    mapi_store::{
+        directory::Clock as MapiClock, session_adapter::Pg17SessionExecutor, RetainedMapiStore,
+        RetainedMapiTransport,
+    },
 };
+#[cfg(feature = "route-tests")]
+#[doc(hidden)]
+pub fn p06_finalize_header_fence(response: &mut hyper::Response<Body>) -> bool {
+    match response
+        .extensions_mut()
+        .remove::<exchange_mapi_session::PendingHeaderFence>()
+    {
+        Some(fence) => fence.finalize(response),
+        None => true,
+    }
+}
+
+#[cfg(feature = "route-tests")]
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub mod p06_harness {
+    pub use crate::exchange_backend::{
+        IsolatedTrialRuntime, ProductionExchangeBackend, TrialResourceBinding,
+    };
+    pub use crate::exchange_mapi_cookies::{
+        capture_pre_auth, classify_trial_mapi_path, format_clear_cookie_headers,
+        format_set_cookie_headers, MapiCookieEndpoint, PrivateMapiCookies,
+    };
+    pub use crate::exchange_mapi_session::{
+        AllowedIdentity, ExecutorError, FixtureSpec, FreshnessError, FreshnessEvidence,
+        IdentityBinding, IsolatedMapiExecutor, MapiSessionStore, OpEffect, ProposedSessionState,
+        SessionView, StagedOpOutcome, SystemSessionClock, TrialGateCore, TrialLifecycleState,
+        ValidatedIsolatedOp,
+    };
+
+    pub async fn dispatch_mailbox(
+        router: &setjoin_http_adapters::exchange_protocol_router::ExchangeProtocolRouter,
+        backend: std::sync::Arc<ProductionExchangeBackend>,
+        gate: Option<&dyn setjoin_http_adapters::http_gate::HttpPolicyGate>,
+        req: hyper::Request<setjoin_http_adapters::Body>,
+        ctx: &setjoin_http_adapters::RequestContext,
+    ) -> hyper::Response<setjoin_http_adapters::Body> {
+        let provider = crate::exchange_protocols::BoundProvider::Mailbox(backend);
+        crate::exchange_protocols::dispatch(router, &provider, gate, req, ctx).await
+    }
+}
+
 mod exchange_protocols;
 pub use exchange_protocols::{
     parse_exchange_protocols, AuthAuthorityProtocolHost, ExchangeDenial, ExchangeHostProvider,

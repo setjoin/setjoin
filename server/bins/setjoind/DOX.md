@@ -351,3 +351,10 @@ See [admission and refusals](HOST_DETAILS.md#terminal-shared-admission-406).
 ## Gateway configuration (#414)
 
 See [configuration and reload](HOST_DETAILS.md#gateway-configuration-414).
+
+## P06 unmounted isolated MAPI session building blocks
+
+- `src/exchange_mapi_cookies.rs`: pure, zero-I/O, zero-allocation pre-auth cookie capture (`<= 4096` B, `<= 16` pairs, `<= 256` B selected fields, global case-insensitive duplicate rejection, canonical lowercase `/mapi/emsmdb` and `/mapi/nspi` classifier, canonical 43-byte base64url tokens, sensitive RFC 6265 `Set-Cookie` and `Max-Age=0` clearing builders, redacted `Debug`).
+- `src/exchange_mapi_session.rs`: unmounted flat-arena session store (`4/user`, `32/tenant`, `128/proc`, `256` live non-recycling handles in `1..u32::MAX`, `64/96/96` = `256 KiB/ctx`, `32 MiB/proc`, `8` global ops, `8 MiB/op`, `64 MiB` global scratch incl. pre-allocated `OpStaging` and `768 KiB` proof permits), unified `Arc<OpReservationInner>` lifetime, shared `Arc<Mutex<TrialGateCore>>`, inclusive arrival overlap fence, length-delimited `CanonicalRequest` (SHA-256 + byte equality, SMTP local-part case preserved), forward wall-clock tightening, race-free wake timer, strict 8-ROP / 3-NSPI allowlists, mandatory `FixtureSpec`, `GuardedBody` (`Bytes::from_owner`), and `PendingHeaderFence` finalized at `src/router.rs` before Hyper sends headers.
+- `src/exchange_backend.rs`: `TrialResourceBinding` requires audit-keyed `AppPool` (`has_audit_keys()`), non-empty `config_id`, and valid `FixtureSpec` (always `None` on stock `ProductionExchangeBackend::new`); `BoundedBody` normalizes device-proof frames without modifying `http_gate.rs` or `exchange_gateway.rs:302`.
+- `src/exchange_backend/mapi_store/session_adapter.rs`: unmounted `route-tests` PG17 `IsolatedMapiExecutor` reusing read-only SQL queries under `setjoin_app` RLS.

@@ -4,6 +4,7 @@
 
 mod contents;
 pub mod directory;
+pub mod session_adapter;
 
 use super::{
     bearer, input, mailbox_guid, mapi, mapi_http, matches_account, response, AccountHost, Body,

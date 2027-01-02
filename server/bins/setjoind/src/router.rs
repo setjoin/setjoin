@@ -376,6 +376,12 @@ async fn serve_http_connection<S>(
                 _ = cancel.cancelled() => return Err::<Response<Body>, std::io::Error>(std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP connection deadline")),
             };
             drop(until_response);
+            if let Some(fence) = response
+                .extensions_mut()
+                .remove::<crate::exchange_mapi_session::PendingHeaderFence>()
+            {
+                let _ = fence.finalize(&mut response);
+            }
             if tls_http2.is_some() {
                 response
                     .headers_mut()

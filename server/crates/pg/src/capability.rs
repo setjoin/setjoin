@@ -2422,6 +2422,7 @@ impl WorkerTx {
 #[derive(Clone)]
 pub struct AppPool {
     pool: SetjoinPool,
+    pool_id: Arc<()>,
     audit_keys: Option<Arc<AuditKeys>>,
     effect_sem: Arc<Semaphore>,
 }
@@ -2739,6 +2740,7 @@ impl AppPool {
             SetjoinPool::from_dsn_with(dsn, max_size, timeouts, prepared_mode, plan_cache_hint)?;
         Ok(Self {
             pool,
+            pool_id: Arc::new(()),
             audit_keys: None,
             effect_sem: Arc::new(Semaphore::new(DEFAULT_EFFECT_CONCURRENCY)),
         })
@@ -2765,6 +2767,11 @@ impl AppPool {
 
     pub fn has_audit_keys(&self) -> bool {
         self.audit_keys.is_some()
+    }
+
+    /// Returns `true` when both handles share the same underlying connection pool.
+    pub fn shares_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool_id, &other.pool_id)
     }
 
     /// Return a clone with an updated [`PlanCacheHint`].
@@ -5338,5 +5345,20 @@ impl WorkerPool {
             });
         }
         Err(StatementFailure::refused("worker pool unavailable"))
+    }
+}
+
+#[cfg(test)]
+mod pool_identity_tests {
+    use super::*;
+
+    #[test]
+    fn app_pool_shares_pool_survives_reconfigured_clone() {
+        let a = AppPool::from_dsn("user=setjoin_app host=127.0.0.1", 2).unwrap();
+        let b = a.clone().with_effect_concurrency(7);
+        let c = AppPool::from_dsn("user=setjoin_app host=127.0.0.1", 2).unwrap();
+        assert!(a.shares_pool(&b));
+        assert!(b.shares_pool(&a));
+        assert!(!a.shares_pool(&c));
     }
 }

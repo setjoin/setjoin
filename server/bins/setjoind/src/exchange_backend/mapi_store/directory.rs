@@ -6,7 +6,6 @@ use super::{
     UNAVAILABLE,
 };
 use crate::exchange_backend::MailboxQueryError;
-use http_body_util::BodyExt as _;
 use hyper::{header, header::HeaderValue, Request, Response, StatusCode};
 use setjoin_http_wire::{mapi_nspi as nspi, oab_binpatch::Scope};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -354,68 +353,7 @@ pub(super) fn request_type_is_ping(req_type: &str) -> bool {
     req_type.eq_ignore_ascii_case("PING")
 }
 
-pub(super) async fn read_strict_nspi_body(
-    req: &mut Request<Body>,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
-    let headers = req.headers();
-    if headers.contains_key(header::CONTENT_ENCODING) || headers.contains_key(header::TRAILER) {
-        return Err(BAD);
-    }
-    let mut te = headers.get_all(header::TRANSFER_ENCODING).iter();
-    let has_te = if let Some(first) = te.next() {
-        if te.next().is_some()
-            || req.version() != hyper::Version::HTTP_11
-            || !first
-                .to_str()
-                .ok()
-                .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case("chunked"))
-        {
-            return Err(BAD);
-        }
-        true
-    } else {
-        false
-    };
-    let mut cl = headers.get_all(header::CONTENT_LENGTH).iter();
-    let declared_len = if let Some(first) = cl.next() {
-        if cl.next().is_some() || has_te {
-            return Err(BAD);
-        }
-        let text = first.to_str().map_err(|_| BAD)?.trim_ascii();
-        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(BAD);
-        }
-        let len = text.parse::<u64>().map_err(|_| BAD)?;
-        if len > max_bytes as u64 {
-            return Err(LARGE);
-        }
-        Some(len)
-    } else {
-        None
-    };
-    let mut out = Vec::new();
-    while let Some(frame) = req.body_mut().frame().await {
-        let frame = frame.map_err(|_| BAD)?;
-        let Ok(data) = frame.into_data() else {
-            return Err(BAD);
-        };
-        if out
-            .len()
-            .checked_add(data.len())
-            .is_none_or(|n| n > max_bytes)
-        {
-            return Err(LARGE);
-        }
-        out.extend_from_slice(&data);
-    }
-    if let Some(expected) = declared_len {
-        if out.len() as u64 != expected {
-            return Err(BAD);
-        }
-    }
-    Ok(out)
-}
+pub(crate) use crate::exchange_backend::{read_strict_empty_ping_body, read_strict_nspi_body};
 
 pub(super) fn header_pairs(req: &Request<Body>) -> Result<Vec<(&str, &str)>> {
     let mut pairs = Vec::with_capacity(req.headers().len());
@@ -424,39 +362,6 @@ pub(super) fn header_pairs(req: &Request<Body>) -> Result<Vec<(&str, &str)>> {
         pairs.push((name.as_str(), value));
     }
     Ok(pairs)
-}
-
-pub(super) async fn read_strict_empty_ping_body(req: &mut Request<Body>) -> Result<()> {
-    let headers = req.headers();
-    if headers.contains_key(header::CONTENT_ENCODING)
-        || headers.contains_key(header::TRAILER)
-        || headers.contains_key(header::TRANSFER_ENCODING)
-    {
-        return Err(BAD);
-    }
-    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
-    if let Some(first) = lengths.next() {
-        if lengths.next().is_some() {
-            return Err(BAD);
-        }
-        let text = first.to_str().map_err(|_| BAD)?.trim_ascii();
-        if text.is_empty()
-            || !text.bytes().all(|b| b.is_ascii_digit())
-            || text.parse::<u64>() != Ok(0)
-        {
-            return Err(BAD);
-        }
-    }
-    while let Some(frame) = req.body_mut().frame().await {
-        let frame = frame.map_err(|_| BAD)?;
-        let Ok(data) = frame.into_data() else {
-            return Err(BAD);
-        };
-        if !data.is_empty() {
-            return Err(BAD);
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn ok_ping_response(proto: &str, remaining: Duration) -> Response<Body> {

@@ -293,6 +293,8 @@ mod ex13_02_dispatch_startup_pg_e2e;
 mod ex13_03_ews_gateway_pg_e2e;
 #[path = "ex13_07_mapi_store_pg_e2e.rs"]
 mod ex13_07_mapi_store_pg_e2e;
+#[path = "ex13_08_mapi_session_e2e.rs"]
+mod ex13_08_mapi_session_e2e;
 #[path = "ex13_10_nspi_oab_pg_e2e.rs"]
 mod ex13_10_nspi_oab_pg_e2e;
 #[path = "ex13_12_13_eas_sync_push_pg_e2e.rs"]

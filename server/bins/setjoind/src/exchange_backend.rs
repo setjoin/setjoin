@@ -54,11 +54,151 @@ use tokio::sync::Mutex;
 use crate::exchange_service_host::{bearer, ExchangeBackend, ServiceGrant, ServiceHost};
 use crate::ExchangeDenial;
 
-pub(crate) struct ProductionExchangeBackend {
+pub struct TrialResourceBinding {
+    pub(crate) factory: TxFactory,
+    pub(crate) gate: Arc<dyn HttpPolicyGate>,
+    pub(crate) probe_allowed: crate::exchange_mapi_session::AllowedIdentity,
+    pub(crate) active_allowed: crate::exchange_mapi_session::AllowedIdentity,
+    pub(crate) fixture: crate::exchange_mapi_session::FixtureSpec,
+    #[allow(dead_code)]
+    pub(crate) config_id: String,
+}
+
+impl TrialResourceBinding {
+    /// Builds an isolated trial resource binding backed strictly by an
+    /// audit-keyed `setjoin_app` pool (stripping any worker pool capability).
+    #[allow(dead_code)]
+    pub fn new(
+        factory: &TxFactory,
+        gate: Arc<dyn HttpPolicyGate>,
+        probe_allowed: crate::exchange_mapi_session::AllowedIdentity,
+        active_allowed: crate::exchange_mapi_session::AllowedIdentity,
+        fixture: crate::exchange_mapi_session::FixtureSpec,
+        config_id: String,
+    ) -> Result<Self, String> {
+        if !factory.app_pool().has_audit_keys() {
+            return Err("isolated trial requires audit-keyed AppPool".into());
+        }
+        if config_id.is_empty() {
+            return Err("isolated trial requires non-empty config_id".into());
+        }
+        fixture.validate().map_err(str::to_owned)?;
+        let app_only = TxFactory::with_group_resolver(
+            factory.app_pool().clone(),
+            factory.group_resolver().clone(),
+        );
+        Ok(Self {
+            factory: app_only,
+            gate,
+            probe_allowed,
+            active_allowed,
+            fixture,
+            config_id,
+        })
+    }
+}
+
+pub struct IsolatedTrialRuntime {
+    pub resources: TrialResourceBinding,
+    pub store: Arc<crate::exchange_mapi_session::MapiSessionStore>,
+    pub executor: Arc<dyn crate::exchange_mapi_session::IsolatedMapiExecutor>,
+    #[cfg(feature = "route-tests")]
+    pub pg17_backed: bool,
+    expiry_cancel: Option<tokio_util::sync::CancellationToken>,
+    _expiry_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl IsolatedTrialRuntime {
+    /// Builds an isolated trial runtime and starts the supervised expiry timer
+    /// when called inside a Tokio runtime. Dropping the runtime cancels it.
+    #[allow(dead_code)] // Wired by P07 isolated trial host.
+    pub fn new(
+        resources: TrialResourceBinding,
+        store: Arc<crate::exchange_mapi_session::MapiSessionStore>,
+        executor: Arc<dyn crate::exchange_mapi_session::IsolatedMapiExecutor>,
+        #[cfg(feature = "route-tests")] pg17_backed: bool,
+    ) -> Result<Self, String> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err("isolated trial runtime requires an active Tokio runtime".into());
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = store.spawn_expiry_task(cancel.clone());
+        Ok(Self {
+            resources,
+            store,
+            executor,
+            #[cfg(feature = "route-tests")]
+            pg17_backed,
+            expiry_cancel: Some(cancel),
+            _expiry_handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for IsolatedTrialRuntime {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.expiry_cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+fn parse_nspi_bind(tenant_id: i64, bytes: &[u8]) -> Result<(), StatusCode> {
+    let ctx = mapi_nspi::SessionContext::new(tenant_id, "isolated-trial", [1u8; 16])
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut handle = mapi_nspi::OwnedSessionHandle::new(ctx);
+    match handle.parse_request(ctx, mapi_nspi::RequestType::Bind, bytes) {
+        Ok(frame)
+            if matches!(
+                frame.body,
+                mapi_nspi::Request::Bind {
+                    flags: 0,
+                    state: None
+                }
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(StatusCode::FORBIDDEN),
+        Err(_) => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+fn parse_nspi_bound(
+    tenant_id: i64,
+    kind: mapi_nspi::RequestType,
+    bytes: &[u8],
+) -> Result<mapi_nspi::Request, StatusCode> {
+    let ctx = mapi_nspi::SessionContext::new(tenant_id, "isolated-trial", [1u8; 16])
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut handle = mapi_nspi::OwnedSessionHandle::new(ctx);
+    handle
+        .parse_request(ctx, mapi_nspi::RequestType::Bind, &[0u8; 9])
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let _ = handle
+        .encode_response(
+            ctx,
+            &mapi_http::Frame {
+                body: mapi_nspi::Response::Bind {
+                    error_code: 0,
+                    server_guid: [0u8; 16],
+                },
+                auxiliary: Vec::new(),
+            },
+        )
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    handle
+        .parse_request(ctx, kind, bytes)
+        .map(|f| f.body)
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+pub struct ProductionExchangeBackend {
     factory: TxFactory,
     discovery: Option<Arc<Discovery>>,
     hierarchy_key: [u8; 32],
     subscriptions: Subscriptions,
+    isolated_trial: Option<Arc<IsolatedTrialRuntime>>,
 }
 
 struct Discovery {
@@ -116,7 +256,7 @@ impl ProductionExchangeBackend {
     // Boot preflights DB_DSN before creating this concrete factory. The
     // constructor is synchronous and cannot inspect a pooled connection.
     // Session::current checks the role again in the account read itself.
-    pub(crate) fn new(
+    pub fn new(
         factory: &TxFactory,
         discovery: Option<(String, ProtocolSurfaceFlags)>,
     ) -> Result<Self, String> {
@@ -130,6 +270,7 @@ impl ProductionExchangeBackend {
         Ok(Self {
             hierarchy_key,
             subscriptions: Subscriptions::default(),
+            isolated_trial: None,
             factory: TxFactory::with_group_resolver(
                 factory.app_pool().clone(),
                 factory.group_resolver().clone(),
@@ -139,6 +280,35 @@ impl ProductionExchangeBackend {
                 .transpose()?
                 .map(Arc::new),
         })
+    }
+
+    /// Attaches an isolated trial runtime after verifying its application pool
+    /// and group resolver are physically distinct from Core's and audit-keyed.
+    #[allow(dead_code)] // Wired by P07 isolated trial host.
+    pub fn with_isolated_trial(mut self, trial: Arc<IsolatedTrialRuntime>) -> Result<Self, String> {
+        if !trial.resources.factory.app_pool().has_audit_keys() {
+            return Err("isolated trial requires audit-keyed AppPool".into());
+        }
+        if trial
+            .resources
+            .factory
+            .app_pool()
+            .shares_pool(self.factory.app_pool())
+        {
+            return Err("isolated trial AppPool must be distinct from Core AppPool".into());
+        }
+        if Arc::ptr_eq(
+            trial.resources.factory.group_resolver(),
+            self.factory.group_resolver(),
+        ) {
+            return Err("isolated trial GroupResolver must be distinct from Core resolver".into());
+        }
+        self.isolated_trial = Some(trial);
+        Ok(self)
+    }
+
+    pub(crate) fn isolated_trial(&self) -> Option<&Arc<IsolatedTrialRuntime>> {
+        self.isolated_trial.as_ref()
     }
 
     pub(crate) fn published_protocols(&self) -> Option<PublishedProtocols> {
@@ -595,6 +765,1172 @@ impl ProductionExchangeBackend {
             },
         })
     }
+
+    async fn resolve_with_factory(
+        factory: &TxFactory,
+        endpoint: Endpoint<'_>,
+        actor: ActorId,
+        claims: &GateAdmission,
+        ctx: &RequestContext,
+    ) -> Result<ServiceGrant<AccountHost>, ResolveError> {
+        if !matches!(
+            endpoint,
+            Endpoint::Autodiscover
+                | Endpoint::Ews
+                | Endpoint::Mapi
+                | Endpoint::Eas
+                | Endpoint::Oab(_)
+        ) || ctx.identity.proto != "https"
+            || claims.surface() != ProtocolSurface::Http
+            || claims.auth_kind() != AuthKind::JwtBearer
+            || claims.actor() != actor
+            || claims.is_guest()
+            || claims.limited_web()
+            || claims.mailbox_blocked()
+            || claims.impersonator().is_some()
+            || claims.agent_grant_id().is_some()
+            || !valid_session(
+                claims.token_family(),
+                claims.token_id(),
+                claims.issued_at(),
+                claims.expires_at(),
+            )
+        {
+            return Err(ResolveError::Unauthorized);
+        }
+        let map_principal = |err| match err {
+            setjoin_authz::principals::PrincipalError::Unavailable(_) => ResolveError::Unavailable,
+            _ => ResolveError::Forbidden,
+        };
+        let principal = claims
+            .mint_primary_mailbox(factory)
+            .await
+            .map_err(map_principal)?;
+        let session = Session {
+            factory: factory.clone(),
+            user: claims.mint_user(factory).await.map_err(map_principal)?,
+            evidence: claims.clone(),
+        };
+        let authenticated = session.binding(&principal).ok_or(ResolveError::Forbidden)?;
+        let account = session.current_checked().await?;
+        if !account.matches(authenticated, session.user.domain_id(), claims.email()) {
+            return Err(ResolveError::Forbidden);
+        }
+        let service = match endpoint {
+            Endpoint::Mapi => Service::Mapi(Box::new(Transport::new(&principal, account.tenant)?)),
+            _ => return Err(ResolveError::Forbidden),
+        };
+        Ok(ServiceGrant {
+            authenticated,
+            current: account.key,
+            host: AccountHost {
+                principal,
+                session,
+                account,
+                service,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn dispatch_isolated(
+        &self,
+        endpoint: Endpoint<'_>,
+        mut request: Request<Body>,
+        ctx: &RequestContext,
+        id: String,
+        trial: &Arc<IsolatedTrialRuntime>,
+        cookie_ep: crate::exchange_mapi_cookies::MapiCookieEndpoint,
+        cookies: crate::exchange_mapi_cookies::PrivateMapiCookies,
+        admission_epoch: u64,
+        arrival_ticket: u64,
+    ) -> Result<Response<Body>, ExchangeDenial> {
+        Box::pin(async move {
+            use crate::exchange_mapi_session::{
+                self as sess, AccountBinding, IdentityBinding, TrialAdmissionStamp,
+                TrialLifecycleState, TrialMode,
+            };
+            let proto_reply = |status: StatusCode, code: &str, challenge: bool| {
+                let mut reply = response::empty_response(status, ctx.identity.proto, &id);
+                let h = reply.headers_mut();
+                h.insert(
+                    "x-responsecode",
+                    header::HeaderValue::from_str(code)
+                        .unwrap_or_else(|_| header::HeaderValue::from_static("1")),
+                );
+                h.insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("private, no-store"),
+                );
+                if challenge {
+                    h.insert(
+                        header::WWW_AUTHENTICATE,
+                        header::HeaderValue::from_static("Bearer realm=\"mailserver\""),
+                    );
+                }
+                reply
+            };
+            if ctx.identity.proto != "https" || bearer(request.headers()).is_none() {
+                return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+            }
+            let _proof_permit = if sess::has_all_device_proof_headers(request.headers()) {
+                match trial.store.acquire_auth_proof_permit() {
+                    Ok(p) => Some(p),
+                    Err(_) => return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false)),
+                }
+            } else {
+                None
+            };
+            // Wrap request body to normalize frame backing via copy_from_slice,
+            // drop empty frames, enforce 128 KiB / 64 frames / deadline.
+            let body_err = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let deadline = tokio::time::Instant::now() + setjoin_authz::precheck_timeout();
+            let bounded = BoundedBody {
+                inner: std::mem::replace(
+                    request.body_mut(),
+                    http_body_util::BodyExt::boxed(
+                        http_body_util::Full::new(bytes::Bytes::new()).map_err(|n| match n {}),
+                    ),
+                ),
+                bytes_seen: 0,
+                frames_seen: 0,
+                sleep: Box::pin(tokio::time::sleep_until(deadline)),
+                err_kind: body_err.clone(),
+            };
+            *request.body_mut() = http_body_util::BodyExt::boxed(bounded);
+            // Authenticate strictly through trial.resources.gate (never Core's gate).
+            let claims = match trial
+                .resources
+                .gate
+                .admit_http(&mut request, ctx, ProtocolSurface::Http, true)
+                .await
+            {
+                Ok(Some(c)) => match body_err.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => c,
+                    1 => return Ok(proto_reply(StatusCode::PAYLOAD_TOO_LARGE, "1", false)),
+                    4 => return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false)),
+                    _ => return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false)),
+                },
+                Ok(None) => {
+                    return Ok(match body_err.load(std::sync::atomic::Ordering::SeqCst) {
+                        1 => proto_reply(StatusCode::PAYLOAD_TOO_LARGE, "1", false),
+                        2 | 3 | 5 => proto_reply(StatusCode::BAD_REQUEST, "1", false),
+                        4 => proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false),
+                        _ => proto_reply(StatusCode::UNAUTHORIZED, "1", true),
+                    });
+                }
+                Err(resp) => {
+                    if resp.status().is_server_error()
+                        || resp
+                            .extensions()
+                            .get::<setjoin_http_adapters::http_gate::DenylistUnavailableMarker>()
+                            .is_some()
+                    {
+                        return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                    }
+                    if resp.status() == StatusCode::FORBIDDEN {
+                        return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                    }
+                    return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                }
+            };
+            let grant = match tokio::time::timeout(
+                setjoin_authz::precheck_timeout(),
+                Self::resolve_with_factory(
+                    &trial.resources.factory,
+                    endpoint,
+                    claims.actor(),
+                    &claims,
+                    ctx,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(g)) => g,
+                Ok(Err(ResolveError::Forbidden)) => {
+                    return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                }
+                Ok(Err(ResolveError::Unavailable)) | Err(_) => {
+                    return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                }
+                Ok(Err(ResolveError::Unauthorized)) => {
+                    return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                }
+            };
+            let guid = mailbox_guid(grant.host.account.tenant, grant.host.principal.mailbox());
+            if !matches_account(
+                &request,
+                Endpoint::Mapi,
+                &grant.host.account.email,
+                Some(&guid),
+            ) || matches!(grant.host.service, Service::Qualification)
+            {
+                return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+            }
+            let expires_at = match claims.expires_at() {
+                Some(e) => e,
+                None => return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true)),
+            };
+            let (lifecycle, auth_gen) = {
+                let Ok(g) = trial.store.gate().lock() else {
+                    return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                };
+                (g.lifecycle(), g.authority_generation())
+            };
+            let (trial_gen, mode) = match lifecycle {
+                TrialLifecycleState::Off { .. } => {
+                    return Ok(proto_reply(StatusCode::OK, "16", false));
+                }
+                TrialLifecycleState::Draining { .. } => {
+                    return Ok(proto_reply(StatusCode::OK, "18", false));
+                }
+                TrialLifecycleState::Probing { generation } => {
+                    let allowed = &trial.resources.probe_allowed;
+                    if allowed.actor_id != grant.host.principal.actor().get()
+                        || allowed.tenant_id != grant.host.account.tenant
+                        || allowed.mailbox_id != grant.host.principal.mailbox().get()
+                        || allowed.device_id.as_deref().unwrap_or("") != claims.device_id()
+                    {
+                        return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                    }
+                    (generation, TrialMode::Probing)
+                }
+                TrialLifecycleState::Active { generation } => {
+                    let allowed = &trial.resources.active_allowed;
+                    if allowed.actor_id != grant.host.principal.actor().get()
+                        || allowed.tenant_id != grant.host.account.tenant
+                        || allowed.mailbox_id != grant.host.principal.mailbox().get()
+                        || allowed.device_id.as_deref().unwrap_or("") != claims.device_id()
+                    {
+                        return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                    }
+                    (generation, TrialMode::Active)
+                }
+            };
+            // Acquire execution reservation AFTER outer 401/403 denials so auth
+            // denials always precede execution saturation (503).
+            let reservation = match trial.store.reserve_op(sess::MAX_CTX_RETRY_RESULT) {
+                Ok(r) => r,
+                Err(_) => return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false)),
+            };
+            let stamp = TrialAdmissionStamp {
+                trial_generation: trial_gen,
+                authority_generation: auth_gen,
+                mode,
+                auth_expires_at: expires_at,
+            };
+            let identity = IdentityBinding {
+                account: AccountBinding {
+                    actor_id: grant.host.principal.actor().get(),
+                    tenant_id: grant.host.account.tenant,
+                    mailbox_id: grant.host.principal.mailbox().get(),
+                    token_family: claims.token_family().to_owned(),
+                    token_jti: claims.token_id().to_owned(),
+                    issued_at: claims.issued_at(),
+                    expires_at,
+                    device_id: (!claims.device_id().is_empty())
+                        .then(|| claims.device_id().to_owned()),
+                },
+                trial_generation: trial_gen,
+                authority_generation: auth_gen,
+            };
+            if request.method() != hyper::Method::POST {
+                let mut reply = proto_reply(StatusCode::METHOD_NOT_ALLOWED, "1", false);
+                reply
+                    .headers_mut()
+                    .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+                return Ok(reply);
+            }
+            // Strict MAPI/HTTP envelope validation using existing wire validators.
+            let mut header_pairs = Vec::new();
+            for (name, val) in request.headers().iter() {
+                let Ok(s) = val.to_str() else {
+                    return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false));
+                };
+                header_pairs.push((name.as_str(), s));
+            }
+            let Some(raw_req_type) = request
+                .headers()
+                .get("x-requesttype")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+            else {
+                return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false));
+            };
+            let is_ping_raw = raw_req_type == "PING";
+            let (req_type, mapi_req_id, client_app, validated_content_type, op_kind) =
+                if is_ping_raw {
+                    let hdrs = match mapi_http::validate_ping_headers(&header_pairs) {
+                        Ok(h) => h,
+                        Err(_) => return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false)),
+                    };
+                    (
+                        "PING".to_owned(),
+                        Some(hdrs.request_id.to_owned()),
+                        hdrs.client_application.to_owned(),
+                        mapi_http::CONTENT_TYPE.to_owned(),
+                        sess::RetryOpKind::Execute,
+                    )
+                } else {
+                    match cookie_ep {
+                        crate::exchange_mapi_cookies::MapiCookieEndpoint::Emsmdb => {
+                            let hdrs = match mapi_http::validate_headers(&header_pairs) {
+                                Ok(h) => h,
+                                Err(mapi_http::Error::UnsupportedRequestType) => {
+                                    return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                                }
+                                Err(_) => {
+                                    return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false))
+                                }
+                            };
+                            let (name, kind) = match hdrs.request_type {
+                                mapi_http::RequestType::Connect => {
+                                    ("Connect", sess::RetryOpKind::Connect)
+                                }
+                                mapi_http::RequestType::Execute => {
+                                    ("Execute", sess::RetryOpKind::Execute)
+                                }
+                                mapi_http::RequestType::Disconnect => {
+                                    ("Disconnect", sess::RetryOpKind::Disconnect)
+                                }
+                            };
+                            (
+                                name.to_owned(),
+                                Some(hdrs.request_id.to_owned()),
+                                hdrs.client_application.to_owned(),
+                                mapi_http::CONTENT_TYPE.to_owned(),
+                                kind,
+                            )
+                        }
+                        crate::exchange_mapi_cookies::MapiCookieEndpoint::Nspi => {
+                            let hdrs = match mapi_http::validate_nspi_headers(&header_pairs) {
+                                Ok(h) => h,
+                                Err(_) => {
+                                    return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false))
+                                }
+                            };
+                            let kind = match sess::validate_nspi_request_type(hdrs.request_type) {
+                                Ok(Some(mapi_nspi::RequestType::Bind)) => sess::RetryOpKind::Bind,
+                                Ok(Some(mapi_nspi::RequestType::ResolveNames)) => {
+                                    sess::RetryOpKind::ResolveNames
+                                }
+                                Ok(Some(mapi_nspi::RequestType::Unbind)) => {
+                                    sess::RetryOpKind::Unbind
+                                }
+                                Ok(Some(_)) => {
+                                    return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false))
+                                }
+                                Ok(None) => {
+                                    return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false))
+                                }
+                                Err(st) => return Ok(proto_reply(st, "1", false)),
+                            };
+                            (
+                                hdrs.request_type.to_owned(),
+                                Some(hdrs.request_id.to_owned()),
+                                hdrs.client_application.to_owned(),
+                                mapi_http::CONTENT_TYPE.to_owned(),
+                                kind,
+                            )
+                        }
+                    }
+                };
+            let anchor = request
+                .headers()
+                .get("x-anchormailbox")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let is_ping = is_ping_raw;
+            let body_bytes = if is_ping {
+                if read_strict_empty_ping_body(&mut request).await.is_err() {
+                    return Ok(match body_err.load(std::sync::atomic::Ordering::SeqCst) {
+                        1 => proto_reply(StatusCode::PAYLOAD_TOO_LARGE, "1", false),
+                        4 => proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false),
+                        _ => proto_reply(StatusCode::BAD_REQUEST, "1", false),
+                    });
+                }
+                Vec::new()
+            } else {
+                match read_strict_nspi_body(&mut request, sess::MAX_ISOLATED_WIRE_BYTES).await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let kind = body_err.load(std::sync::atomic::Ordering::SeqCst);
+                        if kind == 1 || err == StatusCode::PAYLOAD_TOO_LARGE {
+                            return Ok(proto_reply(StatusCode::PAYLOAD_TOO_LARGE, "1", false));
+                        }
+                        if kind == 4 {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                        return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false));
+                    }
+                }
+            };
+            if let Err(st) = reservation.charge_dynamic(body_bytes.len()) {
+                return Ok(proto_reply(st, "1", false));
+            }
+            let is_open = matches!(
+                (cookie_ep, req_type.as_str()),
+                (
+                    crate::exchange_mapi_cookies::MapiCookieEndpoint::Emsmdb,
+                    "Connect"
+                ) | (
+                    crate::exchange_mapi_cookies::MapiCookieEndpoint::Nspi,
+                    "Bind"
+                )
+            );
+            let is_teardown = matches!(
+                (cookie_ep, req_type.as_str()),
+                (
+                    crate::exchange_mapi_cookies::MapiCookieEndpoint::Emsmdb,
+                    "Disconnect"
+                ) | (
+                    crate::exchange_mapi_cookies::MapiCookieEndpoint::Nspi,
+                    "Unbind"
+                )
+            );
+            let build_reply =
+                |code: &str,
+                 body: Box<[u8]>,
+                 cookies_out: Vec<header::HeaderValue>,
+                 ctx_slot: Option<(usize, u64, u64)>,
+                 pinned_auth_deadline: Option<std::time::Instant>,
+                 extra_exp: Option<std::time::Duration>| {
+                    let guarded = sess::GuardedBody::new(
+                        body,
+                        trial.store.gate().clone(),
+                        trial.store.clock().clone(),
+                        stamp,
+                        admission_epoch,
+                        ctx_slot,
+                        pinned_auth_deadline,
+                        reservation.inner(),
+                    );
+                    let mut reply = Response::new(http_body_util::BodyExt::boxed(guarded));
+                    *reply.status_mut() = StatusCode::OK;
+                    let h = reply.headers_mut();
+                    h.insert(
+                        "x-responsecode",
+                        header::HeaderValue::from_str(code)
+                            .unwrap_or_else(|_| header::HeaderValue::from_static("1")),
+                    );
+                    h.insert(
+                        header::CONTENT_TYPE,
+                        header::HeaderValue::from_static(mapi_http::CONTENT_TYPE),
+                    );
+                    h.insert(
+                        header::CACHE_CONTROL,
+                        header::HeaderValue::from_static("private, no-store"),
+                    );
+                    if let Some(mrid) = &mapi_req_id {
+                        if let Ok(hv) = header::HeaderValue::from_str(mrid) {
+                            h.insert("x-requestid", hv);
+                        }
+                    }
+                    if let Some(rem) = extra_exp {
+                        if let Ok(hv) =
+                            header::HeaderValue::from_str(&mapi_http::format_expiration_info(rem))
+                        {
+                            h.insert("x-expirationinfo", hv);
+                        }
+                    }
+                    reply.extensions_mut().insert(sess::PendingHeaderFence::new(
+                        trial.store.gate().clone(),
+                        trial.store.clock().clone(),
+                        stamp,
+                        admission_epoch,
+                        ctx_slot,
+                        pinned_auth_deadline,
+                        cookies_out,
+                    ));
+                    reply
+                };
+            #[cfg(feature = "route-tests")]
+            let host_arc = Arc::new(grant.host);
+            #[cfg(feature = "route-tests")]
+            let active_executor: Arc<dyn sess::IsolatedMapiExecutor> = if trial.pg17_backed {
+                Arc::new(mapi_store::session_adapter::Pg17SessionExecutor::new(
+                    host_arc.clone(),
+                ))
+            } else {
+                trial.executor.clone()
+            };
+            #[cfg(not(feature = "route-tests"))]
+            let active_executor = trial.executor.clone();
+            #[cfg(feature = "route-tests")]
+            let live_host = &host_arc;
+            #[cfg(not(feature = "route-tests"))]
+            let live_host = &grant.host;
+            if is_open {
+                // 1. Validate wire frame FIRST before touching session state.
+                let op = match cookie_ep {
+                    crate::exchange_mapi_cookies::MapiCookieEndpoint::Emsmdb => {
+                        let parsed = match mapi_http::parse_request(
+                            mapi_http::RequestType::Connect,
+                            &body_bytes,
+                        ) {
+                            Ok(f) => f,
+                            Err(_) => return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false)),
+                        };
+                        let mapi_http::Request::Connect {
+                            user_dn, flags: 0, ..
+                        } = parsed.body
+                        else {
+                            return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                        };
+                        sess::ValidatedIsolatedOp::Connect {
+                            user_dn: user_dn.to_owned(),
+                        }
+                    }
+                    crate::exchange_mapi_cookies::MapiCookieEndpoint::Nspi => {
+                        if let Err(st) = parse_nspi_bind(identity.account.tenant_id, &body_bytes) {
+                            return Ok(proto_reply(st, "1", false));
+                        }
+                        sess::ValidatedIsolatedOp::Bind
+                    }
+                };
+                // 2. Pre-validate cookies, stamp, clock, replacement, and quotas
+                //    WITHOUT creating or destroying any context.
+                if let Err(code) = trial.store.validate_open_or_replace(
+                    cookie_ep,
+                    &identity,
+                    &stamp,
+                    admission_epoch,
+                    cookies,
+                ) {
+                    return Ok(proto_reply(StatusCode::OK, &code.to_string(), false));
+                }
+                // 3. Execute & recheck live authority BEFORE committing the slot.
+                let view = sess::SessionView {
+                    endpoint: cookie_ep,
+                    context_id: 0,
+                    handles: sess::HandleTable::new(),
+                    tables: [None; sess::MAX_TABLES_PER_CONTEXT],
+                    directory_policy: None,
+                };
+                let outcome = match active_executor
+                    .execute(&identity, &trial.resources.fixture, &view, &op)
+                    .await
+                {
+                    Ok(o) => o,
+                    Err(sess::ExecutorError::Forbidden) => {
+                        return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                    }
+                    Err(sess::ExecutorError::BadRequest) => {
+                        return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false));
+                    }
+                    Err(sess::ExecutorError::PayloadTooLarge) => {
+                        return Ok(proto_reply(StatusCode::PAYLOAD_TOO_LARGE, "1", false));
+                    }
+                    Err(sess::ExecutorError::Unavailable) => {
+                        return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                    }
+                };
+                match active_executor
+                    .verify_freshness(&identity, &trial.resources.fixture, &outcome.freshness)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(sess::FreshnessError::Unavailable) => {
+                        return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                    }
+                    Err(sess::FreshnessError::Unauthorized) => {
+                        return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                    }
+                    Err(sess::FreshnessError::Stale) => {
+                        return Ok(proto_reply(StatusCode::OK, "10", false));
+                    }
+                }
+                match live_host.live_key_checked(&live_host.principal).await {
+                    Ok(_) => {}
+                    Err(ResolveError::Unavailable) => {
+                        return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                    }
+                    Err(ResolveError::Forbidden) => {
+                        return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                    }
+                    Err(ResolveError::Unauthorized) => {
+                        return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                    }
+                }
+                // 4. Commit slot atomically, persisting Bind's DirectoryPolicyMeta.
+                let (hdrs, idx, ctx_id, commit_ticket, _retired) =
+                    match trial.store.open_or_replace_context(
+                        cookie_ep,
+                        &identity,
+                        &stamp,
+                        admission_epoch,
+                        cookies,
+                        outcome.next_state.directory_policy,
+                        &reservation,
+                    ) {
+                        Ok(v) => v,
+                        Err(code) => {
+                            return Ok(proto_reply(StatusCode::OK, &code.to_string(), false));
+                        }
+                    };
+                reservation.bind_slot(idx, ctx_id, 0, std::time::Instant::now());
+                return Ok(build_reply(
+                    "0",
+                    outcome.wire_response,
+                    hdrs.to_vec(),
+                    Some((idx, ctx_id, commit_ticket)),
+                    None,
+                    None,
+                ));
+            }
+            // Validate teardown wire frame BEFORE staging teardown.
+            if is_teardown {
+                match cookie_ep {
+                    crate::exchange_mapi_cookies::MapiCookieEndpoint::Emsmdb => {
+                        match mapi_http::parse_request(
+                            mapi_http::RequestType::Disconnect,
+                            &body_bytes,
+                        ) {
+                            Ok(f) if matches!(f.body, mapi_http::Request::Disconnect) => {}
+                            _ => return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false)),
+                        }
+                    }
+                    crate::exchange_mapi_cookies::MapiCookieEndpoint::Nspi => {
+                        match parse_nspi_bound(
+                            identity.account.tenant_id,
+                            mapi_nspi::RequestType::Unbind,
+                            &body_bytes,
+                        ) {
+                            Ok(mapi_nspi::Request::Unbind { reserved: 0 }) => {}
+                            Ok(_) => return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false)),
+                            Err(st) => return Ok(proto_reply(st, "1", false)),
+                        }
+                    }
+                }
+            }
+            let seq_val = match cookies {
+                crate::exchange_mapi_cookies::PrivateMapiCookies::Parsed {
+                    seq: crate::exchange_mapi_cookies::SeqCookie::Value(s),
+                    ..
+                } => s,
+                _ => 0,
+            };
+            let boot_id = trial.store.boot_id();
+            let outcome = match trial.store.classify_request(
+                cookie_ep,
+                &identity,
+                &stamp,
+                admission_epoch,
+                arrival_ticket,
+                cookies,
+                is_ping,
+                is_teardown,
+                |real_ctx_id| {
+                    sess::CanonicalRequest {
+                        protocol_version: sess::PROTOCOL_VERSION_V1,
+                        boot_id,
+                        endpoint: cookie_ep,
+                        context_id: real_ctx_id,
+                        identity: &identity,
+                        op_kind,
+                        seq: seq_val,
+                        content_type: &validated_content_type,
+                        client_application: &client_app,
+                        anchor_mailbox: anchor.as_deref(),
+                        body: &body_bytes,
+                    }
+                    .encode()
+                },
+            ) {
+                Ok(o) => o,
+                Err(sess::ClassifyError::Protocol(code)) => {
+                    return Ok(proto_reply(StatusCode::OK, &code.to_string(), false));
+                }
+                Err(sess::ClassifyError::Http(st)) => {
+                    return Ok(proto_reply(st, "1", false));
+                }
+            };
+            match outcome {
+                sess::ClassifyOutcome::Ping {
+                    slot_idx,
+                    context_id,
+                    commit_ticket,
+                    remaining,
+                } => Ok(build_reply(
+                    "0",
+                    b"DONE\r\n\r\n".to_vec().into_boxed_slice(),
+                    Vec::new(),
+                    Some((slot_idx, context_id, commit_ticket)),
+                    None,
+                    Some(remaining),
+                )),
+                sess::ClassifyOutcome::Teardown {
+                    slot_idx,
+                    context_id,
+                    owner_ticket,
+                    previous_idle,
+                    view,
+                } => {
+                    reservation.bind_slot(slot_idx, context_id, owner_ticket, previous_idle);
+                    let td_op = match cookie_ep {
+                        crate::exchange_mapi_cookies::MapiCookieEndpoint::Emsmdb => {
+                            sess::ValidatedIsolatedOp::Disconnect
+                        }
+                        crate::exchange_mapi_cookies::MapiCookieEndpoint::Nspi => {
+                            sess::ValidatedIsolatedOp::Unbind
+                        }
+                    };
+                    let staged = match active_executor
+                        .execute(&identity, &trial.resources.fixture, &view, &td_op)
+                        .await
+                    {
+                        Ok(o) => o,
+                        Err(sess::ExecutorError::Forbidden) => {
+                            return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                        }
+                        Err(sess::ExecutorError::BadRequest) => {
+                            return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false));
+                        }
+                        Err(sess::ExecutorError::PayloadTooLarge) => {
+                            return Ok(proto_reply(StatusCode::PAYLOAD_TOO_LARGE, "1", false));
+                        }
+                        Err(sess::ExecutorError::Unavailable) => {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                    };
+                    match active_executor
+                        .verify_freshness(&identity, &trial.resources.fixture, &staged.freshness)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(sess::FreshnessError::Unavailable) => {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                        Err(sess::FreshnessError::Unauthorized) => {
+                            return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                        }
+                        Err(sess::FreshnessError::Stale) => {
+                            return Ok(proto_reply(StatusCode::OK, "10", false));
+                        }
+                    }
+                    match live_host.live_key_checked(&live_host.principal).await {
+                        Ok(_) => {}
+                        Err(ResolveError::Unavailable) => {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                        Err(ResolveError::Forbidden) => {
+                            return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                        }
+                        Err(ResolveError::Unauthorized) => {
+                            return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                        }
+                    }
+                    let (clear_headers, pinned_auth_deadline) = match trial.store.commit_teardown(
+                        slot_idx,
+                        context_id,
+                        owner_ticket,
+                        &stamp,
+                        admission_epoch,
+                    ) {
+                        Ok(h) => h,
+                        Err(code) => {
+                            return Ok(proto_reply(StatusCode::OK, &code.to_string(), false));
+                        }
+                    };
+                    reservation.mark_committed();
+                    Ok(build_reply(
+                        "0",
+                        staged.wire_response,
+                        clear_headers.to_vec(),
+                        None,
+                        Some(pinned_auth_deadline),
+                        None,
+                    ))
+                }
+                sess::ClassifyOutcome::Replay {
+                    slot_idx,
+                    context_id,
+                    owner_ticket,
+                    previous_idle,
+                    commit_ticket,
+                    cached_bytes,
+                    freshness,
+                } => {
+                    reservation.bind_slot(slot_idx, context_id, owner_ticket, previous_idle);
+                    match active_executor
+                        .verify_freshness(&identity, &trial.resources.fixture, &freshness)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(sess::FreshnessError::Unavailable) => {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                        Err(sess::FreshnessError::Unauthorized) => {
+                            return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                        }
+                        Err(sess::FreshnessError::Stale) => {
+                            return Ok(proto_reply(StatusCode::OK, "10", false));
+                        }
+                    }
+                    match live_host.live_key_checked(&live_host.principal).await {
+                        Ok(_) => {}
+                        Err(ResolveError::Unavailable) => {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                        Err(ResolveError::Forbidden) => {
+                            return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                        }
+                        Err(ResolveError::Unauthorized) => {
+                            return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                        }
+                    }
+                    let set_cookies = match trial.store.finish_replay(
+                        slot_idx,
+                        context_id,
+                        owner_ticket,
+                        commit_ticket,
+                        &stamp,
+                        admission_epoch,
+                    ) {
+                        Ok(h) => h,
+                        Err(code) => {
+                            return Ok(proto_reply(StatusCode::OK, &code.to_string(), false));
+                        }
+                    };
+                    reservation.mark_committed();
+                    Ok(build_reply(
+                        "0",
+                        cached_bytes,
+                        set_cookies.to_vec(),
+                        Some((slot_idx, context_id, commit_ticket)),
+                        None,
+                        None,
+                    ))
+                }
+                sess::ClassifyOutcome::Execute {
+                    slot_idx,
+                    context_id,
+                    owner_ticket,
+                    seq,
+                    previous_idle,
+                    canonical_bytes,
+                    view,
+                } => {
+                    reservation.bind_slot(slot_idx, context_id, owner_ticket, previous_idle);
+                    if let Err(st) = reservation.charge_dynamic(canonical_bytes.len()) {
+                        return Ok(proto_reply(st, "1", false));
+                    }
+                    let op = match cookie_ep {
+                        crate::exchange_mapi_cookies::MapiCookieEndpoint::Emsmdb => {
+                            let parsed = match mapi_http::parse_request(
+                                mapi_http::RequestType::Execute,
+                                &body_bytes,
+                            ) {
+                                Ok(f) => f,
+                                Err(_) => {
+                                    return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false))
+                                }
+                            };
+                            let mapi_http::Request::Execute {
+                                flags: 0,
+                                rop_buffer,
+                                max_rop_out,
+                            } = parsed.body
+                            else {
+                                return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                            };
+                            let opcode = match sess::validate_single_readonly_execute(
+                                rop_buffer,
+                                parsed.auxiliary.len(),
+                            ) {
+                                Ok(op) => op,
+                                Err(st) => return Ok(proto_reply(st, "1", false)),
+                            };
+                            sess::ValidatedIsolatedOp::ExecuteRop {
+                                opcode,
+                                rop_buffer: rop_buffer.to_vec(),
+                                max_rop_out,
+                            }
+                        }
+                        crate::exchange_mapi_cookies::MapiCookieEndpoint::Nspi => {
+                            let parsed = match parse_nspi_bound(
+                                identity.account.tenant_id,
+                                mapi_nspi::RequestType::ResolveNames,
+                                &body_bytes,
+                            ) {
+                                Ok(req) => req,
+                                Err(st) => return Ok(proto_reply(st, "1", false)),
+                            };
+                            let mapi_nspi::Request::ResolveNames {
+                                reserved: 0,
+                                columns,
+                                names,
+                                ..
+                            } = parsed
+                            else {
+                                return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                            };
+                            sess::ValidatedIsolatedOp::ResolveNames { columns, names }
+                        }
+                    };
+                    // Pre-charge conservative executor working memory BEFORE execution
+                    // so allocation-heavy codecs cannot exceed the per-op scratch budget.
+                    if let Err(st) = reservation.charge_dynamic(sess::MAX_CTX_NORMALIZED_INPUT) {
+                        return Ok(proto_reply(st, "1", false));
+                    }
+                    let staged = match active_executor
+                        .execute(&identity, &trial.resources.fixture, &view, &op)
+                        .await
+                    {
+                        Ok(o) => o,
+                        Err(sess::ExecutorError::Forbidden) => {
+                            return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                        }
+                        Err(sess::ExecutorError::BadRequest) => {
+                            return Ok(proto_reply(StatusCode::BAD_REQUEST, "1", false));
+                        }
+                        Err(sess::ExecutorError::PayloadTooLarge) => {
+                            return Ok(proto_reply(StatusCode::PAYLOAD_TOO_LARGE, "1", false));
+                        }
+                        Err(sess::ExecutorError::Unavailable) => {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                    };
+                    if let Err(st) = reservation.charge_dynamic(staged.wire_response.len()) {
+                        return Ok(proto_reply(st, "1", false));
+                    }
+                    match active_executor
+                        .verify_freshness(&identity, &trial.resources.fixture, &staged.freshness)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(sess::FreshnessError::Unavailable) => {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                        Err(sess::FreshnessError::Unauthorized) => {
+                            return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                        }
+                        Err(sess::FreshnessError::Stale) => {
+                            return Ok(proto_reply(StatusCode::OK, "10", false));
+                        }
+                    }
+                    match live_host.live_key_checked(&live_host.principal).await {
+                        Ok(_) => {}
+                        Err(ResolveError::Unavailable) => {
+                            return Ok(proto_reply(StatusCode::SERVICE_UNAVAILABLE, "1", false));
+                        }
+                        Err(ResolveError::Forbidden) => {
+                            return Ok(proto_reply(StatusCode::FORBIDDEN, "1", false));
+                        }
+                        Err(ResolveError::Unauthorized) => {
+                            return Ok(proto_reply(StatusCode::UNAUTHORIZED, "1", true));
+                        }
+                    }
+                    let scratch_used = reservation.dynamic_used();
+                    let (set_cookies, commit_ticket) = match trial.store.commit_execution(
+                        slot_idx,
+                        context_id,
+                        owner_ticket,
+                        seq,
+                        &stamp,
+                        admission_epoch,
+                        &canonical_bytes,
+                        &staged.wire_response,
+                        staged.next_state,
+                        staged.effect,
+                        staged.freshness,
+                        scratch_used,
+                    ) {
+                        Ok(h) => h,
+                        Err(code) => {
+                            return Ok(proto_reply(StatusCode::OK, &code.to_string(), false));
+                        }
+                    };
+                    reservation.mark_committed();
+                    Ok(build_reply(
+                        "0",
+                        staged.wire_response,
+                        set_cookies.to_vec(),
+                        Some((slot_idx, context_id, commit_ticket)),
+                        None,
+                        None,
+                    ))
+                }
+            }
+        })
+        .await
+    }
+}
+
+/// Unconditionally compiled strict NSPI request body reader shared by
+/// `dispatch_isolated` (default and `route-tests` builds) and `mapi_store::directory`.
+pub(crate) async fn read_strict_nspi_body(
+    req: &mut Request<Body>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StatusCode> {
+    let headers = req.headers();
+    if headers.contains_key(header::CONTENT_ENCODING) || headers.contains_key(header::TRAILER) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut te = headers.get_all(header::TRANSFER_ENCODING).iter();
+    let has_te = if let Some(first) = te.next() {
+        if te.next().is_some()
+            || req.version() != hyper::Version::HTTP_11
+            || !first
+                .to_str()
+                .ok()
+                .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case("chunked"))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        true
+    } else {
+        false
+    };
+    let mut cl = headers.get_all(header::CONTENT_LENGTH).iter();
+    let declared_len = if let Some(first) = cl.next() {
+        if cl.next().is_some() || has_te {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let text = first
+            .to_str()
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .trim_ascii();
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let len = text.parse::<u64>().map_err(|_| StatusCode::BAD_REQUEST)?;
+        if len > max_bytes as u64 {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Some(len)
+    } else {
+        None
+    };
+    let mut out = Vec::new();
+    while let Some(frame) = req.body_mut().frame().await {
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        let Ok(data) = frame.into_data() else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if out
+            .len()
+            .checked_add(data.len())
+            .is_none_or(|n| n > max_bytes)
+        {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        out.extend_from_slice(&data);
+    }
+    if let Some(expected) = declared_len {
+        if out.len() as u64 != expected {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    Ok(out)
+}
+
+/// Unconditionally compiled strict empty-body reader for `PING` requests.
+pub(crate) async fn read_strict_empty_ping_body(req: &mut Request<Body>) -> Result<(), StatusCode> {
+    let headers = req.headers();
+    if headers.contains_key(header::CONTENT_ENCODING)
+        || headers.contains_key(header::TRAILER)
+        || headers.contains_key(header::TRANSFER_ENCODING)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+    if let Some(first) = lengths.next() {
+        if lengths.next().is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let text = first
+            .to_str()
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .trim_ascii();
+        if text.is_empty()
+            || !text.bytes().all(|b| b.is_ascii_digit())
+            || text.parse::<u64>() != Ok(0)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    while let Some(frame) = req.body_mut().frame().await {
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        let Ok(data) = frame.into_data() else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if !data.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    Ok(())
+}
+
+/// Normalizing body adapter for isolated device-proof buffering: copies each
+/// nonempty frame into owned `Bytes` (dropping foreign backing), drops empty
+/// data frames, rejects trailers, caps total bytes (128 KiB), frame count (64),
+/// and elapsed deadline.
+struct BoundedBody {
+    inner: Body,
+    bytes_seen: usize,
+    frames_seen: usize,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    err_kind: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl hyper::body::Body for BoundedBody {
+    type Data = bytes::Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use std::sync::atomic::Ordering;
+        use std::task::Poll;
+        loop {
+            if std::future::Future::poll(self.sleep.as_mut(), cx).is_ready() {
+                self.err_kind.store(4, Ordering::SeqCst);
+                return Poll::Ready(Some(Err("isolated body deadline exceeded".into())));
+            }
+            match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Err(e))) => {
+                    self.err_kind.store(5, Ordering::SeqCst);
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    self.frames_seen += 1;
+                    if self.frames_seen > crate::exchange_mapi_session::MAX_ISOLATED_FRAMES {
+                        self.err_kind.store(2, Ordering::SeqCst);
+                        return Poll::Ready(Some(Err("isolated body frame flood".into())));
+                    }
+                    if frame.is_trailers() {
+                        self.err_kind.store(3, Ordering::SeqCst);
+                        return Poll::Ready(Some(Err("isolated body trailer rejected".into())));
+                    }
+                    let Ok(data) = frame.into_data() else {
+                        self.err_kind.store(3, Ordering::SeqCst);
+                        return Poll::Ready(Some(Err("invalid frame".into())));
+                    };
+                    if data.is_empty() {
+                        // Drop empty data frames so http_gate VecDeque never stores them.
+                        continue;
+                    }
+                    let Some(next) = self.bytes_seen.checked_add(data.len()) else {
+                        self.err_kind.store(1, Ordering::SeqCst);
+                        return Poll::Ready(Some(Err("isolated body overflow".into())));
+                    };
+                    if next > crate::exchange_mapi_session::MAX_ISOLATED_WIRE_BYTES {
+                        self.err_kind.store(1, Ordering::SeqCst);
+                        return Poll::Ready(Some(Err("isolated body oversize".into())));
+                    }
+                    self.bytes_seen = next;
+                    // Copy to owned Bytes and drop foreign backing immediately.
+                    let owned = bytes::Bytes::copy_from_slice(&data);
+                    drop(data);
+                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(owned))));
+                }
+            }
+        }
+    }
 }
 
 impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
@@ -622,7 +1958,7 @@ enum Service {
     Mapi(Box<Transport>),
 }
 
-pub(crate) struct AccountHost {
+pub struct AccountHost {
     principal: MailboxPrincipal,
     session: Session,
     account: Account,
@@ -900,7 +2236,7 @@ impl ServiceHost for AccountHost {
 
 // ServiceHost requires a Git associated type. This uninhabited type cannot be
 // constructed, mounted or dispatched by a mailbox service.
-pub(crate) enum NoRepository {}
+pub enum NoRepository {}
 
 impl Repository for NoRepository {
     fn mount(&self) -> &str {
@@ -4457,5 +5793,332 @@ mod tests {
             assert!(!allowed(&[other], id));
             assert!(!allowed(&[own], &format!("MailboxId={other}")));
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_body_enforces_empty_drop_flood_trailer_oversize_err_and_deadline() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::time::Duration;
+
+        let make = |body: Body, deadline: Duration| {
+            let err = Arc::new(AtomicU8::new(0));
+            let wrapped = BoundedBody {
+                inner: body,
+                bytes_seen: 0,
+                frames_seen: 0,
+                sleep: Box::pin(tokio::time::sleep(deadline)),
+                err_kind: err.clone(),
+            };
+            (wrapped, err)
+        };
+
+        // Empty data frame dropped, real frame passes.
+        let empty_then_data = futures_util::stream::iter([
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(hyper::body::Frame::data(
+                bytes::Bytes::new(),
+            )),
+            Ok(hyper::body::Frame::data(bytes::Bytes::from_static(b"ok"))),
+        ]);
+        let (b, err) = make(
+            http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(empty_then_data)),
+            Duration::from_secs(5),
+        );
+        assert_eq!(b.collect().await.unwrap().to_bytes().as_ref(), b"ok");
+        assert_eq!(err.load(Ordering::SeqCst), 0);
+
+        // Oversize body -> err_kind 1.
+        let big = bytes::Bytes::from(vec![
+            b'a';
+            crate::exchange_mapi_session::MAX_ISOLATED_WIRE_BYTES
+                + 1
+        ]);
+        let (b, err) = make(
+            http_body_util::BodyExt::boxed(http_body_util::Full::new(big).map_err(|n| match n {})),
+            Duration::from_secs(5),
+        );
+        assert!(b.collect().await.is_err());
+        assert_eq!(err.load(Ordering::SeqCst), 1);
+
+        // Frame flood -> err_kind 2.
+        let flood = futures_util::stream::iter(
+            (0..=crate::exchange_mapi_session::MAX_ISOLATED_FRAMES).map(|_| {
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(hyper::body::Frame::data(
+                    bytes::Bytes::from_static(b"x"),
+                ))
+            }),
+        );
+        let (b, err) = make(
+            http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(flood)),
+            Duration::from_secs(5),
+        );
+        assert!(b.collect().await.is_err());
+        assert_eq!(err.load(Ordering::SeqCst), 2);
+
+        // Trailer frame -> err_kind 3.
+        let trailer =
+            futures_util::stream::iter([Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                hyper::body::Frame::trailers(header::HeaderMap::new()),
+            )]);
+        let (b, err) = make(
+            http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(trailer)),
+            Duration::from_secs(5),
+        );
+        assert!(b.collect().await.is_err());
+        assert_eq!(err.load(Ordering::SeqCst), 3);
+
+        // Inner stream error -> err_kind 5.
+        let fail_stream = futures_util::stream::iter([Err::<
+            hyper::body::Frame<bytes::Bytes>,
+            Box<dyn std::error::Error + Send + Sync>,
+        >("boom".into())]);
+        let (b, err) = make(
+            http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(fail_stream)),
+            Duration::from_secs(5),
+        );
+        assert!(b.collect().await.is_err());
+        assert_eq!(err.load(Ordering::SeqCst), 5);
+
+        // Deadline exceeded -> err_kind 4.
+        let (b, err) = make(
+            http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(
+                futures_util::stream::pending::<
+                    Result<
+                        hyper::body::Frame<bytes::Bytes>,
+                        Box<dyn std::error::Error + Send + Sync>,
+                    >,
+                >(),
+            )),
+            Duration::from_millis(10),
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(b.collect().await.is_err());
+        assert_eq!(err.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn nspi_parsers_and_runtime_require_valid_input_and_tokio() {
+        assert_eq!(parse_nspi_bind(0, &[0; 9]), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(parse_nspi_bind(1, &[0xff]), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            parse_nspi_bind(1, &[1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(parse_nspi_bind(1, &[0; 9]), Ok(()));
+        assert_eq!(
+            parse_nspi_bound(0, mapi_nspi::RequestType::Unbind, &[0; 8]).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            parse_nspi_bound(1, mapi_nspi::RequestType::Unbind, &[0xff]).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert!(matches!(
+            parse_nspi_bound(1, mapi_nspi::RequestType::Unbind, &[0; 8]),
+            Ok(mapi_nspi::Request::Unbind { reserved: 0 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn strict_body_readers_reject_bad_framing_and_oversize() {
+        let mk = |bytes: &'static [u8]| {
+            http_body_util::BodyExt::boxed(
+                http_body_util::Full::new(bytes::Bytes::from_static(bytes)).map_err(|n| match n {}),
+            )
+        };
+        let mut ok_nspi = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "3")
+            .body(mk(b"abc"))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut ok_nspi, 16).await,
+            Ok(b"abc".to_vec())
+        );
+        let mut te_chunked = Request::post("/mapi/nspi/")
+            .version(hyper::Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(mk(b"ab"))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut te_chunked, 16).await,
+            Ok(b"ab".to_vec())
+        );
+        let mut ce = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut ce, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut bad_te = Request::post("/mapi/nspi/")
+            .header(header::TRANSFER_ENCODING, "gzip")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut bad_te, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut conflict = Request::post("/mapi/nspi/")
+            .version(hyper::Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut conflict, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut big_cl = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "99")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut big_cl, 16).await,
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        let mut bad_cl = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "xyz")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut bad_cl, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut mismatch = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "5")
+            .body(mk(b"ab"))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut mismatch, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut over = Request::post("/mapi/nspi/").body(mk(b"abcdef")).unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut over, 3).await,
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        let mut ok_ping = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(read_strict_empty_ping_body(&mut ok_ping).await, Ok(()));
+        let mut ping_te = Request::post("/mapi/nspi/")
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(
+            read_strict_empty_ping_body(&mut ping_te).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut ping_nz = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "1")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(
+            read_strict_empty_ping_body(&mut ping_nz).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut ping_body = Request::post("/mapi/nspi/").body(mk(b"x")).unwrap();
+        assert_eq!(
+            read_strict_empty_ping_body(&mut ping_body).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut dup_cl = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "1")
+            .body(mk(b"a"))
+            .unwrap();
+        dup_cl.headers_mut().append(
+            header::CONTENT_LENGTH,
+            header::HeaderValue::from_static("1"),
+        );
+        assert_eq!(
+            read_strict_nspi_body(&mut dup_cl, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut h2_chunked = Request::post("/mapi/nspi/")
+            .version(hyper::Version::HTTP_2)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(mk(b"a"))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut h2_chunked, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut tr_nspi = Request::post("/mapi/nspi/")
+            .body(http_body_util::BodyExt::boxed(
+                http_body_util::StreamBody::new(futures_util::stream::iter([Ok::<
+                    _,
+                    Box<dyn std::error::Error + Send + Sync>,
+                >(
+                    hyper::body::Frame::trailers(header::HeaderMap::new()),
+                )])),
+            ))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut tr_nspi, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut ping_dup_cl = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(mk(b""))
+            .unwrap();
+        ping_dup_cl.headers_mut().append(
+            header::CONTENT_LENGTH,
+            header::HeaderValue::from_static("0"),
+        );
+        assert_eq!(
+            read_strict_empty_ping_body(&mut ping_dup_cl).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut ping_bad_cl = Request::post("/mapi/nspi/")
+            .header(header::CONTENT_LENGTH, "abc")
+            .body(mk(b""))
+            .unwrap();
+        assert_eq!(
+            read_strict_empty_ping_body(&mut ping_bad_cl).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut ping_tr = Request::post("/mapi/nspi/")
+            .body(http_body_util::BodyExt::boxed(
+                http_body_util::StreamBody::new(futures_util::stream::iter([Ok::<
+                    _,
+                    Box<dyn std::error::Error + Send + Sync>,
+                >(
+                    hyper::body::Frame::trailers(header::HeaderMap::new()),
+                )])),
+            ))
+            .unwrap();
+        assert_eq!(
+            read_strict_empty_ping_body(&mut ping_tr).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut err_nspi = Request::post("/mapi/nspi/")
+            .body(http_body_util::BodyExt::boxed(
+                http_body_util::StreamBody::new(futures_util::stream::iter([Err::<
+                    hyper::body::Frame<bytes::Bytes>,
+                    Box<dyn std::error::Error + Send + Sync>,
+                >(
+                    "io".into()
+                )])),
+            ))
+            .unwrap();
+        assert_eq!(
+            read_strict_nspi_body(&mut err_nspi, 16).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut err_ping = Request::post("/mapi/nspi/")
+            .body(http_body_util::BodyExt::boxed(
+                http_body_util::StreamBody::new(futures_util::stream::iter([Err::<
+                    hyper::body::Frame<bytes::Bytes>,
+                    Box<dyn std::error::Error + Send + Sync>,
+                >(
+                    "io".into()
+                )])),
+            ))
+            .unwrap();
+        assert_eq!(
+            read_strict_empty_ping_body(&mut err_ping).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
     }
 }

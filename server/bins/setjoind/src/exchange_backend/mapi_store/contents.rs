@@ -83,7 +83,7 @@ impl Source {
 // The left join returns one null item for an authorized empty Inbox. A
 // seventeenth item invalidates the whole snapshot. Keep the exact binary
 // timestamp so a change in the connection's time zone cannot move a row.
-const CONTENTS_SQL: &str = concat!(
+pub(super) const CONTENTS_SQL: &str = concat!(
     "SELECT c.domain_id, c.id, t.id, t.xmin::text::bigint, msg.id,
             pg_catalog.timestamptz_send(msg.received_at), msg.xmin::text::bigint, msg.is_read
        FROM (SELECT candidate.*, count(*) OVER () AS matches
