@@ -5335,16 +5335,16 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     create_scheduled_identities(worker)
     submissions = submission_history(worker)
     exercise_submission_upgrade(app, worker, submissions, full_draft)
+    head = CATALOG[-1][0]
+    pending = [name for _, name in CATALOG[35:]]
     require(
         output.splitlines()
         == [
-            f"pending (current=35 → target=38): {CATALOG[35][1]}, {CATALOG[36][1]}, {CATALOG[37][1]}",
-            f"  applied {CATALOG[35][1]}",
-            f"  applied {CATALOG[36][1]}",
-            f"  applied {CATALOG[37][1]}",
-            "database schema is now at version 38",
+            f"pending (current=35 → target={head}): {', '.join(pending)}",
+            *(f"  applied {name}" for name in pending),
+            f"database schema is now at version {head}",
         ],
-        "mailctl did not report V036, V037 followed by V038",
+        f"mailctl did not report expected pending chain through {head}",
     )
     require(
         late["worm_applied_until"] > before_drive["g:1"]["worm_applied_until"],
@@ -5483,8 +5483,9 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
             live_claim(worker) == checkpoint,
             "provisioning changed the live delivery checkpoint",
         )
+    head = CATALOG[-1][0]
     require(
-        run() == "database schema is up to date (version 38)\n",
+        run() == f"database schema is up to date (version {head})\n",
         "current schema apply was not a no-op",
     )
     require(
@@ -5580,7 +5581,11 @@ def main(binary):
     # load_owned_catalog invokes reload-reducers.sh, which honors REDUCERS_ROOT.
     # Replaying HEAD here would preinstall exactly the fixes under test.
     with exclusive_database() as dsn:
-        require([v for v, _ in CATALOG] == list(range(1, 39)), "V038 catalog required")
+        head = CATALOG[-1][0]
+        require(
+            [v for v, _ in CATALOG] == list(range(1, head + 1)) and head >= 38,
+            "V038+ catalog required",
+        )
         root = Path(os.environ["REDUCERS_ROOT"]).resolve(strict=True)
         require(
             sorted(p.name for p in (root / "sql/dbschema").glob("V*.sql"))

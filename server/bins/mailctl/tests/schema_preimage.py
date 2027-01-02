@@ -71,6 +71,7 @@ REDUCER_MIN_VERSION = {
     "ex13_09_11_ics_eas.sql": 36,
     "imap_batch_copy.sql": 37,
     "v038_nspi_gal_resolve.sql": 38,
+    "v039_exchange_trial_revocation_notify.sql": 39,
 }
 
 

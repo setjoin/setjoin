@@ -234,6 +234,27 @@ impl ExchangeRuntimeBoot {
         Ok(())
     }
 
+    /// Validates and attaches an isolated owner-only trial host strictly to
+    /// the production `Mailbox` provider over HTTPS. Custom `BoundProvider::Service`
+    /// injection is explicitly refused.
+    pub fn attach_isolated_trial(
+        &mut self,
+        host: &crate::exchange_trial_host::IsolatedTrialHost,
+    ) -> Result<(), String> {
+        crate::exchange_trial_host::refuse_service_provider_for_trial(&self.provider)?;
+        let BoundProvider::Mailbox(core_backend) = &self.provider else {
+            return Err("isolated trial requires BoundProvider::Mailbox".into());
+        };
+        if core_backend.isolated_trial().is_some() {
+            return Err("isolated trial already attached".into());
+        }
+        let updated = core_backend
+            .as_ref()
+            .clone_with_isolated_trial(host.runtime().clone())?;
+        self.provider = BoundProvider::Mailbox(Arc::new(updated));
+        Ok(())
+    }
+
     /// Configure only the TLS copy. A forwarded scheme on the plaintext
     /// gateway must never make Exchange available on that listener.
     pub async fn serve_until(self, gateway: Gateway, shutdown: impl Future<Output = ()>) {
@@ -741,5 +762,136 @@ mod tests {
         assert!(validate_gateway(all, READY)
             .unwrap_err()
             .contains("drive_git"));
+    }
+
+    #[tokio::test]
+    async fn attach_isolated_trial_accepts_mailbox_once_and_refuses_service() {
+        use crate::exchange_mapi_session::{
+            AllowedIdentity, ExecutorError, FixtureSpec, FreshnessError, FreshnessEvidence,
+            IdentityBinding, IsolatedMapiExecutor, SessionView, StagedOpOutcome,
+            ValidatedIsolatedOp,
+        };
+        use crate::exchange_trial_host::{IsolatedTrialHost, TrialHostConfig};
+        use setjoin_authz::auth_authority::AuthFuture;
+        use setjoin_authz::policy_gate::{GateAdmission, ProtocolSurface};
+        use setjoin_http_adapters::{Body, RequestContext};
+
+        struct NoopGate;
+        impl setjoin_http_adapters::http_gate::HttpPolicyGate for NoopGate {
+            fn admit_http<'a>(
+                &'a self,
+                _request: &'a mut hyper::Request<Body>,
+                _ctx: &'a RequestContext,
+                _surface: ProtocolSurface,
+                _require_bearer: bool,
+            ) -> AuthFuture<'a, Result<Option<GateAdmission>, hyper::Response<Body>>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn check_optional_guest_belt<'a>(
+                &'a self,
+                _headers: &'a hyper::HeaderMap,
+                _method: &'a str,
+                _path: &'a str,
+                _surface: ProtocolSurface,
+                _identity: &'a setjoin_http_adapters::ClientIdentity,
+            ) -> AuthFuture<'a, Option<hyper::Response<Body>>> {
+                Box::pin(async { None })
+            }
+        }
+        struct NoopExec;
+        impl IsolatedMapiExecutor for NoopExec {
+            fn execute<'a>(
+                &'a self,
+                _identity: &'a IdentityBinding,
+                _fixture: &'a FixtureSpec,
+                _view: &'a SessionView,
+                _op: &'a ValidatedIsolatedOp,
+            ) -> AuthFuture<'a, Result<StagedOpOutcome, ExecutorError>> {
+                Box::pin(async { Err(ExecutorError::Forbidden) })
+            }
+            fn verify_freshness<'a>(
+                &'a self,
+                _identity: &'a IdentityBinding,
+                _fixture: &'a FixtureSpec,
+                _evidence: &'a FreshnessEvidence,
+            ) -> AuthFuture<'a, Result<(), FreshnessError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("sj-boot-p07-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (frontend, _) = exchange_tls::frontend();
+        let mut options = production_options().await;
+        let core_pool = options.tx_factory.as_ref().unwrap().app_pool().clone();
+        let trial_pool =
+            setjoin_pg::AppPool::from_dsn("postgres://setjoin_app:pw@127.0.0.1:5432/db", 1)
+                .unwrap()
+                .with_audit_keys("boot-trial-enc".into(), "boot-trial-hmac".into());
+        let allow = AllowedIdentity {
+            actor_id: 1,
+            tenant_id: 1,
+            mailbox_id: 1,
+            device_id: None,
+        };
+        let fx = FixtureSpec {
+            mailbox_dn: "/o=Setjoin/cn=boot".into(),
+            inbox_folder_id: 1,
+            approved_message_id: 1,
+            approved_contact_query: "Peer".into(),
+            approved_contact_email: "peer@example.org".into(),
+            out_of_policy_query: "Out".into(),
+        };
+        let (host, handle) = IsolatedTrialHost::prepare(
+            TrialHostConfig {
+                trial_id: "boot-attach".into(),
+                lock_dir: dir.clone(),
+                tenant_id: 1,
+                probe_allowed: allow.clone(),
+                active_allowed: allow,
+                fixture: fx,
+                drain_timeout: std::time::Duration::from_millis(50),
+            },
+            &core_pool,
+            trial_pool,
+            |_factory| Arc::new(NoopGate),
+            Arc::new(NoopExec),
+            #[cfg(feature = "route-tests")]
+            false,
+        )
+        .unwrap();
+
+        let mut mailbox_boot = ExchangeRuntimeBoot::prepare_with_env(
+            &mut options,
+            Some(&frontend),
+            None,
+            environment(&[(PROTOCOLS, "ews")]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(mailbox_boot.attach_isolated_trial(&host).is_ok());
+        assert!(mailbox_boot
+            .attach_isolated_trial(&host)
+            .unwrap_err()
+            .contains("already attached"));
+
+        let mut svc_options = production_options().await;
+        let mut svc_boot = ExchangeRuntimeBoot::prepare_with_env(
+            &mut svc_options,
+            Some(&frontend),
+            Some(ServiceBackend::new(Arc::new(TestBackend))),
+            environment(&[(PROTOCOLS, "ews")]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(svc_boot
+            .attach_isolated_trial(&host)
+            .unwrap_err()
+            .contains("BoundProvider::Service"));
+
+        handle.disarm_when_off().unwrap();
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

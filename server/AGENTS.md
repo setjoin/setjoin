@@ -2,15 +2,16 @@
 
 ## Purpose
 
-Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) completed Go-free spec `#25` and the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md). PL/pgSQL reducers (`sql/reducers/`) remain business authority; each request has one writer. [setjoind](bins/setjoind/DOX.md) composes HTTP, auth, protocols and workers. [JMAP](crates/domains/jmap/DOX.md) ignores retired pilot flags.
+Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) completed `#25` and the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md). PL/pgSQL (`sql/reducers/`) owns business logic; one writer per request. [setjoind](bins/setjoind/DOX.md) composes HTTP, auth, protocols and workers. [JMAP](crates/domains/jmap/DOX.md) ignores retired pilot flags.
 [DOX.md](DOX.md) covers provenance, startup/protocol contracts and qualification. Deployment and installer contracts are in [`deploy/AGENTS.md`](../deploy/AGENTS.md).
 
 ## Layout and ownership
 
 - `Cargo.toml` workspace:
   - [setjoind](bins/setjoind/DOX.md) alone hosts HTTP, protocols, [Exchange, Drive Git and status](bins/setjoind/DOX.md#exchange-http), [auth](bins/auth/DOX.md), [SAML](bins/auth/DOX.md#continuation-compatibility), listeners and workers. See [shutdown](bins/setjoind/DOX.md#verification), [library preflights](bins/setjoind/DOX.md#library-preflight-helpers), [mailctl](bins/mailctl/DOX.md) ([upgrades](bins/mailctl/DOX.md#direct-database-commands-354)), and asrbot.
-  - [HTTP wire](crates/http-wire/DOX.md) shares bounded readers, byte ranges and JSON/XML escaping, checks complete JSON documents and builds RFC 9457 responses using [Edge](crates/edge-contract/DOX.md) types. Use [strict JSON decoding](crates/contracts/DOX.md#json-documents-760) and [strict UUID parsing](crates/contracts/DOX.md#uuid-identifiers-760). [Transactional reads](crates/pg/DOX.md#complete-query-results-760) must finish before a success response.
-  - [Retained MAPI reads](bins/setjoind/DOX.md#exchange-postgresql-fixtures) verify Inbox rows and message properties before delivery in the unmounted owner fixture.
+  - [HTTP wire](crates/http-wire/DOX.md) shares bounded readers, byte ranges, JSON/XML escaping and RFC 9457 responses via [Edge](crates/edge-contract/DOX.md). Use [strict JSON](crates/contracts/DOX.md#json-documents-760), [strict UUID](crates/contracts/DOX.md#uuid-identifiers-760) and complete [transactional reads](crates/pg/DOX.md#complete-query-results-760).
+  - [Retained MAPI reads](bins/setjoind/DOX.md#exchange-postgresql-fixtures) verify Inbox rows and message properties in the unmounted owner fixture.
+  - [P07 trial host](bins/setjoind/DOX.md#p07-isolated-exchange-trial-host-and-revocation-watcher): lock, isolation, 9-channel revocation, Autodiscover leases, shutdown ([v039_upgrade.py](bins/mailctl/tests/v039_upgrade.py)).
   - [ActiveSync remote wipe](crates/http-wire/DOX.md#activesync-remote-wipe) covers administrative requests during denial and policy renewal.
   - [Conditional access promotion](crates/domains/conditional-access/DOX.md#policy-operations-313-760) counts distinct blocked users in one seven-day snapshot. Verify the request view, worker-only writes and per-policy lockout checks.
   - [Task reminders](crates/domains/jmap/DOX.md#task-reminders)

@@ -5,6 +5,22 @@ migration history, domain contracts and verification procedures. The section
 links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 [reducer index](reducers/README.md) for function contracts.
 
+## Exchange authority invalidation V039
+
+[V039](dbschema/V039__exchange_trial_revocation_notify.sql) adds 13 narrow
+`AFTER` row triggers backed by `SECURITY INVOKER` function
+`public.trg_exchange_authority_changed_fn()` (pinned `search_path`, revoked from
+`PUBLIC`, replayable in
+[v039_exchange_trial_revocation_notify.sql](reducers/v039_exchange_trial_revocation_notify.sql))
+emitting `exchange_authority_changed` via `public.app_notify` with table/op-only
+payloads across `user_app_entitlements` (split into insert/delete and narrow
+`user_id`/`app`/`enabled` update), `users`, `domains`, `mailboxes` (incl.
+`type` and `hidden_from_gal`), `oauth_tokens` (incl. `user_id`, `family_id`,
+`token_type`, `token_hash`, and expiry decrease/removal), `user_devices` (incl.
+`fingerprint_hash`), and `address_book_policy_assignments` deletes.
+V039 restores the full V038 role-isolation preflight checks.
+See [v039_exchange_trial_revocation_notify.pg](tests/v039_exchange_trial_revocation_notify.pg).
+
 ## NSPI GAL resolution V038
 
 [V038](dbschema/V038__nspi_gal_resolve.sql) adds `public.address_book_list_members`

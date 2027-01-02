@@ -331,3 +331,6 @@ mod exchange_ga2_cross_protocol_revocation_e2e;
 
 #[path = "exchange_ga3_cutover_zero_loss_e2e.rs"]
 mod exchange_ga3_cutover_zero_loss_e2e;
+
+#[path = "ex13_09_isolated_trial_e2e.rs"]
+mod ex13_09_isolated_trial_e2e;

@@ -414,17 +414,20 @@ def rehearse(binary, dsn, owner, app, worker, grants):
     )
     exercise_refusals(dsn, owner, run)
 
+    head = CATALOG[-1][0]
+    pending = [name for _, name in CATALOG[36:]]
     require(
-        run() == f"pending (current=36 → target=38): {V037}, {CATALOG[37][1]}\n"
-        f"  applied {V037}\n  applied {CATALOG[37][1]}\ndatabase schema is now at version 38\n",
-        "expected V037 followed by V038 on retry",
+        run() == f"pending (current=36 → target={head}): {', '.join(pending)}\n"
+        + "".join(f"  applied {name}\n" for name in pending)
+        + f"database schema is now at version {head}\n",
+        f"expected V037 through {head} on retry",
     )
     check_catalog(dsn, CATALOG)
     inspect_target(owner, True)
     check_runtime(app, worker)
     installed = snapshot(dsn)
     require(
-        installed["ledger"][:-2] == before["ledger"]
+        installed["ledger"][: -len(pending)] == before["ledger"]
         and installed["body"] == NEW_BODY
         and len(installed["columns"]) == 2 * len(before["tables"])
         and len(installed["checks"]) == len(before["tables"])
@@ -437,10 +440,11 @@ def rehearse(binary, dsn, owner, app, worker, grants):
         require(installed[key] == before[key], f"V037 changed {key}")
 
     copy_suite(dsn)
+    head = CATALOG[-1][0]
     require(
-        run() == "database schema is up to date (version 38)\n"
+        run() == f"database schema is up to date (version {head})\n"
         and snapshot(dsn) == installed,
-        "reapply changed the installed V038 state",
+        f"reapply changed the installed V{head} state",
     )
     exercise_drift(dsn, owner, run, installed=True)
     require(snapshot(dsn) == installed, "target probes changed V037")
@@ -456,9 +460,12 @@ def rehearse(binary, dsn, owner, app, worker, grants):
 
 
 def predecessor_grants():
+    head = CATALOG[-1][0]
     require(
-        [v for v, _ in CATALOG] == list(range(1, 39)) and CATALOG[36][1] == V037,
-        "V038 catalog required",
+        [v for v, _ in CATALOG] == list(range(1, head + 1))
+        and head >= 38
+        and CATALOG[36][1] == V037,
+        "V038+ catalog required",
     )
     root = Path(os.environ["REDUCERS_ROOT"])
     schema = root / "sql/dbschema"

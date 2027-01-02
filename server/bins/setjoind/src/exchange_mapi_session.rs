@@ -558,6 +558,10 @@ impl TrialGateCore {
         self.authority_generation
     }
 
+    pub(crate) fn global_inflight_count(&self) -> usize {
+        self.global_inflight
+    }
+
     #[allow(dead_code)] // Read by P07 isolated trial host and tests.
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch

@@ -75,6 +75,25 @@ pub mod p06_harness {
         ValidatedIsolatedOp,
     };
 
+    pub fn published_protocols(backend: &ProductionExchangeBackend) -> Option<(bool, bool, bool)> {
+        backend
+            .published_protocols()
+            .map(|p| (p.ews, p.mapi_http, p.oab))
+    }
+
+    pub fn store_boot_id(store: &MapiSessionStore) -> [u8; 16] {
+        store.boot_id()
+    }
+
+    pub fn reserve_op_for_test(
+        store: &std::sync::Arc<MapiSessionStore>,
+        dynamic_bytes: usize,
+    ) -> Result<Box<dyn std::any::Any + Send>, hyper::StatusCode> {
+        store
+            .reserve_op(dynamic_bytes)
+            .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>)
+    }
+
     pub async fn dispatch_mailbox(
         router: &setjoin_http_adapters::exchange_protocol_router::ExchangeProtocolRouter,
         backend: std::sync::Arc<ProductionExchangeBackend>,
@@ -106,6 +125,7 @@ pub mod exchange_service_wiring;
 #[cfg(test)]
 #[path = "../tests/exchange_tls.rs"]
 mod exchange_tls;
+pub mod exchange_trial_host;
 pub mod http_limits;
 pub mod imap_runtime;
 pub mod jmap_admission_hook;

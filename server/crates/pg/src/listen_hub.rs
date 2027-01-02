@@ -317,6 +317,67 @@ impl ListenSubscription {
         &self.registration.channel
     }
 
+    fn take_dirty_or_pending(&mut self) -> Option<ListenEvent> {
+        let (dirty_epoch, watermark_seq) = *self.dirty_state.borrow_and_update();
+        if dirty_epoch > self.last_seen_epoch {
+            self.last_seen_epoch = dirty_epoch;
+            // Drop any previously stashed pending notification from before
+            // the new resync/overflow watermark.
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|queued| queued.seq <= watermark_seq)
+            {
+                self.pending = None;
+            }
+            // Drain stale buffered notifications from before the resync/overflow
+            // watermark so the bounded queue regains headroom immediately, while
+            // preserving any notification committed after the watermark.
+            if self.pending.is_none() {
+                while let Ok(item) = self.rx.try_recv() {
+                    if item.seq > watermark_seq {
+                        self.pending = Some(item);
+                        break;
+                    }
+                }
+            }
+            return Some(ListenEvent::ResyncRequired { epoch: dirty_epoch });
+        }
+        self.pending
+            .take()
+            .map(|queued| ListenEvent::Notification(queued.notification))
+    }
+
+    fn accept_queued(&mut self, queued: QueuedNotification) -> Option<ListenEvent> {
+        let (latest_epoch, latest_watermark) = *self.dirty_state.borrow();
+        if latest_epoch > self.last_seen_epoch {
+            if queued.seq > latest_watermark {
+                self.pending = Some(queued);
+            }
+            return None;
+        }
+        Some(ListenEvent::Notification(queued.notification))
+    }
+
+    /// Nonblocking drain preserving the same dirty-epoch, watermark, and
+    /// closure semantics as [`Self::recv`].
+    pub fn try_recv(&mut self) -> Result<ListenEvent, mpsc::error::TryRecvError> {
+        if self.rx.is_closed() {
+            return Err(mpsc::error::TryRecvError::Disconnected);
+        }
+        if let Some(ev) = self.take_dirty_or_pending() {
+            return Ok(ev);
+        }
+        let fallback_err = match self.rx.try_recv() {
+            Ok(queued) => match self.accept_queued(queued) {
+                Some(ev) => return Ok(ev),
+                None => mpsc::error::TryRecvError::Empty,
+            },
+            Err(err) => err,
+        };
+        self.take_dirty_or_pending().ok_or(fallback_err)
+    }
+
     /// Receive the next notification or coalesced [`ListenEvent::ResyncRequired`].
     /// Returns `None` once the owning [`ListenHub`] has shut down.
     pub async fn recv(&mut self) -> Option<ListenEvent> {
@@ -324,33 +385,8 @@ impl ListenSubscription {
             if self.rx.is_closed() {
                 return None;
             }
-            let (dirty_epoch, watermark_seq) = *self.dirty_state.borrow_and_update();
-            if dirty_epoch > self.last_seen_epoch {
-                self.last_seen_epoch = dirty_epoch;
-                // Drop any previously stashed pending notification from before
-                // the new resync/overflow watermark.
-                if self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|queued| queued.seq <= watermark_seq)
-                {
-                    self.pending = None;
-                }
-                // Drain stale buffered notifications from before the resync/overflow
-                // watermark so the bounded queue regains headroom immediately, while
-                // preserving any notification committed after the watermark.
-                if self.pending.is_none() {
-                    while let Ok(item) = self.rx.try_recv() {
-                        if item.seq > watermark_seq {
-                            self.pending = Some(item);
-                            break;
-                        }
-                    }
-                }
-                return Some(ListenEvent::ResyncRequired { epoch: dirty_epoch });
-            }
-            if let Some(queued) = self.pending.take() {
-                return Some(ListenEvent::Notification(queued.notification));
+            if let Some(ev) = self.take_dirty_or_pending() {
+                return Some(ev);
             }
             tokio::select! {
                 biased;
@@ -363,14 +399,10 @@ impl ListenSubscription {
                 item = self.rx.recv() => {
                     match item {
                         Some(queued) => {
-                            let (latest_epoch, latest_watermark) = *self.dirty_state.borrow();
-                            if latest_epoch > self.last_seen_epoch {
-                                if queued.seq > latest_watermark {
-                                    self.pending = Some(queued);
-                                }
-                                continue;
+                            if let Some(ev) = self.accept_queued(queued) {
+                                return Some(ev);
                             }
-                            return Some(ListenEvent::Notification(queued.notification));
+                            continue;
                         }
                         None => return None,
                     }
@@ -1030,5 +1062,134 @@ mod tests {
                 payload: "fresh_after_epoch3".into(),
             }))
         );
+    }
+
+    #[test]
+    fn try_recv_drains_notifications_resync_and_disconnect() {
+        let (tx, rx) = mpsc::channel(8);
+        let (dirty_tx, dirty_rx) = watch::channel((1u64, 0u64));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut sub = ListenSubscription {
+            registration: Registration {
+                id: 1,
+                channel: "exchange_authority_changed".into(),
+                cmd_tx,
+            },
+            rx,
+            dirty_state: dirty_rx,
+            last_seen_epoch: 1,
+            pending: None,
+        };
+
+        assert_eq!(sub.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        tx.try_send(QueuedNotification {
+            seq: 1,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "n1".into(),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            sub.try_recv(),
+            Ok(ListenEvent::Notification(ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "n1".into(),
+            }))
+        );
+        assert_eq!(sub.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        tx.try_send(QueuedNotification {
+            seq: 2,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "stale".into(),
+            },
+        })
+        .unwrap();
+        tx.try_send(QueuedNotification {
+            seq: 4,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "post".into(),
+            },
+        })
+        .unwrap();
+        dirty_tx.send((2, 3)).unwrap();
+        assert_eq!(sub.try_recv(), Ok(ListenEvent::ResyncRequired { epoch: 2 }));
+        assert_eq!(
+            sub.try_recv(),
+            Ok(ListenEvent::Notification(ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "post".into(),
+            }))
+        );
+
+        // Notification queued before epoch bump is deferred behind ResyncRequired.
+        tx.try_send(QueuedNotification {
+            seq: 6,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "post_e3".into(),
+            },
+        })
+        .unwrap();
+        dirty_tx.send((3, 5)).unwrap();
+        assert_eq!(sub.try_recv(), Ok(ListenEvent::ResyncRequired { epoch: 3 }));
+        assert_eq!(
+            sub.try_recv(),
+            Ok(ListenEvent::Notification(ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "post_e3".into(),
+            }))
+        );
+
+        // All queued items <= watermark_seq drain cleanly without stashing.
+        tx.try_send(QueuedNotification {
+            seq: 8,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "stale_e4".into(),
+            },
+        })
+        .unwrap();
+        dirty_tx.send((4, 8)).unwrap();
+        assert_eq!(sub.try_recv(), Ok(ListenEvent::ResyncRequired { epoch: 4 }));
+        assert_eq!(sub.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        // Direct accept_queued race check: drops <= watermark and stashes > watermark.
+        dirty_tx.send((5, 10)).unwrap();
+        assert_eq!(
+            sub.accept_queued(QueuedNotification {
+                seq: 10,
+                notification: ListenNotification {
+                    channel: "exchange_authority_changed".into(),
+                    payload: "drop_me".into(),
+                },
+            }),
+            None
+        );
+        assert!(sub.pending.is_none());
+        assert_eq!(
+            sub.accept_queued(QueuedNotification {
+                seq: 11,
+                notification: ListenNotification {
+                    channel: "exchange_authority_changed".into(),
+                    payload: "keep_me".into(),
+                },
+            }),
+            None
+        );
+        assert_eq!(sub.try_recv(), Ok(ListenEvent::ResyncRequired { epoch: 5 }));
+        assert_eq!(
+            sub.try_recv(),
+            Ok(ListenEvent::Notification(ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "keep_me".into(),
+            }))
+        );
+
+        drop(tx);
+        assert_eq!(sub.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     }
 }

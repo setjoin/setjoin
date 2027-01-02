@@ -146,11 +146,12 @@ def check_v038_state(owner, app, worker):
 
 
 def rehearse(binary, dsn, owner, app, worker):
+    v038_catalog = CATALOG[:38]
     require(
-        [v for v, _ in CATALOG] == list(range(1, 39)) and CATALOG[-1][1] == V038,
+        [v for v, _ in v038_catalog] == list(range(1, 39)) and v038_catalog[-1][1] == V038,
         "V038 catalog required",
     )
-    load_owned_catalog(dsn, CATALOG[:37])
+    load_owned_catalog(dsn, v038_catalog[:37])
     sql(
         dsn,
         """
@@ -188,11 +189,16 @@ def rehearse(binary, dsn, owner, app, worker):
         "DROP TRIGGER v038_abort ON public.schema_migrations; DROP FUNCTION public.v038_abort();",
     )
 
-    # Apply V038 under non-super setjoin_owner.
+    # Apply V038 under non-super setjoin_owner. (When later migrations like V039
+    # are present in CATALOG, mailctl applies through the catalog head.)
     applied = run_apply(binary, app, owner)
+    pending_names = ", ".join(name for _, name in CATALOG[37:])
+    applied_lines = "".join(f"  applied {name}\n" for _, name in CATALOG[37:])
+    head = CATALOG[-1][0]
     require(
         applied.returncode == 0
-        and applied.stdout == f"pending (current=37 → target=38): {V038}\n  applied {V038}\ndatabase schema is now at version 38\n",
+        and applied.stdout
+        == f"pending (current=37 → target={head}): {pending_names}\n{applied_lines}database schema is now at version {head}\n",
         f"unexpected V038 apply output: rc={applied.returncode} out={applied.stdout!r} err={applied.stderr!r}",
     )
     check_catalog(dsn, CATALOG)
@@ -200,7 +206,11 @@ def rehearse(binary, dsn, owner, app, worker):
 
     # Repeat apply is a no-op.
     repeat = run_apply(binary, app, owner)
-    require(repeat.returncode == 0 and repeat.stdout == "database schema is up to date (version 38)\n", f"repeat failed: {repeat.stdout!r}")
+    require(
+        repeat.returncode == 0
+        and repeat.stdout == f"database schema is up to date (version {head})\n",
+        f"repeat failed: {repeat.stdout!r}",
+    )
 
     # Reload canonical reducer preserves ownership and ACL.
     reducer = (ROOT / "sql/reducers/v038_nspi_gal_resolve.sql").read_text("utf-8")
@@ -259,12 +269,13 @@ def rehearse(binary, dsn, owner, app, worker):
     drift = run_apply(binary, app, owner, "provision-roles", "--yes")
     require(drift.returncode != 0, f"provision-roles must fail on V038 function owner drift: out={drift.stdout!r}")
 
-    # Fresh install rehearsal from scratch through V038.
+    # Fresh install rehearsal from scratch through catalog head.
     load_owned_catalog(dsn, CATALOG)
     fresh = run_apply(binary, app, owner)
+    head = CATALOG[-1][0]
     require(
         fresh.returncode == 0
-        and fresh.stdout == "database schema is up to date (version 38)\n",
+        and fresh.stdout == f"database schema is up to date (version {head})\n",
         f"fresh V038 install failed: rc={fresh.returncode} out={fresh.stdout!r} err={fresh.stderr!r}",
     )
     check_catalog(dsn, CATALOG)

@@ -307,6 +307,22 @@ impl ProductionExchangeBackend {
         Ok(self)
     }
 
+    /// Clones this Mailbox backend with an isolated trial runtime attached
+    /// after verifying pool, resolver, and audit-key separation.
+    pub(crate) fn clone_with_isolated_trial(
+        &self,
+        trial: Arc<IsolatedTrialRuntime>,
+    ) -> Result<Self, String> {
+        let copy = Self {
+            factory: self.factory.clone(),
+            discovery: self.discovery.clone(),
+            hierarchy_key: self.hierarchy_key,
+            subscriptions: self.subscriptions.clone(),
+            isolated_trial: None,
+        };
+        copy.with_isolated_trial(trial)
+    }
+
     pub(crate) fn isolated_trial(&self) -> Option<&Arc<IsolatedTrialRuntime>> {
         self.isolated_trial.as_ref()
     }
@@ -391,7 +407,7 @@ impl ProductionExchangeBackend {
                 .extensions_mut()
                 .insert(grant.host.discovery_policy().ok_or(Forbidden)?);
         }
-        let mut reply = grant.dispatch(endpoint, request, ctx, id).await?;
+        let mut reply = grant.dispatch(endpoint, request, ctx, id.clone()).await?;
         // Discovery can buffer an upload after taking its directory snapshot.
         // EWS and MAPI check live authority inside their operation callbacks.
         // MAPI maps a failed callback and a foreign DN to the same status.
@@ -401,6 +417,13 @@ impl ProductionExchangeBackend {
             || (recheck && grant.host.live_key(&grant.host.principal).await.is_none())
         {
             return Err(Unauthorized);
+        }
+        if endpoint == Endpoint::Autodiscover && !grant.host.trial_discovery_still_valid() {
+            return Ok(response::empty_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ctx.identity.proto,
+                &id,
+            ));
         }
         if reply.status() == StatusCode::OK {
             if let Service::Ews(ews) = &mut grant.host.service {
@@ -754,6 +777,29 @@ impl ProductionExchangeBackend {
             Endpoint::Mapi => Service::Mapi(Box::new(Transport::new(&principal, account.tenant)?)),
             _ => return Err(ResolveError::Forbidden),
         };
+        let trial_discovery = if matches!(endpoint, Endpoint::Autodiscover) {
+            self.isolated_trial.as_ref().and_then(|trial| {
+                let g = trial.store.gate().lock().ok()?;
+                let crate::exchange_mapi_session::TrialLifecycleState::Active {
+                    generation: lifecycle_gen,
+                } = g.lifecycle()
+                else {
+                    return None;
+                };
+                let allowed = &trial.resources.active_allowed;
+                let admitted = allowed.actor_id == principal.actor().get()
+                    && allowed.tenant_id == account.tenant
+                    && allowed.mailbox_id == principal.mailbox().get()
+                    && allowed.device_id.as_deref().unwrap_or("") == claims.device_id();
+                admitted.then(|| TrialDiscoveryLease {
+                    trial: trial.clone(),
+                    lifecycle_gen,
+                    authority_gen: g.authority_generation(),
+                })
+            })
+        } else {
+            None
+        };
         Ok(ServiceGrant {
             authenticated,
             current: account.key,
@@ -762,6 +808,7 @@ impl ProductionExchangeBackend {
                 session,
                 account,
                 service,
+                trial_discovery,
             },
         })
     }
@@ -828,6 +875,7 @@ impl ProductionExchangeBackend {
                 session,
                 account,
                 service,
+                trial_discovery: None,
             },
         })
     }
@@ -1958,14 +2006,40 @@ enum Service {
     Mapi(Box<Transport>),
 }
 
+#[derive(Clone)]
+struct TrialDiscoveryLease {
+    trial: Arc<IsolatedTrialRuntime>,
+    lifecycle_gen: u64,
+    authority_gen: u64,
+}
+
+impl TrialDiscoveryLease {
+    fn is_valid(&self) -> bool {
+        let Ok(g) = self.trial.store.gate().lock() else {
+            return false;
+        };
+        g.lifecycle()
+            == crate::exchange_mapi_session::TrialLifecycleState::Active {
+                generation: self.lifecycle_gen,
+            }
+            && g.authority_generation() == self.authority_gen
+    }
+}
+
 pub struct AccountHost {
     principal: MailboxPrincipal,
     session: Session,
     account: Account,
     service: Service,
+    trial_discovery: Option<TrialDiscoveryLease>,
 }
 
 impl AccountHost {
+    fn trial_discovery_still_valid(&self) -> bool {
+        self.trial_discovery
+            .as_ref()
+            .is_none_or(TrialDiscoveryLease::is_valid)
+    }
     async fn live_key_checked(
         &self,
         principal: &MailboxPrincipal,
@@ -2104,9 +2178,20 @@ impl AccountHost {
         let Service::Discovery(discovery) = &self.service else {
             return None;
         };
+        let mut published = discovery.published;
+        // Dynamically narrow discovery: advertise MAPI/HTTP only for the
+        // admitted trial identity while its exact (lifecycle, authority) lease
+        // remains Active. ProductionExchangeBackend::published_protocols() stays EWS-only.
+        if self
+            .trial_discovery
+            .as_ref()
+            .is_some_and(TrialDiscoveryLease::is_valid)
+        {
+            published.mapi_http = true;
+        }
         Some(DiscoveryPolicy {
             authority: self.account.key,
-            published: discovery.published,
+            published,
             aliases: Arc::new(MailboxAliases {
                 factory: self.session.factory.clone(),
                 read: self.mailbox()?.require_read().ok()?,
