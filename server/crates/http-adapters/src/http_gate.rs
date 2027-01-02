@@ -418,6 +418,12 @@ impl<K: KeySource + 'static> HttpPolicyGate for PolicyGateHttpAdapter<K> {
     }
 }
 
+/// Machine-readable marker attached to `DenylistUnavailable` HTTP denials so
+/// internal protocol adapters preserve infrastructure unavailability (`503`)
+/// without matching English response text.
+#[derive(Clone, Copy, Debug)]
+pub struct DenylistUnavailableMarker;
+
 async fn map_http_gate_denial<K: KeySource + 'static>(
     gate: &PolicyGate<K>,
     req: &Request<Body>,
@@ -494,14 +500,18 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             "Session has been revoked. Sign in again.",
             false,
         )),
-        GateDenial::DenylistUnavailable => Some(deny_gate(
-            req,
-            ctx,
-            hyper::StatusCode::UNAUTHORIZED,
-            "session_revoked",
-            "Session verification unavailable — re-authenticate.",
-            false,
-        )),
+        GateDenial::DenylistUnavailable => Some({
+            let mut resp = deny_gate(
+                req,
+                ctx,
+                hyper::StatusCode::UNAUTHORIZED,
+                "session_revoked",
+                "Session verification unavailable — re-authenticate.",
+                false,
+            );
+            resp.extensions_mut().insert(DenylistUnavailableMarker);
+            resp
+        }),
         GateDenial::TokenBindingFailed => Some(policy_response(
             req,
             ctx,

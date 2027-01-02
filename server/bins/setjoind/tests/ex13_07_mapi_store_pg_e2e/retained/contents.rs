@@ -3,13 +3,13 @@
 use super::*;
 
 const CONTENTS: &[u8] = &[0x05, LOGON, 0, 1, 0];
-const COLUMNS: &[u8] = &[
+pub(super) const COLUMNS: &[u8] = &[
     0x12, LOGON, 0, 0, 3, 0, 0x14, 0, 0x48, 0x67, 0x14, 0, 0x4a, 0x67, 0x0b, 0, 0x69, 0x0e,
 ];
 const ALL: &[u8] = &[0x15, LOGON, 0, 0, 1, 16, 0];
 
 const PEEK: &[u8] = &[0x15, LOGON, 0, 1, 1, 1, 0];
-const ONE: &[u8] = &[0x15, LOGON, 0, 0, 1, 1, 0];
+pub(super) const ONE: &[u8] = &[0x15, LOGON, 0, 0, 1, 1, 0];
 const READ_ONLY: &[u8] = &[0x12, LOGON, 0, 0, 1, 0, 0x0b, 0, 0x69, 0x0e];
 const REORDERED: &[u8] = &[
     0x12, LOGON, 0, 0, 2, 0, 0x0b, 0, 0x69, 0x0e, 0x14, 0, 0x4a, 0x67,
@@ -33,7 +33,7 @@ async fn baseline(fx: &Fixture<'_>) -> Result<([fixture::Snapshot; 2], String), 
     Ok((fx.snapshots().await?, rows.try_get(0)?))
 }
 
-async fn table(
+pub(super) async fn table(
     fx: &Fixture<'_>,
     t: &mut RetainedMapiTransport<'_>,
     folder: u32,
@@ -51,7 +51,12 @@ async fn table(
     handles[1]
 }
 
-async fn columns(fx: &Fixture<'_>, t: &mut RetainedMapiTransport<'_>, handle: u32, list: &[u8]) {
+pub(super) async fn columns(
+    fx: &Fixture<'_>,
+    t: &mut RetainedMapiTransport<'_>,
+    handle: u32,
+    list: &[u8],
+) {
     let rgb = fx.rop(t, list, &[handle], 21, 0).await;
     assert_eq!(rgb.len(), 21);
     assert_eq!(
@@ -668,7 +673,7 @@ async fn rechecks_off_page_rows_before_dispatch_and_delivery() -> Result<(), Box
     .await
 }
 
-async fn dispatch_without_pool(
+pub(super) async fn dispatch_without_pool(
     fx: &Fixture<'_>,
     t: &mut RetainedMapiTransport<'_>,
     user: &setjoin_authz::principals::UserPrincipal,
@@ -766,12 +771,10 @@ async fn table_read_unavailability_takes_precedence_over_auth_refresh() -> Resul
                         StatusCode::SERVICE_UNAVAILABLE,
                     )
                 }
-                // A folder fails handle validation before any table read.
-                // Only the subsequent authority refresh needs a connection.
-                Case::WrongHandle => (
-                    execute(fx.ticket(), ONE, &[folder], 41),
-                    StatusCode::UNAUTHORIZED,
-                ),
+                // A folder fails handle validation before any table read with
+                // 403. Preserve that definitive refusal without letting a
+                // subsequent pool-exhaustion refresh overwrite it with 503.
+                Case::WrongHandle => (execute(fx.ticket(), ONE, &[folder], 41), DENIED),
             };
             let reply = dispatch_without_pool(fx, &mut t, &user, request).await?;
             refused(reply, status).await;

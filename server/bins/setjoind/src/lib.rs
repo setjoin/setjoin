@@ -38,7 +38,7 @@ mod exchange_backend;
 #[doc(hidden)]
 pub use exchange_backend::{
     eas_provision,
-    mapi_store::{RetainedMapiStore, RetainedMapiTransport},
+    mapi_store::{directory::Clock as MapiClock, RetainedMapiStore, RetainedMapiTransport},
 };
 mod exchange_protocols;
 pub use exchange_protocols::{

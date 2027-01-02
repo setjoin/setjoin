@@ -1275,7 +1275,7 @@ impl Request {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     New,
     Bound,
@@ -1570,6 +1570,80 @@ impl<'s> SessionHandle<'s> {
         let bytes = writer.finish(&frame.auxiliary)?;
         self.complete(&frame.body);
         Ok(bytes)
+    }
+}
+
+/// Owned counterpart of [`SessionHandle`] that preserves `phase` and
+/// `pending` safely across async `.await` boundaries without `unsafe`.
+#[derive(Clone)]
+pub struct OwnedSessionHandle {
+    owner: OwnedSessionContext,
+    phase: Phase,
+    pending: Option<Pending>,
+}
+
+impl OwnedSessionHandle {
+    pub fn new(owner: SessionContext<'_>) -> Self {
+        Self {
+            owner: owner.to_owned_context(),
+            phase: Phase::New,
+            pending: None,
+        }
+    }
+
+    pub fn is_bound(&self) -> bool {
+        self.phase == Phase::Bound
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.phase == Phase::Closed
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = Phase::Closed;
+        self.pending = None;
+    }
+
+    fn with_handle<T>(
+        &mut self,
+        f: impl FnOnce(&mut SessionHandle<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut handle = SessionHandle {
+            owner: self.owner.as_context(),
+            phase: self.phase,
+            pending: self.pending,
+        };
+        let out = f(&mut handle);
+        self.phase = handle.phase;
+        self.pending = handle.pending;
+        out
+    }
+
+    pub fn parse_request<'a>(
+        &mut self,
+        current: SessionContext<'_>,
+        kind: RequestType,
+        bytes: &'a [u8],
+    ) -> Result<Frame<'a, Request>, Error> {
+        self.with_handle(|h| h.parse_request(current, kind, bytes))
+    }
+
+    pub fn encode_response(
+        &mut self,
+        current: SessionContext<'_>,
+        frame: &Frame<'_, Response<'_>>,
+    ) -> Result<Vec<u8>, Error> {
+        self.with_handle(|h| h.encode_response(current, frame))
+    }
+
+    pub fn encode_resolve_names(
+        &mut self,
+        current: SessionContext<'_>,
+        columns: Vec<u32>,
+        groups: Vec<Vec<DirectoryEntry<'_>>>,
+        code_page: u32,
+    ) -> Result<Vec<u8>, Error> {
+        self.with_handle(|h| h.encode_resolve_names(current, columns, groups, code_page))
     }
 }
 
@@ -2692,5 +2766,44 @@ mod tests {
             handle.encode_response(context(), &reply),
             Err(Error::LimitExceeded)
         );
+    }
+
+    #[test]
+    fn owned_session_handle_preserves_phase_and_pending_without_reset() {
+        let sid = [7u8; 16];
+        let scope = Scope {
+            tenant_id: 1,
+            abp_id: 2,
+        };
+        let ctx = SessionContext::new(1, "abp-2", sid)
+            .unwrap()
+            .with_principal(DirectoryPrincipal::Active(scope));
+        let mut handle = OwnedSessionHandle::new(ctx);
+        assert!(!handle.is_bound());
+        assert!(!handle.is_closed());
+        handle.parse_request(ctx, Bind, BIND).unwrap();
+        let bind_reply = handle
+            .encode_response(
+                ctx,
+                &Frame {
+                    body: Response::Bind {
+                        error_code: 0,
+                        server_guid: [1; 16],
+                    },
+                    auxiliary: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(!bind_reply.is_empty());
+        assert!(handle.is_bound());
+        handle.parse_request(ctx, ResolveNames, RESOLVE).unwrap();
+        let mut cloned = handle.clone();
+        assert_eq!(
+            cloned.parse_request(ctx, ResolveNames, RESOLVE),
+            Err(Error::InvalidSequence)
+        );
+        cloned.reset();
+        assert!(cloned.is_closed());
+        assert!(handle.is_bound());
     }
 }

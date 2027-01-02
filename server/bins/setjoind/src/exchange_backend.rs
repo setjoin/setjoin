@@ -410,6 +410,21 @@ macro_rules! owner_write {
 #[cfg(feature = "route-tests")]
 pub mod eas_provision;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolveError {
+    Unauthorized,
+    Forbidden,
+    Unavailable,
+}
+
+#[derive(Debug)]
+#[cfg(feature = "route-tests")]
+pub(crate) enum MailboxQueryError {
+    Forbidden,
+    Timeout,
+    Sql(StatementFailure),
+}
+
 impl Session {
     fn binding(&self, principal: &MailboxPrincipal) -> Option<AuthorityKey> {
         let actor = self.evidence.actor();
@@ -435,10 +450,14 @@ impl Session {
         })
     }
 
-    async fn current(&self) -> Option<Account> {
+    async fn current_checked(&self) -> Result<Account, ResolveError> {
         let auth = &self.evidence;
-        let tenant = self.user.domain_id()?;
-        let mailbox = auth.primary_mailbox()?.get();
+        let tenant = self.user.domain_id().ok_or(ResolveError::Unauthorized)?;
+        let mailbox = auth
+            .primary_mailbox()
+            .ok_or(ResolveError::Unauthorized)?
+            .get();
+        let expires_at = auth.expires_at().ok_or(ResolveError::Unauthorized)?;
         // Check the actual transaction's login and effective role, even after
         // pool recycling. Never infer privilege from the configured DSN.
         let rows = tokio::time::timeout(
@@ -452,28 +471,128 @@ impl Session {
                     (&auth.token_family(), Type::TEXT),
                     (&auth.issued_at(), Type::INT8),
                     (&auth.token_id(), Type::TEXT),
-                    (&auth.expires_at()?, Type::INT8),
+                    (&expires_at, Type::INT8),
                     (&tenant, Type::INT8),
                     (&mailbox, Type::INT8),
                 ],
             ),
         )
         .await
-        .ok()?
-        .ok()?;
-        let [row] = rows.as_slice() else { return None };
-        if row.try_get::<_, &str>(5).ok()? != auth.token_id() {
-            return None;
+        .map_err(|_| ResolveError::Unavailable)?
+        .map_err(|_| ResolveError::Unavailable)?;
+        let [row] = rows.as_slice() else {
+            return Err(ResolveError::Unauthorized);
+        };
+        if row
+            .try_get::<_, &str>(5)
+            .map_err(|_| ResolveError::Unavailable)?
+            != auth.token_id()
+        {
+            return Err(ResolveError::Unauthorized);
         }
-        Some(Account {
+        Ok(Account {
             key: AuthorityKey {
-                actor: ActorId::new(row.try_get(0).ok()?).ok()?,
-                scope: ResourceScope::Mailbox(MailboxId::new(row.try_get(1).ok()?).ok()?),
+                actor: ActorId::new(row.try_get(0).map_err(|_| ResolveError::Unavailable)?)
+                    .map_err(|_| ResolveError::Unauthorized)?,
+                scope: ResourceScope::Mailbox(
+                    MailboxId::new(row.try_get(1).map_err(|_| ResolveError::Unavailable)?)
+                        .map_err(|_| ResolveError::Unauthorized)?,
+                ),
                 generation: self.user.generation(),
             },
-            tenant: row.try_get(2).ok()?,
-            email: row.try_get(3).ok()?,
-            display_name: row.try_get(4).ok()?,
+            tenant: row.try_get(2).map_err(|_| ResolveError::Unavailable)?,
+            email: row.try_get(3).map_err(|_| ResolveError::Unavailable)?,
+            display_name: row.try_get(4).map_err(|_| ResolveError::Unavailable)?,
+        })
+    }
+
+    #[allow(dead_code)]
+    async fn current(&self) -> Option<Account> {
+        self.current_checked().await.ok()
+    }
+}
+
+impl ProductionExchangeBackend {
+    pub(crate) async fn resolve_retained(
+        &self,
+        endpoint: Endpoint<'_>,
+        actor: ActorId,
+        claims: &GateAdmission,
+        ctx: &RequestContext,
+    ) -> Result<ServiceGrant<AccountHost>, ResolveError> {
+        if !matches!(
+            endpoint,
+            Endpoint::Autodiscover
+                | Endpoint::Ews
+                | Endpoint::Mapi
+                | Endpoint::Eas
+                | Endpoint::Oab(_)
+        ) || ctx.identity.proto != "https"
+            || claims.surface() != ProtocolSurface::Http
+            || claims.auth_kind() != AuthKind::JwtBearer
+            || claims.actor() != actor
+            || claims.is_guest()
+            || claims.limited_web()
+            || claims.mailbox_blocked()
+            || claims.impersonator().is_some()
+            || claims.agent_grant_id().is_some()
+            || !valid_session(
+                claims.token_family(),
+                claims.token_id(),
+                claims.issued_at(),
+                claims.expires_at(),
+            )
+        {
+            return Err(ResolveError::Unauthorized);
+        }
+        let map_principal = |err| match err {
+            setjoin_authz::principals::PrincipalError::Unavailable(_) => ResolveError::Unavailable,
+            _ => ResolveError::Forbidden,
+        };
+        let principal = claims
+            .mint_primary_mailbox(&self.factory)
+            .await
+            .map_err(map_principal)?;
+        let session = Session {
+            factory: self.factory.clone(),
+            user: claims
+                .mint_user(&self.factory)
+                .await
+                .map_err(map_principal)?,
+            evidence: claims.clone(),
+        };
+        let authenticated = session.binding(&principal).ok_or(ResolveError::Forbidden)?;
+        let account = session.current_checked().await?;
+        if !account.matches(authenticated, session.user.domain_id(), claims.email()) {
+            return Err(ResolveError::Forbidden);
+        }
+        let service = match endpoint {
+            Endpoint::Autodiscover => {
+                let discovery = self.discovery.clone().ok_or(ResolveError::Forbidden)?;
+                discovery
+                    .settings(&account.email, &account.display_name)
+                    .validate()
+                    .map_err(|_| ResolveError::Forbidden)?;
+                Service::Discovery(discovery)
+            }
+            Endpoint::Ews => Service::Ews(Ews {
+                hierarchy_key: self.hierarchy_key,
+                subscriptions: self.subscriptions.clone(),
+                opened: Mutex::default(),
+            }),
+            Endpoint::Eas | Endpoint::Oab(_) => Service::Qualification,
+            Endpoint::Mapi => Service::Mapi(Box::new(Transport::new(&principal, account.tenant)?)),
+            _ => return Err(ResolveError::Forbidden),
+        };
+        Ok(ServiceGrant {
+            authenticated,
+            current: account.key,
+            host: AccountHost {
+                principal,
+                session,
+                account,
+                service,
+            },
         })
     }
 }
@@ -489,72 +608,9 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
         ctx: &'a RequestContext,
     ) -> AuthFuture<'a, Option<ServiceGrant<AccountHost>>> {
         Box::pin(async move {
-            if !matches!(
-                endpoint,
-                Endpoint::Autodiscover
-                    | Endpoint::Ews
-                    | Endpoint::Mapi
-                    | Endpoint::Eas
-                    | Endpoint::Oab(_)
-            ) || ctx.identity.proto != "https"
-                || claims.surface() != ProtocolSurface::Http
-                || claims.auth_kind() != AuthKind::JwtBearer
-                || claims.actor() != actor
-                || claims.is_guest()
-                || claims.limited_web()
-                || claims.mailbox_blocked()
-                || claims.impersonator().is_some()
-                || claims.agent_grant_id().is_some()
-                || !valid_session(
-                    claims.token_family(),
-                    claims.token_id(),
-                    claims.issued_at(),
-                    claims.expires_at(),
-                )
-            {
-                return None;
-            }
-            let principal = claims.mint_primary_mailbox(&self.factory).await.ok()?;
-            let session = Session {
-                factory: self.factory.clone(),
-                user: claims.mint_user(&self.factory).await.ok()?,
-                evidence: claims.clone(),
-            };
-            let authenticated = session.binding(&principal)?;
-            let account = session.current().await?;
-            if !account.matches(authenticated, session.user.domain_id(), claims.email()) {
-                return None;
-            }
-            let service = match endpoint {
-                Endpoint::Autodiscover => {
-                    let discovery = self.discovery.clone()?;
-                    discovery
-                        .settings(&account.email, &account.display_name)
-                        .validate()
-                        .ok()?;
-                    Service::Discovery(discovery)
-                }
-                Endpoint::Ews => Service::Ews(Ews {
-                    hierarchy_key: self.hierarchy_key,
-                    subscriptions: self.subscriptions.clone(),
-                    opened: Mutex::default(),
-                }),
-                Endpoint::Eas | Endpoint::Oab(_) => Service::Qualification,
-                Endpoint::Mapi => {
-                    Service::Mapi(Box::new(Transport::new(&principal, account.tenant)?))
-                }
-                _ => return None,
-            };
-            Some(ServiceGrant {
-                authenticated,
-                current: account.key,
-                host: AccountHost {
-                    principal,
-                    session,
-                    account,
-                    service,
-                },
-            })
+            self.resolve_retained(endpoint, actor, claims, ctx)
+                .await
+                .ok()
         })
     }
 }
@@ -574,12 +630,23 @@ pub(crate) struct AccountHost {
 }
 
 impl AccountHost {
-    async fn live_key(&self, principal: &MailboxPrincipal) -> Option<AuthorityKey> {
-        if self.mailbox()? != principal {
-            return None;
+    async fn live_key_checked(
+        &self,
+        principal: &MailboxPrincipal,
+    ) -> Result<AuthorityKey, ResolveError> {
+        if self.mailbox() != Some(principal) {
+            return Err(ResolveError::Forbidden);
         }
-        let current = self.session.current().await?;
-        (current == self.account).then_some(current.key)
+        let current = self.session.current_checked().await?;
+        if current == self.account {
+            Ok(current.key)
+        } else {
+            Err(ResolveError::Forbidden)
+        }
+    }
+
+    async fn live_key(&self, principal: &MailboxPrincipal) -> Option<AuthorityKey> {
+        self.live_key_checked(principal).await.ok()
     }
 
     fn check_batch(&self, capability: &MutateCapability) -> Result<(), DispatchError> {
@@ -643,6 +710,39 @@ impl AliasDirectory for MailboxAliases {
 }
 
 impl AccountHost {
+    #[cfg(feature = "route-tests")]
+    pub(crate) async fn reset_mailbox_session(&self) -> Result<(), ResolveError> {
+        let Service::Mapi(transport) = &self.service else {
+            return Err(ResolveError::Forbidden);
+        };
+        let fresh = mapi::Session::new(&self.principal, transport.scope)
+            .map_err(|_| ResolveError::Forbidden)?;
+        *transport.session.lock().await = fresh;
+        Ok(())
+    }
+
+    #[cfg(feature = "route-tests")]
+    async fn mailbox_rows_raw(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, MailboxQueryError> {
+        let read = self
+            .mailbox()
+            .ok_or(MailboxQueryError::Forbidden)?
+            .require_read()
+            .map_err(|_| MailboxQueryError::Forbidden)?;
+        tokio::time::timeout(
+            setjoin_authz::precheck_timeout(),
+            self.session
+                .factory
+                .run_mailbox_read_pipelined(&read, sql, params),
+        )
+        .await
+        .map_err(|_| MailboxQueryError::Timeout)?
+        .map_err(MailboxQueryError::Sql)
+    }
+
     async fn mailbox_rows(
         &self,
         sql: &'static str,
@@ -687,19 +787,24 @@ struct Transport {
 }
 
 impl Transport {
-    fn new(principal: &MailboxPrincipal, tenant: i64) -> Option<Self> {
+    fn new(principal: &MailboxPrincipal, tenant: i64) -> Result<Self, ResolveError> {
         let mailbox = principal.mailbox().get();
         // A private, single-mailbox partition only. No GAL or OAB membership
         // is implied. Never share handles across requests or use client IDs.
+        let operation = response::random_operation()
+            .filter(|id| *id != [0; 16])
+            .ok_or(ResolveError::Unavailable)?;
         let scope = mapi::Scope {
-            context: mapi_nspi::SessionContext::new(tenant, "owner", response::random_operation()?)
-                .ok()?,
+            context: mapi_nspi::SessionContext::new(tenant, "owner", operation)
+                .map_err(|_| ResolveError::Forbidden)?,
             abp_id: mailbox,
         };
-        Some(Self {
+        Ok(Self {
             dn: format!("/o=Setjoin/ou={tenant}/cn=Recipients/cn={mailbox}"),
             scope,
-            session: Mutex::new(mapi::Session::new(principal, scope).ok()?),
+            session: Mutex::new(
+                mapi::Session::new(principal, scope).map_err(|_| ResolveError::Forbidden)?,
+            ),
         })
     }
 }

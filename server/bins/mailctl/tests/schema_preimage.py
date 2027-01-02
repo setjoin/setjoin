@@ -70,6 +70,7 @@ REDUCER_MIN_VERSION = {
     # before adding the enrollment columns used by its replacement.
     "ex13_09_11_ics_eas.sql": 36,
     "imap_batch_copy.sql": 37,
+    "v038_nspi_gal_resolve.sql": 38,
 }
 
 

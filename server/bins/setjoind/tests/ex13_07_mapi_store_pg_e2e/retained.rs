@@ -31,6 +31,8 @@ use tokio_postgres::Client;
 
 #[path = "retained/contents.rs"]
 mod contents;
+#[path = "retained/directory.rs"]
+mod directory;
 #[path = "retained/properties.rs"]
 mod properties;
 

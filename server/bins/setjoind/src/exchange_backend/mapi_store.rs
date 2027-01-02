@@ -3,12 +3,12 @@
 #![forbid(unsafe_code)]
 
 mod contents;
+pub mod directory;
 
 use super::{
     bearer, input, mailbox_guid, mapi, mapi_http, matches_account, response, AccountHost, Body,
-    Endpoint, ExchangeBackend, HttpPolicyGate, MailboxId, MailboxPrincipal,
-    ProductionExchangeBackend, ProtocolHost, ProtocolSurface, RequestContext, ServiceHost,
-    TxFactory, Type,
+    Endpoint, HttpPolicyGate, MailboxId, MailboxPrincipal, ProductionExchangeBackend, ProtocolHost,
+    ProtocolSurface, RequestContext, ServiceHost, TxFactory, Type,
 };
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -19,6 +19,7 @@ use setjoin_http_adapters::mapi_emsmdb_adapter::{
     MailboxStore, StoreData, StoreOperation, StoreReply, TableRequest,
 };
 use setjoin_http_wire::{
+    mapi_nspi as nspi,
     mapi_rop::{self, RopCode, MAX_HANDLES},
     mapi_rop_codec as rop,
 };
@@ -28,6 +29,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
         Arc, LazyLock, Mutex, OnceLock, Weak,
     },
+    time::SystemTime,
 };
 
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
@@ -97,9 +99,18 @@ impl RetainedMapiStore {
     }
 
     pub fn transport(&self) -> RetainedMapiTransport<'_> {
+        self.transport_with_clock(Arc::new(directory::SystemClock))
+    }
+
+    pub fn transport_with_clock(
+        &self,
+        clock: Arc<dyn directory::Clock>,
+    ) -> RetainedMapiTransport<'_> {
         RetainedMapiTransport {
             store: self,
+            clock,
             state: State::New,
+            last_wall: None,
         }
     }
 
@@ -112,20 +123,35 @@ impl RetainedMapiStore {
             return Err(UNAUTHORIZED);
         }
         request.headers_mut().remove(header::COOKIE);
-        let claims = self
+        let claims = match self
             .gate
             .admit_http(request, ctx, ProtocolSurface::Http, true)
             .await
-            .map_err(|_| UNAUTHORIZED)?
-            .ok_or(UNAUTHORIZED)?;
+        {
+            Ok(Some(claims)) => claims,
+            Ok(None) => return Err(UNAUTHORIZED),
+            Err(resp) if resp.status().is_server_error() => return Err(UNAVAILABLE),
+            Err(resp) if resp.status() == StatusCode::FORBIDDEN => return Err(DENIED),
+            Err(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
+                if resp
+                    .extensions()
+                    .get::<setjoin_http_adapters::http_gate::DenylistUnavailableMarker>()
+                    .is_some()
+                {
+                    return Err(UNAVAILABLE);
+                }
+                return Err(UNAUTHORIZED);
+            }
+            Err(_) => return Err(DENIED),
+        };
         let grant = tokio::time::timeout(
             setjoin_authz::precheck_timeout(),
             self.backend
-                .resolve(Endpoint::Mapi, claims.actor(), &claims, ctx),
+                .resolve_retained(Endpoint::Mapi, claims.actor(), &claims, ctx),
         )
         .await
-        .map_err(|_| UNAUTHORIZED)?
-        .ok_or(UNAUTHORIZED)?;
+        .map_err(|_| UNAVAILABLE)?
+        .map_err(directory::auth_status)?;
         let host = grant.host;
         if host.principal.actor() != self.actor
             || host.principal.mailbox() != self.mailbox
@@ -146,7 +172,9 @@ impl RetainedMapiStore {
 
 pub struct RetainedMapiTransport<'a> {
     store: &'a RetainedMapiStore,
+    clock: Arc<dyn directory::Clock>,
     state: State,
+    last_wall: Option<SystemTime>,
 }
 
 enum State {
@@ -155,10 +183,38 @@ enum State {
     Closed,
 }
 
+enum MailboxSlot {
+    New,
+    Open {
+        reader: Arc<Reader>,
+        lease: directory::EndpointLease,
+        issued: usize,
+    },
+    Closed,
+}
+
+enum DirectorySlot {
+    New,
+    Bound(Box<directory::DirectorySession>),
+    Unbound,
+}
+
 struct Bound {
     host: Arc<AccountHost>,
-    reader: Arc<Reader>,
-    issued: usize,
+    last_wall: SystemTime,
+    mailbox: MailboxSlot,
+    directory: DirectorySlot,
+}
+
+enum EndpointPath {
+    Emsmdb,
+    Nspi,
+}
+
+#[derive(Clone, Copy)]
+enum PingTarget {
+    Emsmdb,
+    Nspi,
 }
 
 enum Execution {
@@ -223,12 +279,20 @@ fn check_properties(list: &[u8]) -> Result<()> {
 }
 
 impl Bound {
-    fn new(host: AccountHost, replica: [u8; 16]) -> Result<Self> {
-        // The adapter allocates subsequent object handles monotonically after
-        // the host's Logon handle. Reserve disjoint ranges across connections
-        // and refuse exhaustion, including after Release. No handle is guessed.
-        // A new process has no transport table. Start at a fresh offset so
-        // the first connection does not deterministically replay old IDs.
+    fn new(host: AccountHost, wall_now: SystemTime) -> Self {
+        Self {
+            host: Arc::new(host),
+            last_wall: wall_now,
+            mailbox: MailboxSlot::New,
+            directory: DirectorySlot::New,
+        }
+    }
+
+    fn open_mailbox(
+        host: &Arc<AccountHost>,
+        replica: [u8; 16],
+        lease: directory::EndpointLease,
+    ) -> Result<MailboxSlot> {
         static NEXT: LazyLock<Option<AtomicU32>> = LazyLock::new(|| {
             response::random_operation()
                 .map(|[a, b, c, d, ..]| AtomicU32::new((u32::from_le_bytes([a, b, c, d]) >> 1) + 1))
@@ -240,9 +304,8 @@ impl Bound {
                 base.checked_add(MAX_HANDLES as u32)
             })
             .map_err(|_| UNAVAILABLE)?;
-        let host = Arc::new(host);
         let reader = Arc::new(Reader {
-            host: Arc::downgrade(&host),
+            host: Arc::downgrade(host),
             replica,
             root,
             inbox: OnceLock::new(),
@@ -250,11 +313,18 @@ impl Bound {
             session: contents::new_session(host.principal.mailbox())?,
             tables: Mutex::default(),
         });
-        Ok(Self {
-            host,
+        Ok(MailboxSlot::Open {
             reader,
+            lease,
             issued: 0,
         })
+    }
+
+    fn has_usable_slot(&self) -> bool {
+        !matches!(
+            (&self.mailbox, &self.directory),
+            (MailboxSlot::Closed, DirectorySlot::Unbound)
+        )
     }
 
     fn same_session(&self, current: &AccountHost) -> bool {
@@ -269,10 +339,11 @@ impl Bound {
             && original.device_id() == now.device_id()
     }
 
-    // Restrict this fixture to one typed operation at a time. In particular
-    // OpenMessage must consume a folder, although the generic adapter also
-    // permits a store input. The adapter owns all object and logon checks.
-    async fn operation(&self, request: &mut Request<Body>) -> Result<Option<Execution>> {
+    async fn mailbox_operation(
+        reader: &Reader,
+        issued: usize,
+        request: &mut Request<Body>,
+    ) -> Result<Option<Execution>> {
         if !request
             .headers()
             .get("x-requesttype")
@@ -300,8 +371,6 @@ impl Bound {
             _ => BAD,
         };
         let (list, handles) = mapi_rop::split_rgb(rop_buffer).map_err(error_status)?;
-        // The adapter decodes the complete command and checks the table
-        // lease and logon before the store sees a follow-up.
         if let Some(opcode @ (contents::SET_COLUMNS | contents::QUERY_ROWS)) = list.first().copied()
         {
             let &[handle] = handles.as_slice() else {
@@ -324,9 +393,9 @@ impl Bound {
             .and_then(|i| batch.handles.get(usize::from(i)))
             .copied();
         let op = match call.opcode {
-            RopCode::Logon if self.issued == 0 => Execution::IssueHandle,
-            RopCode::OpenFolder if input == Some(self.reader.root) => Execution::IssueHandle,
-            RopCode::OpenMessage if input != Some(self.reader.root) => Execution::IssueHandle,
+            RopCode::Logon if issued == 0 => Execution::IssueHandle,
+            RopCode::OpenFolder if input == Some(reader.root) => Execution::IssueHandle,
+            RopCode::OpenMessage if input != Some(reader.root) => Execution::IssueHandle,
             RopCode::GetContentsTable if call.payload == [0] => Execution::OpenTable {
                 output: call.output_handle_index.ok_or(BAD)?,
                 handles: batch.handles,
@@ -334,11 +403,11 @@ impl Bound {
             RopCode::Release => Execution::Release,
             _ => return Err(DENIED),
         };
-        if op.issues_handle() && self.issued >= MAX_HANDLES {
+        if op.issues_handle() && issued >= MAX_HANDLES {
             return Err(LARGE);
         }
         if matches!(op, Execution::OpenTable { .. }) {
-            self.reader.check_table_capacity()?;
+            reader.check_table_capacity()?;
         }
         *request.body_mut() = full(bytes);
         Ok(Some(op))
@@ -361,7 +430,7 @@ impl RetainedMapiTransport<'_> {
         ctx: &RequestContext,
         before_delivery: impl Future<Output = ()>,
     ) -> Response<Body> {
-        match self.run(request, ctx, before_delivery).await {
+        match Box::pin(self.run(request, ctx, before_delivery)).await {
             Ok(reply) => reply,
             Err(status) => {
                 let mut reply = response::empty_response(status, ctx.identity.proto, "mapi-store");
@@ -382,6 +451,612 @@ impl RetainedMapiTransport<'_> {
         }
     }
 
+    fn classify_path(path: &str) -> Result<EndpointPath> {
+        if ["/mapi/emsmdb/", "/mapi/emsmdb"]
+            .iter()
+            .any(|p| path.eq_ignore_ascii_case(p))
+        {
+            Ok(EndpointPath::Emsmdb)
+        } else if ["/mapi/nspi/", "/mapi/nspi"]
+            .iter()
+            .any(|p| path.eq_ignore_ascii_case(p))
+        {
+            Ok(EndpointPath::Nspi)
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        }
+    }
+
+    fn record_wall(&mut self, wall: SystemTime) {
+        self.last_wall = Some(self.last_wall.map_or(wall, |prev| prev.max(wall)));
+    }
+
+    fn restore_if_live(&mut self, bound: Bound) {
+        if matches!(
+            (&bound.mailbox, &bound.directory),
+            (MailboxSlot::New, DirectorySlot::New)
+        ) {
+            self.record_wall(bound.last_wall);
+            self.state = State::New;
+        } else if bound.has_usable_slot() {
+            self.state = State::Open(bound);
+        } else {
+            self.state = State::Closed;
+        }
+    }
+
+    fn restore_after_failure(&mut self, bound: Bound, was_new: bool) {
+        if was_new
+            && matches!(
+                (&bound.mailbox, &bound.directory),
+                (MailboxSlot::New, DirectorySlot::New)
+            )
+        {
+            self.record_wall(bound.last_wall);
+            self.state = State::New;
+        } else {
+            self.restore_if_live(bound);
+        }
+    }
+
+    async fn recover_mailbox_unavailable(
+        &mut self,
+        mut bound: Bound,
+        was_new: bool,
+        staged_initial_connect: bool,
+    ) {
+        if staged_initial_connect && bound.host.reset_mailbox_session().await.is_ok() {
+            self.restore_after_failure(bound, was_new);
+        } else {
+            bound.mailbox = MailboxSlot::Closed;
+            self.restore_if_live(bound);
+        }
+    }
+
+    async fn check_policy_fence(
+        host: &AccountHost,
+        expected: Option<&directory::PolicySnapshot>,
+    ) -> Result<()> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let live = directory::fetch_viewer_policy(host).await?;
+        if live != *expected {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    async fn run_ping(
+        &mut self,
+        target: PingTarget,
+        mut request: Request<Body>,
+        ctx: &RequestContext,
+        previous: State,
+        current: AccountHost,
+        before_delivery: impl Future<Output = ()>,
+    ) -> Result<Response<Body>> {
+        let pairs = match directory::header_pairs(&request) {
+            Ok(p) => p,
+            Err(status) => {
+                self.state = previous;
+                return Err(status);
+            }
+        };
+        if mapi_http::validate_ping_headers(&pairs).is_err()
+            || directory::read_strict_empty_ping_body(&mut request)
+                .await
+                .is_err()
+        {
+            self.state = previous;
+            return Err(BAD);
+        }
+        let mut bound = match previous {
+            State::New => {
+                let wall_now = self.clock.wall_now();
+                if self.last_wall.is_some_and(|w| wall_now < w) {
+                    return Err(DENIED);
+                }
+                if directory::auth_remaining(&current, wall_now).is_none() {
+                    return Err(UNAUTHORIZED);
+                }
+                before_delivery.await;
+                if let Err(err) = current.live_key_checked(&current.principal).await {
+                    let status = directory::auth_status(err);
+                    if status == UNAVAILABLE {
+                        self.record_wall(wall_now);
+                        self.state = State::New;
+                    }
+                    return Err(status);
+                }
+                let wall_after = self.clock.wall_now();
+                if wall_after < wall_now {
+                    self.state = State::Closed;
+                    return Err(DENIED);
+                }
+                if directory::auth_remaining(&current, wall_after).is_none() {
+                    self.state = State::Closed;
+                    return Err(UNAUTHORIZED);
+                }
+                self.record_wall(wall_after);
+                self.state = State::New;
+                return Ok(directory::context_not_found_response(ctx.identity.proto));
+            }
+            State::Closed => {
+                let wall_now = self.clock.wall_now();
+                if directory::auth_remaining(&current, wall_now).is_none() {
+                    return Err(UNAUTHORIZED);
+                }
+                before_delivery.await;
+                current
+                    .live_key_checked(&current.principal)
+                    .await
+                    .map_err(directory::auth_status)?;
+                let wall_after = self.clock.wall_now();
+                if wall_after < wall_now {
+                    return Err(DENIED);
+                }
+                if directory::auth_remaining(&current, wall_after).is_none() {
+                    return Err(UNAUTHORIZED);
+                }
+                return Ok(directory::context_not_found_response(ctx.identity.proto));
+            }
+            State::Open(bound) => {
+                if !bound.same_session(&current) {
+                    return Err(DENIED);
+                }
+                bound
+            }
+        };
+
+        let host = bound.host.clone();
+        let dir_expected = match &bound.directory {
+            DirectorySlot::Bound(dir) => Some(dir.policy.clone()),
+            _ => None,
+        };
+        let mb_reader = match (target, &bound.mailbox) {
+            (PingTarget::Emsmdb, MailboxSlot::Open { reader, .. }) => Some(reader.clone()),
+            _ => None,
+        };
+        let binding = host.transport();
+        let pre_wall = self.clock.wall_now();
+        if pre_wall < bound.last_wall {
+            return Err(DENIED);
+        }
+        bound.last_wall = pre_wall;
+        before_delivery.await;
+
+        if let Err(err) = host.live_key_checked(&host.principal).await {
+            let status = directory::auth_status(err);
+            if status == UNAVAILABLE {
+                self.restore_if_live(bound);
+            }
+            return Err(status);
+        }
+        if let Err(status) = Self::check_policy_fence(&host, dir_expected.as_ref()).await {
+            if status == UNAVAILABLE {
+                self.restore_if_live(bound);
+            }
+            return Err(status);
+        }
+        if let Some(reader) = mb_reader {
+            let scope = binding.as_ref().ok_or(DENIED)?.scope;
+            if let Err(status) = reader.verify_delivery(&host.principal, scope).await {
+                if status == UNAVAILABLE {
+                    self.restore_if_live(bound);
+                }
+                return Err(status);
+            }
+        }
+
+        let mono_now = self.clock.mono_now();
+        let wall_now = self.clock.wall_now();
+        if wall_now < bound.last_wall.max(pre_wall) {
+            return Err(DENIED);
+        }
+        let Some(auth_rem) = directory::auth_remaining(&host, wall_now) else {
+            return Err(UNAUTHORIZED);
+        };
+        bound.last_wall = wall_now;
+
+        let remaining = match target {
+            PingTarget::Emsmdb => match &mut bound.mailbox {
+                MailboxSlot::Open { lease, .. } if lease.is_live(mono_now) => {
+                    if !lease.renew(mono_now, auth_rem) {
+                        bound.mailbox = MailboxSlot::Closed;
+                        None
+                    } else {
+                        Some(lease.remaining(mono_now, auth_rem))
+                    }
+                }
+                MailboxSlot::Open { .. } => {
+                    bound.mailbox = MailboxSlot::Closed;
+                    None
+                }
+                _ => None,
+            },
+            PingTarget::Nspi => match &mut bound.directory {
+                DirectorySlot::Bound(dir) if dir.lease.is_live(mono_now) => {
+                    if !dir.lease.renew(mono_now, auth_rem) {
+                        bound.directory = DirectorySlot::Unbound;
+                        None
+                    } else {
+                        Some(dir.lease.remaining(mono_now, auth_rem))
+                    }
+                }
+                DirectorySlot::Bound(_) => {
+                    bound.directory = DirectorySlot::Unbound;
+                    None
+                }
+                _ => None,
+            },
+        };
+        self.restore_if_live(bound);
+        match remaining {
+            Some(rem) => Ok(directory::ok_ping_response(ctx.identity.proto, rem)),
+            None => Ok(directory::context_not_found_response(ctx.identity.proto)),
+        }
+    }
+
+    async fn run_nspi(
+        &mut self,
+        mut request: Request<Body>,
+        req_type: &str,
+        previous: State,
+        current: AccountHost,
+        before_delivery: impl Future<Output = ()>,
+    ) -> Result<Response<Body>> {
+        let was_new = matches!(previous, State::New);
+        let pairs = match directory::header_pairs(&request) {
+            Ok(p) => p,
+            Err(status) => {
+                self.state = previous;
+                return Err(status);
+            }
+        };
+        if mapi_http::validate_nspi_headers(&pairs).is_err() {
+            self.state = previous;
+            return Err(BAD);
+        }
+        let kind: nspi::RequestType = match req_type.parse() {
+            Ok(k) => k,
+            Err(err) => {
+                self.state = previous;
+                return Err(directory::map_nspi_err(err));
+            }
+        };
+        let bytes =
+            match directory::read_strict_nspi_body(&mut request, nspi::MAX_FRAME_BYTES).await {
+                Ok(b) => b,
+                Err(status) => {
+                    self.state = previous;
+                    return Err(status);
+                }
+            };
+
+        let pre_mono = self.clock.mono_now();
+        let pre_wall = self.clock.wall_now();
+        let mut bound = match previous {
+            State::New if kind == nspi::RequestType::Bind => {
+                Bound::new(current, self.last_wall.unwrap_or(pre_wall))
+            }
+            State::Open(bound) => {
+                if !bound.same_session(&current) {
+                    return Err(DENIED);
+                }
+                bound
+            }
+            _ => return Err(DENIED),
+        };
+        let host = bound.host.clone();
+        if pre_wall < bound.last_wall {
+            return Err(DENIED);
+        }
+        let Some(pre_auth_rem) = directory::auth_remaining(&host, pre_wall) else {
+            return Err(UNAUTHORIZED);
+        };
+        bound.last_wall = pre_wall;
+
+        match kind {
+            nspi::RequestType::Bind => {
+                if !matches!(bound.directory, DirectorySlot::New) {
+                    self.restore_after_failure(bound, was_new);
+                    return Err(DENIED);
+                }
+                let proposed_policy = match directory::fetch_viewer_policy(&host).await {
+                    Ok(p) => p,
+                    Err(status) => {
+                        if status == UNAVAILABLE {
+                            self.restore_after_failure(bound, was_new);
+                        }
+                        return Err(status);
+                    }
+                };
+                let Some(lease) = directory::EndpointLease::new(pre_mono, pre_auth_rem) else {
+                    self.restore_after_failure(bound, was_new);
+                    return Err(DENIED);
+                };
+                let mut dir = match directory::DirectorySession::new(proposed_policy.clone(), lease)
+                {
+                    Ok(d) => d,
+                    Err(status) => {
+                        if status == UNAVAILABLE {
+                            self.restore_after_failure(bound, was_new);
+                        }
+                        return Err(status);
+                    }
+                };
+                let frame = {
+                    let ctx = match directory::DirectorySession::session_context(
+                        &dir.policy,
+                        &dir.segment,
+                        dir.session_id,
+                    ) {
+                        Ok(c) => c,
+                        Err(status) => return Err(status),
+                    };
+                    match dir
+                        .handle
+                        .parse_request(ctx, nspi::RequestType::Bind, &bytes)
+                    {
+                        Ok(f) => f,
+                        Err(err) => {
+                            self.restore_after_failure(bound, was_new);
+                            return Err(directory::map_nspi_err(err));
+                        }
+                    }
+                };
+                let nspi::Request::Bind { flags: 0, .. } = frame.body else {
+                    self.restore_after_failure(bound, was_new);
+                    return Err(BAD);
+                };
+                let wire_reply = match directory::encode_bind_reply(&mut dir) {
+                    Ok(r) => r,
+                    Err(status) => {
+                        self.restore_after_failure(bound, was_new);
+                        return Err(status);
+                    }
+                };
+
+                before_delivery.await;
+
+                if let Err(err) = host.live_key_checked(&host.principal).await {
+                    let status = directory::auth_status(err);
+                    if status == UNAVAILABLE {
+                        self.restore_after_failure(bound, was_new);
+                    }
+                    return Err(status);
+                }
+                if let Err(status) = Self::check_policy_fence(&host, Some(&proposed_policy)).await {
+                    if status == UNAVAILABLE {
+                        self.restore_after_failure(bound, was_new);
+                    }
+                    return Err(status);
+                }
+                let mono_now = self.clock.mono_now();
+                let wall_now = self.clock.wall_now();
+                if wall_now < bound.last_wall.max(pre_wall) {
+                    return Err(DENIED);
+                }
+                let Some(auth_rem) = directory::auth_remaining(&host, wall_now) else {
+                    return Err(UNAUTHORIZED);
+                };
+                bound.last_wall = wall_now;
+                if !dir.lease.is_live(mono_now) || !dir.lease.renew(mono_now, auth_rem) {
+                    self.restore_after_failure(bound, was_new);
+                    return Err(DENIED);
+                }
+                bound.directory = DirectorySlot::Bound(Box::new(dir));
+                self.restore_if_live(bound);
+                Ok(directory::ok_nspi_response(wire_reply))
+            }
+            nspi::RequestType::Unbind => {
+                let DirectorySlot::Bound(ref mut dir) = bound.directory else {
+                    self.restore_if_live(bound);
+                    return Err(DENIED);
+                };
+                if !dir.lease.is_live(pre_mono) {
+                    bound.directory = DirectorySlot::Unbound;
+                    self.restore_if_live(bound);
+                    return Err(DENIED);
+                }
+                let pre_policy = dir.policy.clone();
+                let mut staged_handle = dir.handle.clone();
+                let frame = {
+                    let ctx = dir.context()?;
+                    match staged_handle.parse_request(ctx, nspi::RequestType::Unbind, &bytes) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            self.restore_if_live(bound);
+                            return Err(directory::map_nspi_err(err));
+                        }
+                    }
+                };
+                let nspi::Request::Unbind { reserved: 0 } = frame.body else {
+                    self.restore_if_live(bound);
+                    return Err(BAD);
+                };
+                let wire_reply = {
+                    let mut staged = directory::DirectorySession {
+                        handle: staged_handle,
+                        session_id: dir.session_id,
+                        segment: dir.segment.clone(),
+                        policy: pre_policy.clone(),
+                        lease: dir.lease,
+                    };
+                    directory::encode_unbind_reply(&mut staged)?
+                };
+
+                before_delivery.await;
+
+                if let Err(err) = host.live_key_checked(&host.principal).await {
+                    let status = directory::auth_status(err);
+                    if status == UNAVAILABLE {
+                        self.restore_if_live(bound);
+                    }
+                    return Err(status);
+                }
+                if let Err(status) = Self::check_policy_fence(&host, Some(&pre_policy)).await {
+                    if status == UNAVAILABLE {
+                        self.restore_if_live(bound);
+                    }
+                    return Err(status);
+                }
+                let mono_now = self.clock.mono_now();
+                let wall_now = self.clock.wall_now();
+                if wall_now < bound.last_wall.max(pre_wall) {
+                    return Err(DENIED);
+                }
+                if directory::auth_remaining(&host, wall_now).is_none() {
+                    return Err(UNAUTHORIZED);
+                }
+                let still_live = matches!(
+                    &bound.directory,
+                    DirectorySlot::Bound(d) if d.lease.is_live(mono_now)
+                );
+                bound.last_wall = wall_now;
+                bound.directory = DirectorySlot::Unbound;
+                if !still_live {
+                    self.restore_if_live(bound);
+                    return Err(DENIED);
+                }
+                self.restore_if_live(bound);
+                Ok(directory::ok_nspi_response(wire_reply))
+            }
+            nspi::RequestType::ResolveNames => {
+                let DirectorySlot::Bound(ref dir) = bound.directory else {
+                    self.restore_if_live(bound);
+                    return Err(DENIED);
+                };
+                if !dir.lease.is_live(pre_mono) {
+                    bound.directory = DirectorySlot::Unbound;
+                    self.restore_if_live(bound);
+                    return Err(DENIED);
+                }
+                let expected_policy = dir.policy.clone();
+                let mut staged = directory::DirectorySession {
+                    handle: dir.handle.clone(),
+                    session_id: dir.session_id,
+                    segment: dir.segment.clone(),
+                    policy: expected_policy.clone(),
+                    lease: dir.lease,
+                };
+                let (columns, names) = {
+                    let ctx = directory::DirectorySession::session_context(
+                        &staged.policy,
+                        &staged.segment,
+                        staged.session_id,
+                    )?;
+                    let frame = match staged.handle.parse_request(
+                        ctx,
+                        nspi::RequestType::ResolveNames,
+                        &bytes,
+                    ) {
+                        Ok(f) => f,
+                        Err(nspi::Error::LimitExceeded) => {
+                            self.restore_if_live(bound);
+                            return Err(BAD);
+                        }
+                        Err(err) => {
+                            self.restore_if_live(bound);
+                            return Err(directory::map_nspi_err(err));
+                        }
+                    };
+                    let nspi::Request::ResolveNames {
+                        reserved: 0,
+                        columns,
+                        names,
+                        ..
+                    } = frame.body
+                    else {
+                        self.restore_if_live(bound);
+                        return Err(BAD);
+                    };
+                    let columns = match directory::validate_columns(columns) {
+                        Ok(c) => c,
+                        Err(status) => {
+                            self.restore_if_live(bound);
+                            return Err(status);
+                        }
+                    };
+                    (columns, names)
+                };
+                let candidates = match directory::fetch_candidates(&host, &names).await {
+                    Ok(c) => c,
+                    Err(status) => {
+                        if status == UNAVAILABLE || status == LARGE || status == BAD {
+                            self.restore_if_live(bound);
+                        }
+                        return Err(status);
+                    }
+                };
+                let wire_reply = match directory::build_resolve_reply(
+                    &mut staged,
+                    columns,
+                    names.len(),
+                    &candidates,
+                ) {
+                    Ok(r) => r,
+                    Err(status) => {
+                        if status == LARGE || status == BAD {
+                            self.restore_if_live(bound);
+                        }
+                        return Err(status);
+                    }
+                };
+
+                before_delivery.await;
+
+                if let Err(err) = host.live_key_checked(&host.principal).await {
+                    let status = directory::auth_status(err);
+                    if status == UNAVAILABLE {
+                        self.restore_if_live(bound);
+                    }
+                    return Err(status);
+                }
+                if let Err(status) = Self::check_policy_fence(&host, Some(&expected_policy)).await {
+                    if status == UNAVAILABLE {
+                        self.restore_if_live(bound);
+                    }
+                    return Err(status);
+                }
+                let live_candidates = match directory::fetch_candidates(&host, &names).await {
+                    Ok(c) => c,
+                    Err(status) => {
+                        if status == UNAVAILABLE {
+                            self.restore_if_live(bound);
+                        }
+                        return Err(status);
+                    }
+                };
+                if live_candidates != candidates {
+                    return Err(DENIED);
+                }
+                let mono_now = self.clock.mono_now();
+                let wall_now = self.clock.wall_now();
+                if wall_now < bound.last_wall.max(pre_wall) {
+                    return Err(DENIED);
+                }
+                let Some(auth_rem) = directory::auth_remaining(&host, wall_now) else {
+                    return Err(UNAUTHORIZED);
+                };
+                bound.last_wall = wall_now;
+                if !staged.lease.is_live(mono_now) || !staged.lease.renew(mono_now, auth_rem) {
+                    bound.directory = DirectorySlot::Unbound;
+                    self.restore_if_live(bound);
+                    return Err(DENIED);
+                }
+                bound.directory = DirectorySlot::Bound(Box::new(staged));
+                self.restore_if_live(bound);
+                Ok(directory::ok_nspi_response(wire_reply))
+            }
+            _ => {
+                self.restore_if_live(bound);
+                Err(DENIED)
+            }
+        }
+    }
+
     async fn run(
         &mut self,
         mut request: Request<Body>,
@@ -389,24 +1064,133 @@ impl RetainedMapiTransport<'_> {
         before_delivery: impl Future<Output = ()>,
     ) -> Result<Response<Body>> {
         let previous = std::mem::replace(&mut self.state, State::Closed);
-        if !["/mapi/emsmdb/", "/mapi/emsmdb"]
-            .iter()
-            .any(|path| request.uri().path().eq_ignore_ascii_case(path))
-        {
-            return Err(StatusCode::NOT_FOUND);
+        let endpoint = Self::classify_path(request.uri().path())?;
+        let current = match Box::pin(self.store.authenticate(&mut request, ctx)).await {
+            Ok(host) => host,
+            Err(status) => {
+                if status == UNAVAILABLE {
+                    self.state = previous;
+                }
+                return Err(status);
+            }
+        };
+        if let State::Open(ref bound) = previous {
+            if !bound.same_session(&current) {
+                return Err(DENIED);
+            }
         }
-        let current = self.store.authenticate(&mut request, ctx).await?;
+        if request.method() != hyper::Method::POST {
+            self.state = previous;
+            return Err(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let req_type = match directory::singleton_request_type(&request) {
+            Ok(rt) => rt.to_owned(),
+            Err(status) => {
+                self.state = previous;
+                return Err(status);
+            }
+        };
+        if directory::request_type_is_ping(&req_type) {
+            let target = match endpoint {
+                EndpointPath::Emsmdb => PingTarget::Emsmdb,
+                EndpointPath::Nspi => PingTarget::Nspi,
+            };
+            return Box::pin(self.run_ping(
+                target,
+                request,
+                ctx,
+                previous,
+                current,
+                before_delivery,
+            ))
+            .await;
+        }
+        if matches!(endpoint, EndpointPath::Nspi) {
+            return Box::pin(self.run_nspi(request, &req_type, previous, current, before_delivery))
+                .await;
+        }
+
+        let was_new = matches!(previous, State::New);
         let key = current.account.key;
+        let pre_mono = self.clock.mono_now();
+        let pre_wall = self.clock.wall_now();
         let mut bound = match previous {
-            State::New => Bound::new(current, self.store.replica)?,
+            State::New => Bound::new(current, self.last_wall.unwrap_or(pre_wall)),
             State::Open(bound) if bound.same_session(&current) => bound,
             _ => return Err(DENIED),
         };
-        let operation = bound.operation(&mut request).await?;
-        let host = &bound.host;
+        if pre_wall < bound.last_wall {
+            return Err(DENIED);
+        }
+        let Some(pre_auth_rem) = directory::auth_remaining(&bound.host, pre_wall) else {
+            return Err(UNAUTHORIZED);
+        };
+        bound.last_wall = pre_wall;
+        let is_connect = req_type == "Connect";
+        let (reader, staged_lease, mut issued) = match &bound.mailbox {
+            MailboxSlot::New if is_connect => {
+                let Some(lease) = directory::EndpointLease::new(pre_mono, pre_auth_rem) else {
+                    self.restore_after_failure(bound, was_new);
+                    return Err(DENIED);
+                };
+                let slot = match Bound::open_mailbox(&bound.host, self.store.replica, lease) {
+                    Ok(s) => s,
+                    Err(status) => {
+                        if status == UNAVAILABLE {
+                            self.restore_after_failure(bound, was_new);
+                        }
+                        return Err(status);
+                    }
+                };
+                match slot {
+                    MailboxSlot::Open {
+                        reader,
+                        lease,
+                        issued,
+                    } => (reader, Some(lease), issued),
+                    _ => {
+                        self.restore_after_failure(bound, was_new);
+                        return Err(UNAVAILABLE);
+                    }
+                }
+            }
+            MailboxSlot::Open { .. } if is_connect => {
+                self.restore_if_live(bound);
+                return Err(DENIED);
+            }
+            MailboxSlot::Open {
+                reader,
+                lease,
+                issued,
+            } => {
+                if !lease.is_live(pre_mono) {
+                    bound.mailbox = MailboxSlot::Closed;
+                    self.restore_if_live(bound);
+                    return Err(DENIED);
+                }
+                (reader.clone(), None, *issued)
+            }
+            _ => {
+                self.restore_after_failure(bound, was_new);
+                return Err(DENIED);
+            }
+        };
+        let operation = match Bound::mailbox_operation(&reader, issued, &mut request).await {
+            Ok(op) => op,
+            Err(status) => {
+                if status == BAD || status == LARGE {
+                    self.restore_after_failure(bound, was_new);
+                }
+                return Err(status);
+            }
+        };
+        let host = bound.host.clone();
+        let dir_expected = match &bound.directory {
+            DirectorySlot::Bound(dir) => Some(dir.policy.clone()),
+            _ => None,
+        };
         let binding = host.transport().ok_or(DENIED)?;
         let scope = binding.scope;
-        let reader = &bound.reader;
         let mut disconnect = false;
         let mut reply = binding
             .dispatch(
@@ -425,13 +1209,33 @@ impl RetainedMapiTransport<'_> {
                 .get("x-responsecode")
                 .is_none_or(|code| code != "0")
         {
-            if reply.status() != UNAVAILABLE && host.live_key(&host.principal).await.is_none() {
-                return Err(UNAUTHORIZED);
+            if reply.status() == UNAUTHORIZED || reply.status() == DENIED {
+                return Ok(reply);
+            }
+            if reply.status() != UNAVAILABLE {
+                if let Err(err) = host.live_key_checked(&host.principal).await {
+                    let status = directory::auth_status(err);
+                    if status == UNAUTHORIZED || status == DENIED {
+                        return Err(status);
+                    }
+                    if staged_lease.is_some() {
+                        self.restore_after_failure(bound, was_new);
+                    } else {
+                        bound.mailbox = MailboxSlot::Closed;
+                        self.restore_if_live(bound);
+                    }
+                    return Err(status);
+                }
+            }
+            if staged_lease.is_some() {
+                self.restore_after_failure(bound, was_new);
+            } else {
+                bound.mailbox = MailboxSlot::Closed;
+                self.restore_if_live(bound);
             }
             return Ok(reply);
         }
-        // Only count handles actually published. ecBufferTooSmall can be
-        // retried on the same transport with the entire original input.
+        let mut renew_lease = true;
         if let Some(op) = operation {
             let (parts, body) = reply.into_parts();
             let bytes = body.collect().await.map_err(|_| UNAVAILABLE)?.to_bytes();
@@ -446,7 +1250,7 @@ impl RetainedMapiTransport<'_> {
                     rop_buffer,
                 } => {
                     if op.issues_handle() {
-                        bound.issued += 1;
+                        issued += 1;
                     }
                     reader.check_table_reply(op, Some(rop_buffer))?;
                 }
@@ -454,21 +1258,83 @@ impl RetainedMapiTransport<'_> {
                     error_code: 0x47d,
                     flags: 0,
                     rop_buffer: [],
-                } => reader.check_table_reply(op, None)?,
+                } => {
+                    renew_lease = false;
+                    reader.check_table_reply(op, None)?;
+                }
                 _ => return Err(DENIED),
             }
             reply = Response::from_parts(parts, full(bytes));
         }
         before_delivery.await;
-        if let Err(status) = reader.verify_delivery(&host.principal, scope).await {
-            if status == DENIED && host.live_key(&host.principal).await.is_none() {
-                return Err(UNAUTHORIZED);
+        if let Err(err) = host.live_key_checked(&host.principal).await {
+            let status = directory::auth_status(err);
+            if status == UNAVAILABLE {
+                self.recover_mailbox_unavailable(bound, was_new, staged_lease.is_some())
+                    .await;
             }
             return Err(status);
         }
-        if !disconnect {
-            self.state = State::Open(bound);
+        if let Err(status) = Self::check_policy_fence(&host, dir_expected.as_ref()).await {
+            if status == UNAVAILABLE {
+                self.recover_mailbox_unavailable(bound, was_new, staged_lease.is_some())
+                    .await;
+            }
+            return Err(status);
         }
+        if let Err(status) = reader.verify_delivery(&host.principal, scope).await {
+            if status == UNAVAILABLE {
+                self.recover_mailbox_unavailable(bound, was_new, staged_lease.is_some())
+                    .await;
+            }
+            return Err(status);
+        }
+        let mono_now = self.clock.mono_now();
+        let wall_now = self.clock.wall_now();
+        if wall_now < bound.last_wall.max(pre_wall) {
+            return Err(DENIED);
+        }
+        let Some(auth_rem) = directory::auth_remaining(&host, wall_now) else {
+            return Err(UNAUTHORIZED);
+        };
+        let mb_live = match (&bound.mailbox, &staged_lease) {
+            (_, Some(lease)) => lease.is_live(mono_now),
+            (MailboxSlot::Open { lease, .. }, None) => lease.is_live(mono_now),
+            _ => false,
+        };
+        bound.last_wall = wall_now;
+        if !mb_live {
+            bound.mailbox = MailboxSlot::Closed;
+            self.restore_if_live(bound);
+            return Err(DENIED);
+        }
+        if disconnect {
+            bound.mailbox = MailboxSlot::Closed;
+        } else if let Some(mut lease) = staged_lease {
+            if !lease.renew(mono_now, auth_rem) {
+                bound.mailbox = MailboxSlot::Closed;
+                self.restore_if_live(bound);
+                return Err(DENIED);
+            }
+            bound.mailbox = MailboxSlot::Open {
+                reader,
+                lease,
+                issued,
+            };
+        } else if let MailboxSlot::Open {
+            lease,
+            issued: slot_issued,
+            ..
+        } = &mut bound.mailbox
+        {
+            *slot_issued = issued;
+            if renew_lease && !lease.renew(mono_now, auth_rem) {
+                bound.mailbox = MailboxSlot::Closed;
+                self.restore_if_live(bound);
+                return Err(DENIED);
+            }
+        }
+        self.restore_if_live(bound);
         Ok(reply)
     }
 }

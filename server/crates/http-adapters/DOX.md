@@ -157,8 +157,11 @@ Other stores can still use `TableRequest::execute` with their own schema.
 An Execute error never publishes the candidate. `ecBufferTooSmall` (`0x047d`)
 requires zero flags and empty RgbOut. Retry the original input with a larger
 budget. Cancellation and invalid replies preserve prior handles unless the
-transport was revoked. NSPI has an independent reservation. Failed or cancelled
-Bind and Unbind leave its previous binding intact. See [MAPI HTTP cases](tests/mapi_http_e2e.rs).
+transport was revoked. NSPI has an independent reservation. Failed or cancelled Bind and Unbind leave
+its previous binding intact. In P05, the unmounted `RetainedMapiTransport` pairs
+its decoupled EMSMDB and NSPI slots with `mapi_http::validate_nspi_headers` and
+`validate_ping_headers`, leaving the stock adapter routes unchanged. See
+[MAPI HTTP cases](tests/mapi_http_e2e.rs).
 
 ## Exchange requests
 

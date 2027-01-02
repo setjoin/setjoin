@@ -14,6 +14,7 @@ pub const MAX_ROP_BYTES: usize = 1024 * 1024;
 pub const MAX_ROP_BUFFERS: usize = 64;
 pub const MAX_AUXILIARY_BYTES: usize = 4096 + 8;
 pub const MAX_AUXILIARY_BLOCKS: usize = 128;
+pub const MAX_PING_EXPIRATION_MS: u64 = 900_000;
 /// The largest layout is Execute with five DWORDs and both buffers.
 pub const MAX_FRAME_BYTES: usize = 20 + MAX_ROP_BYTES + MAX_AUXILIARY_BYTES;
 
@@ -113,9 +114,34 @@ pub fn validate_mailbox_headers<'a>(
     })
 }
 
+/// Validate individual HTTP fields for case-sensitive `PING` requests.
+/// Keeps `RequestType` and `MailboxRequestType` exhaustive matches unchanged.
+pub fn validate_ping_headers<'a>(fields: &[(&str, &'a str)]) -> Result<Headers<'a, ()>, Error> {
+    validate_typed_headers(fields, |value| match value {
+        "PING" => Ok(()),
+        _ => Err(Error::UnsupportedRequestType),
+    })
+}
+
+/// Validate singleton HTTP envelope headers for `/mapi/nspi/` requests.
+pub fn validate_nspi_headers<'a>(
+    fields: &[(&str, &'a str)],
+) -> Result<Headers<'a, &'a str>, Error> {
+    validate_typed_headers(fields, Ok)
+}
+
+/// Format remaining lease duration as `X-ExpirationInfo` milliseconds,
+/// rounded down and clamped to `[0, MAX_PING_EXPIRATION_MS]`.
+pub fn format_expiration_info(remaining: std::time::Duration) -> String {
+    let ms = remaining
+        .as_millis()
+        .min(u128::from(MAX_PING_EXPIRATION_MS));
+    ms.to_string()
+}
+
 fn validate_typed_headers<'a, T>(
     fields: &[(&str, &'a str)],
-    parse_type: impl FnOnce(&str) -> Result<T, Error>,
+    parse_type: impl FnOnce(&'a str) -> Result<T, Error>,
 ) -> Result<Headers<'a, T>, Error> {
     if fields.len() > MAX_HEADERS {
         return Err(Error::LimitExceeded);
@@ -1057,6 +1083,36 @@ mod tests {
         let mut compressed = [0, 0, 1, 0, 1, 0, 255, 255, 0].repeat(17);
         compressed[16 * 9 + 2] |= 4;
         assert_eq!(validate_rops(&compressed), Err(Error::LimitExceeded));
+    }
+
+    #[test]
+    fn ping_headers_are_case_sensitive_and_expiration_clamps_down() {
+        let valid = [
+            ("X-RequestType", "PING"),
+            ("X-ClientInfo", "{00112233-4455-6677-8899-aabbccddeeff}:1"),
+            ("X-RequestId", "{00112233-4455-6677-8899-aabbccddeeff}:2"),
+            ("X-ClientApplication", "Outlook/16.0.0.1"),
+            ("Content-Type", CONTENT_TYPE),
+        ];
+        assert!(validate_ping_headers(&valid).is_ok());
+        let mut wrong_case = valid;
+        wrong_case[0].1 = "Ping";
+        assert_eq!(
+            validate_ping_headers(&wrong_case),
+            Err(Error::UnsupportedRequestType)
+        );
+        assert_eq!(
+            format_expiration_info(std::time::Duration::from_millis(0)),
+            "0"
+        );
+        assert_eq!(
+            format_expiration_info(std::time::Duration::from_micros(12_999)),
+            "12"
+        );
+        assert_eq!(
+            format_expiration_info(std::time::Duration::from_secs(1200)),
+            "900000"
+        );
     }
 
     #[test]

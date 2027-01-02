@@ -5,6 +5,18 @@ migration history, domain contracts and verification procedures. The section
 links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 [reducer index](reducers/README.md) for function contracts.
 
+## NSPI GAL resolution V038
+
+[V038](dbschema/V038__nspi_gal_resolve.sql) adds `public.address_book_list_members`
+with `FORCE ROW LEVEL SECURITY`, three FK-covering B-tree indexes, zero
+`setjoin_app` table privileges, and trigger `trg_ablm_member_guard`. Its
+[reducers](reducers/v038_nspi_gal_resolve.sql) install the admin membership
+writer `address_book_list_member_apply` and two non-locking `STABLE SECURITY
+DEFINER` readers (`nspi_viewer_policy_resolve`, `nspi_gal_resolve_names`).
+Non-superuser ownership transfers use a transactional `GRANT CREATE` / `REVOKE
+CREATE` sequence on `public` matching V028. See
+[nspi_gal_resolve.pg](tests/nspi_gal_resolve.pg).
+
 ## IMAP internal dates V037
 
 [V037](dbschema/V037__imap_append_internaldate.sql) adds two nullable

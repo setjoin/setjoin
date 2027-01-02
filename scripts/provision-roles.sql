@@ -1572,6 +1572,27 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.address_book_policy_resolve(bigint) TO setjoin_app;
     GRANT EXECUTE ON FUNCTION public.journaling_rule_apply(bigint,bigint,text,bigint,bigint,bigint,text,boolean) TO setjoin_app;
   END IF;
+  IF to_regclass('public.address_book_list_members') IS NOT NULL THEN
+    IF (SELECT count(*) FROM pg_catalog.pg_proc p
+         WHERE p.oid = ANY(ARRAY[
+           'public.ablm_member_guard()'::regprocedure,
+           'public.address_book_list_member_apply(bigint,bigint,boolean)'::regprocedure,
+           'public.nspi_viewer_policy_resolve(bigint)'::regprocedure,
+           'public.nspi_gal_resolve_names(bigint,text[])'::regprocedure
+         ])
+           AND p.proowner = 'setjoin_worker'::regrole) <> 4 THEN
+      RAISE EXCEPTION 'V038 NSPI GAL functions must be owned by setjoin_worker';
+    END IF;
+    REVOKE ALL ON TABLE public.address_book_list_members FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, DELETE ON TABLE public.address_book_list_members TO setjoin_worker;
+    REVOKE ALL ON FUNCTION public.ablm_member_guard() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.address_book_list_member_apply(bigint,bigint,boolean) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.nspi_viewer_policy_resolve(bigint) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.nspi_gal_resolve_names(bigint,text[]) FROM PUBLIC, setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.address_book_list_member_apply(bigint,bigint,boolean) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.nspi_viewer_policy_resolve(bigint) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.nspi_gal_resolve_names(bigint,text[]) TO setjoin_app;
+  END IF;
   IF to_regclass('public.rule_applications') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;
     REVOKE ALL ON SEQUENCE public.rule_applications_id_seq FROM PUBLIC, setjoin_app;

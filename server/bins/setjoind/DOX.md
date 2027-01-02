@@ -245,6 +245,24 @@ with the indicated `suite_misc` filters.
   GetPropertiesSpecific remain available at the limit.
   `0x047d` consumes no issuance. There is no
   production replica catalog.
+  P05 adds unmounted [`directory.rs`](src/exchange_backend/mapi_store/directory.rs)
+  for decoupled EMSMDB and NSPI sessions on `RetainedMapiTransport` with
+  non-locking V038 resolvers (`nspi_viewer_policy_resolve`,
+  `nspi_gal_resolve_names`), `OwnedSessionHandle`, strict `POST` + envelope
+  checks, strict zero-byte `PING` handling (`200/0` with `X-ExpirationInfo`,
+  `200/10` on missing or monotonic-expired endpoint context with live bearer),
+  shared bearer expiry (`401/1` destroying both slots), cross-endpoint
+  wall-clock rollback checks, post-barrier snapshot verification, and typed
+  `ResolveError` / `MailboxQueryError` mapping (`503/1` for infrastructure or
+  entropy faults, `400/1` for `129` names, `413/1` for frame limit or SQLSTATE
+  `54000`). On a late EMSMDB `503`, a staged initial `Connect` resets the
+  adapter session via `AccountHost::reset_mailbox_session` and stays retryable
+  (`New`, preserving a live sibling NSPI binding), whereas an established
+  mailbox operation closes only the mutated mailbox slot while preserving a
+  live sibling NSPI binding. Delivery-time lease expiry on a staged initial
+  `Connect` closes the mailbox slot terminally while preserving live sibling
+  NSPI. Post-`Disconnect` `Execute` remains `403/1`. Stock production routes
+  keep refusing `PING` and `MAPI_E_NO_SUPPORT`.
 - [`ex13_12_13_eas_sync_push_pg_e2e::owner_provision`](tests/ex13_12_13_eas_sync_push_pg_e2e.rs)
   drives the [owner Provision command](src/exchange_backend/eas_provision.rs).
   An independent enrollment source binds the signed fingerprint to the device

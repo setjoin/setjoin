@@ -253,6 +253,7 @@ coexistence_connectors	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker regis
 address_book_lists	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker registers typed directory lists	V028 verifies the authorized writer under FORCE RLS.
 address_book_policies	COVERED	ex13_17_18_19_routing_abp_journal.pg	admin creates tenant address book policy	V028 verifies the authorized writer under FORCE RLS.
 address_book_policy_assignments	COVERED	ex13_17_18_19_routing_abp_journal.pg	admin assigns the selected mailbox	V028 verifies the authorized writer under FORCE RLS.
+address_book_list_members	COVERED	nspi_gal_resolve.pg	admin manages GAL membership through reducer	V038 verifies the authorized writer under FORCE RLS.
 journaling_rules	COVERED	ex13_17_18_19_routing_abp_journal.pg	admin installs fail closed journal rule	V028 verifies the authorized writer under FORCE RLS.
 journaling_envelopes	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker persists exact journal envelope	V028 verifies the authorized writer under FORCE RLS.
 journaling_dead_letter	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker appends first deferred attempt	V028 verifies the authorized writer under FORCE RLS.

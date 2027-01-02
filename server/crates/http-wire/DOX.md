@@ -328,3 +328,12 @@ mail exports, ZIP downloads and compliance exports. A complete prefix through
 2 KiB stays buffered. Larger responses stream with backpressure. HEAD drains
 the producer and suppresses an overflowing body. Dropping a consumer cancels
 the producer and releases its snapshot and socket.
+
+## Controlled NSPI and PING helpers (P05)
+
+`mapi_http::validate_ping_headers` accepts case-sensitive `X-RequestType: PING`
+with the standard singleton MAPI/HTTP headers while leaving `RequestType` and
+`MailboxRequestType` unchanged. `mapi_http::format_expiration_info` clamps
+remaining milliseconds to `0..=MAX_PING_EXPIRATION_MS` (`900_000`).
+`mapi_nspi::OwnedSessionHandle` wraps `OwnedSessionContext` to preserve `phase`
+and `pending` across async `.await` boundaries without `unsafe`.

@@ -415,16 +415,16 @@ def rehearse(binary, dsn, owner, app, worker, grants):
     exercise_refusals(dsn, owner, run)
 
     require(
-        run() == f"pending (current=36 → target=37): {V037}\n"
-        f"  applied {V037}\ndatabase schema is now at version 37\n",
-        "expected only V037 on retry",
+        run() == f"pending (current=36 → target=38): {V037}, {CATALOG[37][1]}\n"
+        f"  applied {V037}\n  applied {CATALOG[37][1]}\ndatabase schema is now at version 38\n",
+        "expected V037 followed by V038 on retry",
     )
     check_catalog(dsn, CATALOG)
     inspect_target(owner, True)
     check_runtime(app, worker)
     installed = snapshot(dsn)
     require(
-        installed["ledger"][:-1] == before["ledger"]
+        installed["ledger"][:-2] == before["ledger"]
         and installed["body"] == NEW_BODY
         and len(installed["columns"]) == 2 * len(before["tables"])
         and len(installed["checks"]) == len(before["tables"])
@@ -438,9 +438,9 @@ def rehearse(binary, dsn, owner, app, worker, grants):
 
     copy_suite(dsn)
     require(
-        run() == "database schema is up to date (version 37)\n"
+        run() == "database schema is up to date (version 38)\n"
         and snapshot(dsn) == installed,
-        "reapply changed the installed V037 state",
+        "reapply changed the installed V038 state",
     )
     exercise_drift(dsn, owner, run, installed=True)
     require(snapshot(dsn) == installed, "target probes changed V037")
@@ -457,8 +457,8 @@ def rehearse(binary, dsn, owner, app, worker, grants):
 
 def predecessor_grants():
     require(
-        [v for v, _ in CATALOG] == list(range(1, 38)) and CATALOG[-1][1] == V037,
-        "V037 catalog required",
+        [v for v, _ in CATALOG] == list(range(1, 39)) and CATALOG[36][1] == V037,
+        "V038 catalog required",
     )
     root = Path(os.environ["REDUCERS_ROOT"])
     schema = root / "sql/dbschema"

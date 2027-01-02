@@ -1,0 +1,289 @@
+-- P05 V038 NSPI GAL membership and non-locking viewer/name resolution tests.
+BEGIN;
+SELECT plan(50);
+
+SELECT mk_account('p05-viewer') AS a,
+       mk_account('p05-admin') AS adm,
+       mk_account('p05-same-gal') AS b,
+       mk_account('p05-no-gal') AS c,
+       mk_account('p05-shared-gal') AS d,
+       mk_account('p05-hidden') AS h,
+       mk_account('p05-other-gal') AS o,
+       mk_account('p05-disabled') AS dis \gset
+SELECT user_id AS ua, domain_id AS tenant FROM account_scope(:a) \gset
+SELECT user_id AS uadm FROM account_scope(:adm) \gset
+SELECT user_id AS ub FROM account_scope(:b) \gset
+SELECT user_id AS uc FROM account_scope(:c) \gset
+SELECT user_id AS ud FROM account_scope(:d) \gset
+SELECT user_id AS uh FROM account_scope(:h) \gset
+SELECT user_id AS uo FROM account_scope(:o) \gset
+SELECT user_id AS udis FROM account_scope(:dis) \gset
+
+INSERT INTO domains(name) VALUES ('foreign-p05.test') RETURNING id AS other_tenant \gset
+INSERT INTO users(id, username, email, display_name, domain_id)
+  VALUES (nextval('mk_account_user_seq'), 'p05-foreign', 'collision@foreign-p05.test', 'Collision Target', :other_tenant)
+  RETURNING id AS ufor \gset
+INSERT INTO mailboxes(id, user_id, email, display_name, domain_id, is_primary)
+  VALUES (nextval('mk_account_mb_seq'), :ufor, 'collision@foreign-p05.test', 'Collision Target', :other_tenant, true)
+  RETURNING id AS mfor \gset
+
+INSERT INTO users(id, username, email, display_name, domain_id)
+  VALUES (nextval('mk_account_user_seq'), 'p05-guest', 'guest@mk.test', 'Guest User', :tenant)
+  RETURNING id AS uguest \gset
+INSERT INTO guest_accounts(user_id, invited_email, invited_by, invited_by_email, host_domain_id, status)
+  VALUES (:uguest, 'guest@mk.test', :ua, 'p05-viewer@mk.test', :tenant, 'active');
+INSERT INTO mailboxes(id, user_id, email, display_name, domain_id, is_primary)
+  VALUES (nextval('mk_account_mb_seq'), :ub, 'secondary@mk.test', 'Secondary MB', :tenant, false)
+  RETURNING id AS msecondary \gset
+
+UPDATE mailboxes SET hidden_from_gal = true WHERE id = :h;
+UPDATE users SET enabled = false WHERE id = :udis;
+UPDATE mailboxes SET enabled = false WHERE id = :dis;
+UPDATE users SET display_name = 'Alice Alpha' WHERE id = :ub;
+UPDATE users SET display_name = 'Alice Absent' WHERE id = :uc;
+UPDATE users SET display_name = 'Bob Shared', ad_upn = 'bob-upn@mk.test' WHERE id = :ud;
+INSERT INTO aliases(mailbox_id, email, domain_id)
+  VALUES (:b, 'alice-alias@mk.test', :tenant), (:b, 'alice-alt@mk.test', :tenant);
+
+INSERT INTO admin_role_groups(name, permissions)
+  VALUES ('P05 Admin', ARRAY['identity.write']) RETURNING id AS grp \gset
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by)
+  VALUES (:uadm, :grp, :ua);
+
+-- 1-5: Schema, RLS, indexes, function volatility, schema privilege hardening.
+SELECT ok(
+  (SELECT relrowsecurity AND relforcerowsecurity
+          AND NOT has_table_privilege('setjoin_app', oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          AND NOT has_table_privilege('public', oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          AND has_table_privilege('setjoin_worker', oid, 'SELECT,INSERT,DELETE')
+          AND NOT has_table_privilege('setjoin_worker', oid, 'UPDATE,TRUNCATE,REFERENCES,TRIGGER')
+     FROM pg_class WHERE oid = 'public.address_book_list_members'::regclass),
+  'address_book_list_members enforces FORCE RLS and denies direct setjoin_app access'
+);
+SELECT is(
+  (SELECT count(*) FROM pg_indexes
+    WHERE schemaname = 'public' AND tablename = 'address_book_list_members'
+      AND indexname IN ('ablm_list_idx', 'ablm_mailbox_idx', 'ablm_user_idx')),
+  3::bigint,
+  'all three FK-covering B-tree indexes exist'
+);
+SELECT is(
+  (SELECT count(*) FROM pg_proc
+    WHERE pronamespace = 'public'::regnamespace
+      AND proname IN ('nspi_viewer_policy_resolve', 'nspi_gal_resolve_names')
+      AND prosecdef AND provolatile = 's'
+      AND proowner = 'setjoin_worker'::regrole
+      AND has_function_privilege('setjoin_app', oid, 'EXECUTE')
+      AND NOT has_function_privilege('public', oid, 'EXECUTE')),
+  2::bigint,
+  'both NSPI readers are STABLE SECURITY DEFINER worker-owned and revoked from PUBLIC'
+);
+SELECT ok(
+  NOT has_function_privilege('public', 'public.address_book_list_member_apply(bigint,bigint,boolean)'::regprocedure, 'EXECUTE')
+  AND NOT has_function_privilege('setjoin_app', 'public.ablm_member_guard()'::regprocedure, 'EXECUTE')
+  AND NOT has_function_privilege('public', 'public.ablm_member_guard()'::regprocedure, 'EXECUTE'),
+  'writer revoked from PUBLIC and trigger helper private'
+);
+SELECT ok(
+  NOT has_schema_privilege('setjoin_worker', 'public', 'CREATE')
+  AND NOT has_schema_privilege('setjoin_app', 'public', 'CREATE'),
+  'neither setjoin_worker nor setjoin_app retains CREATE on public'
+);
+
+-- Seed typed lists & policies as worker.
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO address_book_lists(tenant_id, list_id, kind, enabled) VALUES
+  (:tenant, 501, 'GlobalAddressList', true),
+  (:tenant, 502, 'GlobalAddressList', true),
+  (:tenant, 503, 'RoomList', true),
+  (:tenant, 504, 'OfflineAddressBook', true),
+  (:tenant, 505, 'AddressList', true),
+  (:other_tenant, 601, 'GlobalAddressList', true);
+INSERT INTO address_book_list_members(tenant_id, list_id, mailbox_id, user_id)
+  VALUES (:other_tenant, 601, :mfor, :ufor);
+SELECT throws_ok(
+  format('INSERT INTO mailboxes(id, user_id, email, display_name, domain_id, is_primary) VALUES (nextval(''mk_account_mb_seq''), %s, ''guest-mb@mk.test'', ''Guest MB'', %s, true)', :uguest, :tenant),
+  'BZ221', NULL, 'guest_mailbox_guard rejects creating mailbox for guest'
+);
+SELECT throws_ok(
+  format('INSERT INTO address_book_list_members(tenant_id, list_id, mailbox_id, user_id) VALUES (%s, 501, %s, %s)', :tenant, :msecondary, :ub),
+  '23503', 'GAL member mailbox owner mismatch', 'trigger rejects non-primary mailbox in GAL'
+);
+SELECT throws_ok(
+  format('INSERT INTO address_book_list_members(tenant_id, list_id, mailbox_id, user_id) VALUES (%s, 501, %s, %s)', :tenant, :b, :ua),
+  '23503', 'GAL member mailbox owner mismatch', 'trigger rejects mismatched mailbox owner'
+);
+RESET ROLE;
+
+-- Admin creates two ABPs sharing GAL 501, plus a third ABP on GAL 502.
+SELECT set_config('app.current_tenant_id', :tenant::text, true),
+       set_config('app.current_user_id', :uadm::text, true),
+       set_config('app.current_mailbox_id', :a::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok('SELECT * FROM public.address_book_list_members', '42501', NULL,
+  'application role cannot access address_book_list_members directly');
+SELECT is(address_book_policy_apply(51, 0, 'ABP-1', 501, 503, 504, ARRAY[505]::bigint[], true), 1::bigint,
+  'admin creates ABP-1 on GAL 501');
+SELECT is(address_book_policy_apply(52, 0, 'ABP-2', 501, 503, 504, ARRAY[505]::bigint[], true), 1::bigint,
+  'admin creates ABP-2 sharing GAL 501');
+SELECT is(address_book_policy_apply(53, 0, 'ABP-3', 502, 503, 504, ARRAY[505]::bigint[], true), 1::bigint,
+  'admin creates ABP-3 on GAL 502');
+SELECT is(address_book_policy_assign(:a, 0, 51), 1::bigint, 'assign viewer to ABP-1');
+SELECT set_config('app.current_mailbox_id', :b::text, true);
+SELECT is(address_book_policy_assign(:b, 0, 51), 1::bigint, 'assign same-GAL recipient to ABP-1');
+SELECT set_config('app.current_mailbox_id', :c::text, true);
+SELECT is(address_book_policy_assign(:c, 0, 51), 1::bigint, 'assign non-member recipient to ABP-1');
+SELECT set_config('app.current_mailbox_id', :d::text, true);
+SELECT is(address_book_policy_assign(:d, 0, 52), 1::bigint, 'assign shared-GAL recipient to ABP-2');
+SELECT set_config('app.current_mailbox_id', :o::text, true);
+SELECT is(address_book_policy_assign(:o, 0, 53), 1::bigint, 'assign other-GAL recipient to ABP-3');
+SELECT set_config('app.current_mailbox_id', :a::text, true);
+SELECT is(address_book_list_member_apply(501, :b, true), true, 'admin manages GAL membership through reducer');
+SELECT is(address_book_list_member_apply(501, :b, true), false, 'duplicate membership add is idempotent');
+SELECT is(address_book_list_member_apply(501, :d, true), true, 'add shared-GAL user to GAL 501');
+SELECT is(address_book_list_member_apply(501, :h, true), true, 'add hidden user to GAL 501');
+SELECT is(address_book_list_member_apply(501, :dis, true), true, 'add disabled user to GAL 501');
+SELECT is(address_book_list_member_apply(502, :o, true), true, 'add other-GAL user to GAL 502');
+RESET ROLE;
+
+-- Viewer queries through setjoin_app.
+SELECT set_config('app.current_tenant_id', :tenant::text, true),
+       set_config('app.current_user_id', :ua::text, true),
+       set_config('app.current_mailbox_id', :a::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT abp_id || ':' || gal_id || ':' || policy_generation || ':' || assignment_generation
+             FROM nspi_viewer_policy_resolve(:a)), '51:501:1:1', 'viewer policy snapshot matches');
+SELECT throws_ok(format('SELECT * FROM nspi_viewer_policy_resolve(%s)', :b), '42501', NULL,
+  'cannot resolve foreign mailbox policy');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['alice-alias@mk.test'])), 1::bigint,
+  'alias exact match resolves visible GAL member');
+SELECT is((SELECT target_mailbox_id FROM nspi_gal_resolve_names(:a, ARRAY['alice-alias@mk.test'])), :b::bigint,
+  'alias resolves exact mailbox');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['alice-al'])), 1::bigint,
+  'multiple alias prefixes deduplicate to single mailbox');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['Alice Absent'])), 0::bigint,
+  'same-tenant same-ABP user absent from GAL is invisible');
+SELECT is((SELECT target_mailbox_id || ':' || abp_id || ':' || gal_id
+             FROM nspi_gal_resolve_names(:a, ARRAY['bob-upn@mk.test'])), :d || ':51:501',
+  'shared GAL across different ABPs resolves with viewer policy ids');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['p05-hidden'])), 0::bigint,
+  'hidden_from_gal member is invisible');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['p05-disabled'])), 0::bigint,
+  'disabled member is invisible');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['p05-other-gal'])), 0::bigint,
+  'member of different GAL is invisible');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['collision@foreign-p05.test'])), 0::bigint,
+  'foreign tenant user is invisible');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['guest@mk.test'])), 0::bigint,
+  'guest user is invisible');
+SELECT throws_ok(format('SELECT * FROM nspi_gal_resolve_names(%s, array_fill(''a''::text, ARRAY[129]))', :a),
+  '22023', NULL, '129 input names rejected');
+SELECT throws_ok(format('SELECT * FROM nspi_gal_resolve_names(%s, ARRAY[E''bad\x01name''])', :a),
+  '22023', NULL, 'control characters rejected');
+RESET ROLE;
+
+-- Exact rank beats display name beats prefix (competing candidates in same query).
+UPDATE users SET display_name = 'rankcheck' WHERE id = :ud;
+UPDATE users SET display_name = 'rankcheck prefix' WHERE id = :ub;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['Alice Alpha'])), 0::bigint,
+  'renamed user no longer matches old display name');
+SELECT is((SELECT target_mailbox_id FROM nspi_gal_resolve_names(:a, ARRAY['rankcheck'])), :d::bigint,
+  'exact display name match beats prefix candidate');
+SELECT is((SELECT target_mailbox_id FROM nspi_gal_resolve_names(:a, ARRAY['bob-upn@mk.test'])), :d::bigint,
+  'exact UPN match resolves single best candidate');
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['rankcheck p'])), 1::bigint,
+  'prefix candidate resolves when no exact match competes');
+RESET ROLE;
+UPDATE users SET display_name = 'Alice Alpha' WHERE id = :ub;
+
+-- Ownership transfer stale membership is hidden even if mem row exists and new owner matches display_name.
+INSERT INTO users(id, username, email, display_name, domain_id)
+  VALUES (nextval('mk_account_user_seq'), 'p05-xfer-target', 'xfer-target@mk.test', 'rankcheck', :tenant)
+  RETURNING id AS uxtarget \gset
+INSERT INTO users(id, username, email, display_name, domain_id)
+  VALUES (nextval('mk_account_user_seq'), 'p05-xfer-viewer', 'xfer-viewer@mk.test', 'Xfer Viewer', :tenant)
+  RETURNING id AS uxviewer \gset
+UPDATE mailboxes SET user_id = :uxtarget WHERE id = :d AND user_id = :ud;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM nspi_gal_resolve_names(:a, ARRAY['rankcheck'])), 0::bigint,
+  'stale membership row after target ownership transfer is excluded even when new owner matches query');
+RESET ROLE;
+UPDATE mailboxes SET user_id = :ud WHERE id = :d AND user_id = :uxtarget;
+
+-- Ownership transfer of viewer mailbox invalidates policy resolution for the new live owner against stale assignment.
+UPDATE mailboxes SET user_id = :uxviewer WHERE id = :a AND user_id = :ua;
+SELECT set_config('app.current_user_id', :uxviewer::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT * FROM nspi_viewer_policy_resolve(%s)', :a), '42501', NULL,
+  'viewer ownership transfer invalidates stale policy assignment for new owner');
+RESET ROLE;
+SELECT set_config('app.current_user_id', :ua::text, true);
+UPDATE mailboxes SET user_id = :ua WHERE id = :a AND user_id = :uxviewer;
+
+-- Viewer lifecycle denial and mail entitlement denial fail closed.
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.mailbox_lifecycle_retention';
+UPDATE mailbox_lifecycle SET access_state = 'suspended' WHERE mailbox_id = :a;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT * FROM nspi_viewer_policy_resolve(%s)', :a), '42501', NULL,
+  'suspended mailbox lifecycle blocks viewer policy resolution');
+RESET ROLE;
+UPDATE mailbox_lifecycle SET access_state = 'active' WHERE mailbox_id = :a;
+UPDATE feature_toggles SET enabled = false WHERE key = 'feature.mailbox_lifecycle_retention';
+
+INSERT INTO user_app_entitlements(user_id, app, enabled)
+  VALUES (:ua, 'mail', false)
+  ON CONFLICT (user_id, app) DO UPDATE SET enabled = false;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT * FROM nspi_viewer_policy_resolve(%s)', :a), '42501', NULL,
+  'revoked mail app entitlement blocks viewer policy resolution');
+RESET ROLE;
+DELETE FROM user_app_entitlements WHERE user_id = :ua AND app = 'mail';
+
+-- Revoke membership & verify idempotent removal.
+SELECT set_config('app.current_user_id', :uadm::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT is(address_book_list_member_apply(501, :b, false), true, 'admin removes member');
+SELECT is(address_book_list_member_apply(501, :b, false), false, 'duplicate removal is idempotent');
+RESET ROLE;
+
+-- Overflow 257 best-ranked candidates raises SQLSTATE 54000.
+SET LOCAL ROLE setjoin_worker;
+DO $$
+DECLARE
+  v_tenant bigint;
+  v_u bigint;
+  v_m bigint;
+  i integer;
+BEGIN
+  SELECT id INTO STRICT v_tenant FROM public.domains WHERE name = 'mk.test';
+  FOR i IN 1..257 LOOP
+    INSERT INTO users(id, username, email, display_name, domain_id)
+      VALUES (nextval('mk_account_user_seq'), 'ovf-' || i, 'ovf-' || i || '@mk.test', 'Ovf Same', v_tenant)
+      RETURNING id INTO v_u;
+    INSERT INTO mailboxes(id, user_id, email, display_name, domain_id, is_primary)
+      VALUES (nextval('mk_account_mb_seq'), v_u, 'ovf-' || i || '@mk.test', 'Ovf Same', v_tenant, true)
+      RETURNING id INTO v_m;
+    INSERT INTO address_book_list_members(tenant_id, list_id, mailbox_id, user_id)
+      VALUES (v_tenant, 501, v_m, v_u);
+  END LOOP;
+END;
+$$;
+RESET ROLE;
+SELECT set_config('app.current_user_id', :ua::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT * FROM nspi_gal_resolve_names(%s, ARRAY[''Ovf Same''])', :a),
+  '54000', NULL, '257 best-ranked candidates raise SQLSTATE 54000');
+SELECT throws_ok(format('SELECT address_book_list_member_apply(501, %s, true)', :b),
+  '42501', NULL, 'non-admin viewer cannot mutate GAL membership');
+RESET ROLE;
+
+-- Verify non-locking execution inside BEGIN READ ONLY.
+SET LOCAL TRANSACTION READ ONLY;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT abp_id FROM nspi_viewer_policy_resolve(:a)), 51::bigint,
+  'viewer policy resolver runs inside READ ONLY transaction');
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

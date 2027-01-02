@@ -1,4 +1,4 @@
-"""Rehearse the populated V035 -> V036 -> V037 upgrade with the current mailctl.
+"""Rehearse the populated V035 -> V036 -> V037 -> V038 upgrade with the current mailctl.
 
 Run v036_upgrade.py <mailctl> serially on the disposable direct_db fixture.
 Set REDUCERS_ROOT to the pinned V035 checkout (88bc6c9f), TEST_DB_DSN to
@@ -2189,7 +2189,7 @@ def check_preserved(before, after):
         actual[10] == legacy,
         "EAS backfill changed a binding, key, generation or wipe record",
     )
-    require(actual == expected, "unexpected data change across V036 and V037")
+    require(actual == expected, "unexpected data change across V036, V037 and V038")
 
 
 def check_state(dsn, worker, *, upgraded):
@@ -5338,12 +5338,13 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
     require(
         output.splitlines()
         == [
-            f"pending (current=35 → target=37): {CATALOG[35][1]}, {CATALOG[36][1]}",
+            f"pending (current=35 → target=38): {CATALOG[35][1]}, {CATALOG[36][1]}, {CATALOG[37][1]}",
             f"  applied {CATALOG[35][1]}",
             f"  applied {CATALOG[36][1]}",
-            "database schema is now at version 37",
+            f"  applied {CATALOG[37][1]}",
+            "database schema is now at version 38",
         ],
-        "mailctl did not report V036 followed by V037",
+        "mailctl did not report V036, V037 followed by V038",
     )
     require(
         late["worm_applied_until"] > before_drive["g:1"]["worm_applied_until"],
@@ -5483,7 +5484,7 @@ def rehearse(binary, dsn, owner, app, worker, predecessor_grants):
             "provisioning changed the live delivery checkpoint",
         )
     require(
-        run() == "database schema is up to date (version 37)\n",
+        run() == "database schema is up to date (version 38)\n",
         "current schema apply was not a no-op",
     )
     require(
@@ -5579,7 +5580,7 @@ def main(binary):
     # load_owned_catalog invokes reload-reducers.sh, which honors REDUCERS_ROOT.
     # Replaying HEAD here would preinstall exactly the fixes under test.
     with exclusive_database() as dsn:
-        require([v for v, _ in CATALOG] == list(range(1, 38)), "V037 catalog required")
+        require([v for v, _ in CATALOG] == list(range(1, 39)), "V038 catalog required")
         root = Path(os.environ["REDUCERS_ROOT"]).resolve(strict=True)
         require(
             sorted(p.name for p in (root / "sql/dbschema").glob("V*.sql"))
